@@ -858,7 +858,7 @@ impl AgentSandboxBackend {
             tracing::warn!(
                 sandbox_id = id.as_str(),
                 principal_id,
-                "iron-proxy resources are missing or not running; recreating before assignment"
+                "iron-proxy resources are missing, not running or outdated; recreating before assignment"
             );
             proxy_id = Some(
                 self.recreate_iron_proxy_resources_for_principal(
@@ -936,7 +936,7 @@ impl AgentSandboxBackend {
         tracing::warn!(
             sandbox_id = id.as_str(),
             principal_id,
-            "iron-proxy resources are missing or not running; recreating before reuse"
+            "iron-proxy resources are missing, not running or outdated; recreating before reuse"
         );
         self.recreate_iron_proxy_resources_for_principal(
             id,
@@ -1272,7 +1272,16 @@ impl AgentSandboxBackend {
             Err(err) if is_not_found(&err) => return Ok(false),
             Err(err) => return Err(map_kube_error("get iron-proxy deployment", err)),
         };
-        if deployment.spec.replicas.unwrap_or(1) <= 0 {
+        // Checked before the readiness wait below, so an outdated proxy that is
+        // not ready is rebuilt instead of waited for.
+        let current = self.config.iron_proxy.as_ref().is_none_or(|iron_proxy| {
+            iron_proxy_deployment_current(
+                &deployment,
+                iron_proxy,
+                &self.config.iron_control.control_url,
+            )
+        });
+        if !current || deployment.spec.replicas.unwrap_or(1) <= 0 {
             return Ok(false);
         }
         match self.services().get(&iron_proxy_service_name(id)).await {
@@ -1574,6 +1583,42 @@ async fn wait_for_proxy_ack(
         }
         sleep(poll_interval).await;
     }
+}
+
+/// Whether a proxy Deployment runs this api-rs's proxy image and sync endpoint.
+/// A sandbox keeps its proxy across api-rs upgrades, and a proxy from an older
+/// release can keep polling a sync endpoint that is gone (managed sync moved
+/// from Console to proxy-sync in #1813). It stays Ready on its last config
+/// while the credentials that sync delivers expire, so it must be rebuilt.
+fn iron_proxy_deployment_current(
+    deployment: &Deployment,
+    iron_proxy: &IronProxyConfig,
+    control_url: &str,
+) -> bool {
+    let Some(container) = deployment.spec.template.spec.as_ref().and_then(|spec| {
+        spec.containers
+            .iter()
+            .find(|container| container.name == "iron-proxy")
+    }) else {
+        return false;
+    };
+    // An empty value and a `valueFrom` source both read back without a value.
+    let sync_url = |env: &K8sEnvVar| env.value.clone().unwrap_or_default();
+    let actual = container
+        .env
+        .iter()
+        .flatten()
+        .find(|env| env.name == "IRON_CONTROL_PLANE_URL")
+        .map(sync_url);
+    // Operator env wins over the configured URL, as in `iron_proxy_env_vars`;
+    // ignoring it would rebuild an overridden proxy on every turn.
+    let expected = iron_proxy
+        .extra_env
+        .iter()
+        .rfind(|env| env.name == "IRON_CONTROL_PLANE_URL")
+        .map_or_else(|| control_url.to_owned(), sync_url);
+    container.image.as_deref() == Some(iron_proxy.image.as_str())
+        && actual.as_deref() == Some(expected.as_str())
 }
 
 /// The management endpoint advertised by a running proxy pod: pod IP plus the
@@ -3682,6 +3727,91 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    const TEST_SYNC_URL: &str = "http://proxy-sync:8080";
+
+    fn proxy_deployment(iron_proxy: &IronProxyConfig, control_url: &str) -> Deployment {
+        let sync = ProxySyncEnv {
+            proxy_id: "iprx_test".to_owned(),
+            control_url: control_url.to_owned(),
+            token: "proxy-token".to_owned(),
+        };
+        build_iron_proxy_deployment(
+            &SandboxId::new("asbx-test"),
+            iron_proxy,
+            &resolved(),
+            &sync,
+            no_scheduling(),
+        )
+    }
+
+    #[test]
+    fn built_proxy_deployment_is_current_for_its_own_config() {
+        let mut iron_proxy = IronProxyConfig::new("proxy:new", "ca-cert", "ca-key");
+        let deployment = proxy_deployment(&iron_proxy, TEST_SYNC_URL);
+        assert!(iron_proxy_deployment_current(
+            &deployment,
+            &iron_proxy,
+            TEST_SYNC_URL
+        ));
+
+        // Operator env replaces the sync URL; the last entry wins.
+        iron_proxy.extra_env = vec![
+            env_var("IRON_CONTROL_PLANE_URL", "http://first:8080"),
+            env_var("IRON_CONTROL_PLANE_URL", "http://override:8080"),
+        ];
+        assert!(!iron_proxy_deployment_current(
+            &deployment,
+            &iron_proxy,
+            TEST_SYNC_URL
+        ));
+        assert!(iron_proxy_deployment_current(
+            &proxy_deployment(&iron_proxy, TEST_SYNC_URL),
+            &iron_proxy,
+            TEST_SYNC_URL
+        ));
+
+        // A sync URL read from a Secret carries no literal value to compare.
+        iron_proxy.extra_env = vec![K8sEnvVar {
+            name: "IRON_CONTROL_PLANE_URL".to_owned(),
+            value_from: Some(Default::default()),
+            ..Default::default()
+        }];
+        assert!(iron_proxy_deployment_current(
+            &proxy_deployment(&iron_proxy, TEST_SYNC_URL),
+            &iron_proxy,
+            TEST_SYNC_URL
+        ));
+    }
+
+    #[test]
+    fn proxy_deployment_from_another_release_is_outdated() {
+        let iron_proxy = IronProxyConfig::new("proxy:new", "ca-cert", "ca-key");
+        let outdated = |deployment: &Deployment| {
+            !iron_proxy_deployment_current(deployment, &iron_proxy, TEST_SYNC_URL)
+        };
+
+        // An older image.
+        let old_image = IronProxyConfig::new("proxy:old", "ca-cert", "ca-key");
+        assert!(outdated(&proxy_deployment(&old_image, TEST_SYNC_URL)));
+        // Same image tag, but still syncing from Console (before #1813).
+        assert!(outdated(&proxy_deployment(
+            &iron_proxy,
+            "http://console:3000"
+        )));
+
+        let edited = |edit: fn(&mut Container)| {
+            let mut deployment = proxy_deployment(&iron_proxy, TEST_SYNC_URL);
+            edit(&mut deployment.spec.template.spec.as_mut().unwrap().containers[0]);
+            deployment
+        };
+        // No sync endpoint at all.
+        assert!(outdated(&edited(|container| container.env = None)));
+        // No iron-proxy container.
+        assert!(outdated(&edited(
+            |container| container.name = "other".to_owned()
+        )));
     }
 
     #[test]
