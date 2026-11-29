@@ -725,9 +725,9 @@ impl InboxHost for Host {
         if let Some(hands) = &self.hands {
             // Fail closed first, synchronously, before the turn runs; the
             // access check and lease touch then run without blocking it.
-            hands.suspend();
+            let epoch = hands.suspend();
             let hands = Arc::clone(hands);
-            nanocode_executor::spawn(async move { hands.turn_started().await });
+            nanocode_executor::spawn(async move { hands.turn_started(epoch).await });
         }
     }
 }

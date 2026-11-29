@@ -166,9 +166,11 @@ again; if it does not, or the hand's connection dropped, the brain lets the
 hand go locally (the lease stays, and expires unless a later checkout picks it
 up). A permitted turn counts as use and extends the lease with
 `POST /api/hands/leases/{id}/touch`, at most once a minute; when the lease is
-gone (`404`) the hand is let go too. A turn never waits on the lease API. Every
-local detach is tied to one attachment, so a stale decision never detaches a
-later reattachment of the same lease.
+gone (`404`) the hand is let go too. A turn never waits on the lease API. Each
+turn start begins a new epoch, and an admission lands only in the epoch it was
+decided in, so a slow check from one turn never admits the next. Every local
+detach is tied to one attachment, so a stale decision never detaches a later
+reattachment of the same lease.
 
 Hands need nanocode's own code mode, so with hands on a thread is exposed
 `DirectAndCodeMode` (`exec` and `wait` in addition to the direct tools) instead
