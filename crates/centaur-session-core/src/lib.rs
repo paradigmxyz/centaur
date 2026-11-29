@@ -341,6 +341,10 @@ impl ThreadKey {
         let (channel_id, thread_ts) = match parts.as_slice() {
             ["slack", channel_id, thread_ts] => (*channel_id, *thread_ts),
             ["slack", _team_id, channel_id, thread_ts] => (*channel_id, *thread_ts),
+            ["slack", "bot", _bot_slug, channel_id, thread_ts] => (*channel_id, *thread_ts),
+            ["slack", "bot", _bot_slug, _team_id, channel_id, thread_ts] => {
+                (*channel_id, *thread_ts)
+            }
             [channel_id, thread_ts] if is_slack_conversation_id(channel_id) => {
                 (*channel_id, *thread_ts)
             }
@@ -353,6 +357,14 @@ impl ThreadKey {
             channel_id: channel_id.to_owned(),
             thread_ts: thread_ts.to_owned(),
         })
+    }
+
+    /// The named Slack bot slug when this thread key uses the `slack:bot:<slug>:...`
+    /// namespace.
+    pub fn slack_bot_slug(&self) -> Option<&str> {
+        let rest = self.as_str().strip_prefix("slack:bot:")?;
+        let slug = rest.split(':').next()?.trim();
+        (!slug.is_empty()).then_some(slug)
     }
 }
 

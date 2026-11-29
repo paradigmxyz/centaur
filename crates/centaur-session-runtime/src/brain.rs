@@ -268,11 +268,17 @@ struct SubmitTurn<'a> {
     system_prompt: Option<&'a str>,
 }
 
-/// Where `nanocode` turns get the deployment's custom system prompt.
+/// Where `nanocode` turns get the deployment's custom system prompt (and any
+/// bot-specific prompt for named Slack bots).
 #[async_trait::async_trait]
 pub trait SystemPromptSource: Send + Sync {
     /// The custom system prompt, or `None` when none is set.
     async fn system_prompt(&self) -> Result<Option<String>, String>;
+
+    /// Optional bot-specific prompt, composed after the deployment prompt.
+    async fn bot_system_prompt(&self, _bot_slug: &str) -> Result<Option<String>, String> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

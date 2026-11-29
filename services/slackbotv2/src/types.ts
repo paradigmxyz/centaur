@@ -3,6 +3,7 @@ import type { RustSessionStreamEvent } from '@centaur/harness-events'
 import type { CodexAppServerToChatStreamOptions } from '@centaur/rendering'
 import type { Attachment, Chat, Logger, SerializedMessage, StateAdapter } from 'chat'
 import type { Hono } from 'hono'
+import type pg from 'pg'
 import type { ChannelDefaults } from './channel-defaults'
 import type { ProactivityRule, ProactivityRules } from './proactivity-rules'
 import type { HarnessOverrides } from './overrides'
@@ -85,6 +86,8 @@ export type SlackbotV2AppendSteering = {
 }
 
 export type SlackbotV2CreateSessionRequest = {
+  /** Named Slack bot slug (e.g. `ea`) when this session is owned by a DB-configured bot. */
+  bot?: string
   harness_type: string
   metadata: JsonObject
   /** 'restart': switch the thread to harness_type if it's pinned to another harness. */
@@ -148,6 +151,8 @@ export type SlackbotV2Options = {
   activitySummaryStatusEnabled?: boolean
   /** Join public channels after Slack channel_created events. */
   autoJoinCreatedChannels?: boolean
+  /** Named bot slug when this instance serves a Console-managed Slack bot. */
+  botSlug?: string
   botToken: string
   botUserId?: string
   /** Controls whether response metadata renders on the first, every, or no live responses. */
@@ -208,6 +213,7 @@ export type SlackbotV2Options = {
   idleTimeoutMs?: number
   logger?: Logger
   maxDurationMs?: number
+  postgresPool?: pg.Pool
   postgresUrl?: string
   recoverRenderObligationsOnStart?: boolean
   /** Maximum Slack message age eligible for startup render recovery. */

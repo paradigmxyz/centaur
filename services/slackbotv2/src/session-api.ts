@@ -932,11 +932,13 @@ async function postCreateSession(
       ? await resolveRequesterIdentity(options, message)
       : undefined
   const body: SlackbotV2CreateSessionRequest = {
+    ...(options.botSlug ? { bot: options.botSlug } : {}),
     harness_type: harnessType,
     metadata: {
       source: 'slackbotv2',
       platform: 'slack',
       thread_id: threadId,
+      ...(options.botSlug ? { bot_slug: options.botSlug } : {}),
       ...slackHomeTeamMetadata(options),
       ...sessionRequesterMetadata(message, requesterIdentity),
       ...(conversationName ? { slack_conversation_name: conversationName } : {})
@@ -946,7 +948,7 @@ async function postCreateSession(
   }
   return fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId),
+    apiSessionUrl(options, threadId),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1397,7 +1399,7 @@ async function appendSessionMessages(
   }
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'messages'),
+    apiSessionUrl(options, threadId, 'messages'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1466,7 +1468,7 @@ async function executeSession(
     input_lines: toCodexInputLines(
       options,
       message,
-      threadId,
+      sessionThreadKey(options, threadId),
       model,
       requesterIdentity,
       contextMessages,
@@ -1481,7 +1483,7 @@ async function executeSession(
   }
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'execute'),
+    apiSessionUrl(options, threadId, 'execute'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1502,7 +1504,7 @@ async function postInterruptSessionExecution(
   const fetchFn = options.fetch ?? fetch
   const response = await fetchWithTimeout(
     fetchFn,
-    apiSessionUrl(options.apiUrl, threadId, 'interrupt'),
+    apiSessionUrl(options, threadId, 'interrupt'),
     {
       method: 'POST',
       headers: apiHeaders(options),
@@ -1566,7 +1568,7 @@ async function streamSessionNotifications(
   onEventId: (eventId: number) => void
 ): Promise<AsyncIterable<SlackbotV2RendererSource>> {
   const fetchFn = options.fetch ?? fetch
-  const url = new URL(apiSessionUrl(options.apiUrl, threadId, 'events'))
+  const url = new URL(apiSessionUrl(options, threadId, 'events'))
   url.searchParams.set('after_event_id', String(afterEventId))
   if (executionId) url.searchParams.set('execution_id', executionId)
   const response = await fetchWithTimeout(
@@ -1584,13 +1586,23 @@ async function streamSessionNotifications(
   return parseSessionEventStream(response.body, onEventId)
 }
 
+export function sessionThreadKey(options: Pick<SlackbotV2Options, 'botSlug'>, threadId: string): string {
+  const slug = options.botSlug?.trim()
+  if (!slug) return threadId
+  if (threadId.startsWith('slack:')) {
+    return `slack:bot:${slug}:${threadId.slice('slack:'.length)}`
+  }
+  return `slack:bot:${slug}:${threadId}`
+}
+
 function apiSessionUrl(
-  apiUrl: string,
+  options: Pick<SlackbotV2Options, 'apiUrl' | 'botSlug'>,
   threadId: string,
   suffix?: 'messages' | 'execute' | 'events' | 'interrupt'
 ): string {
-  const path = `/api/session/${encodeURIComponent(threadId)}${suffix ? `/${suffix}` : ''}`
-  return new URL(path, ensureTrailingSlash(apiUrl)).toString()
+  const threadKey = sessionThreadKey(options, threadId)
+  const path = `/api/session/${encodeURIComponent(threadKey)}${suffix ? `/${suffix}` : ''}`
+  return new URL(path, ensureTrailingSlash(options.apiUrl)).toString()
 }
 
 function ensureTrailingSlash(value: string): string {

@@ -329,6 +329,11 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
                 (Method::PUT, Capability::SlackExternalTeamsWrite),
             ],
         )
+        .methods(
+            "/api/slack/bots",
+            get(get_active_slack_bots),
+            [(Method::GET, Capability::SlackExternalTeamsRead)],
+        )
         .merge_guarded(slack_proxy_router(), Capability::SlackProxy)
         .methods(
             "/api/workflows/schedules",
@@ -596,6 +601,22 @@ async fn create_or_get_session(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
+        None if request.bot.is_some() => {
+            let bot_slug = request.bot.as_deref().unwrap_or_default().trim();
+            let (bot, _caller_roles) =
+                admit_slack_bot(&state, bot_slug, request.metadata.as_ref()).await?;
+            let metadata = merge_bot_metadata(request.metadata, &bot);
+            runtime
+                .create_or_get_session_with_principal(
+                    &thread_key,
+                    &harness_type,
+                    request.persona_id.as_deref(),
+                    Some(metadata),
+                    on_harness_conflict,
+                    Some(&bot.principal_foreign_id),
+                )
+                .await?
+        }
         None => {
             runtime
                 .create_or_get_admitted_session(
@@ -747,13 +768,18 @@ async fn execute_session(
         }
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
+    let mut input_lines = request.input_lines;
+    if let Some(bot_slug) = thread_key.slack_bot_slug() {
+        let (_bot, caller_roles) = admit_slack_bot(&state, bot_slug, metadata.as_ref()).await?;
+        inject_verified_caller_roles(&mut input_lines, bot_slug, &caller_roles);
+    }
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
             ExecuteSessionInput {
                 idempotency_key: request.idempotency_key,
                 metadata,
-                input_lines: request.input_lines,
+                input_lines,
                 idle_timeout_ms: request.idle_timeout_ms,
                 max_duration_ms: request.max_duration_ms,
             },
@@ -784,6 +810,136 @@ async fn admit_api_client_execution(
     let attached = client.principals(&state.console_db()?).await?;
     select_principal(&attached, None, Some(bound))?;
     Ok(())
+}
+
+async fn get_active_slack_bots(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let pool = match state.console_db() {
+        Ok(pool) => pool,
+        Err(_) => return Ok(Json(serde_json::json!({ "bots": [] }))),
+    };
+    let bots = centaur_console_db::areas::bots::list_active_slack_bots(&pool)
+        .await
+        .map_err(|error| ApiError::Internal(format!("failed to load active Slack bots: {error}")))?;
+    Ok(Json(serde_json::json!({ "bots": bots })))
+}
+
+async fn admit_slack_bot(
+    state: &AppState,
+    bot_slug: &str,
+    metadata: Option<&Value>,
+) -> Result<
+    (
+        centaur_console_db::areas::bots::BotSessionRuntime,
+        centaur_console_db::areas::bots::SlackCallerRoles,
+    ),
+    ApiError,
+> {
+    if bot_slug.is_empty() {
+        return Err(ApiError::BadRequest("bot slug must not be empty".to_owned()));
+    }
+    let pool = state.console_db()?;
+    let bot = centaur_console_db::areas::bots::find_bot_runtime_by_slug(&pool, bot_slug)
+        .await
+        .map_err(|error| ApiError::Internal(format!("failed to load bot {bot_slug:?}: {error}")))?
+        .ok_or_else(|| ApiError::NotFound(format!("bot {bot_slug:?} not found")))?;
+    if !bot.enabled {
+        return Err(ApiError::Forbidden(format!("bot {bot_slug:?} is disabled")));
+    }
+    let slack_team_id = metadata_str(metadata, &["slack_team_id", "team_id"]);
+    let slack_user_id = metadata_str(metadata, &["actor_user_id", "slack_user_id", "user_id"]);
+    let slack_channel_id =
+        metadata_str(metadata, &["slack_channel_id", "channel_id", "conversation_id"]);
+    let caller_roles = centaur_console_db::areas::bots::resolve_slack_caller_roles(
+        &pool,
+        slack_team_id,
+        slack_user_id,
+        slack_channel_id,
+    )
+    .await
+    .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))?;
+    if !caller_roles.is_allowed(&bot.access_mode, &bot.allowed_role_ids) {
+        return Err(ApiError::Forbidden(format!(
+            "caller does not have a role permitted to invoke bot {bot_slug:?}"
+        )));
+    }
+    Ok((bot, caller_roles))
+}
+
+fn metadata_str<'a>(metadata: Option<&'a Value>, keys: &[&str]) -> Option<&'a str> {
+    let obj = metadata?.as_object()?;
+    for key in keys {
+        if let Some(value) = obj
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn merge_bot_metadata(
+    metadata: Option<Value>,
+    bot: &centaur_console_db::areas::bots::BotSessionRuntime,
+) -> Value {
+    let mut map = match metadata {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    map.insert(
+        "bot".to_owned(),
+        serde_json::json!({
+            "id": bot.oid,
+            "slug": bot.slug,
+            "name": bot.name,
+        }),
+    );
+    Value::Object(map)
+}
+
+fn inject_verified_caller_roles(
+    input_lines: &mut [String],
+    bot_slug: &str,
+    caller_roles: &centaur_console_db::areas::bots::SlackCallerRoles,
+) {
+    let user_roles = if caller_roles.user_role_names.is_empty() {
+        "none".to_owned()
+    } else {
+        caller_roles.user_role_names.join(", ")
+    };
+    let channel_roles = if caller_roles.channel_role_names.is_empty() {
+        "none".to_owned()
+    } else {
+        caller_roles.channel_role_names.join(", ")
+    };
+    let context_note = format!(
+        "[Verified caller context: bot={bot_slug}, user_roles={user_roles}, channel_roles={channel_roles}]"
+    );
+    for line in input_lines.iter_mut() {
+        let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        if let Some(content) = value
+            .pointer_mut("/message/content")
+            .and_then(Value::as_array_mut)
+        {
+            content.insert(
+                0,
+                serde_json::json!({ "type": "text", "text": context_note }),
+            );
+            if let Ok(serialized) = serde_json::to_string(&value) {
+                *line = serialized;
+            }
+        }
+        break;
+    }
 }
 
 /// `requester_principal_foreign_id` is an identity assertion made by the

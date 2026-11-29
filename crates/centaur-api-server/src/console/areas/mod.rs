@@ -4,6 +4,7 @@
 pub(crate) mod admin;
 pub(crate) mod auth_pages;
 pub(crate) mod automation;
+pub(crate) mod bots;
 pub(crate) mod oauth;
 pub(crate) mod principals;
 pub(crate) mod secrets;
@@ -14,6 +15,7 @@ use crate::{AppState, console::guard::GuardedRoutes};
 
 pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = principals::console(routes);
+    let routes = bots::console(routes);
     let routes = secrets::console(routes);
     let routes = oauth::console(routes);
     let routes = admin::console(routes);
@@ -23,6 +25,7 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
 
 pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = principals::bearer(routes);
+    let routes = bots::bearer(routes);
     let routes = secrets::bearer(routes);
     let routes = oauth::bearer(routes);
     let routes = admin::bearer(routes);

@@ -23,6 +23,10 @@ pub struct CreateSessionRequest {
     /// as. It must be attached to the client; omitted, the client's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Named Slack bot slug (e.g. `ea`). Resolved server-side to the bot's
+    /// dedicated principal and prompt after checking role-based access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]

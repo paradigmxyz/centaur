@@ -1583,10 +1583,15 @@ function createDefaultState(options: SlackbotV2Options, logger: Logger): StateAd
   // while the pod's network is still being programmed at startup). With no
   // listener, node-postgres rethrows it as an uncaught exception and the process
   // crashes/spews. Logging and swallowing lets the pool reconnect on the next query.
-  const pool = new pg.Pool({ connectionString: options.postgresUrl })
-  pool.on('error', error => {
-    stateLogger.warn('postgres pool error', { error: errorMessage(error) })
-  })
+  const pool =
+    options.postgresPool ??
+    (() => {
+      const owned = new pg.Pool({ connectionString: options.postgresUrl })
+      owned.on('error', error => {
+        stateLogger.warn('postgres pool error', { error: errorMessage(error) })
+      })
+      return owned
+    })()
   return createPostgresState({
     client: pool,
     keyPrefix: options.stateKeyPrefix ?? 'centaur-slackbotv2',

@@ -121,6 +121,7 @@ pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
     "github_user",
     "teams_user",
     "teams_conversation",
+    "bot",
 ];
 
 /// The model's opaque-id prefixes, which a `foreign_id` must not shadow.

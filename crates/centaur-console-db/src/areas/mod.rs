@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod auth_pages;
 pub mod automation;
+pub mod bots;
 pub mod encryption;
 pub mod oauth;
 pub mod principals;

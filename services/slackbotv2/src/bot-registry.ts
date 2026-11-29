@@ -1,0 +1,211 @@
+import { createHash } from 'node:crypto'
+import { createSlackbotV2 } from './index'
+import { resolveSlackBotUserId } from './slack-user'
+import type { SlackbotV2, SlackbotV2Options } from './types'
+import { errorMessage } from './utils'
+
+export type ActiveSlackBotConfig = {
+  id: string
+  slug: string
+  name: string
+  bot_token: string
+  signing_secret: string
+  bot_user_id?: string | null
+  app_id?: string | null
+  principal_id: string
+  principal_foreign_id: string
+}
+
+type ManagedBot = {
+  fingerprint: string
+  instance: SlackbotV2
+}
+
+export type BotRegistryOptions = {
+  baseOptions: SlackbotV2Options
+  pollIntervalMs?: number
+  createBot?: (options: SlackbotV2Options) => SlackbotV2
+  resolveBotUserId?: typeof resolveSlackBotUserId
+}
+
+export type BotRegistry = {
+  refresh(): Promise<void>
+  start(): void
+  stop(): void
+  get(slug: string): SlackbotV2 | undefined
+  handleWebhook(slug: string, request: Request): Promise<Response>
+  drain(timeoutMs: number): Promise<number>
+}
+
+const DEFAULT_POLL_INTERVAL_MS = 30_000
+
+function botFingerprint(bot: ActiveSlackBotConfig): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        bot.slug,
+        bot.name,
+        bot.bot_token,
+        bot.signing_secret,
+        bot.bot_user_id ?? ''
+      ])
+    )
+    .digest('hex')
+}
+
+export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
+  const { baseOptions } = options
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
+  const createBot = options.createBot ?? createSlackbotV2
+  const resolveBotUserIdFn = options.resolveBotUserId ?? resolveSlackBotUserId
+  const fetchFn = baseOptions.fetch ?? fetch
+  const logger = baseOptions.logger
+
+  const bots = new Map<string, ManagedBot>()
+  let timer: ReturnType<typeof setInterval> | undefined
+  let refreshing: Promise<void> | undefined
+
+  async function fetchActiveBots(): Promise<ActiveSlackBotConfig[] | undefined> {
+    const url = new URL('/api/slack/bots', baseOptions.apiUrl.endsWith('/') ? baseOptions.apiUrl : `${baseOptions.apiUrl}/`)
+    const headers: Record<string, string> = {}
+    if (baseOptions.apiKey) {
+      headers.authorization = `Bearer ${baseOptions.apiKey}`
+    }
+    try {
+      const response = await fetchFn(url.toString(), { headers })
+      if (!response.ok) {
+        logger?.warn('slackbotv2_bots_fetch_failed', { status: response.status })
+        return undefined
+      }
+      const payload = (await response.json()) as { bots?: ActiveSlackBotConfig[] }
+      return Array.isArray(payload.bots) ? payload.bots : []
+    } catch (error) {
+      logger?.warn('slackbotv2_bots_fetch_error', { error: errorMessage(error) })
+      return undefined
+    }
+  }
+
+  async function refreshOnce(): Promise<void> {
+    const active = await fetchActiveBots()
+    if (!active) return
+
+    const seen = new Set<string>()
+    for (const bot of active) {
+      const slug = bot.slug.trim().toLowerCase()
+      if (!slug || !bot.bot_token || !bot.signing_secret) continue
+      seen.add(slug)
+
+      const fingerprint = botFingerprint(bot)
+      const existing = bots.get(slug)
+      if (existing?.fingerprint === fingerprint) continue
+
+      try {
+        const botUserId = await resolveBotUserIdFn({
+          botToken: bot.bot_token,
+          configuredBotUserId: bot.bot_user_id ?? undefined,
+          slackApiUrl: baseOptions.slackApiUrl,
+          timeoutMs: baseOptions.slackApiTimeoutMs,
+          fetchFn: baseOptions.fetch
+        })
+        const prefix = baseOptions.stateKeyPrefix
+          ? `${baseOptions.stateKeyPrefix}:bot:${slug}`
+          : `slackbotv2:bot:${slug}`
+        const instance = createBot({
+          ...baseOptions,
+          botSlug: slug,
+          botToken: bot.bot_token,
+          signingSecret: bot.signing_secret,
+          botUserId,
+          userName: slug,
+          defaultHarnessType: 'nanocode',
+          enabledHarnesses: ['nanocode'],
+          autoJoinCreatedChannels: false,
+          proactivity: undefined,
+          stateKeyPrefix: prefix
+        })
+        bots.set(slug, { fingerprint, instance })
+        logger?.info('slackbotv2_bot_registered', {
+          bot_slug: slug,
+          bot_name: bot.name,
+          bot_user_id: botUserId
+        })
+      } catch (error) {
+        logger?.warn('slackbotv2_bot_register_failed', {
+          bot_slug: slug,
+          error: errorMessage(error)
+        })
+      }
+    }
+
+    for (const slug of Array.from(bots.keys())) {
+      if (!seen.has(slug)) {
+        const removed = bots.get(slug)
+        bots.delete(slug)
+        logger?.info('slackbotv2_bot_removed', { bot_slug: slug })
+        if (removed) {
+          void removed.instance.drain(5_000)
+        }
+      }
+    }
+  }
+
+  async function refresh(): Promise<void> {
+    if (!refreshing) {
+      refreshing = refreshOnce().finally(() => {
+        refreshing = undefined
+      })
+    }
+    return refreshing
+  }
+
+  function start(): void {
+    if (timer) return
+    void refresh()
+    timer = setInterval(() => {
+      void refresh()
+    }, pollIntervalMs)
+    if (typeof timer === 'object' && 'unref' in timer) {
+      timer.unref()
+    }
+  }
+
+  function stop(): void {
+    if (timer) {
+      clearInterval(timer)
+      timer = undefined
+    }
+  }
+
+  function get(slug: string): SlackbotV2 | undefined {
+    return bots.get(slug.trim().toLowerCase())?.instance
+  }
+
+  async function handleWebhook(slug: string, request: Request): Promise<Response> {
+    const normalized = slug.trim().toLowerCase()
+    let bot = bots.get(normalized)?.instance
+    if (!bot) {
+      await refresh()
+      bot = bots.get(normalized)?.instance
+    }
+    if (!bot) {
+      return new Response(JSON.stringify({ error: `Unknown bot: ${normalized}` }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' }
+      })
+    }
+    const url = new URL(request.url)
+    url.pathname = '/api/webhooks/slack'
+    const forwarded = new Request(url.toString(), request)
+    return bot.app.fetch(forwarded)
+  }
+
+  async function drain(timeoutMs: number): Promise<number> {
+    stop()
+    const results = await Promise.all(
+      Array.from(bots.values()).map(entry => entry.instance.drain(timeoutMs))
+    )
+    return results.reduce((sum, n) => sum + n, 0)
+  }
+
+  return { refresh, start, stop, get, handleWebhook, drain }
+}
