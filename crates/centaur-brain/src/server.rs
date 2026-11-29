@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
 
 use crate::{
-    codemode::TurnToken,
+    codemode::{HandsToken, TurnToken},
     projector::{Entry, Projector, StreamEvent},
     sessions::SessionIds,
     worker::{Command, Page, SubmitError, ThreadRef},
@@ -36,6 +36,8 @@ pub struct AppState {
     pub sessions: SessionIds,
     /// Verifies submitted Code Mode turn tokens.
     pub verifier: TurnTokenVerifier,
+    /// Verifies submitted hands tokens.
+    pub hands_verifier: TurnTokenVerifier,
 }
 
 impl AppState {
@@ -120,6 +122,11 @@ struct SubmitRequest {
     /// retry of a request, which must not look like a different turn.
     #[serde(default)]
     tool_token: Option<String>,
+    /// The turn's hands token, a separate token for the lease API. The brain
+    /// verifies it with the hands audience before storing it, so only a token
+    /// minted for this thread and principal can authorize a hand.
+    #[serde(default)]
+    hands_token: Option<String>,
     /// The deployment's custom system prompt, from the Console; absent or
     /// blank when it has none. The thread's first turn pins it for life.
     #[serde(default)]
@@ -146,6 +153,11 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
+    let hands_token =
+        match verified_hands_token(&state, &thread_key, request.hands_token.as_deref()) {
+            Ok(token) => token,
+            Err(message) => return error(StatusCode::BAD_REQUEST, &message),
+        };
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -161,6 +173,7 @@ async fn submit(
         input_line: request.input_line,
         steer: request.steer,
         tool_token,
+        hands_token,
         reply,
     })
     .await;
@@ -206,6 +219,44 @@ fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Op
         token: token.to_owned(),
         expires_at: claims.exp,
     })
+}
+
+/// The submitted hands token and the identity it was minted for, once verified
+/// for this thread.
+///
+/// Unlike a Code Mode token, a hands token for another thread is a bad request:
+/// it could otherwise make this thread act for another principal's hand. A
+/// token that does not verify is dropped so the turn still runs without hands.
+fn verified_hands_token(
+    state: &AppState,
+    thread_key: &str,
+    token: Option<&str>,
+) -> Result<Option<HandsToken>, String> {
+    let token = token.map(str::trim).filter(|token| !token.is_empty());
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let claims = match state.hands_verifier.verify(token) {
+        Ok(claims) => claims,
+        Err(failure) => {
+            warn!(thread_key, %failure, "ignoring a hands token that does not verify");
+            return Ok(None);
+        }
+    };
+    if claims.thread_key != thread_key {
+        warn!(
+            thread_key,
+            "refusing a hands token minted for another thread"
+        );
+        return Err("the hands token was minted for another thread".to_owned());
+    }
+    Ok(Some(HandsToken {
+        token: token.to_owned(),
+        expires_at: claims.exp,
+        principal: claims.principal().to_owned(),
+        requester: claims.requester,
+        execution_id: claims.execution_id,
+    }))
 }
 
 async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -> Response {
@@ -405,7 +456,9 @@ fn unavailable() -> Response {
 mod tests {
     use super::*;
     use crate::{codemode::tests::keys, worker};
-    use centaur_codemode_protocol::token::{ToolPolicy, TurnGrant, TurnTokenSigner};
+    use centaur_codemode_protocol::token::{
+        HANDS_AUDIENCE, ToolPolicy, TurnGrant, TurnTokenSigner,
+    };
 
     struct Brain {
         url: String,
@@ -415,8 +468,12 @@ mod tests {
     }
 
     /// A brain on an in-memory log, with Code Mode on the executor at
-    /// `code_mode_url`.
-    async fn brain_with(model_url: &str, code_mode_url: &str) -> Brain {
+    /// `code_mode_url` and hands when given theirs.
+    async fn brain_with(
+        model_url: &str,
+        code_mode_url: &str,
+        hands: Option<std::sync::Arc<crate::hands::Hands>>,
+    ) -> Brain {
         let (private, public) = keys::pair();
         let (commands, receiver) = mpsc::unbounded_channel();
         let code_mode = std::sync::Arc::new(
@@ -430,6 +487,7 @@ mod tests {
         );
         worker::spawn(
             worker::Config {
+                hands,
                 database_url: None,
                 default_model: "luna".into(),
                 thinking: "low".into(),
@@ -445,6 +503,8 @@ mod tests {
             commands,
             sessions: sessions.clone(),
             verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+                .unwrap(),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -470,6 +530,27 @@ mod tests {
             (token, claims.exp)
         }
 
+        fn hands_token(
+            &self,
+            thread_key: &str,
+            principal: &str,
+            requester: Option<&str>,
+            issued_at: i64,
+        ) -> (String, i64) {
+            let grant = TurnGrant {
+                principal: principal.into(),
+                requester: requester.map(str::to_owned),
+                thread_key: thread_key.into(),
+                execution_id: "exe_1".into(),
+                tools: ToolPolicy::default(),
+            };
+            let (token, claims) = self
+                .signer
+                .sign_for(&grant, issued_at, HANDS_AUDIENCE)
+                .unwrap();
+            (token, claims.exp)
+        }
+
         async fn submit(
             &self,
             thread_key: &str,
@@ -492,6 +573,25 @@ mod tests {
             format!("Bearer {token}")
         }
 
+        async fn submit_hands(
+            &self,
+            thread_key: &str,
+            request_id: &str,
+            token: Option<&str>,
+            hands_token: Option<&str>,
+        ) -> (u16, Value) {
+            self.submit_body(
+                thread_key,
+                json!({
+                    "request_id": request_id,
+                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    "tool_token": token,
+                    "hands_token": hands_token,
+                }),
+            )
+            .await
+        }
+
         async fn submit_body(&self, thread_key: &str, body: Value) -> (u16, Value) {
             let response = self
                 .client
@@ -510,6 +610,85 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs() as i64
+    }
+
+    /// A hands token is verified for the `centaur-hands` audience and its
+    /// claims are kept with the token; an unverifiable one is dropped.
+    #[test]
+    fn a_hands_token_is_verified_and_keeps_its_claims() {
+        let (private, public) = keys::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
+        let grant = TurnGrant {
+            principal: "prn_channel".into(),
+            requester: Some("prn_user".into()),
+            thread_key: "slack:T:C:1".into(),
+            execution_id: "exe_1".into(),
+            tools: ToolPolicy::default(),
+        };
+        let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let state = AppState {
+            commands,
+            sessions: SessionIds::new(None).unwrap(),
+            verifier: TurnTokenVerifier::from_pem(public.as_bytes()).unwrap(),
+            hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+                .unwrap(),
+        };
+        let verified = verified_hands_token(&state, "slack:T:C:1", Some(&token))
+            .unwrap()
+            .unwrap();
+        assert_eq!(verified.token, token);
+        assert_eq!(verified.expires_at, claims.exp);
+        assert_eq!(verified.principal, "prn_channel");
+        assert_eq!(verified.requester.as_deref(), Some("prn_user"));
+        assert_eq!(verified.execution_id, "exe_1");
+        assert!(
+            verified_hands_token(&state, "slack:T:C:1", Some("junk"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            verified_hands_token(&state, "slack:T:C:1", Some("  "))
+                .unwrap()
+                .is_none()
+        );
+        let other = verified_hands_token(&state, "slack:T:C:2", Some(&token));
+        assert!(other.is_err(), "a token for another thread is refused");
+    }
+
+    /// A hands token minted for another thread cannot be used to make this
+    /// thread act, so the submit is a bad request before any turn is created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_hands_token_for_another_thread_is_a_bad_request() {
+        let (brain, _, _) = brain_with_cells(None).await;
+        let (tool, _) = brain.token("slack:T:C:1", now());
+        let (hands, _) = brain.hands_token("slack:T:C:2", "prn_channel", None, now());
+        let (status, body) = brain
+            .submit_hands("slack:T:C:1", "exe_1", Some(&tool), Some(&hands))
+            .await;
+        assert_eq!(status, 400, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("another thread")),
+            "{body}"
+        );
+    }
+
+    /// A hands token the brain cannot verify is dropped, like an unverifiable
+    /// Code Mode token: the turn still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unverifiable_hands_token_still_runs_the_turn() {
+        let (brain, seen, _) = brain_with_cells(None).await;
+        let (tool, _) = brain.token("slack:T:C:1", now());
+        let (status, body) = brain
+            .submit_hands("slack:T:C:1", "exe_1", Some(&tool), Some("junk"))
+            .await;
+        assert_eq!(status, 200, "{body}");
+        let stream = events(&brain, "slack:T:C:1", "exe_1").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+        // The turn ran its Code Mode cell with its valid tool token.
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// A brain whose model runs one cell per turn, on a mock executor.
@@ -532,7 +711,7 @@ mod tests {
         )
         .await;
         let (model_url, bodies) = model_server(gate).await;
-        (brain_with(&model_url, &executor).await, seen, bodies)
+        (brain_with(&model_url, &executor, None).await, seen, bodies)
     }
 
     /// A token that does not verify is dropped: the turn still runs, and its
@@ -594,6 +773,69 @@ mod tests {
         let stream = events(&brain, thread, "exe_1").await;
         assert!(stream.contains("The answer is 42."), "{stream}");
         assert_eq!(seen.lock().unwrap()[0].1, format!("Bearer {first}"));
+    }
+
+    /// With hands on, a thread's model sees the hand tools, nanocode's code
+    /// mode, and instructions that explain hands.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hand_tools_and_instructions_reach_the_model_only_when_enabled() {
+        use crate::hands::tests::{Seen, fake_api};
+        let seen = Seen::default();
+        let api = fake_api(None, 404, seen.clone()).await;
+        let hands = std::sync::Arc::new(
+            crate::hands::Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current())
+                .unwrap(),
+        );
+        use crate::codemode::tests::{Seen as ExecutorSeen, serve};
+        let executor_seen = ExecutorSeen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 1, "logs": []}),
+            )],
+            &executor_seen,
+        )
+        .await;
+        let (model_url, bodies) = model_server(None).await;
+        let brain = brain_with(&model_url, &executor, Some(hands)).await;
+        let thread = "slack:T:C:11";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_1", Some(&token)).await;
+        assert_eq!(status, 200, "{body}");
+        let stream = events(&brain, thread, "exe_1").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+
+        // nanocode sends the catalog as a namespaced developer item.
+        let request = bodies.lock().unwrap()[0].to_string();
+        for name in [crate::hands::CHECKOUT, "exec", "wait"] {
+            let definition = format!("\"name\":\"{name}\"");
+            assert!(
+                request.contains(&definition),
+                "{name} is offered: {request}"
+            );
+        }
+        assert!(request.contains("Hands: this turn"), "{request}");
+
+        // Without hands, the same thread gets the Code Mode tools and neither
+        // nanocode's code mode nor the hand tools.
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:T:C:12";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_1", Some(&token)).await;
+        assert_eq!(status, 200, "{body}");
+        let stream = events(&brain, thread, "exe_1").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+        let request = bodies.lock().unwrap().last().cloned().unwrap().to_string();
+        assert!(
+            request.contains("\"name\":\"centaur_execute\""),
+            "{request}"
+        );
+        for name in [crate::hands::CHECKOUT, "exec"] {
+            let definition = format!("\"name\":\"{name}\"");
+            assert!(!request.contains(&definition), "{name} is off: {request}");
+        }
+        assert!(!request.contains("Hands: this turn"), "{request}");
     }
 
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
@@ -752,7 +994,7 @@ mod tests {
         )
         .await;
         let (model_url, bodies) = model_server(None).await;
-        let brain = brain_with(&model_url, &executor).await;
+        let brain = brain_with(&model_url, &executor, None).await;
         let thread = "slack:T:C:9";
         let (token, _) = brain.token(thread, now());
         let (status, body) = brain.submit(thread, "exe_1", Some(&token)).await;

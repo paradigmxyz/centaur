@@ -156,6 +156,12 @@ spec:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
 {{- end }}
+{{- if .Values.hands.enabled }}
+        # Each hand's sidecar iron-proxy syncs the leased principal's config.
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
+{{- end }}
 {{- range .Values.networkPolicy.apiIngressSourceNamespaces }}
         - namespaceSelector:
             matchLabels:

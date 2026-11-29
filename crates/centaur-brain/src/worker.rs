@@ -33,7 +33,7 @@ use tracing::{info, warn};
 use crate::{
     blocks::{self, Input},
     codemode::{self, CodeMode},
-    prompt,
+    hands, prompt,
 };
 
 const PG_CONNECTIONS: usize = 8;
@@ -59,6 +59,8 @@ pub struct Config {
     pub anthropic_base_url: Option<String>,
     /// The Code Mode tools every thread gets.
     pub code_mode: Arc<CodeMode>,
+    /// Registers the hand tools on every thread when set.
+    pub hands: Option<Arc<hands::Hands>>,
 }
 
 /// A Centaur thread and the nanocode session that holds it.
@@ -79,6 +81,9 @@ pub enum Command {
         steer: bool,
         /// The turn's verified Code Mode token, kept in its own metadata.
         tool_token: Option<codemode::TurnToken>,
+        /// The turn's verified hands token, kept next to the Code Mode token.
+        /// It carries the immutable identity a hand is bound to.
+        hands_token: Option<codemode::HandsToken>,
         reply: oneshot::Sender<Result<SubmitOutcome, SubmitError>>,
     },
     Interrupt {
@@ -153,6 +158,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         openai_base_url: config.openai_base_url,
         anthropic_base_url: config.anthropic_base_url,
         code_mode: config.code_mode,
+        hands: config.hands,
         threads: Default::default(),
         opening: Default::default(),
         opened: watch::channel(0).0,
@@ -185,6 +191,7 @@ struct Brain {
     openai_base_url: Option<String>,
     anthropic_base_url: Option<String>,
     code_mode: Arc<CodeMode>,
+    hands: Option<Arc<hands::Hands>>,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
     /// Serializes opening, so a thread is opened once.
     opening: tokio::sync::Mutex<()>,
@@ -208,8 +215,12 @@ struct Thread {
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
-    /// Kept alive for the inbox's lifetime.
+    /// Kept alive for the inbox's lifetime, and for the runner pool the hand
+    /// tools attach hands to.
     _runtime: Nanocode,
+    /// The thread's hands. A hand belongs to one turn and is released when
+    /// that turn ends.
+    hands: Option<Arc<hands::ThreadHands>>,
 }
 
 impl Brain {
@@ -221,10 +232,18 @@ impl Brain {
                 input_line,
                 steer,
                 tool_token,
+                hands_token,
                 reply,
             } => {
                 let outcome = self
-                    .submit(&thread, &request_id, &input_line, steer, tool_token)
+                    .submit(
+                        &thread,
+                        &request_id,
+                        &input_line,
+                        steer,
+                        tool_token,
+                        hands_token,
+                    )
                     .await;
                 let _ = reply.send(outcome);
             }
@@ -280,6 +299,7 @@ impl Brain {
         input_line: &Value,
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
+        hands_token: Option<codemode::HandsToken>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| SubmitError::BadRequest(error.to_string()))?;
@@ -300,7 +320,14 @@ impl Brain {
                 SubmitError::Internal("the thread's system prompt is not pinned".into())
             })?;
         let outcome = thread
-            .submit(request_id, &turn.text, &thread_ref.key, steer, tool_token)
+            .submit(
+                request_id,
+                &turn.text,
+                &thread_ref.key,
+                steer,
+                tool_token,
+                hands_token,
+            )
             .await?;
         thread.drive();
         Ok(outcome)
@@ -357,9 +384,14 @@ impl Brain {
         open: Open,
         custom: Option<String>,
     ) -> Result<Option<Thread>, Error> {
+        let hands_on = self.hands.is_some();
         let policy = Policy {
             restarts: TURN_RESTARTS,
-            effects: codemode::effects(),
+            effects: if hands_on {
+                hands::effects()
+            } else {
+                codemode::effects()
+            },
             ..Policy::default()
         };
         let parts = nanocode::turnlog(Arc::clone(&self.log_host), session_id, policy).await?;
@@ -376,20 +408,36 @@ impl Brain {
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
         // calls; with direct tools, the subagent tools are direct functions
-        // too.
+        // too. Hands need nanocode's code mode as well, because a hand's shell
+        // and file tools are called from a cell that runs on the hand.
         let mut tools = Tools::builder()
             .without_defaults()
             .effect_gate(Arc::clone(&parts.gate))
             .cell_journals(parts.journals.clone())
-            .exposure(ToolExposure::DirectOnly);
+            .exposure(if hands_on {
+                ToolExposure::DirectAndCodeMode
+            } else {
+                ToolExposure::DirectOnly
+            });
         let log: Arc<dyn codemode::Turns> = parts.log.clone();
         for tool in self.code_mode.tools(thread_key, &log) {
             tools = tools.tool(tool);
         }
+        let hands = self
+            .hands
+            .as_ref()
+            .map(|hands| hands.thread(thread_key, session_id, Arc::clone(&log)));
+        if let Some(hands) = &hands {
+            for tool in hands.tools() {
+                // Checkout is direct only: a Code Mode cell must not re-enter
+                // the hand lifecycle.
+                tools = tools.tool_with_exposure(tool, ToolExposure::DirectOnly);
+            }
+        }
         let tools = tools.build()?;
-        let instructions: Arc<str> = prompt::compose(custom.as_deref()).into();
+        let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
         // With direct tools the model would also see nanocode's subagent
-        // tools; a brain turn gets exactly the Code Mode tools.
+        // tools; a brain turn gets exactly the Code Mode and hand tools.
         let runtime = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
@@ -404,6 +452,10 @@ impl Brain {
             .without_subagents()
             .build_async()
             .await?;
+        if let Some(hands) = &hands {
+            // The pool belongs to the runtime, which exists only now.
+            hands.bind(&runtime.runner_pool());
+        }
         // Everything already in the log is durable; later events become
         // visible only once the host has committed them.
         let durable = last_seq(&parts.log).await?;
@@ -438,6 +490,7 @@ impl Brain {
             wake,
             driving: AtomicBool::new(false),
             _runtime: runtime,
+            hands,
         }))
     }
 }
@@ -450,6 +503,7 @@ impl Thread {
         thread_key: &str,
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
+        hands_token: Option<codemode::HandsToken>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
@@ -459,6 +513,9 @@ impl Thread {
         let mut metadata = json!({"thread_key": thread_key});
         if let Some(token) = tool_token {
             metadata["tool_token"] = json!(token);
+        }
+        if let Some(token) = hands_token {
+            metadata["hands_token"] = json!(token);
         }
         let submission = Submission {
             request_id: request_id.to_owned(),
@@ -600,7 +657,13 @@ impl Thread {
         let thread = Arc::clone(self);
         nanocode_executor::spawn(async move {
             loop {
-                match thread.inbox.drive(None).await {
+                let driven = thread.inbox.drive(None).await;
+                // nanocode finishes a turn here, whatever its terminal state;
+                // the hand that turn checked out must not outlive it.
+                if let Some(hands) = &thread.hands {
+                    hands.turn_ended().await;
+                }
+                match driven {
                     Ok(Driven::Idle) => {
                         let pending = thread.inbox.log().pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {

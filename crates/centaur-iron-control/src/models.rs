@@ -719,6 +719,9 @@ pub struct Proxy {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub token: Option<String>,
+    /// Creation time, used to apply a grace period before sweeping an orphan.
+    #[serde(default)]
+    pub created_at: Option<time::PrimitiveDateTime>,
 }
 
 #[cfg(test)]

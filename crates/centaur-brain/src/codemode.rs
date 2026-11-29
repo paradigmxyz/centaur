@@ -19,7 +19,7 @@ use std::{
 
 use centaur_codemode_protocol::{
     EXECUTOR_URL_ENV, TOKEN_PUBLIC_KEY_ENV,
-    token::TurnTokenVerifier,
+    token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
     wire::{EXEC_PATH, ExecRequest, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest},
 };
@@ -57,6 +57,8 @@ pub struct Endpoints {
 pub struct Setup {
     /// Verifies the turn tokens api-rs submits.
     pub verifier: TurnTokenVerifier,
+    /// Verifies the hands tokens api-rs submits.
+    pub hands_verifier: TurnTokenVerifier,
     pub endpoints: Endpoints,
 }
 
@@ -82,8 +84,11 @@ impl Setup {
         };
         let verifier = TurnTokenVerifier::from_pem(pem.as_bytes())
             .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
+        let hands_verifier = TurnTokenVerifier::from_pem_for(pem.as_bytes(), HANDS_AUDIENCE)
+            .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
         Ok(Self {
             verifier,
+            hands_verifier,
             endpoints: Endpoints {
                 executor_url: executor_url.trim_end_matches('/').to_owned(),
             },
@@ -419,7 +424,34 @@ pub struct TurnToken {
     pub expires_at: i64,
 }
 
-/// The turn a tool call belongs to, with its token if it was given one.
+/// A verified hands token and the identity it was minted for. The identity is
+/// immutable for the whole token: the lease API binds a hand to exactly it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandsToken {
+    pub token: String,
+    pub expires_at: i64,
+    #[serde(default)]
+    pub principal: String,
+    #[serde(default)]
+    pub requester: Option<String>,
+    #[serde(default)]
+    pub execution_id: String,
+}
+
+impl HandsToken {
+    /// Whether the token may still be presented to the lease API.
+    pub fn live(&self) -> bool {
+        self.expires_at > now_secs()
+    }
+
+    /// Whether this token was minted for the same `(principal, requester)`.
+    pub fn same_identity(&self, principal: &str, requester: Option<&str>) -> bool {
+        self.principal == principal && self.requester.as_deref() == requester
+    }
+}
+
+/// The turn a Code Mode tool call belongs to, with its token if it was given
+/// one.
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub thread_key: String,
@@ -431,7 +463,12 @@ pub struct Turn {
 #[derive(Clone, Debug)]
 pub struct Running {
     pub request_id: String,
+    /// The turn's Code Mode token, for the executor and proxy.
     pub token: Option<TurnToken>,
+    /// The turn's verified hands token, for the lease API. It is a different
+    /// token from `token`, so a token forwarded to the executor cannot lease a
+    /// hand.
+    pub hands_token: Option<HandsToken>,
 }
 
 type RunningFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Running>, String>> + Send + 'a>>;
@@ -457,14 +494,17 @@ impl Turns for OneLog {
             struct Metadata {
                 #[serde(default)]
                 tool_token: Option<TurnToken>,
+                #[serde(default)]
+                hands_token: Option<HandsToken>,
             }
             // Metadata the brain did not write reads as no token.
-            let token = serde_json::from_str::<Metadata>(record.metadata.get())
-                .ok()
-                .and_then(|metadata| metadata.tool_token);
+            let metadata = serde_json::from_str::<Metadata>(record.metadata.get()).ok();
             Ok(Some(Running {
                 request_id: record.request_id,
-                token,
+                token: metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.tool_token.clone()),
+                hands_token: metadata.and_then(|metadata| metadata.hands_token),
             }))
         })
     }
@@ -887,6 +927,7 @@ pub(crate) mod tests {
                 token: "t".into(),
                 expires_at: now_secs() + 60,
             }),
+            hands_token: None,
         })));
         let output = execute_on_nanocode(&code_mode, running, "return 7").await;
         assert!(output.success);
@@ -934,6 +975,7 @@ pub(crate) mod tests {
             Fixed(Some(Running {
                 request_id: "exe_2".into(),
                 token: None,
+                hands_token: None,
             })),
         ] {
             let output = execute_on_nanocode(&code_mode, Arc::new(turns), "1").await;
