@@ -10,7 +10,10 @@
 //! other tools, and each nested call renders as its own tool item.
 //!
 //! Pi reads provider API keys from the environment, where the sandbox holds
-//! only iron-proxy placeholders that the proxy rewrites on the wire.
+//! only iron-proxy placeholders that the proxy rewrites on the wire. With
+//! `CODEX_AUTH_MODE=access_token`, the sandbox also seeds Pi's `openai-codex`
+//! OAuth entry with the broker-only placeholder, so OpenAI models can run on
+//! the ChatGPT subscription as `openai-codex/<id>`.
 
 use std::env;
 use std::process::Command as ProcessCommand;
@@ -81,6 +84,9 @@ const MODELS: &[(&str, &str)] = &[
     ("openai", "gpt-6.2-astra"),
     ("openai", "gpt-6.2-sol"),
 ];
+/// Pi's ChatGPT-subscription provider. It serves the same model ids as
+/// `openai`, authenticated by the sandbox-seeded OAuth placeholder.
+const OPENAI_CODEX_PROVIDER: &str = "openai-codex";
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Default)]
@@ -271,10 +277,11 @@ pub(crate) fn session_id(state: &ThreadState) -> String {
 /// Accepts `provider/id` or a bare `id` from [`MODELS`]. Pi itself also
 /// fuzzy-matches, which would make a typo silently run some other model.
 fn check_model(model: &str) -> std::result::Result<(), String> {
-    if MODELS
-        .iter()
-        .any(|(provider, id)| model == *id || model == format!("{provider}/{id}"))
-    {
+    if MODELS.iter().any(|(provider, id)| {
+        model == *id
+            || model == format!("{provider}/{id}")
+            || (*provider == "openai" && model == format!("{OPENAI_CODEX_PROVIDER}/{id}"))
+    }) {
         return Ok(());
     }
     // "unsupported model" is one of the phrases Slack clears a thread's sticky
@@ -282,6 +289,21 @@ fn check_model(model: &str) -> std::result::Result<(), String> {
     Err(format!(
         "unsupported model `{model}` for Pi; see the supported models in the Pi harness docs"
     ))
+}
+
+/// Qualifies a bare model id with the turn's provider override, so a client
+/// that sends `provider` separately (e.g. `openai-codex`) selects it instead
+/// of Pi's default provider for that id. A qualified model wins.
+fn model_with_provider(model: String, provider: Option<&str>) -> String {
+    match provider
+        .map(str::trim)
+        .filter(|provider| !provider.is_empty())
+    {
+        Some(provider) if !model.is_empty() && !model.contains('/') => {
+            format!("{provider}/{model}")
+        }
+        _ => model,
+    }
 }
 
 pub(crate) fn command_line(command: Value) -> Result<Vec<u8>> {
@@ -353,6 +375,10 @@ impl HarnessServer for PiHarness {
         check_model(model)
     }
 
+    fn model_for_turn(&self, model: String, provider: Option<&str>) -> String {
+        model_with_provider(model, provider)
+    }
+
     fn stdin_for_turn(&self, input: &[UserInput]) -> Result<Vec<u8>> {
         command_line(json!({"type": "prompt", "message": message_text(input)}))
     }
@@ -403,7 +429,7 @@ impl HarnessServer for PiHarness {
 mod tests {
     use serde_json::json;
 
-    use super::{PiEventNormalizer, check_model};
+    use super::{PiEventNormalizer, check_model, model_with_provider};
     use crate::NormalizedEvent;
 
     #[test]
@@ -425,6 +451,8 @@ mod tests {
             "google/gemini-4-carbon",
             "google/gemini-3.1-pro-preview",
             "gemini-pro-latest",
+            "openai-codex/gpt-5.6-luna",
+            "openai-codex/gpt-6.2-sol",
         ] {
             assert_eq!(check_model(model), Ok(()), "{model}");
         }
@@ -437,9 +465,27 @@ mod tests {
             "google/gemini-4",
             "google/gemini-2.5-flash-image",
             "google/gemini-embedding-001",
+            "openai-codex/claude-sonnet-5",
+            "openai-codex/gemini-4-neon",
         ] {
             assert!(check_model(model).is_err(), "{model}");
         }
+    }
+
+    #[test]
+    fn provider_override_qualifies_bare_models_only() {
+        let qualified = |model: &str, provider| model_with_provider(model.to_string(), provider);
+        assert_eq!(
+            qualified("gpt-5.6-luna", Some("openai-codex")),
+            "openai-codex/gpt-5.6-luna"
+        );
+        assert_eq!(
+            qualified("openai/gpt-5.5", Some("openai-codex")),
+            "openai/gpt-5.5"
+        );
+        assert_eq!(qualified("gpt-5.5", Some("  ")), "gpt-5.5");
+        assert_eq!(qualified("gpt-5.5", None), "gpt-5.5");
+        assert_eq!(qualified("", Some("openai-codex")), "");
     }
 
     #[test]
