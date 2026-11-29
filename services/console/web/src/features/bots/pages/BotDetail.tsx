@@ -84,17 +84,19 @@ function BotDetail() {
     event.preventDefault();
     setSavingSlack(true);
     setError(null);
+    const token = slackBotToken.trim();
+    const secret = slackSigningSecret.trim();
     try {
       await updateBot(qc, bot.id, {
-        ...(slackBotToken.trim() ? { slack_bot_token: slackBotToken.trim() } : {}),
-        ...(slackSigningSecret.trim() ? { slack_signing_secret: slackSigningSecret.trim() } : {}),
+        ...(token ? { slack_bot_token: token } : {}),
+        ...(secret ? { slack_signing_secret: secret } : {}),
       });
-      setSlackBotToken("");
-      setSlackSigningSecret("");
       toast.success("Slack credentials updated. slackbotv2 will pick up this bot automatically.");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      setSlackBotToken("");
+      setSlackSigningSecret("");
       setSavingSlack(false);
     }
   }

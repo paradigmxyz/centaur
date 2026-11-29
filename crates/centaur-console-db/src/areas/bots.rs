@@ -530,8 +530,13 @@ pub async fn delete_bot(pool: &PgPool, ident: &str) -> BotResult<()> {
         .bind(existing.id)
         .execute(pool)
         .await?;
-    if let Ok(Some(view)) = load_principal_view(pool, existing.principal_id).await {
-        let _ = delete_principal(pool, &view).await;
+    if let Some(view) = load_principal_view(pool, existing.principal_id)
+        .await
+        .map_err(|error| BotError::Internal(format!("failed to load bot principal: {error:?}")))?
+    {
+        delete_principal(pool, &view).await.map_err(|error| {
+            BotError::Internal(format!("failed to delete bot principal: {error:?}"))
+        })?;
     }
     Ok(())
 }
@@ -667,7 +672,7 @@ pub async fn resolve_slack_caller_roles(
              JOIN public.roles r ON r.id = pr.role_id
              WHERE p.kind = 'slack_channel'
                AND p.slack_channel_id = $1
-               AND (p.slack_team_id = $2 OR p.slack_team_id IS NULL)
+               AND p.slack_team_id = $2
              ORDER BY r.id ASC",
         )
         .bind(channel_id)

@@ -652,6 +652,9 @@ async fn get_session_context(
     let runtime = state.runtime()?;
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key)
+        .admit_read(&state, &caller)
+        .await?;
     let destination = thread_key.chat_destination();
     let platform = destination
         .as_ref()
@@ -904,6 +907,29 @@ impl<'a> SessionTarget<'a> {
         let (bot, caller_roles) = admit_slack_bot(state, slug, metadata).await?;
         Ok(Some(AdmittedBotCaller { bot, caller_roles }))
     }
+    async fn admit_read(
+        &self,
+        state: &AppState,
+        caller: &AuthenticatedCaller,
+    ) -> Result<(), ApiError> {
+        let Self::SlackBot { slug } = *self else {
+            return Ok(());
+        };
+        if matches!(caller.class(), CallerClass::ApiClient) {
+            return Err(ApiError::Forbidden(
+                "named Slack bot sessions are not accessible to API clients".to_owned(),
+            ));
+        }
+        let pool = state.console_db()?;
+        let bot = centaur_console_db::areas::bots::find_bot_runtime_by_slug(&pool, slug)
+            .await
+            .map_err(|error| ApiError::Internal(format!("failed to load bot {slug:?}: {error}")))?
+            .ok_or_else(|| ApiError::NotFound(format!("bot {slug:?} not found")))?;
+        if !bot.enabled {
+            return Err(ApiError::Forbidden(format!("bot {slug:?} is disabled")));
+        }
+        Ok(())
+    }
 }
 
 async fn admit_slack_bot(
@@ -1136,6 +1162,9 @@ async fn stream_events(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
+    SessionTarget::from_thread_key(&thread_key)
+        .admit_read(&state, &caller)
+        .await?;
     let after_event_id = query.after_event_id.unwrap_or(0);
     // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
     // byte: the framing is already the api-rs framing.

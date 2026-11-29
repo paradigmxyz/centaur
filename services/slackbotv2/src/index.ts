@@ -916,7 +916,16 @@ async function handleStopCommand(
   trigger: string
 ): Promise<boolean> {
   if (!isSlackStopCommand(message)) return false
-  await interruptThreadExecution(thread, options, createHandoffTrace(thread, message, 'append'), trigger)
+  const raw = isJsonObject(message.raw) ? message.raw : undefined
+  const senderTeamId =
+    stringValue(raw?.user_team) ?? stringValue(raw?.team) ?? stringValue(raw?.source_team)
+  await interruptThreadExecution(
+    thread,
+    options,
+    createHandoffTrace(thread, message, 'append'),
+    trigger,
+    senderTeamId
+  )
   return true
 }
 
@@ -924,7 +933,8 @@ async function interruptThreadExecution(
   thread: Thread<SlackbotV2ThreadState>,
   options: SlackbotV2Options,
   trace: SlackbotV2Trace,
-  trigger: string
+  trigger: string,
+  senderTeamId?: string
 ): Promise<void> {
   traceLog(options, 'slackbotv2_stop_command_started', trace, { trigger })
   const latest = (await thread.state) ?? {}
@@ -933,7 +943,7 @@ async function interruptThreadExecution(
   const interruptMetadata = {
     ...(trace.slackUserId ? { slack_user_id: trace.slackUserId } : {}),
     ...(slackChannelId ? { slack_channel_id: slackChannelId } : {}),
-    ...(options.slackHomeTeamId ? { slack_team_id: options.slackHomeTeamId } : {})
+    ...(senderTeamId ? { slack_team_id: senderTeamId } : {})
   }
   try {
     // For named bots, authorize the interrupt on api-rs before mutating thread state
