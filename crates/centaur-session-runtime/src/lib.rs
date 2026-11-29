@@ -19,7 +19,7 @@ use std::{
 
 pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_codemode_protocol::token::{HANDS_AUDIENCE, ToolPolicy, TurnGrant};
-use centaur_iron_control::{IronControlError, Principal, RequesterResolution, SessionRegistrar};
+use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
     SandboxBackend, SandboxCapabilities as BackendSandboxCapabilities, SandboxError, SandboxFile,
@@ -123,26 +123,6 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
         create_if_missing: bool,
     ) -> Result<Option<Principal>, IronControlError>;
 
-    /// Resolve the requester while preserving the difference between a context
-    /// with no requester and a present requester that could not be resolved.
-    /// The default keeps older test registrars source-compatible.
-    async fn resolve_requester_outcome(
-        &self,
-        thread_key: &str,
-        metadata: Option<&Value>,
-        create_if_missing: bool,
-    ) -> Result<RequesterResolution, IronControlError> {
-        Ok(
-            match self
-                .register_requester(thread_key, metadata, create_if_missing)
-                .await?
-            {
-                Some(principal) => RequesterResolution::Resolved(principal),
-                None => RequesterResolution::Absent,
-            },
-        )
-    }
-
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
 }
 
@@ -164,16 +144,6 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
         create_if_missing: bool,
     ) -> Result<Option<Principal>, IronControlError> {
         SessionRegistrar::resolve_requester(self, thread_key, metadata, create_if_missing).await
-    }
-
-    async fn resolve_requester_outcome(
-        &self,
-        thread_key: &str,
-        metadata: Option<&Value>,
-        create_if_missing: bool,
-    ) -> Result<RequesterResolution, IronControlError> {
-        SessionRegistrar::resolve_requester_outcome(self, thread_key, metadata, create_if_missing)
-            .await
     }
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
@@ -208,12 +178,11 @@ pub struct SessionRuntime {
     /// run there instead of in a sandbox; without it they are rejected at
     /// admission.
     brain: Option<Arc<BrainClient>>,
-    /// Signs the Code Mode and hands tokens handed to the brain with each
-    /// `nanocode` turn. Without it, `nanocode` turns get no Code Mode tools
-    /// and no hand leases.
+    /// Signs the Code Mode turn token handed to the brain with each
+    /// `nanocode` turn. Without it, `nanocode` turns get no Code Mode tools.
     codemode_token_signer: Option<Arc<TurnTokenSigner>>,
-    /// Whether turns also get a hands token, with the same grant as the Code
-    /// Mode token but the `centaur-hands` audience. Set when hands are enabled.
+    /// Whether `nanocode` turns also get a hands token, signed with the same
+    /// key for the `centaur-hands` audience. Set when hands are enabled.
     hands_tokens: bool,
     /// The deployment's custom system prompt for `nanocode` turns. Without
     /// it, the brain applies only its built-in prompt.
@@ -737,12 +706,6 @@ struct PersonaResolution {
     unavailable_requested_persona_id: Option<String>,
 }
 
-#[derive(Default)]
-struct BrainTurnTokens {
-    tool_token: Option<String>,
-    hands_token: Option<String>,
-}
-
 impl SessionRuntime {
     pub fn new(
         store: PgSessionStore,
@@ -799,9 +762,8 @@ impl SessionRuntime {
         self
     }
 
-    /// Mint a separate hands token for every `nanocode` turn. Set this when
-    /// hands are enabled on this control plane; without it turns get no hand
-    /// leases even if the brain has hand tools configured.
+    /// Mint a hands token for every `nanocode` turn, so the brain can lease a
+    /// hand for the thread. Without it, turns cannot check out a hand.
     pub fn with_hands_tokens(mut self, mint: bool) -> Self {
         self.hands_tokens = mint;
         self
@@ -2051,12 +2013,9 @@ impl SessionRuntime {
                     .await;
                 return Err(error);
             }
-            let requester = self
+            let requester_principal_id = self
                 .resolve_requester_principal(thread_key, requester_metadata.as_ref())
                 .await;
-            let requester_principal_id = requester
-                .principal()
-                .map(|principal| principal.id.clone());
             let desired_capabilities = match self
                 .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
                 .await
@@ -2283,9 +2242,10 @@ impl SessionRuntime {
             &lines[0],
         );
         let input_line = brain_input_line(&line)?;
-        let tokens = self
-            .brain_turn_tokens(thread_key, session, &request_id, input.metadata.as_ref())
+        let tool_token = self
+            .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
             .await;
+        let hands_token = self.brain_hands_token(thread_key, session, &request_id);
         let system_prompt = self.brain_system_prompt(thread_key).await?;
         let submitted = brain
             .submit_turn(
@@ -2293,8 +2253,8 @@ impl SessionRuntime {
                 &request_id,
                 input_line,
                 false,
-                tokens.tool_token.as_deref(),
-                tokens.hands_token.as_deref(),
+                tool_token.as_deref(),
+                hands_token.as_deref(),
                 system_prompt.as_deref(),
             )
             .await?;
@@ -2359,36 +2319,29 @@ impl SessionRuntime {
         })
     }
 
-    /// The tokens for one `nanocode` turn. Both are absent when the turn gets
-    /// no Code Mode tools or hands: no signer is configured, the session has
+    /// The Code Mode turn token for one `nanocode` turn, or `None` when the
+    /// turn gets no Code Mode tools: no signer is configured, the session has
     /// no principal, or resolving its policy failed (the turn then still runs,
     /// only without tools).
     ///
-    /// The tokens name the session's principal, the requesting user's
+    /// The token names the session's principal, the requesting user's
     /// principal (whose always-available OAuth credentials iron-proxy layers
-    /// on top), and the principal's tool filter. The Code Mode token has the
-    /// `centaur-codemode` audience; the hands token has `centaur-hands`, so
-    /// neither can stand in for the other. Steers do not mint them: a steer
-    /// folds into a turn that already has its own, and re-minting would let a
-    /// second user's credentials into someone else's turn.
-    async fn brain_turn_tokens(
+    /// on top), and the principal's tool filter. Steers do not mint one: a
+    /// steer folds into a turn that already has its own, and re-minting would
+    /// let a second user's credentials into someone else's turn.
+    async fn brain_tool_token(
         &self,
         thread_key: &ThreadKey,
         session: &Session,
         execution_id: &str,
         metadata: Option<&Value>,
-    ) -> BrainTurnTokens {
-        let Some(signer) = self.codemode_token_signer.as_ref() else {
-            return BrainTurnTokens::default();
-        };
-        let Some(principal) = session
+    ) -> Option<String> {
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
             .iron_control_principal
             .as_deref()
             .map(str::trim)
-            .filter(|principal| !principal.is_empty())
-        else {
-            return BrainTurnTokens::default();
-        };
+            .filter(|principal| !principal.is_empty())?;
         let policy = match self.resolve_tool_host_call_policy(principal).await {
             Ok(policy) => policy,
             Err(error) => {
@@ -2400,12 +2353,10 @@ impl SessionRuntime {
                     %error,
                     "resolving the Code Mode tool policy failed; the turn runs without tools"
                 );
-                return BrainTurnTokens::default();
+                return None;
             }
         };
         let requester = self.resolve_requester_principal(thread_key, metadata).await;
-        let requester_unresolved = requester.is_unresolved();
-        let requester = requester.principal().map(|principal| principal.id.clone());
         let grant = TurnGrant {
             principal: principal.to_owned(),
             requester,
@@ -2413,8 +2364,7 @@ impl SessionRuntime {
             execution_id: execution_id.to_owned(),
             tools: codemode_tool_policy(policy.tool_filter()),
         };
-        let now = unix_now_secs();
-        let tool_token = match signer.sign(&grant, now) {
+        match signer.sign(&grant, unix_now_secs()) {
             Ok((token, _)) => Some(token),
             Err(error) => {
                 warn!(
@@ -2426,31 +2376,51 @@ impl SessionRuntime {
                 );
                 None
             }
+        }
+    }
+
+    /// The hands token for one `nanocode` turn, or `None` when hands are off,
+    /// no signer is configured, or the session has no principal.
+    ///
+    /// A hand belongs to its thread and the thread's principal for the hand's
+    /// whole life, so the token deliberately names no requester: a hand never
+    /// carries one user's credentials into another user's turn. It is signed
+    /// for the `centaur-hands` audience, so neither the Code Mode executor nor
+    /// the tenancy proxy accepts it, and the lease API accepts nothing else.
+    fn brain_hands_token(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+    ) -> Option<String> {
+        if !self.hands_tokens {
+            return None;
+        }
+        let signer = self.codemode_token_signer.as_ref()?;
+        let principal = session
+            .iron_control_principal
+            .as_deref()
+            .map(str::trim)
+            .filter(|principal| !principal.is_empty())?;
+        let grant = TurnGrant {
+            principal: principal.to_owned(),
+            requester: None,
+            thread_key: thread_key.as_str().to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: ToolPolicy::default(),
         };
-        // A requester was present but could not be resolved (registration
-        // failed, or it is not approved). Minting a requester-less hands token
-        // would let two different humans share one hand identity, so leave
-        // hands off for this turn; Code Mode keeps its existing behavior.
-        let hands_token = if self.hands_tokens && !requester_unresolved {
-            match signer.sign_for(&grant, now, HANDS_AUDIENCE) {
-                Ok((token, _)) => Some(token),
-                Err(error) => {
-                    warn!(
-                        component = COMPONENT_SESSION_RUNTIME,
-                        event = "session_brain_hands_token_failed",
-                        thread_key = %thread_key,
-                        %error,
-                        "signing the hands token failed; the turn cannot check out a hand"
-                    );
-                    None
-                }
+        match signer.sign_for(&grant, unix_now_secs(), HANDS_AUDIENCE) {
+            Ok((token, _)) => Some(token),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_hands_token_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "signing the hands token failed; the turn cannot check out a hand"
+                );
+                None
             }
-        } else {
-            None
-        };
-        BrainTurnTokens {
-            tool_token,
-            hands_token,
         }
     }
 
@@ -3488,25 +3458,24 @@ impl SessionRuntime {
     }
 
     /// Resolve and upsert the principal of the human requesting this turn from
-    /// the execute metadata. `Absent` for DM and non-Slack threads (the
-    /// registrar decides). A registrar failure is `Unresolved`: the execution
-    /// still proceeds without a requester, but callers must not collapse it
-    /// into "nobody requested this turn".
+    /// the execute metadata. `None` for DM and non-Slack threads (the
+    /// registrar decides) and on registrar failure: a broken requester lookup
+    /// must degrade to today's requester-less turn, never fail the execution.
     async fn resolve_requester_principal(
         &self,
         thread_key: &ThreadKey,
         metadata: Option<&Value>,
-    ) -> RequesterResolution {
+    ) -> Option<String> {
         match self
             .iron_control
-            .resolve_requester_outcome(
+            .register_requester(
                 thread_key.as_str(),
                 metadata,
                 self.session_principal_admission.create_if_missing(),
             )
             .await
         {
-            Ok(resolution) => resolution,
+            Ok(principal) => principal.map(|principal| principal.id),
             Err(error) => {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -3515,7 +3484,7 @@ impl SessionRuntime {
                     %error,
                     "failed to register requester principal; proceeding without a requester"
                 );
-                RequesterResolution::Unresolved
+                None
             }
         }
     }
@@ -7679,13 +7648,6 @@ mod tests {
     /// A runtime whose store is a lazy pool: it never connects, so tests that
     /// exercise only brain paths work without Postgres.
     fn nanocode_test_runtime(brain: &BrainClient) -> SessionRuntime {
-        nanocode_test_runtime_with_registrar(brain, crate::adoption_tests::AdmissionProbeRegistrar)
-    }
-
-    fn nanocode_test_runtime_with_registrar(
-        brain: &BrainClient,
-        registrar: impl SessionPrincipalRegistrar + 'static,
-    ) -> SessionRuntime {
         let pool =
             sqlx::PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test")
                 .expect("create lazy pool");
@@ -7698,7 +7660,7 @@ mod tests {
                 )),
                 SandboxSpec::new("test"),
             ),
-            registrar,
+            crate::adoption_tests::AdmissionProbeRegistrar,
         )
         .with_brain(Some(Arc::new(brain.clone())))
     }
@@ -7833,7 +7795,7 @@ mod tests {
 
     #[tokio::test]
     async fn nanocode_turns_carry_a_code_mode_token_for_the_session_principal() {
-        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, TurnTokenVerifier, testing};
+        use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
 
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
         let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
@@ -7851,18 +7813,11 @@ mod tests {
                 .get("tool_token")
                 .is_none()
         );
-        assert!(
-            fake_brain.recorded_turns()[0]
-                .body
-                .get("hands_token")
-                .is_none()
-        );
 
         let (private, public) = testing::pair();
-        let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
-        let hands_verifier = signer.verifier_for(HANDS_AUDIENCE);
-        let runtime =
-            nanocode_test_runtime(&brain).with_codemode_token_signer(Some(Arc::new(signer)));
+        let runtime = nanocode_test_runtime(&brain).with_codemode_token_signer(Some(Arc::new(
+            TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+        )));
         let execution = runtime
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
@@ -7878,34 +7833,6 @@ mod tests {
         assert_eq!(claims.sub, "prn_test");
         assert_eq!(claims.thread_key, thread_key.as_str());
         assert_eq!(claims.execution_id, execution.execution_id);
-        // Hands are not enabled on this runtime, so no hands token is minted.
-        assert!(turns[1].body.get("hands_token").is_none());
-
-        // With hands enabled the same grant also mints a token for the hands
-        // audience, and each verifier rejects the other token.
-        let hands_runtime = runtime.clone().with_hands_tokens(true);
-        let hands_execution = hands_runtime
-            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
-            .await
-            .expect("submit turn with hands");
-        let turns = fake_brain.recorded_turns();
-        let hands_token = turns[2].body["hands_token"]
-            .as_str()
-            .expect("the turn carries a hands token");
-        let hands_claims = hands_verifier
-            .verify(hands_token)
-            .expect("the hands token verifies for the hands audience");
-        assert_eq!(hands_claims.aud, HANDS_AUDIENCE);
-        assert_eq!(hands_claims.sub, "prn_test");
-        assert_eq!(hands_claims.execution_id, hands_execution.execution_id);
-        assert_eq!(hands_claims.thread_key, thread_key.as_str());
-        assert!(
-            TurnTokenVerifier::from_pem(public.as_bytes())
-                .unwrap()
-                .verify(hands_token)
-                .is_err(),
-            "the Code Mode verifier rejects the hands token"
-        );
 
         // A session with no principal gets no token.
         let mut unowned = session.clone();
@@ -7915,91 +7842,79 @@ mod tests {
             .await
             .expect("submit turn without a principal");
         assert!(
-            fake_brain.recorded_turns()[3]
+            fake_brain.recorded_turns()[2]
                 .body
                 .get("tool_token")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_carry_a_principal_only_hands_token_when_hands_are_on() {
+        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, TurnTokenVerifier, testing};
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, public) = testing::pair();
+        let signed = || {
+            nanocode_test_runtime(&brain).with_codemode_token_signer(Some(Arc::new(
+                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+            )))
+        };
+
+        // Hands off: no hands token, even with a signer.
+        signed()
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit turn with hands off");
         assert!(
-            fake_brain.recorded_turns()[3]
+            fake_brain.recorded_turns()[0]
                 .body
                 .get("hands_token")
                 .is_none()
         );
-    }
 
-    #[tokio::test]
-    async fn hands_token_survives_a_context_with_no_requester() {
-        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, testing};
-
-        let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
-        let thread_key = nanocode_test_thread_key();
-        let session = nanocode_test_session(&thread_key);
-        let (private, _) = testing::pair();
-        let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
-        let hands_verifier = signer.verifier_for(HANDS_AUDIENCE);
-        let runtime = nanocode_test_runtime_with_registrar(
-            &brain,
-            crate::adoption_tests::RequesterProbeRegistrar(
-                crate::adoption_tests::RequesterProbe::Absent,
-            ),
-        )
-        .with_codemode_token_signer(Some(Arc::new(signer)))
-        .with_hands_tokens(true);
-
-        runtime
+        let execution = signed()
+            .with_hands_tokens(true)
             .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
             .await
-            .expect("submit turn without a requester");
-
-        let turn = &fake_brain.recorded_turns()[0];
-        assert!(turn.body.get("tool_token").is_some());
-        let hands_token = turn.body["hands_token"]
+            .expect("submit turn with hands on");
+        let turns = fake_brain.recorded_turns();
+        let token = turns[1].body["hands_token"]
             .as_str()
-            .expect("no requester still permits a hands token");
-        let claims = hands_verifier
-            .verify(hands_token)
-            .expect("verify hands token");
-        assert_eq!(claims.requester, None);
-    }
+            .expect("the turn carries a hands token");
+        let claims = TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+            .unwrap()
+            .verify(token)
+            .expect("the hands token verifies for the hands audience");
+        assert_eq!(claims.sub, "prn_test");
+        assert_eq!(claims.requester, None, "a hand never carries a requester");
+        assert_eq!(claims.thread_key, thread_key.as_str());
+        assert_eq!(claims.execution_id, execution.execution_id);
+        assert!(
+            TurnTokenVerifier::from_pem(public.as_bytes())
+                .unwrap()
+                .verify(token)
+                .is_err(),
+            "the Code Mode verifier rejects a hands token"
+        );
 
-    #[tokio::test]
-    async fn hands_token_is_omitted_when_a_requester_is_unresolved() {
-        use centaur_codemode_protocol::token::testing;
-
-        for probe in [
-            crate::adoption_tests::RequesterProbe::Unresolved,
-            crate::adoption_tests::RequesterProbe::Error,
-        ] {
-            let fake_brain = crate::fake_brain::FakeBrain::start().await;
-            let brain = BrainClient::new(fake_brain.url()).unwrap();
-            let thread_key = nanocode_test_thread_key();
-            let session = nanocode_test_session(&thread_key);
-            let (private, _) = testing::pair();
-            let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
-            let runtime = nanocode_test_runtime_with_registrar(
-                &brain,
-                crate::adoption_tests::RequesterProbeRegistrar(probe),
-            )
-            .with_codemode_token_signer(Some(Arc::new(signer)))
-            .with_hands_tokens(true);
-
-            runtime
-                .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
-                .await
-                .expect("submit turn with an unresolved requester");
-
-            let turn = &fake_brain.recorded_turns()[0];
-            assert!(
-                turn.body.get("tool_token").is_some(),
-                "Code Mode token behavior is unchanged"
-            );
-            assert!(
-                turn.body.get("hands_token").is_none(),
-                "an unresolved requester must not collapse into a requester-less hand identity"
-            );
-        }
+        let mut unowned = session.clone();
+        unowned.iron_control_principal = None;
+        signed()
+            .with_hands_tokens(true)
+            .submit_brain_turn(&brain, &thread_key, &unowned, nanocode_turn_input(None))
+            .await
+            .expect("submit turn without a principal");
+        assert!(
+            fake_brain.recorded_turns()[2]
+                .body
+                .get("hands_token")
+                .is_none(),
+            "a session with no principal gets no hands token"
+        );
     }
 
     #[tokio::test]
@@ -9977,16 +9892,6 @@ mod adoption_tests {
     #[derive(Clone, Copy)]
     pub(crate) struct AdmissionProbeRegistrar;
 
-    #[derive(Clone, Copy, Debug)]
-    pub(crate) enum RequesterProbe {
-        Absent,
-        Unresolved,
-        Error,
-    }
-
-    #[derive(Clone, Copy)]
-    pub(crate) struct RequesterProbeRegistrar(pub(crate) RequesterProbe);
-
     /// Fails every principal lookup, as when iron-control is unreachable.
     #[derive(Clone, Copy)]
     struct UnreachablePolicyRegistrar;
@@ -10045,51 +9950,6 @@ mod adoption_tests {
             _create_if_missing: bool,
         ) -> Result<Option<Principal>, IronControlError> {
             Ok(None)
-        }
-
-        async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
-            Ok(test_principal(principal))
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl SessionPrincipalRegistrar for RequesterProbeRegistrar {
-        async fn register_session(
-            &self,
-            _thread_key: &str,
-            _metadata: Option<&Value>,
-            _create_if_missing: bool,
-        ) -> Result<Principal, IronControlError> {
-            Ok(test_principal("prn_test"))
-        }
-
-        async fn register_requester(
-            &self,
-            _thread_key: &str,
-            _metadata: Option<&Value>,
-            _create_if_missing: bool,
-        ) -> Result<Option<Principal>, IronControlError> {
-            match self.0 {
-                RequesterProbe::Absent | RequesterProbe::Unresolved => Ok(None),
-                RequesterProbe::Error => Err(IronControlError::ConsoleDb(
-                    centaur_console_db::Error::Database(sqlx::Error::PoolTimedOut),
-                )),
-            }
-        }
-
-        async fn resolve_requester_outcome(
-            &self,
-            _thread_key: &str,
-            _metadata: Option<&Value>,
-            _create_if_missing: bool,
-        ) -> Result<RequesterResolution, IronControlError> {
-            match self.0 {
-                RequesterProbe::Absent => Ok(RequesterResolution::Absent),
-                RequesterProbe::Unresolved => Ok(RequesterResolution::Unresolved),
-                RequesterProbe::Error => Err(IronControlError::ConsoleDb(
-                    centaur_console_db::Error::Database(sqlx::Error::PoolTimedOut),
-                )),
-            }
         }
 
         async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {

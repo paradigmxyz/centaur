@@ -50,37 +50,6 @@ impl<'a> SessionPrincipalMetadata<'a> {
     }
 }
 
-/// Whether a turn has a human requester, and whether this runtime could
-/// resolve it. `Absent` and `Unresolved` both mean the turn runs without a
-/// requester principal, but only `Absent` proves that nobody was present. A
-/// caller that derives a credential identity from the requester must not treat
-/// an unresolved requester as nobody: two humans would collapse into one
-/// identity.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RequesterResolution {
-    /// This context has no separate requester (for example a DM thread).
-    Absent,
-    /// The requester resolved to this principal.
-    Resolved(Principal),
-    /// A requester was present but could not be resolved or is not approved.
-    Unresolved,
-}
-
-impl RequesterResolution {
-    #[must_use]
-    pub fn principal(&self) -> Option<&Principal> {
-        match self {
-            Self::Resolved(principal) => Some(principal),
-            Self::Absent | Self::Unresolved => None,
-        }
-    }
-
-    #[must_use]
-    pub fn is_unresolved(&self) -> bool {
-        matches!(self, Self::Unresolved)
-    }
-}
-
 /// Registers a session's principal against iron-control at session start.
 ///
 /// Cheap to clone (the inner [`IronControlClient`] shares a connection pool),
@@ -179,36 +148,15 @@ impl SessionRegistrar {
         metadata: Option<&Value>,
         create_if_missing: bool,
     ) -> Result<Option<Principal>> {
-        Ok(self
-            .resolve_requester_outcome(thread_key, metadata, create_if_missing)
-            .await?
-            .principal()
-            .cloned())
-    }
-
-    /// Resolve the human requesting a turn, preserving whether a requester was
-    /// present but could not be resolved. Callers that only need the principal
-    /// can use [`Self::resolve_requester`].
-    pub async fn resolve_requester_outcome(
-        &self,
-        thread_key: &str,
-        metadata: Option<&Value>,
-        create_if_missing: bool,
-    ) -> Result<RequesterResolution> {
         let Some(metadata) = metadata else {
-            return Ok(RequesterResolution::Absent);
+            return Ok(None);
         };
         match requester_plan(thread_key, metadata) {
-            None if metadata_names_a_requester(thread_key, metadata) => {
-                Ok(RequesterResolution::Unresolved)
-            }
-            None => Ok(RequesterResolution::Absent),
+            None => Ok(None),
             // The console owns console-user principals: fetch, never upsert.
-            Some(RequesterPlan::FetchExisting(foreign_id)) => self
-                .client
-                .get_principal(&foreign_id)
-                .await
-                .map(RequesterResolution::Resolved),
+            Some(RequesterPlan::FetchExisting(foreign_id)) => {
+                self.client.get_principal(&foreign_id).await.map(Some)
+            }
             Some(RequesterPlan::UpsertDerived(principal)) => {
                 let mut input = principal.to_principal_input();
                 set_slack_email(
@@ -217,15 +165,11 @@ impl SessionRegistrar {
                 );
                 let existing = self.merge_existing_labels(&mut input).await?;
                 match principal_write(existing, create_if_missing) {
-                    PrincipalWrite::UseExisting(principal) => {
-                        Ok(RequesterResolution::Resolved(principal))
+                    PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
+                    PrincipalWrite::Upsert => {
+                        Ok(Some(self.client.refresh_principal(&input).await?))
                     }
-                    PrincipalWrite::Upsert => self
-                        .client
-                        .refresh_principal(&input)
-                        .await
-                        .map(RequesterResolution::Resolved),
-                    PrincipalWrite::Reject => Ok(RequesterResolution::Unresolved),
+                    PrincipalWrite::Reject => Ok(None),
                 }
             }
         }
@@ -340,33 +284,6 @@ fn requester_plan(thread_key: &str, metadata: &Value) -> Option<RequesterPlan> {
         metadata.get("slack_display_name").and_then(Value::as_str),
     )
     .map(RequesterPlan::UpsertDerived)
-}
-
-/// Whether the metadata names a human requester even when [`requester_plan`]
-/// refused to turn that human into a requester. A DM is the one Slack context
-/// with no separate requester: its conversation principal already is the user.
-///
-/// Slack ingress metadata always carries the message author as a generic
-/// `user_id`; on a DM that id is the conversation's own user, not a separate
-/// requester. Check for the DM before reading that field, or a real DM turn
-/// looks like an unresolved requester and loses hands.
-fn metadata_names_a_requester(thread_key: &str, metadata: &Value) -> bool {
-    let has = |key: &str| {
-        metadata
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|value| !value.is_empty())
-    };
-    // The Console provisions a requester principal for its authenticated user
-    // even on a DM thread, so that field always names a separate requester.
-    if has("requester_principal_foreign_id") {
-        return true;
-    }
-    if is_direct_message(slack_conversation_id(thread_key)) {
-        return false;
-    }
-    has("user_id") || has("slack_user_id")
 }
 
 fn eligible_slack_requester_team(metadata: &Value) -> Option<&str> {
@@ -675,97 +592,6 @@ mod tests {
                 "{thread_key} {metadata}"
             );
         }
-    }
-
-    #[test]
-    fn metadata_names_a_requester_except_for_dms_and_empty_metadata() {
-        let slack_requester = json!({
-            "slack_user_id": "U123",
-            "slack_team_id": "T_EXTERNAL",
-            "slack_home_team_id": "T_HOME"
-        });
-        assert!(!metadata_names_a_requester(
-            "slack:T123:D123:1773364194.179929",
-            &slack_requester
-        ));
-        assert!(metadata_names_a_requester(
-            "slack:T123:C123:1773364194.179929",
-            &slack_requester
-        ));
-        assert!(metadata_names_a_requester(
-            "console:9f1b7a3c-2d4e-4f6a-8b0c-1d2e3f4a5b6c",
-            &json!({"requester_principal_foreign_id": "user-1"})
-        ));
-        assert!(metadata_names_a_requester(
-            "github:acme/widgets:12",
-            &json!({"user_id": "90210001"})
-        ));
-        assert!(!metadata_names_a_requester(
-            "slack:T123:C123:1773364194.179929",
-            &json!({"source": "test"})
-        ));
-        assert!(!metadata_names_a_requester(
-            "console:9f1b7a3c-2d4e-4f6a-8b0c-1d2e3f4a5b6c",
-            &json!({"user_email": "ada@example.com"})
-        ));
-    }
-
-    /// The real Slack execute metadata shape (`sessionMetadata` in
-    /// services/slackbotv2/src/session-api.ts): a DM always carries the author
-    /// as `user_id`, but that user is the conversation principal, not a
-    /// separate requester.
-    #[test]
-    fn real_slack_dm_execute_metadata_is_not_an_unresolved_requester() {
-        let thread_key = "slack:T123:D123:1773364194.179929";
-        let metadata = json!({
-            "source": "slackbotv2",
-            "platform": "slack",
-            "message_id": "1773364194.179929",
-            "thread_id": thread_key,
-            "is_mention": false,
-            "timestamp": "1773364194.179929",
-            "user_id": "U123",
-            "user_name": "ada",
-            "slack_text_source": "text",
-            "slack_home_team_id": "T123",
-            "slack_user_id": "U123",
-            "slack_team_id": "T123",
-            "slack_channel_id": "D123",
-            "slack_user_name": "ada",
-            "slack_display_name": "Ada Lovelace",
-            "slack_user_email": "ada@example.com",
-            "action": "execute"
-        });
-        assert!(requester_plan(thread_key, &metadata).is_none());
-        assert!(!metadata_names_a_requester(thread_key, &metadata));
-    }
-
-    #[tokio::test]
-    async fn real_slack_dm_execute_metadata_resolves_to_absent() {
-        let thread_key = "slack:T123:D123:1773364194.179929";
-        let metadata = json!({
-            "source": "slackbotv2",
-            "platform": "slack",
-            "message_id": "1773364194.179929",
-            "thread_id": thread_key,
-            "is_mention": false,
-            "timestamp": "1773364194.179929",
-            "user_id": "U123",
-            "user_name": "ada",
-            "slack_home_team_id": "T123",
-            "slack_user_id": "U123",
-            "slack_team_id": "T123",
-            "slack_channel_id": "D123",
-            "action": "execute"
-        });
-        let registrar = SessionRegistrar::new(unconnected_client());
-        assert_eq!(
-            registrar
-                .resolve_requester_outcome(thread_key, Some(&metadata), true)
-                .await
-                .expect("a DM never reaches Console"),
-            RequesterResolution::Absent
-        );
     }
 
     #[test]

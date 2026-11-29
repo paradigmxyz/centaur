@@ -127,80 +127,57 @@ arguments and result text or error.
 ## Hands
 
 With `CENTAUR_HANDS_URL` set (api-rs's base URL), every thread gets one native
-nanocode tool, `centaur_hand_checkout {size?}`. A hand is a single-use Linux
-machine that api-rs leases from a warm pool: a shell, files, git, and network
-access whose credentials its own proxy injects, so the hand holds placeholders
-only. Nothing about a hand survives its turn: the brain releases it when the
-turn reaches a terminal state, and the next turn in the same thread checks out
-a new hand. Workspace persistence across turns is not implemented.
+nanocode tool, `centaur_hand_checkout {size?}`. A hand is a Linux machine that
+api-rs leases from a warm pool: a shell, files, git, and network access whose
+credentials its own proxy injects, so the hand holds placeholders only.
 
-api-rs sends a separate hands token as `hands_token` next to `tool_token` when
-hands are enabled. It has the same grant and TTL but the `centaur-hands`
-audience, so the Code Mode token that goes to the executor and tenancy proxy
-cannot authorize a lease. The brain verifies it with the same public key and
-requires its `thread_key` to be this thread's; a token for another thread is a
-`400`, while a token that does not verify is logged and dropped. The verified
-claims (`principal`, `requester`, `exp`, `execution_id`) and the token are kept
-in the turn's own metadata as `hands_token`. Every lease call uses that token
-and never `tool_token`; a turn submitted without one has no hand access, and
-checkout reports that hands are unavailable for the turn.
+A hand belongs to its thread and the thread's principal. api-rs binds the
+hand's proxy once, to that principal and never to a requesting user, so a hand
+never changes credentials while it lives and the same machine can safely serve
+every turn of the conversation. The hand keeps its files across turns for as
+long as it is used: each checkout, and each turn that starts while it is
+attached (at most once a minute), extends its lease by `hands.leaseSeconds`.
+api-rs deletes a hand whose lease expired without use; it is never reused.
 
-A lease belongs to exactly one execution: `(thread_key, execution_id,
-principal, requester)` from the hands token. Checkout calls
-`POST /api/hands/leases` with the turn's hands token. api-rs returns the
-thread's live lease when it is for the same `execution_id` and identity, so a
-retry within the turn is idempotent; a live lease for an earlier execution is
-retired by the lease API and a fresh hand is leased. The brain treats an
-existing attachment for this exact execution as the answer, without calling the
-lease API again, and tears down an attachment for any other execution before
-checking out.
+api-rs sends a hands token as `hands_token` next to `tool_token` when hands are
+enabled. It names the thread and its principal, no requester, and has the
+`centaur-hands` audience, so the Code Mode token that goes to the executor and
+tenancy proxy cannot authorize a lease. The brain verifies it with the same
+public key and requires its `thread_key` to be this thread's; a token for
+another thread is a `400`, while a token that does not verify is logged and
+dropped. The token is kept in the turn's own metadata, and every lease call
+uses it; a turn without one has no hand access.
 
-Checkout connects to the returned hand through a private runner pool, inserts
-only a gated host into the runtime's executors, selects it for the session, and
-writes the lease's `env` to `~/.centaur/env.sh` on the hand with its shell
-tool. It returns the hand's name and description. A failed attach deletes the
-lease rather than leaving a machine leased but unused.
+Checkout calls `POST /api/hands/leases`. api-rs answers with the thread's live
+hand when it has one (and extends it), or leases a fresh one. That is also how
+a restarted brain finds the thread's hand again: the model checks out, and gets
+the same machine with its files. The brain connects to the hand through the
+runtime's runner pool, as nanocode attaches any hand, selects it for the
+session's cells, and writes the lease's `env` to `~/.centaur/env.sh` on the
+hand. A checkout that finds the hand already connected returns it without
+reconnecting.
 
-The brain's hand-call gate is that `GatedHost`, so every dispatch (cells,
-nested tool calls, waits, recovery, and capability requests) goes through it
-and no nanocode path can bypass it. It reads the running turn from the session
-log on every call and allows it only when the running turn's request/execution
-id is the attached lease's `execution_id`; otherwise the model gets a readable
-refusal and nothing reaches the hand. Local tool callbacks passed into a hand's
-cells are wrapped by the same gate, so a callback retained by a cell from an
-ended turn is refused. Cancel and detach paths stay ungated so a cancel always
-works, but a detach for an ended turn passes no observer, so it delivers no
-output.
-
-When a turn ends, the worker releases that execution's attachment: it cancels
-the hand's turn work with no observer, deselects and removes the host from the
-runtime's executors, disconnects the private pool, drops the relay, and then
-sends `DELETE /api/hands/leases/{id}` (success is `202 Accepted`). The cleanup
-is best effort and runs outside any lock across its remote calls. The lease API
-also expires leases at `leased_at + hands.leaseSeconds` and its sweeper retires
-an expired lease, as the backstop for a brain that died mid-turn. There is no
-renewal or reattachment, and a brain restart mid-turn leaves the old lease to
-expire.
+At the start of a turn the brain extends the lease with
+`POST /api/hands/leases/{id}/touch`, in the background so the turn never waits.
+When the lease is gone (`404`) or the hand's connection dropped, the brain lets
+the hand go locally; the next checkout attaches the thread's current hand or a
+new one.
 
 Hands need nanocode's own code mode, so with hands on a thread is exposed
 `DirectAndCodeMode` (`exec` and `wait` in addition to the direct tools) instead
 of `DirectOnly`. `centaur_hand_checkout` is registered `DirectOnly`, so a Code
-Mode cell cannot re-enter the hand lifecycle. A hand's tools are called from
-inside a cell, for example
-`return await tools.exec_command({ cmd: "pwd" })`, and `tools.hands()` lists
-the attached hand with its tools. The hands note joins whatever instructions
-Code Mode already contributes, and only when hands are configured.
+Mode cell cannot call it. A hand's tools are called from inside a cell, for
+example `return await tools.exec_command({ cmd: "pwd" })`, and `tools.hands()`
+lists the attached hand with its tools.
 
 nanocode refuses a plaintext attachment target whose host is not literal
 loopback, while a lease names the hand by its pod IP. The brain therefore opens
 a loopback relay per hand and connects through that; the relay forwards bytes
-unchanged, and the hand token still authenticates the WebSocket handshake. The
-relay owns its per-connection pumps, so dropping it closes every open
-connection, not only its listener.
+unchanged, and the hand token still authenticates the WebSocket handshake.
 
 `centaur_hand_checkout` is an external effect: its call is committed to the
 session log before it runs, and a turn resumed after a crash mid-call records
-the outcome as unknown rather than repeating it.
+the outcome as unknown. Checking out again is always safe.
 
 ## Migrations
 

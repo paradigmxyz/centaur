@@ -98,14 +98,10 @@ pub trait HandInfra: Send + Sync {
         proxy: &HandProxy,
     ) -> HandsResult<HandResources>;
     async fn observe_hand(&self, id: &str, pod_name: &str) -> HandObservation;
-    /// Assign the lease principal to the hand's proxy and wait until the proxy
-    /// reports that principal's configuration applied.
-    async fn bind_principal(
-        &self,
-        hand: &HandBox,
-        principal: &str,
-        requester: Option<&str>,
-    ) -> HandsResult<()>;
+    /// Assign the lease principal to the hand's proxy, once, and wait until
+    /// the proxy reports that principal's configuration applied. No requester
+    /// is ever bound: a hand serves its thread's principal for its whole life.
+    async fn bind_principal(&self, hand: &HandBox, principal: &str) -> HandsResult<()>;
     /// The replace-secret placeholders the principal's tools send; never a
     /// real secret.
     async fn placeholders(&self, principal: &str) -> HandsResult<BTreeMap<String, String>>;
@@ -308,19 +304,14 @@ impl HandInfra for KubernetesHandInfra {
         }
     }
 
-    async fn bind_principal(
-        &self,
-        hand: &HandBox,
-        principal: &str,
-        requester: Option<&str>,
-    ) -> HandsResult<()> {
+    async fn bind_principal(&self, hand: &HandBox, principal: &str) -> HandsResult<()> {
         let proxy_id = hand
             .iron_proxy_id
             .as_deref()
             .ok_or_else(|| HandsError::Backend("hand has no iron-proxy".to_owned()))?;
         let labels = Self::labels(&hand.id, hand.size());
         self.iron_control
-            .assign_proxy_principal(proxy_id, principal, requester, &labels)
+            .assign_proxy_principal(proxy_id, principal, None, &labels)
             .await
             .map_err(|error| {
                 HandsError::Backend(format!("assign hand proxy principal: {error}"))

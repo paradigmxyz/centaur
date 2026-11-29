@@ -2,8 +2,8 @@
 -- The lease row is authoritative; pods and iron-control proxies are reaped
 -- when it is deleted. A row is inserted in `creating` before any external
 -- resource exists, so a hand id without a row is never ours to keep. A lease
--- belongs to exactly one turn: `execution_id` is the execution that checked it
--- out, and the hand is thrown away when that turn ends.
+-- belongs to one thread and its principal for the hand's whole life; it is
+-- deleted after `lease_expires_at` passes without use and never reused.
 create table if not exists hand_boxes (
     id text primary key,
     size text not null,
@@ -13,9 +13,7 @@ create table if not exists hand_boxes (
     iron_proxy_id text,
     lease_id text,
     thread_key text,
-    execution_id text,
     principal text,
-    requester text,
     binding_at timestamptz,
     leased_at timestamptz,
     lease_expires_at timestamptz,

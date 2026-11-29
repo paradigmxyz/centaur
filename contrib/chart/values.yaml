@@ -307,7 +307,7 @@ codemode:
       tolerations: []
       resources: {}
 
-# Hands: single-use Linux boxes for nanocode brain turns. Off by default.
+# Hands: single-use Linux boxes for nanocode conversations. Off by default.
 # api-rs keeps a warm pool of hand pods, leases one to a thread, and deletes it
 # when the lease ends. Each hand pod runs the hand image plus a per-hand
 # iron-proxy sidecar that holds the leased principal's credentials.
@@ -328,9 +328,10 @@ hands:
   resources:
     default: {}
     large: {}
-  # Lease lifetime. A lease belongs to one turn and expires this long after it
-  # is granted; the brain releases it at turn end, and the sweeper deletes an
-  # expired lease left by a turn that died.
+  # How long a thread's hand lives without use. A hand belongs to its thread
+  # and keeps its files across turns; every checkout and turn that uses it
+  # extends the lease to now + leaseSeconds, and the sweeper deletes a hand
+  # whose lease expired.
   leaseSeconds: 3600
   # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
   maxHands: 20

@@ -203,7 +203,7 @@ spec:
               kubernetes.io/metadata.name: {{ . | quote }}
 {{- end }}
 {{- if .Values.hands.enabled }}
-        # Brain turns check out a hand and release it when the turn ends.
+        # Brain turns check out the thread's hand and extend its lease.
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 14 }}

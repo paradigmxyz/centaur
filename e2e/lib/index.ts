@@ -63,7 +63,6 @@ export type HandBox = {
   lease_id: string | null
   thread_key: string | null
   principal: string | null
-  requester: string | null
   leased_at: Date | null
   lease_expires_at: Date | null
 }
@@ -369,7 +368,7 @@ export const hands = {
   /** A thread's live lease: its durable `hand_boxes` row while it is leased. */
   async lease(thread: Thread): Promise<HandBox | undefined> {
     const [row]: HandBox[] = await db`
-      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal, requester,
+      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal,
         leased_at, lease_expires_at
       from hand_boxes
       where thread_key = ${thread.key} and state = 'leased'
@@ -379,7 +378,7 @@ export const hands = {
   /** One hand's durable row, whatever state it is in, or undefined once deleted. */
   async box(id: string): Promise<HandBox | undefined> {
     const [row]: HandBox[] = await db`
-      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal, requester,
+      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal,
         leased_at, lease_expires_at
       from hand_boxes
       where id = ${id}`
@@ -388,7 +387,7 @@ export const hands = {
   /** Hands of one size in a state: `ready` is the warm pool. */
   async boxes(state: string, size = 'default'): Promise<HandBox[]> {
     return db`
-      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal, requester,
+      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal,
         leased_at, lease_expires_at
       from hand_boxes
       where state = ${state} and size = ${size}

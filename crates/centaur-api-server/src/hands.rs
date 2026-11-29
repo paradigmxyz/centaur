@@ -10,7 +10,7 @@ use axum::{
 use centaur_codemode_protocol::token::{
     HANDS_AUDIENCE, TurnClaims, TurnTokenSigner, TurnTokenVerifier, bearer,
 };
-use centaur_hands::{HandLease, HandPool, HandSize, LeaseRequest};
+use centaur_hands::{HandLease, HandPool, HandSize, LeaseExpiry, LeaseRequest};
 use serde::Deserialize;
 
 use crate::{ApiError, AppState};
@@ -70,13 +70,27 @@ pub(crate) async fn create_hand_lease(
         .pool
         .lease(LeaseRequest {
             thread_key: &claims.thread_key,
-            execution_id: &claims.execution_id,
             principal: claims.principal(),
-            requester: claims.requester.as_deref(),
             size: request.size,
         })
         .await?;
     Ok(Json(lease))
+}
+
+/// Count a lease as used: push its expiry out. An expired or unknown lease is
+/// 404 and stays gone.
+pub(crate) async fn touch_hand_lease(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<String>,
+) -> Result<Json<LeaseExpiry>, ApiError> {
+    let hands = hands(&state)?;
+    let claims = hands.claims(&headers)?;
+    let expiry = hands
+        .pool
+        .touch(&lease_id, &claims.thread_key, claims.principal())
+        .await?;
+    Ok(Json(expiry))
 }
 
 pub(crate) async fn release_hand_lease(
@@ -88,7 +102,7 @@ pub(crate) async fn release_hand_lease(
     let claims = hands.claims(&headers)?;
     hands
         .pool
-        .release(&lease_id, &claims.thread_key, &claims.execution_id)
+        .release(&lease_id, &claims.thread_key, claims.principal())
         .await?;
     Ok(StatusCode::ACCEPTED)
 }

@@ -424,29 +424,20 @@ pub struct TurnToken {
     pub expires_at: i64,
 }
 
-/// A verified hands token and the identity it was minted for. The identity is
-/// immutable for the whole token: the lease API binds a hand to exactly it.
+/// A verified hands token and the principal it was minted for. A hand belongs
+/// to its thread and that principal; the token names no requester.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandsToken {
     pub token: String,
     pub expires_at: i64,
     #[serde(default)]
     pub principal: String,
-    #[serde(default)]
-    pub requester: Option<String>,
-    #[serde(default)]
-    pub execution_id: String,
 }
 
 impl HandsToken {
     /// Whether the token may still be presented to the lease API.
     pub fn live(&self) -> bool {
         self.expires_at > now_secs()
-    }
-
-    /// Whether this token was minted for the same `(principal, requester)`.
-    pub fn same_identity(&self, principal: &str, requester: Option<&str>) -> bool {
-        self.principal == principal && self.requester.as_deref() == requester
     }
 }
 

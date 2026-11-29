@@ -59,6 +59,16 @@ pub trait HandStore: Send + Sync {
         lease_id: &str,
         lease_duration: std::time::Duration,
     ) -> HandsResult<Option<HandBox>>;
+    /// Push a live lease's expiry to `now + lease_duration`. Only a lease that
+    /// is still `leased` under this `lease_id` and not yet expired is
+    /// extended, so the sweeper's expiry transition and an extension can never
+    /// both win.
+    async fn extend_lease(
+        &self,
+        id: &str,
+        lease_id: &str,
+        lease_duration: std::time::Duration,
+    ) -> HandsResult<Option<HandBox>>;
     /// `binding -> deleting` when proxy assignment or acknowledgement failed.
     async fn fail_binding(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>>;
     /// The thread's `binding` or `leased` row; at most one by construction.
@@ -209,9 +219,7 @@ impl HandStore for PgHandStore {
             set state = 'binding',
                 lease_id = $2,
                 thread_key = $3,
-                execution_id = $4,
-                principal = $5,
-                requester = $6,
+                principal = $4,
                 binding_at = now(),
                 updated_at = now()
             where id = (
@@ -227,9 +235,7 @@ impl HandStore for PgHandStore {
         .bind(size.as_str())
         .bind(&claim.lease_id)
         .bind(&claim.thread_key)
-        .bind(&claim.execution_id)
         .bind(&claim.principal)
-        .bind(&claim.requester)
         .fetch_optional(&self.pool)
         .await;
         claimed.map_err(busy_or)
@@ -242,9 +248,7 @@ impl HandStore for PgHandStore {
             set state = 'binding',
                 lease_id = $2,
                 thread_key = $3,
-                execution_id = $4,
-                principal = $5,
-                requester = $6,
+                principal = $4,
                 binding_at = now(),
                 updated_at = now()
             where id = $1 and state = 'ready'
@@ -254,9 +258,7 @@ impl HandStore for PgHandStore {
         .bind(id)
         .bind(&claim.lease_id)
         .bind(&claim.thread_key)
-        .bind(&claim.execution_id)
         .bind(&claim.principal)
-        .bind(&claim.requester)
         .fetch_optional(&self.pool)
         .await;
         claimed.map_err(busy_or)
@@ -276,6 +278,31 @@ impl HandStore for PgHandStore {
                 lease_expires_at = now() + $3,
                 updated_at = now()
             where id = $1 and state = 'binding' and lease_id = $2
+            returning *
+            "#,
+        )
+        .bind(id)
+        .bind(lease_id)
+        .bind(lease_duration)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn extend_lease(
+        &self,
+        id: &str,
+        lease_id: &str,
+        lease_duration: std::time::Duration,
+    ) -> HandsResult<Option<HandBox>> {
+        Ok(sqlx::query_as::<_, HandBox>(
+            r#"
+            update hand_boxes
+            set lease_expires_at = now() + $3,
+                updated_at = now()
+            where id = $1
+              and state = 'leased'
+              and lease_id = $2
+              and lease_expires_at > now()
             returning *
             "#,
         )
@@ -523,9 +550,7 @@ mod tests {
         LeaseClaim {
             lease_id: new_lease_id(),
             thread_key: thread.to_owned(),
-            execution_id: "exec_hand_test".to_owned(),
             principal: "prn_hand_test".to_owned(),
-            requester: Some("prn_requester".to_owned()),
         }
     }
 
@@ -614,7 +639,7 @@ mod tests {
             .expect("ready row");
         assert_eq!(binding.state, "binding");
         assert_eq!(binding.lease_id.as_deref(), Some(claim.lease_id.as_str()));
-        assert_eq!(binding.execution_id.as_deref(), Some("exec_hand_test"));
+        assert_eq!(binding.principal.as_deref(), Some("prn_hand_test"));
         assert!(binding.binding_at.is_some());
         assert!(binding.leased_at.is_none());
         assert!(
@@ -623,9 +648,9 @@ mod tests {
                 .await
                 .expect("find live")
                 .expect("binding row")
-                .execution_id
+                .principal
                 .as_deref()
-                == Some("exec_hand_test")
+                == Some("prn_hand_test")
         );
         assert!(
             store
@@ -818,7 +843,24 @@ mod tests {
             .await
             .expect("find live")
             .expect("leased row");
-        assert_eq!(live.execution_id.as_deref(), Some("exec_hand_test"));
+        assert!(live.belongs_to(&thread, "prn_hand_test"));
+        assert!(
+            store
+                .extend_lease(&id, "hls_wrong", std::time::Duration::from_secs(600))
+                .await
+                .expect("wrong lease extension")
+                .is_none(),
+            "only the exact lease is extended"
+        );
+        let extended = store
+            .extend_lease(&id, &claim.lease_id, std::time::Duration::from_secs(600))
+            .await
+            .expect("extend")
+            .expect("live lease");
+        assert!(
+            extended.lease_expires_at > live.lease_expires_at,
+            "extension pushes the expiry out"
+        );
         assert!(
             store
                 .retire_leased(&id, "hls_wrong")
@@ -834,6 +876,14 @@ mod tests {
             .execute(store.pool())
             .await
             .expect("expire row");
+        assert!(
+            store
+                .extend_lease(&id, &claim.lease_id, std::time::Duration::from_secs(600))
+                .await
+                .expect("extend expired")
+                .is_none(),
+            "an expired lease is never revived"
+        );
         assert!(
             store
                 .expire_lease(&id, "hls_wrong", now_micros())

@@ -218,9 +218,6 @@ struct Thread {
     /// Kept alive for the inbox's lifetime, and for the runner pool the hand
     /// tools attach hands to.
     _runtime: Nanocode,
-    /// The thread's hands. A hand belongs to one turn and is released when
-    /// that turn ends.
-    hands: Option<Arc<hands::ThreadHands>>,
 }
 
 impl Brain {
@@ -454,7 +451,7 @@ impl Brain {
             .await?;
         if let Some(hands) = &hands {
             // The pool belongs to the runtime, which exists only now.
-            hands.bind(&runtime.runner_pool());
+            hands.bind(runtime.runner_pool());
         }
         // Everything already in the log is durable; later events become
         // visible only once the host has committed them.
@@ -463,6 +460,7 @@ impl Brain {
         let host = Arc::new(Host {
             log: Arc::clone(&parts.log),
             wake: wake.clone(),
+            hands,
         });
         let record = SessionRecord::root(
             session_id,
@@ -490,7 +488,6 @@ impl Brain {
             wake,
             driving: AtomicBool::new(false),
             _runtime: runtime,
-            hands,
         }))
     }
 }
@@ -657,13 +654,7 @@ impl Thread {
         let thread = Arc::clone(self);
         nanocode_executor::spawn(async move {
             loop {
-                let driven = thread.inbox.drive(None).await;
-                // nanocode finishes a turn here, whatever its terminal state;
-                // the hand that turn checked out must not outlive it.
-                if let Some(hands) = &thread.hands {
-                    hands.turn_ended().await;
-                }
-                match driven {
+                match thread.inbox.drive(None).await {
                     Ok(Driven::Idle) => {
                         let pending = thread.inbox.log().pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {
@@ -702,6 +693,8 @@ struct Host {
     log: Arc<OneLog>,
     /// The highest committed seq.
     wake: watch::Sender<u64>,
+    /// The thread's hands, told when a turn starts running.
+    hands: Option<Arc<hands::ThreadHands>>,
 }
 
 impl InboxHost for Host {
@@ -725,6 +718,16 @@ impl InboxHost for Host {
             });
             Ok(())
         })
+    }
+
+    /// nanocode calls this when a turn starts running. A turn counts as use
+    /// of the thread's hand; extending its lease runs detached, so the turn
+    /// never waits on the lease API.
+    fn place(&self, _session_id: &str, _hand: Option<&str>) {
+        if let Some(hands) = &self.hands {
+            let hands = Arc::clone(hands);
+            nanocode_executor::spawn(async move { hands.turn_started().await });
+        }
     }
 }
 

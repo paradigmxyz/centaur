@@ -631,7 +631,6 @@ dependencies = [
  "futures-util",
  "harness-server",
  "nanocode",
- "nanocode-code-mode",
  "nanocode-executor",
  "nanocode-home",
  "nanocode-store-sql",

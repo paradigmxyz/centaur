@@ -52,11 +52,7 @@ pub struct HandBox {
     pub iron_proxy_id: Option<String>,
     pub lease_id: Option<String>,
     pub thread_key: Option<String>,
-    /// The one execution (turn) this lease belongs to. A lease never outlives
-    /// its turn.
-    pub execution_id: Option<String>,
     pub principal: Option<String>,
-    pub requester: Option<String>,
     pub binding_at: Option<OffsetDateTime>,
     pub leased_at: Option<OffsetDateTime>,
     pub lease_expires_at: Option<OffsetDateTime>,
@@ -95,22 +91,12 @@ impl HandBox {
         self.state == "deleting"
     }
 
-    /// Whether this hand was bound to exactly `principal` and `requester`.
+    /// Whether this lease belongs to `thread_key` and was bound to
+    /// `principal`. A hand's identity is fixed when it is bound.
     #[must_use]
-    pub fn has_identity(&self, principal: &str, requester: Option<&str>) -> bool {
-        self.principal.as_deref() == Some(principal) && self.requester.as_deref() == requester
-    }
-
-    /// Whether this lease belongs to exactly this turn.
-    #[must_use]
-    pub fn belongs_to_turn(
-        &self,
-        execution_id: &str,
-        principal: &str,
-        requester: Option<&str>,
-    ) -> bool {
-        self.execution_id.as_deref() == Some(execution_id)
-            && self.has_identity(principal, requester)
+    pub fn belongs_to(&self, thread_key: &str, principal: &str) -> bool {
+        self.thread_key.as_deref() == Some(thread_key)
+            && self.principal.as_deref() == Some(principal)
     }
 
     #[must_use]
@@ -123,13 +109,13 @@ impl HandBox {
 }
 
 /// What a caller asks for when it checks out a hand. Identity always comes
-/// from the turn token, never from the request body.
+/// from the turn token, never from the request body. A hand belongs to a
+/// thread and the thread's principal; the requesting user is deliberately not
+/// part of it, so a hand never changes credentials while it lives.
 #[derive(Clone, Copy, Debug)]
 pub struct LeaseRequest<'a> {
     pub thread_key: &'a str,
-    pub execution_id: &'a str,
     pub principal: &'a str,
-    pub requester: Option<&'a str>,
     pub size: Option<HandSize>,
 }
 
@@ -138,9 +124,7 @@ pub struct LeaseRequest<'a> {
 pub struct LeaseClaim {
     pub lease_id: String,
     pub thread_key: String,
-    pub execution_id: String,
     pub principal: String,
-    pub requester: Option<String>,
 }
 
 /// The lease API response.
@@ -148,10 +132,8 @@ pub struct LeaseClaim {
 pub struct HandLease {
     pub lease_id: String,
     pub hand_id: String,
-    pub execution_id: String,
     pub size: HandSize,
     pub principal: String,
-    pub requester: Option<String>,
     pub url: String,
     pub token: String,
     pub env: BTreeMap<String, String>,
@@ -167,10 +149,8 @@ impl fmt::Debug for HandLease {
             .debug_struct("HandLease")
             .field("lease_id", &self.lease_id)
             .field("hand_id", &self.hand_id)
-            .field("execution_id", &self.execution_id)
             .field("size", &self.size)
             .field("principal", &self.principal)
-            .field("requester", &self.requester)
             .field("url", &self.url)
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
@@ -183,6 +163,13 @@ impl fmt::Debug for HandLease {
 pub fn new_hand_id() -> String {
     let uuid = Uuid::new_v4().simple().to_string();
     format!("hnd_{}", &uuid[..12])
+}
+
+/// The answer to a lease touch: the lease's new expiry.
+#[derive(Clone, Debug, Serialize)]
+pub struct LeaseExpiry {
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 }
 
 /// A new lease id (`hls_<uuid simple>`).
@@ -214,10 +201,8 @@ mod tests {
         let lease = HandLease {
             lease_id: "hls_test".to_owned(),
             hand_id: "hnd_test".to_owned(),
-            execution_id: "exec_test".to_owned(),
             size: HandSize::Default,
             principal: "prn_test".to_owned(),
-            requester: Some("prn_requester".to_owned()),
             url: "ws://127.0.0.1:7070".to_owned(),
             token: "hand-secret-token".to_owned(),
             env: BTreeMap::from([(

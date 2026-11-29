@@ -50,7 +50,7 @@ use crate::{
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
-    hands::{create_hand_lease, release_hand_lease},
+    hands::{create_hand_lease, release_hand_lease, touch_hand_lease},
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
@@ -414,7 +414,8 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         // ingress API keys, so these routes deliberately bypass GuardedRoutes.
         app = app
             .route("/api/hands/leases", post(create_hand_lease))
-            .route("/api/hands/leases/{lease_id}", delete(release_hand_lease));
+            .route("/api/hands/leases/{lease_id}", delete(release_hand_lease))
+            .route("/api/hands/leases/{lease_id}/touch", post(touch_hand_lease));
     }
     if state.console_session().is_some() {
         app = app

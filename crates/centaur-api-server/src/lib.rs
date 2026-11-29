@@ -228,19 +228,25 @@ mod tests {
 
     #[tokio::test]
     async fn hand_lease_routes_report_404_before_the_pool_is_ready() {
-        let app =
-            build_router_with_app_state(AppState::unready(test_auth()).with_hands_enabled(true));
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method(Method::DELETE)
-                    .uri("/api/hands/leases/hls_test")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        for (method, uri) in [
+            (Method::DELETE, "/api/hands/leases/hls_test"),
+            (Method::POST, "/api/hands/leases/hls_test/touch"),
+        ] {
+            let app = build_router_with_app_state(
+                AppState::unready(test_auth()).with_hands_enabled(true),
+            );
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
     }
 
     #[tokio::test]

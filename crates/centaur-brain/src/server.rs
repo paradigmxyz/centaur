@@ -254,8 +254,6 @@ fn verified_hands_token(
         token: token.to_owned(),
         expires_at: claims.exp,
         principal: claims.principal().to_owned(),
-        requester: claims.requester,
-        execution_id: claims.execution_id,
     }))
 }
 
@@ -640,8 +638,6 @@ mod tests {
         assert_eq!(verified.token, token);
         assert_eq!(verified.expires_at, claims.exp);
         assert_eq!(verified.principal, "prn_channel");
-        assert_eq!(verified.requester.as_deref(), Some("prn_user"));
-        assert_eq!(verified.execution_id, "exe_1");
         assert!(
             verified_hands_token(&state, "slack:T:C:1", Some("junk"))
                 .unwrap()
@@ -815,7 +811,7 @@ mod tests {
                 "{name} is offered: {request}"
             );
         }
-        assert!(request.contains("Hands: this turn"), "{request}");
+        assert!(request.contains("Hands: this conversation"), "{request}");
 
         // Without hands, the same thread gets the Code Mode tools and neither
         // nanocode's code mode nor the hand tools.
@@ -835,7 +831,7 @@ mod tests {
             let definition = format!("\"name\":\"{name}\"");
             assert!(!request.contains(&definition), "{name} is off: {request}");
         }
-        assert!(!request.contains("Hands: this turn"), "{request}");
+        assert!(!request.contains("Hands: this conversation"), "{request}");
     }
 
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,

@@ -1,15 +1,13 @@
-// A nanocode turn can check out a hand, a single-use Linux box from api-rs's
-// warm pool, run a command on it as the thread's channel principal, and end the
-// turn. The hand belongs to that turn only: the lease is a durable hand_boxes
-// row while it runs, the model sees the checkout and command results as tool
-// outputs, a credential granted to the channel principal is injected by the
-// hand's own iron-proxy sidecar, and turn end deletes the pod and row so the
-// pool can refill. A second turn in the same thread gets a new hand.
+// A nanocode conversation can check out a hand, a Linux box from api-rs's warm
+// pool bound to the thread's channel principal, and keep it across turns. A
+// credential granted to the channel principal is injected by the hand's own
+// iron-proxy sidecar; the model sees checkout and command results as tool
+// outputs; a later turn's checkout returns the same hand with its files; and a
+// hand nobody uses expires, is deleted, and the pool refills.
 import { afterAll, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import {
   CHANNEL,
-  USER,
   cluster,
   db,
   eventually,
@@ -18,8 +16,7 @@ import {
   model,
   releaseSandboxesAfterAll,
   slack,
-  turnTimeoutMs,
-  type SlackUser
+  turnTimeoutMs
 } from '../lib'
 
 releaseSandboxesAfterAll()
@@ -29,6 +26,8 @@ const consoleApi = ironControl.api
 const ECHO_HOST = 'api.openai.com'
 // Marks the secrets this file creates, so they can be found and removed.
 const LABELS = { e2e: 'hands' }
+// e2e/infra/values.yaml sets hands.leaseSeconds to 90 and sweeps every 5 s.
+const EXPIRY_TIMEOUT_MS = 4 * 60_000
 
 async function removeSwappedSecrets(): Promise<void> {
   const { data } = await consoleApi.ok('GET', '/api/v1/static_secrets?labels[e2e]=hands&limit=200')
@@ -37,19 +36,10 @@ async function removeSwappedSecrets(): Promise<void> {
 
 afterAll(removeSwappedSecrets)
 
-/** The Console id of the principal a Slack user's turn is bound to as requester. */
-async function requesterPrincipalId(user: SlackUser): Promise<string> {
-  const principal = await eventually(`the requester principal of ${user.id}`, turnTimeoutMs, async () =>
-    ironControl.slackUser(user)
-  )
-  const { data } = await consoleApi.ok('GET', `/api/v1/principals/lookup/${encodeURIComponent(principal.foreignId)}`)
-  return data.id
-}
-
-test('a nanocode turn checks out a hand, runs a command on it, and turn end releases it', async () => {
+test('a thread keeps its hand across turns, and an unused hand expires', async () => {
   await removeSwappedSecrets()
   // A first turn creates the conversation's session and channel principal, so
-  // the credential below can be granted before the hand turn starts.
+  // the credential below can be granted before the hand is checked out.
   const thread = await slack.mention('--nanocode Say hello.', model.says('Hello.'))
   expect((await thread.nextBrainTurn()).reply).toBe('Hello.')
 
@@ -69,124 +59,81 @@ test('a nanocode turn checks out a hand, runs a command on it, and turn end rele
     }
   })
   const principalId = await ironControl.slackChannelPrincipalId(CHANNEL.id)
-  const requesterId = await requesterPrincipalId(USER)
   const { data: grant } = await consoleApi.ok('POST', '/api/v1/grants', {
     data: { principal_id: principalId, static_secret_id: secret.id }
   })
 
-  // Checkout, then exactly one credentialed shell command whose cell runs on the
-  // hand. The command is held back briefly so the test can observe the live
-  // lease; when the turn ends its hand is deleted. The command does not retry: a
-  // hand is usable as soon as checkout returns it.
-  const script = model.sequence(
+  // Turn one: check out, write a file, and make exactly one credentialed
+  // request through the hand's sidecar. The request does not retry: a hand is
+  // usable as soon as checkout returns it.
+  const first = model.sequence(
     [
       { tool: 'centaur_hand_checkout' },
       {
         run: [
-          `printf 'hand-marker=${marker}\\n'`,
+          `printf '%s' '${marker}' > kept.txt`,
           `curl -fsS https://${ECHO_HOST}/_e2e/echo/${echo}`
-        ].join('\n'),
-        delayMs: 15_000
+        ].join('\n')
       }
     ],
-    'Turn done.'
+    'Turn one done.'
   )
+  await thread.mention('Check out a hand and run a command on it.', first)
+  const turnOne = await thread.nextBrainTurn()
+  expect(turnOne.reply).toBe('Turn one done.')
+  expect(turnOne.execution.status).toBe('completed')
 
-  await thread.mention('Check out a hand and run a command on it.', script)
-  const running = thread.nextBrainTurn()
-  // Observe the lease while the command step is still held back; a failure in
-  // the turn must not surface as an unhandled rejection while we poll.
-  running.catch(() => {})
-  const lease = await eventually(`a hand leased to ${thread.key}`, turnTimeoutMs, () => hands.lease(thread))
-
-  expect(lease.state).toBe('leased')
-  expect(lease.size).toBe('default')
-  expect(lease.lease_id).toStartWith('hls_')
-  expect(lease.principal).toBe(principalId)
-  expect(lease.requester).toBe(requesterId)
-  expect(lease.pod_ip).toBeTruthy()
-  const leasedPod = await cluster.pod(lease.pod_name)
+  // The hand outlives the turn: it is still leased to the thread, bound to the
+  // channel principal.
+  const lease = await hands.lease(thread)
+  expect(lease).toBeDefined()
+  expect(lease!.state).toBe('leased')
+  expect(lease!.size).toBe('default')
+  expect(lease!.lease_id).toStartWith('hls_')
+  expect(lease!.principal).toBe(principalId)
+  const leasedPod = await cluster.pod(lease!.pod_name)
   expect(leasedPod?.labels['centaur.ai/workload']).toBe('hand')
-  expect(leasedPod?.labels['centaur.ai/hand-id']).toBe(lease.id)
+  expect(leasedPod?.labels['centaur.ai/hand-id']).toBe(lease!.id)
 
-  const turn = await running
-  expect(turn.reply).toBe('Turn done.')
-  expect(turn.execution.status).toBe('completed')
+  const firstOutputs = await model.toolOutputs(first)
+  expect(firstOutputs.some(output => output.includes(`Hand \`${lease!.id}\` is checked out`))).toBe(true)
 
-  // The model received the checkout description and the command's output.
-  const outputs = await model.toolOutputs(script)
-  expect(outputs.some(output => output.includes(`Hand \`${lease.id}\` is checked out`))).toBe(true)
-  expect(outputs.some(output => output.includes(marker))).toBe(true)
-
-  // The one command went out through the hand's sidecar proxy, which
-  // substituted the channel principal's granted credential. There is exactly
-  // one request, and it carried exactly the expected credential.
+  // The one request went out through the hand's sidecar proxy, which
+  // substituted the channel principal's credential.
   const echoes = await eventually(`the hand's one proxied request`, turnTimeoutMs, async () => {
     const seen = await model.echoes(echo)
     return seen.length === 1 ? seen : undefined
   })
   expect(echoes).toEqual([credential])
 
-  // Turn end deletes the pod and the durable row.
-  await eventually(`hand pod ${lease.pod_name} to be deleted`, turnTimeoutMs, async () =>
-    (await cluster.pod(lease.pod_name)) === undefined ? true : undefined
-  )
-  await eventually(`hand lease ${lease.lease_id} to be released`, turnTimeoutMs, async () =>
-    (await hands.lease(thread)) === undefined ? true : undefined
-  )
+  // Turn two: checking out again returns the same hand, files included.
+  const second = model.sequence([{ tool: 'centaur_hand_checkout' }, { run: 'cat kept.txt' }], 'Turn two done.')
+  await thread.mention('Use the hand again.', second)
+  const turnTwo = await thread.nextBrainTurn()
+  expect(turnTwo.reply).toBe('Turn two done.')
+  expect(turnTwo.execution.status).toBe('completed')
+  const secondOutputs = await model.toolOutputs(second)
+  expect(secondOutputs.some(output => output.includes(`Hand \`${lease!.id}\``))).toBe(true)
+  expect(secondOutputs.some(output => output.includes(marker))).toBe(true)
+  const stillLeased = await hands.lease(thread)
+  expect(stillLeased?.id).toBe(lease!.id)
+  expect(stillLeased?.lease_id).toBe(lease!.lease_id)
 
-  // The pool replaced the leased hand with one new ready default-size hand.
+  await consoleApi.ok('DELETE', `/api/v1/grants/${grant.id}`)
+
+  // Nobody uses the hand any more: its lease expires, the sweeper deletes the
+  // pod and the row, and the pool refills with a fresh hand.
+  await eventually(`hand ${lease!.id} to expire and be deleted`, EXPIRY_TIMEOUT_MS, async () =>
+    (await hands.box(lease!.id)) === undefined ? true : undefined
+  )
+  await eventually(`hand pod ${lease!.pod_name} to be deleted`, turnTimeoutMs, async () =>
+    (await cluster.pod(lease!.pod_name)) === undefined ? true : undefined
+  )
   const ready = await eventually('the default hand pool to refill', turnTimeoutMs, async () => {
     const boxes = await hands.boxes('ready')
     return boxes.length === 1 ? boxes : undefined
   })
-  expect(ready[0]!.id).not.toBe(lease.id)
-
-  const [row] = await db`select count(*)::int as count from hand_boxes where id = ${lease.id}`
+  expect(ready[0]!.id).not.toBe(lease!.id)
+  const [row] = await db`select count(*)::int as count from hand_boxes where id = ${lease!.id}`
   expect(row.count).toBe(0)
-
-  await consoleApi.ok('DELETE', `/api/v1/grants/${grant.id}`)
-}, 2 * turnTimeoutMs)
-
-test('a second turn in the same thread gets a new hand', async () => {
-  // The first turn checks out a hand and stays in flight long enough to observe
-  // it. When the turn ends, the hand is released.
-  const firstScript = model.sequence([{ tool: 'centaur_hand_checkout' }], 'Hand checked out.', { delayMs: 15_000 })
-  const thread = await slack.mention('--nanocode Check out a hand.', firstScript)
-  const firstRunning = thread.nextBrainTurn()
-  firstRunning.catch(() => {})
-  const first = await eventually(`the first hand leased to ${thread.key}`, turnTimeoutMs, () =>
-    hands.lease(thread)
-  )
-  const firstTurn = await firstRunning
-  expect(firstTurn.reply).toBe('Hand checked out.')
-  expect(firstTurn.execution.status).toBe('completed')
-  await eventually(`the first hand ${first.id} to be released`, turnTimeoutMs, async () =>
-    (await hands.box(first.id)) === undefined ? true : undefined
-  )
-  await eventually(`the first hand pod ${first.pod_name} to be deleted`, turnTimeoutMs, async () =>
-    (await cluster.pod(first.pod_name)) === undefined ? true : undefined
-  )
-
-  // A later turn in the same thread checks out again: the previous hand is gone,
-  // so the lease API gives it a different machine.
-  const secondScript = model.sequence([{ tool: 'centaur_hand_checkout' }], 'Second hand checked out.', {
-    delayMs: 15_000
-  })
-  await thread.mention('Now check out a hand for this turn.', secondScript)
-  const secondRunning = thread.nextBrainTurn()
-  secondRunning.catch(() => {})
-  const second = await eventually(`a new hand leased to ${thread.key}`, turnTimeoutMs, async () => {
-    const lease = await hands.lease(thread)
-    return lease && lease.id !== first.id ? lease : undefined
-  })
-  expect(second.id).not.toBe(first.id)
-  expect(second.lease_id).not.toBe(first.lease_id)
-
-  const secondTurn = await secondRunning
-  expect(secondTurn.reply).toBe('Second hand checked out.')
-  expect(secondTurn.execution.status).toBe('completed')
-  await eventually(`the second hand lease to be released`, turnTimeoutMs, async () =>
-    (await hands.lease(thread)) === undefined ? true : undefined
-  )
-}, 3 * turnTimeoutMs)
+}, 3 * turnTimeoutMs + EXPIRY_TIMEOUT_MS)
