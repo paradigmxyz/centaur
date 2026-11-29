@@ -113,7 +113,9 @@ test('a thread keeps its hand across turns, and an unused hand expires', async (
   expect(turnTwo.reply).toBe('Turn two done.')
   expect(turnTwo.execution.status).toBe('completed')
   const secondOutputs = await model.toolOutputs(second)
-  expect(secondOutputs.some(output => output.includes(`Hand \`${lease!.id}\``))).toBe(true)
+  // Only turn two's checkout says "already": turn one's outputs are in the
+  // conversation history too.
+  expect(secondOutputs.some(output => output.includes(`Hand \`${lease!.id}\` is already checked out`))).toBe(true)
   expect(secondOutputs.some(output => output.includes(marker))).toBe(true)
   const stillLeased = await hands.lease(thread)
   expect(stillLeased?.id).toBe(lease!.id)

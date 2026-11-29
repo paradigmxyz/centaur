@@ -75,12 +75,9 @@ pub trait HandStore: Send + Sync {
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     async fn find_by_lease(&self, lease_id: &str) -> HandsResult<Option<HandBox>>;
     /// `leased -> deleting` for exactly this lease, only when it is expired.
-    async fn expire_lease(
-        &self,
-        id: &str,
-        lease_id: &str,
-        now: OffsetDateTime,
-    ) -> HandsResult<Option<HandBox>>;
+    /// The database's clock decides expiry, the same clock `mark_leased` and
+    /// `extend_lease` use, so the two can never disagree about a lease.
+    async fn expire_lease(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>>;
     /// `leased -> deleting` for exactly this lease.
     async fn retire_leased(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>>;
     /// `binding -> deleting` for exactly this claim.
@@ -340,23 +337,17 @@ impl HandStore for PgHandStore {
         )
     }
 
-    async fn expire_lease(
-        &self,
-        id: &str,
-        lease_id: &str,
-        now: OffsetDateTime,
-    ) -> HandsResult<Option<HandBox>> {
+    async fn expire_lease(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
             set state = 'deleting', updated_at = now()
-            where id = $1 and lease_id = $2 and state = 'leased' and lease_expires_at <= $3
+            where id = $1 and lease_id = $2 and state = 'leased' and lease_expires_at <= now()
             returning *
             "#,
         )
         .bind(id)
         .bind(lease_id)
-        .bind(now)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -886,13 +877,13 @@ mod tests {
         );
         assert!(
             store
-                .expire_lease(&id, "hls_wrong", now_micros())
+                .expire_lease(&id, "hls_wrong")
                 .await
                 .expect("wrong lease expiry")
                 .is_none()
         );
         let expired = store
-            .expire_lease(&id, &claim.lease_id, now_micros())
+            .expire_lease(&id, &claim.lease_id)
             .await
             .expect("expire")
             .expect("expired row");

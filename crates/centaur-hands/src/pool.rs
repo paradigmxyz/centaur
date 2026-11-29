@@ -369,7 +369,7 @@ impl HandPool {
             };
             if !hand.is_live_lease(now) {
                 info!(hand_id = %hand.id, lease_id, "deleting expired hand lease");
-                if let Some(row) = self.store.expire_lease(&hand.id, lease_id, now).await? {
+                if let Some(row) = self.store.expire_lease(&hand.id, lease_id).await? {
                     self.finish_delete(&row).await;
                 }
                 continue;
@@ -428,7 +428,7 @@ impl HandPool {
         };
         let now = OffsetDateTime::now_utc();
         if !hand.is_live_lease(now) {
-            if let Some(row) = self.store.expire_lease(&hand.id, lease_id, now).await? {
+            if let Some(row) = self.store.expire_lease(&hand.id, lease_id).await? {
                 self.finish_delete(&row).await;
             }
             return Ok(ThreadHand::Wait);
@@ -445,13 +445,16 @@ impl HandPool {
         match self.infra.observe_hand(&hand.id, &hand.pod_name).await {
             HandObservation::Ready { .. } => {
                 // The thread's own live hand: reuse it, and count the checkout
-                // as use. Losing the extension means the sweeper expired it
-                // in between; start over and acquire a fresh hand.
+                // as use. Losing the extension means the lease expired by the
+                // database's clock in between; retire it and start over.
                 let Some(extended) = self
                     .store
                     .extend_lease(&hand.id, lease_id, self.config.lease_duration)
                     .await?
                 else {
+                    if let Some(row) = self.store.expire_lease(&hand.id, lease_id).await? {
+                        self.finish_delete(&row).await;
+                    }
                     return Ok(ThreadHand::Wait);
                 };
                 self.render(&extended)
@@ -973,12 +976,8 @@ mod tests {
                 .cloned())
         }
 
-        async fn expire_lease(
-            &self,
-            id: &str,
-            lease_id: &str,
-            now: OffsetDateTime,
-        ) -> HandsResult<Option<HandBox>> {
+        async fn expire_lease(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>> {
+            let now = OffsetDateTime::now_utc();
             let mut hands = self.hands();
             let Some(hand) = hands.iter_mut().find(|hand| {
                 hand.id == id

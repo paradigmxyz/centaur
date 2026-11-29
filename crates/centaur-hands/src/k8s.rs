@@ -280,16 +280,11 @@ impl HandInfra for KubernetesHandInfra {
         }) {
             return HandObservation::Gone;
         }
-        let hand_terminated = status.container_statuses.as_ref().is_some_and(|statuses| {
-            statuses.iter().any(|container| {
-                container.name == "hand"
-                    && container
-                        .state
-                        .as_ref()
-                        .is_some_and(|state| state.terminated.is_some())
-            })
-        });
-        if hand_terminated {
+        // Hand pods never restart a container (`restartPolicy: Never`), so a
+        // terminated hand or iron-proxy container is permanent: without the
+        // proxy the pod is never Ready again, and without the hand nothing
+        // serves the brain. Either way the hand is gone.
+        if any_container_terminated(&status) {
             return HandObservation::Gone;
         }
         let ready = status.conditions.as_ref().is_some_and(|conditions| {
@@ -1193,8 +1188,56 @@ fn secret_projection(secret_name: &str, key: &str, path: &str) -> VolumeProjecti
     }
 }
 
+/// Whether any container of the pod has terminated.
+fn any_container_terminated(status: &k8s_openapi::api::core::v1::PodStatus) -> bool {
+    status.container_statuses.as_ref().is_some_and(|statuses| {
+        statuses.iter().any(|container| {
+            container
+                .state
+                .as_ref()
+                .is_some_and(|state| state.terminated.is_some())
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_terminated_sidecar_makes_the_hand_gone() {
+        use k8s_openapi::api::core::v1::{
+            ContainerState, ContainerStateRunning, ContainerStateTerminated, ContainerStatus,
+            PodStatus,
+        };
+        let container = |name: &str, terminated: bool| ContainerStatus {
+            name: name.to_owned(),
+            state: Some(ContainerState {
+                running: (!terminated).then(ContainerStateRunning::default),
+                terminated: terminated.then(|| ContainerStateTerminated {
+                    exit_code: 137,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let status = |statuses| PodStatus {
+            container_statuses: Some(statuses),
+            ..Default::default()
+        };
+        assert!(!any_container_terminated(&status(vec![
+            container("hand", false),
+            container("iron-proxy", false),
+        ])));
+        assert!(any_container_terminated(&status(vec![
+            container("hand", false),
+            container("iron-proxy", true),
+        ])));
+        assert!(any_container_terminated(&status(vec![
+            container("hand", true),
+            container("iron-proxy", false),
+        ])));
+    }
     use super::*;
     use crate::model::new_hand_id;
 

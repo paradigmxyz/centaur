@@ -725,11 +725,13 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.ironProxy.service.managementPort }}
-    # Kubelet probes originate from the node, not a pod, so the health port is
-    # open. It serves only /healthz.
+    # Kubelet probes originate from the node, not a pod, so the probe ports
+    # are open: the hand's /healthz and the iron-proxy sidecar's health port.
     - ports:
         - protocol: TCP
           port: 7071
+        - protocol: TCP
+          port: 9090
   egress:
     - to:
         - namespaceSelector:
@@ -748,6 +750,16 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.proxySync.port }}
+{{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
+    # The iron-proxy sidecar resolves 1password_connect secret sources.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: {{ include "centaur.onepasswordConnectAppName" . | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ include "centaur.onepasswordConnectPort" . }}
+{{- end }}
     # Everything else is direct egress without credentials; only the cluster's
     # own ranges and the link-local metadata range stay denied.
     - to:
@@ -783,6 +795,12 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
+{{- end }}
+{{- if .Values.hands.enabled }}
+        # A hand's iron-proxy sidecar resolves 1password_connect sources too.
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
 {{- end }}
       ports:
         - protocol: TCP

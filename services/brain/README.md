@@ -157,11 +157,15 @@ session's cells, and writes the lease's `env` to `~/.centaur/env.sh` on the
 hand. A checkout that finds the hand already connected returns it without
 reconnecting.
 
-At the start of a turn the brain extends the lease with
-`POST /api/hands/leases/{id}/touch`, in the background so the turn never waits.
-When the lease is gone (`404`) or the hand's connection dropped, the brain lets
-the hand go locally; the next checkout attaches the thread's current hand or a
-new one.
+When a turn starts, the brain checks it may use the attached hand: the turn
+must carry a live hands token for the principal the hand is bound to. If it
+does not, or the hand's connection dropped, the brain lets the hand go locally
+(the lease stays, and expires unless a later checkout picks it up). A permitted
+turn counts as use and extends the lease with
+`POST /api/hands/leases/{id}/touch`, at most once a minute; when the lease is
+gone (`404`) the hand is let go too. This runs in the background, so a turn
+never waits on the lease API. Every local detach is tied to one attachment, so
+a stale decision never detaches a later reattachment of the same lease.
 
 Hands need nanocode's own code mode, so with hands on a thread is exposed
 `DirectAndCodeMode` (`exec` and `wait` in addition to the direct tools) instead

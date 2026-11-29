@@ -25,7 +25,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -130,6 +130,7 @@ impl Hands {
             log,
             pool: OnceLock::new(),
             attached: Mutex::new(None),
+            generations: AtomicU64::new(0),
             checking_out: AtomicBool::new(false),
             touch_interval: TOUCH_INTERVAL,
         })
@@ -198,8 +199,14 @@ struct Touched {
 
 /// The hand a thread has attached, and the relay its connection runs through.
 struct Attached {
+    /// Unique per attachment, so a decision about one attachment never
+    /// detaches a later one, even a reattachment of the same lease.
+    generation: u64,
     lease_id: String,
     hand_id: String,
+    /// The principal the hand is bound to. A turn may use the hand only with a
+    /// hands token for this principal.
+    principal: String,
     size: Option<Size>,
     expires_at: Option<String>,
     /// The hand's own description: platform, shell, working directory, tools.
@@ -229,6 +236,7 @@ pub struct ThreadHands {
     pool: OnceLock<RunnerPool>,
     /// The thread's attached hand. Never held across an await.
     attached: Mutex<Option<Attached>>,
+    generations: AtomicU64,
     /// One checkout at a time; the tool is direct-only and not parallel, so
     /// this is defensive.
     checking_out: AtomicBool,
@@ -262,14 +270,27 @@ impl ThreadHands {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Whether `lease_id` is attached and its connection is still up. A hand
-    /// whose pod is gone drops off the runner pool on its own.
-    fn connected(&self, pool: &RunnerPool, lease_id: &str) -> bool {
-        let hand_id = match self.slot().as_ref() {
-            Some(attached) if attached.lease_id == lease_id => attached.hand_id.clone(),
-            _ => return false,
-        };
-        pool.code_mode_executors().get(&hand_id).is_some()
+    /// The attachment's generation, lease, principal, and last touch, while
+    /// its connection is still up. A hand whose pod is gone drops off the
+    /// runner pool on its own.
+    fn live_attachment(&self, pool: &RunnerPool) -> Option<(u64, String, String, Instant)> {
+        let slot = self.slot();
+        let attached = slot.as_ref()?;
+        pool.code_mode_executors()
+            .get(attached.hand_id.as_str())
+            .map(|_| {
+                (
+                    attached.generation,
+                    attached.lease_id.clone(),
+                    attached.principal.clone(),
+                    attached.touched,
+                )
+            })
+    }
+
+    /// The attached generation, connected or not.
+    fn attached_generation(&self) -> Option<u64> {
+        self.slot().as_ref().map(|attached| attached.generation)
     }
 
     /// `centaur_hand_checkout`.
@@ -288,15 +309,29 @@ impl ThreadHands {
                     .to_owned(),
             );
         }
-        if self.connected(&pool, &lease.lease_id) {
+        // The same lease, for the same principal, still connected: reuse it.
+        // The check and the update happen under one lock, so a concurrent
+        // detach either happens before (and this attaches again) or after.
+        let reused = {
             let mut slot = self.slot();
-            if let Some(attached) = slot.as_mut() {
-                attached.expires_at.clone_from(&lease.expires_at);
-                attached.touched = Instant::now();
+            match slot.as_mut() {
+                Some(attached)
+                    if attached.lease_id == lease.lease_id
+                        && attached.principal == lease.principal
+                        && pool
+                            .code_mode_executors()
+                            .get(attached.hand_id.as_str())
+                            .is_some() =>
+                {
+                    attached.expires_at.clone_from(&lease.expires_at);
+                    attached.touched = Instant::now();
+                    Some(summary(attached))
+                }
+                _ => None,
             }
-            return Ok(slot.as_ref().map_or_else(String::new, |attached| {
-                description(&summary(attached), true)
-            }));
+        };
+        if let Some(summary) = reused {
+            return Ok(description(&summary, true));
         }
         // An attachment to an older lease, or one whose connection dropped,
         // is stale: let it go before attaching the thread's current hand.
@@ -342,8 +377,10 @@ impl ThreadHands {
             ))),
         );
         let attached = Attached {
+            generation: self.generations.fetch_add(1, Ordering::Relaxed) + 1,
             lease_id: lease.lease_id.clone(),
             hand_id: lease.hand_id.clone(),
+            principal: lease.principal.clone(),
             size: lease.size,
             expires_at: lease.expires_at.clone(),
             description,
@@ -396,13 +433,14 @@ impl ThreadHands {
 
     /// Let go of the attached hand locally: stop routing this session's cells
     /// to it, disconnect, and close its relay. The lease is untouched; it
-    /// expires on its own when nothing uses it. With `only`, only that lease
-    /// is let go, so a stale decision never detaches a newer hand.
-    async fn detach(&self, pool: &RunnerPool, only: Option<&str>) {
+    /// expires on its own when nothing uses it. With `only`, only that
+    /// attachment generation is let go, so a stale decision never detaches a
+    /// newer attachment, not even a reattachment of the same lease.
+    async fn detach(&self, pool: &RunnerPool, only: Option<u64>) {
         let taken = {
             let mut slot = self.slot();
             match (slot.as_ref(), only) {
-                (Some(attached), Some(lease_id)) if attached.lease_id != lease_id => None,
+                (Some(attached), Some(generation)) if attached.generation != generation => None,
                 _ => slot.take(),
             }
         };
@@ -422,41 +460,50 @@ impl ThreadHands {
         info!(thread_key = %self.thread_key, "hand detached");
     }
 
-    /// A turn started running: count it as use of the thread's hand, at most
-    /// once per touch interval, and let go of a hand whose lease is gone. Best
-    /// effort and never blocking: the turn does not wait for it.
+    /// A turn started running. The hand stays attached only if this turn may
+    /// use it: the turn must carry a live hands token for the principal the
+    /// hand is bound to. Otherwise, or when the hand's connection dropped, the
+    /// hand is let go locally; the next checkout attaches the thread's current
+    /// hand or a new one. A permitted turn counts as use, extending the lease
+    /// at most once per touch interval.
+    ///
+    /// nanocode calls the hook as the turn starts and the brain runs this
+    /// detached, before the model's first answer can reach the hand, so a
+    /// turn never waits on the lease API.
     pub async fn turn_started(&self) {
         let Ok(pool) = self.pool().cloned() else {
             return;
         };
-        let (lease_id, touched) = match self.slot().as_ref() {
-            Some(attached) => (attached.lease_id.clone(), attached.touched),
-            None => return,
+        let Some((generation, lease_id, principal, touched)) = self.live_attachment(&pool) else {
+            if let Some(generation) = self.attached_generation() {
+                self.detach(&pool, Some(generation)).await;
+            }
+            return;
         };
-        if !self.connected(&pool, &lease_id) {
-            // The connection dropped (its pod was deleted or restarted). The
-            // next checkout reattaches the thread's hand or leases a new one.
-            self.detach(&pool, Some(&lease_id)).await;
-            return;
-        }
-        if touched.elapsed() < self.touch_interval {
-            return;
-        }
         let token = match self.log.running().await {
-            Ok(Some(running)) => match running.hands_token {
-                Some(token) if token.live() => token,
-                _ => return,
-            },
-            Ok(None) => return,
+            Ok(running) => running.and_then(|running| running.hands_token),
             Err(error) => {
+                // Without the running turn, the turn's access is unknown:
+                // never leave a hand usable on an unknown access.
                 warn!(thread_key = %self.thread_key, %error, "cannot read the running turn");
+                None
+            }
+        };
+        let token = match token {
+            Some(token) if token.live() && token.principal == principal => token,
+            _ => {
+                info!(thread_key = %self.thread_key, lease_id, "this turn may not use the hand");
+                self.detach(&pool, Some(generation)).await;
                 return;
             }
         };
+        if touched.elapsed() < self.touch_interval {
+            return;
+        }
         match self.touch(&token, &lease_id).await {
             Ok(expires_at) => {
                 if let Some(attached) = self.slot().as_mut()
-                    && attached.lease_id == lease_id
+                    && attached.generation == generation
                 {
                     attached.expires_at = Some(expires_at);
                     attached.touched = Instant::now();
@@ -464,7 +511,7 @@ impl ThreadHands {
             }
             Err(Touch::Gone) => {
                 info!(thread_key = %self.thread_key, lease_id, "hand lease is gone");
-                self.detach(&pool, Some(&lease_id)).await;
+                self.detach(&pool, Some(generation)).await;
             }
             Err(Touch::Failed(message)) => {
                 warn!(thread_key = %self.thread_key, lease_id, %message, "hand lease touch failed");
@@ -1235,6 +1282,66 @@ pub(crate) mod tests {
         assert_eq!(touches[0].2, json!("hls_1"));
     }
 
+    /// A turn that may not use the hand (no hands token, an expired one, or one
+    /// for another principal) lets it go before the model can reach it, and
+    /// leaves the lease alone.
+    #[test]
+    fn a_turn_without_access_to_the_hand_lets_it_go() {
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let executor = executor();
+        let (endpoint, _workspace, _home) = start_hand(&executor);
+        let seen = Seen::default();
+        let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
+        let hands =
+            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
+        let token = hands_token("hands-token", now_secs() + 600);
+        let other_principal = HandsToken {
+            principal: "prn_other".into(),
+            ..token.clone()
+        };
+        let expired = hands_token("hands-token", now_secs() - 1);
+        for turn in [
+            None,
+            Some(running("exe_2", None)),
+            Some(running("exe_2", Some(expired))),
+            Some(running("exe_2", Some(other_principal))),
+        ] {
+            let pool = RunnerPool::new();
+            let log = Arc::new(Mutex::new(Some(running("exe_1", Some(token.clone())))));
+            let thread = hands.thread("thread-1", "session-1", Arc::new(Shared(Arc::clone(&log))));
+            thread.bind(pool.clone());
+            executor.block_on(async {
+                thread.checkout(None, &token).await.unwrap();
+                *log.lock().unwrap() = turn.clone();
+                thread.turn_started().await;
+                assert!(thread.slot().is_none(), "{turn:?} kept the hand");
+                assert!(pool.code_mode_executors().names().is_empty());
+                assert_eq!(
+                    pool.code_mode_executors().selection("session-1"),
+                    ExecutorSelection::Local
+                );
+            });
+        }
+        assert!(
+            seen.calls()
+                .iter()
+                .all(|call| call.0 == format!("POST {LEASES_PATH}")),
+            "letting a hand go locally never releases or touches its lease: {seen:?}"
+        );
+    }
+
+    /// A session log whose running turn a test changes.
+    struct Shared(Arc<Mutex<Option<Running>>>);
+
+    impl Turns for Shared {
+        fn running(
+            &self,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<Running>, String>> + Send + '_>> {
+            let running = self.0.lock().unwrap().clone();
+            Box::pin(async move { Ok(running) })
+        }
+    }
+
     /// A hand whose connection dropped is reattached by the next checkout.
     #[test]
     fn checkout_reattaches_a_dropped_hand() {
@@ -1251,10 +1358,18 @@ pub(crate) mod tests {
         thread.bind(pool.clone());
         executor.block_on(async {
             thread.checkout(None, &token).await.unwrap();
+            let stale = thread.attached_generation().unwrap();
             pool.disconnect("hnd_1").await.unwrap();
             assert!(pool.code_mode_executors().get("hnd_1").is_none());
             let again = thread.checkout(None, &token).await.unwrap();
             assert!(again.contains("Hand `hnd_1` is checked out"), "{again}");
+            // A decision about the dropped attachment of the same lease never
+            // detaches the reattachment.
+            thread.detach(&pool, Some(stale)).await;
+            assert!(
+                thread.slot().is_some(),
+                "the stale detach left the new attachment"
+            );
             let output = run_cell(&pool, "echo reattached").await;
             assert!(output.contains("reattached"), "{output}");
         });
