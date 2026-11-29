@@ -475,10 +475,6 @@
         },
         "leaseSeconds": { "type": "integer", "minimum": 1 },
         "maxHands": { "type": "integer", "minimum": 0 },
-        "clusterCidrs": {
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 }
-        },
         "replenishIntervalSeconds": { "type": "integer", "minimum": 1 },
         "sweepIntervalSeconds": { "type": "integer", "minimum": 1 },
         "coldCreateTimeoutSeconds": { "type": "integer", "minimum": 1 },

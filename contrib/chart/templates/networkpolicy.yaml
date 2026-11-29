@@ -681,10 +681,10 @@ spec:
 ---
 {{- end }}
 {{- if .Values.hands.enabled }}
-{{- $handEgressExcept := list "169.254.0.0/16" }}
-{{- range .Values.hands.clusterCidrs }}
-{{- $handEgressExcept = append $handEgressExcept . }}
-{{- end }}
+{{- /* Private, carrier-grade NAT, and link-local (metadata) ranges: hands
+     reach the public internet only, never the cluster, the node, or the
+     surrounding private network. */}}
+{{- $handEgressExcept := list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10" "169.254.0.0/16" }}
 {{- range .Values.ironProxy.upstreamDenyCidrs }}
 {{- if and (contains "/" .) (not (contains ":" .)) }}
 {{- $handEgressExcept = append $handEgressExcept . }}
@@ -692,9 +692,9 @@ spec:
 {{- end }}
 # Hand pods are the brain's single-use Linux boxes. Ingress is the hand
 # protocol from brain pods, the iron-proxy management API from api-rs (the
-# lease principal barrier), and the readiness probe port. Egress is the public
-# internet except the cluster's pod/service ranges and link-local metadata,
-# plus DNS and proxy-sync.
+# lease principal barrier), and the readiness probe ports. Egress is the public
+# internet only (private, CGNAT, and link-local ranges denied, plus the IPv4
+# entries of ironProxy.upstreamDenyCidrs), and DNS and proxy-sync.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -760,8 +760,7 @@ spec:
         - protocol: TCP
           port: {{ include "centaur.onepasswordConnectPort" . }}
 {{- end }}
-    # Everything else is direct egress without credentials; only the cluster's
-    # own ranges and the link-local metadata range stay denied.
+    # Everything else is direct public egress without credentials.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

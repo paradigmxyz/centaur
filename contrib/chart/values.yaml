@@ -324,10 +324,24 @@ hands:
     large:
       size: 0
   # Hand container resources per size (Kubernetes ResourceRequirements).
-  # The sidecar uses ironProxy.resources.
+  # Finite limits keep one agent-controlled shell from starving its node. The
+  # sidecar uses ironProxy.resources. Per-pod process limits are a kubelet
+  # setting (podPidsLimit).
   resources:
-    default: {}
-    large: {}
+    default:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    large:
+      requests:
+        cpu: "2"
+        memory: 4Gi
+      limits:
+        cpu: "4"
+        memory: 16Gi
   # How long a thread's hand lives without use. A hand belongs to its thread
   # and keeps its files across turns; every checkout and turn that uses it
   # extends the lease to now + leaseSeconds, and the sweeper deletes a hand
@@ -335,13 +349,9 @@ hands:
   leaseSeconds: 3600
   # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
   maxHands: 20
-  # In-cluster pod and service ranges hands may not reach. Hand egress is
-  # otherwise 0.0.0.0/0: the proxy injects credentials, not network policy.
-  # The chart always also denies link-local 169.254.0.0/16 (metadata service)
-  # and the IPv4 entries of ironProxy.upstreamDenyCidrs.
-  clusterCidrs:
-    - "10.42.0.0/16"
-    - "10.43.0.0/16"
+  # Hand egress is the public internet only: the chart denies private
+  # (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), and link-local
+  # (169.254/16) ranges, plus the IPv4 entries of ironProxy.upstreamDenyCidrs.
   replenishIntervalSeconds: 5
   sweepIntervalSeconds: 30
   coldCreateTimeoutSeconds: 60

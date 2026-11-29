@@ -130,8 +130,8 @@ spec:
           port: 8443
 ---
 # A hand's iron-proxy reaches the fake provider hosts through the model server.
-# Hand egress denies the cluster's pod and service ranges (hands.clusterCidrs in
-# e2e/infra/values.yaml), so this additive policy is the one exception, like
+# Hand egress denies private ranges, which include the cluster's pod and
+# service ranges, so this additive policy is the one exception, like
 # e2e-iron-proxy-to-model-server for per-sandbox proxies.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

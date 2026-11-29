@@ -84,9 +84,6 @@ hands:
   # Short enough that a scenario can watch an unused hand expire.
   leaseSeconds: 90
   sweepIntervalSeconds: 5
-  clusterCidrs:
-    - "10.244.0.0/16"
-    - "10.96.0.0/12"
 
 # The Code Mode executor and its tenancy iron-proxy give nanocode turns the
 # Code Mode tools. e2e/stack.sh creates centaur-e2e-codemode (turn-token

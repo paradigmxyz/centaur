@@ -43,7 +43,15 @@ const HAND_PORT: u16 = 7070;
 const HAND_HEALTH_PORT: u16 = 7071;
 const PROXY_TUNNEL_PORT: u16 = 8080;
 const PROXY_HEALTH_PORT: u16 = 9090;
-const PROXY_TUNNEL_LISTEN: &str = ":8080";
+/// Loopback only: the hand container shares the pod's network namespace and is
+/// the tunnel's only client, so nothing outside the pod can send requests
+/// through this hand's credentials, with or without NetworkPolicy.
+const PROXY_TUNNEL_LISTEN: &str = "127.0.0.1:8080";
+/// iron-proxy's plain HTTP and HTTPS listeners default to `:80` and `:443`
+/// and apply the same credentials. The hand only uses the tunnel, so keep
+/// both off the network, as the tenancy proxy does.
+const PROXY_HTTP_LISTEN: &str = "127.0.0.1:18080";
+const PROXY_HTTPS_LISTEN: &str = "127.0.0.1:18443";
 const PROXY_TLS_MODE: &str = "mitm";
 const PROXY_TLS_CA_CERT_PATH: &str = "/etc/iron-proxy/ca.crt";
 const PROXY_TLS_CA_KEY_PATH: &str = "/etc/iron-proxy/ca.key";
@@ -715,6 +723,8 @@ impl KubernetesHandInfra {
         );
         for (name, value) in [
             ("IRON_PROXY_TUNNEL_LISTEN", PROXY_TUNNEL_LISTEN.to_owned()),
+            ("IRON_PROXY_HTTP_LISTEN", PROXY_HTTP_LISTEN.to_owned()),
+            ("IRON_PROXY_HTTPS_LISTEN", PROXY_HTTPS_LISTEN.to_owned()),
             (
                 "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
                 PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
@@ -765,7 +775,6 @@ impl KubernetesHandInfra {
                 .as_ref()
                 .and_then(container_resources),
             ports: Some(vec![
-                container_port("proxy", PROXY_TUNNEL_PORT),
                 container_port("management", self.config.management_port),
                 container_port("health", PROXY_HEALTH_PORT),
             ]),
