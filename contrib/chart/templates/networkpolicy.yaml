@@ -449,7 +449,7 @@ spec:
           port: 8790
 {{- end }}
 {{- if .Values.hands.enabled }}
-    # Hands: checkout and release leases.
+    # Hands: check out the thread's hand and extend its lease.
     - to:
         - podSelector:
             matchLabels:

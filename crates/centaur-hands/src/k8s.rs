@@ -21,9 +21,8 @@ use k8s_openapi::{
 };
 use kube::{
     Api, Client,
-    api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
+    api::{DeleteParams, ListParams, PostParams},
 };
-use serde_json::json;
 use tokio::time::{Instant, sleep};
 use tracing::{info, warn};
 
@@ -45,8 +44,6 @@ const HAND_HEALTH_PORT: u16 = 7071;
 const PROXY_TUNNEL_PORT: u16 = 8080;
 const PROXY_HEALTH_PORT: u16 = 9090;
 const PROXY_TUNNEL_LISTEN: &str = ":8080";
-const PROXY_DNS_LISTEN: &str = ":53";
-const PROXY_DNS_PROXY_IP: &str = "127.0.0.1";
 const PROXY_TLS_MODE: &str = "mitm";
 const PROXY_TLS_CA_CERT_PATH: &str = "/etc/iron-proxy/ca.crt";
 const PROXY_TLS_CA_KEY_PATH: &str = "/etc/iron-proxy/ca.key";
@@ -56,22 +53,13 @@ const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
 const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
 
 const PROXY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
-const PROXY_ACK_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const PROXY_ACK_PROBE_WINDOW: Duration = Duration::from_secs(2);
+const PROXY_ACK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// A registered iron-control proxy for a hand, before any pod exists.
 #[derive(Clone, Debug)]
 pub struct HandProxy {
     pub id: String,
     pub token: String,
-}
-
-/// The result of creating a hand's Kubernetes objects.
-#[derive(Clone, Debug)]
-pub struct HandResources {
-    pub pod_name: String,
-    pub pod_ip: Option<String>,
-    pub iron_proxy_id: String,
 }
 
 /// What the pool can see of a hand's pod right now. Only `Gone` is proof that
@@ -90,13 +78,14 @@ pub enum HandObservation {
 pub trait HandInfra: Send + Sync {
     /// Register the hand's proxy. The durable row already exists in `creating`.
     async fn create_proxy(&self, id: &str, size: HandSize) -> HandsResult<HandProxy>;
-    /// Create the Secret and pod for an already-registered proxy.
+    /// Create the Secret and pod for an already-registered proxy. Returns the
+    /// pod IP when the API server already assigned one.
     async fn create_hand_pod(
         &self,
         id: &str,
         size: HandSize,
         proxy: &HandProxy,
-    ) -> HandsResult<HandResources>;
+    ) -> HandsResult<Option<String>>;
     async fn observe_hand(&self, id: &str, pod_name: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
     /// the proxy reports that principal's configuration applied. No requester
@@ -150,16 +139,39 @@ pub struct KubernetesHandInfra {
     client: Client,
     iron_control: IronControlClient,
     config: HandK8sConfig,
+    /// For the sidecars' management APIs, in-cluster and never proxied.
+    management: reqwest::Client,
 }
 
 impl KubernetesHandInfra {
     #[must_use]
     pub fn new(client: Client, iron_control: IronControlClient, config: HandK8sConfig) -> Self {
+        let management = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap_or_default();
         Self {
             client,
             iron_control,
             config,
+            management,
         }
+    }
+
+    /// One value from a hand's Secret.
+    async fn secret_value(&self, id: &str, key: &str) -> HandsResult<String> {
+        self.secrets()
+            .get(&secret_name_for_hand(id))
+            .await
+            .map_err(|error| backend("read hand Secret", error))?
+            .data
+            .as_ref()
+            .and_then(|data| data.get(key))
+            .map(|value| String::from_utf8_lossy(&value.0).into_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| HandsError::Backend(format!("hand Secret has no {key}")))
     }
 
     fn pods(&self) -> Api<Pod> {
@@ -203,14 +215,14 @@ impl HandInfra for KubernetesHandInfra {
         id: &str,
         size: HandSize,
         proxy: &HandProxy,
-    ) -> HandsResult<HandResources> {
+    ) -> HandsResult<Option<String>> {
         let pod_name = pod_name_for_hand(id);
         let secret_name = secret_name_for_hand(id);
         let labels = Self::labels(id, size);
         let management_api_key = format!("mgmt-{}", uuid::Uuid::new_v4().simple());
         let hand_token = format!("hnd_{}", uuid::Uuid::new_v4().simple());
 
-        let mut data = BTreeMap::from([
+        let data = BTreeMap::from([
             (
                 "token".to_owned(),
                 ByteString(hand_token.as_bytes().to_vec()),
@@ -224,8 +236,6 @@ impl HandInfra for KubernetesHandInfra {
                 ByteString(management_api_key.as_bytes().to_vec()),
             ),
         ]);
-        // Keep the Secret opaque in logs even when a field is added later.
-        data.retain(|_, value| !value.0.is_empty());
 
         let secret = Secret {
             metadata: ObjectMeta {
@@ -241,7 +251,7 @@ impl HandInfra for KubernetesHandInfra {
             return Err(backend("create hand Secret", error));
         }
 
-        let pod = self.build_pod(id, size, &pod_name, &secret_name, &labels, &proxy.id);
+        let pod = self.build_pod(size, &pod_name, &secret_name, &labels, &proxy.id);
         let created = match self.pods().create(&PostParams::default(), &pod).await {
             Ok(pod) => pod,
             Err(error) => {
@@ -252,15 +262,9 @@ impl HandInfra for KubernetesHandInfra {
                 return Err(backend("create hand pod", error));
             }
         };
-        if let Some(uid) = created.metadata.uid.as_deref() {
-            self.adopt_secret(&secret_name, &pod_name, uid).await;
-        }
-
-        Ok(HandResources {
-            pod_name,
-            pod_ip: created.status.and_then(|status| status.pod_ip),
-            iron_proxy_id: proxy.id.clone(),
-        })
+        // The Secret is deleted with the hand, and the orphan sweep removes
+        // one whose row is gone, so it needs no owner reference.
+        Ok(created.status.and_then(|status| status.pod_ip))
     }
 
     async fn observe_hand(&self, _id: &str, pod_name: &str) -> HandObservation {
@@ -311,8 +315,7 @@ impl HandInfra for KubernetesHandInfra {
             .map_err(|error| {
                 HandsError::Backend(format!("assign hand proxy principal: {error}"))
             })?;
-        self.wait_for_proxy_principal_applied(&hand.id, &hand.pod_name, principal)
-            .await
+        self.wait_for_proxy_principal_applied(hand, principal).await
     }
 
     async fn placeholders(&self, principal: &str) -> HandsResult<BTreeMap<String, String>> {
@@ -332,25 +335,7 @@ impl HandInfra for KubernetesHandInfra {
     }
 
     async fn read_token(&self, id: &str) -> HandsResult<String> {
-        let secret = self
-            .secrets()
-            .get(&secret_name_for_hand(id))
-            .await
-            .map_err(|error| backend("read hand Secret", error))?;
-        if let Some(token) = secret
-            .data
-            .as_ref()
-            .and_then(|data| data.get("token"))
-            .map(|token| String::from_utf8_lossy(&token.0).into_owned())
-            .filter(|token| !token.is_empty())
-        {
-            return Ok(token);
-        }
-        secret
-            .string_data
-            .and_then(|data| data.get("token").cloned())
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| HandsError::Backend("hand Secret has no token".to_owned()))
+        self.secret_value(id, "token").await
     }
 
     async fn delete_hand(&self, id: &str, proxy_id: Option<&str>) -> HandsResult<()> {
@@ -512,9 +497,9 @@ impl HandInfra for KubernetesHandInfra {
             }
         }
 
-        // A hand proxy is registered before its row is inserted, so a crash in
-        // between leaves a proxy no row owns. Sweep hand proxies by their
-        // labels, not by rows.
+        // A crash between registering a hand's proxy and recording it on the
+        // row, or a failed proxy deletion, leaves a proxy no row knows about.
+        // Sweep hand proxies by their labels, not by rows.
         let proxy_labels = BTreeMap::from([(HAND_LABEL.to_owned(), HAND_LABEL_VALUE.to_owned())]);
         match self
             .iron_control
@@ -552,7 +537,6 @@ impl HandInfra for KubernetesHandInfra {
 impl KubernetesHandInfra {
     fn build_pod(
         &self,
-        id: &str,
         size: HandSize,
         pod_name: &str,
         secret_name: &str,
@@ -561,12 +545,11 @@ impl KubernetesHandInfra {
     ) -> Pod {
         let mut annotations = self.config.pod_annotations.clone();
         annotations.insert(PROXY_ID_ANNOTATION.to_owned(), proxy_id.to_owned());
-        let hand_labels = labels.clone();
         Pod {
             metadata: ObjectMeta {
                 name: Some(pod_name.to_owned()),
-                labels: Some(hand_labels),
-                annotations: (!annotations.is_empty()).then_some(std::mem::take(&mut annotations)),
+                labels: Some(labels.clone()),
+                annotations: Some(annotations),
                 ..Default::default()
             },
             spec: Some(PodSpec {
@@ -592,7 +575,7 @@ impl KubernetesHandInfra {
                     ..Default::default()
                 }),
                 containers: vec![
-                    self.hand_container(size, id, pod_name),
+                    self.hand_container(size, pod_name),
                     self.proxy_container(secret_name),
                 ],
                 volumes: Some(vec![
@@ -645,7 +628,7 @@ impl KubernetesHandInfra {
         }
     }
 
-    fn hand_container(&self, size: HandSize, id: &str, pod_name: &str) -> Container {
+    fn hand_container(&self, size: HandSize, pod_name: &str) -> Container {
         let resources = match size {
             HandSize::Default => self.config.resources_default.as_ref(),
             HandSize::Large => self.config.resources_large.as_ref(),
@@ -670,7 +653,6 @@ impl KubernetesHandInfra {
                 env("https_proxy", &proxy_url),
                 env("NO_PROXY", "localhost,127.0.0.1"),
                 env("no_proxy", "localhost,127.0.0.1"),
-                env("CENTAUR_HAND_ID", id),
             ]),
             ports: Some(vec![
                 container_port("hand", HAND_PORT),
@@ -737,8 +719,9 @@ impl KubernetesHandInfra {
                 "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
                 PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
             ),
-            ("IRON_DNS_LISTEN", PROXY_DNS_LISTEN.to_owned()),
-            ("IRON_DNS_PROXY_IP", PROXY_DNS_PROXY_IP.to_owned()),
+            // The hand resolves names through cluster DNS and reaches the
+            // proxy through HTTP(S)_PROXY; the sidecar serves no DNS.
+            ("IRON_DNS_ENABLED", "false".to_owned()),
             ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
             ("IRON_TLS_CA_CERT", PROXY_TLS_CA_CERT_PATH.to_owned()),
             ("IRON_TLS_CA_KEY", PROXY_TLS_CA_KEY_PATH.to_owned()),
@@ -809,245 +792,74 @@ impl KubernetesHandInfra {
         }
     }
 
-    async fn adopt_secret(&self, secret_name: &str, pod_name: &str, pod_uid: &str) {
-        let patch = Patch::Merge(json!({
-            "metadata": {
-                "ownerReferences": [{
-                    "apiVersion": "v1",
-                    "kind": "Pod",
-                    "name": pod_name,
-                    "uid": pod_uid,
-                }],
-            },
-        }));
-        if let Err(error) = self
-            .secrets()
-            .patch(secret_name, &PatchParams::default(), &patch)
-            .await
-        {
-            warn!(
-                %secret_name,
-                %pod_name,
-                error = %error,
-                "failed to adopt hand Secret; delete_hand still removes it explicitly"
-            );
-        }
-    }
-
+    /// Wait until the hand's sidecar reports the lease principal as its
+    /// applied configuration. A hand is bound exactly once, away from the
+    /// bootstrap principal, so the proxy reporting `principal` is proof it
+    /// synced after the assignment. Each poll also asks it to sync now.
     async fn wait_for_proxy_principal_applied(
         &self,
-        id: &str,
-        pod_name: &str,
+        hand: &HandBox,
         principal: &str,
     ) -> HandsResult<()> {
-        let started = Instant::now();
-        let Some(endpoint) = self.proxy_management_endpoint(id, pod_name).await else {
-            return Err(HandsError::Backend(format!(
-                "hand {id} iron-proxy has no management endpoint; the lease is unusable"
-            )));
+        let pod_ip = hand
+            .pod_ip
+            .as_deref()
+            .ok_or_else(|| HandsError::Backend(format!("hand {} has no pod IP", hand.id)))?;
+        let host = if pod_ip.contains(':') {
+            format!("[{pod_ip}]")
+        } else {
+            pod_ip.to_owned()
         };
-        match wait_for_proxy_ack(
-            &endpoint,
-            principal,
-            2,
-            PROXY_ACK_TIMEOUT,
-            PROXY_ACK_PROBE_WINDOW,
-            PROXY_ACK_POLL_INTERVAL,
-        )
-        .await
-        {
-            ProxyAck::Applied => {
+        let base_url = format!("http://{host}:{}", self.config.management_port);
+        let api_key = self.secret_value(&hand.id, "management-api-key").await?;
+        let started = Instant::now();
+        loop {
+            let applied = match self
+                .management
+                .get(format!("{base_url}/v1/status"))
+                .bearer_auth(&api_key)
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => response
+                    .json::<ProxyStatus>()
+                    .await
+                    .is_ok_and(|status| status.synced_once && status.principal_id == principal),
+                _ => false,
+            };
+            if applied {
                 info!(
-                    %pod_name,
+                    hand_id = %hand.id,
                     principal,
                     elapsed_ms = started.elapsed().as_millis() as u64,
-                    "hand iron-proxy acknowledged the lease principal"
+                    "hand iron-proxy applied the lease principal"
                 );
-                Ok(())
+                return Ok(());
             }
-            ProxyAck::ManagementUnavailable => Err(HandsError::Backend(format!(
-                "hand {id} iron-proxy management API is unavailable before the lease deadline"
-            ))),
-            ProxyAck::TimedOut => Err(HandsError::Backend(format!(
-                "hand {id} iron-proxy did not acknowledge the lease principal before the deadline"
-            ))),
+            if started.elapsed() >= PROXY_ACK_TIMEOUT {
+                return Err(HandsError::Backend(format!(
+                    "hand {} iron-proxy did not apply the lease principal in time",
+                    hand.id
+                )));
+            }
+            let _ = self
+                .management
+                .post(format!("{base_url}/v1/sync"))
+                .bearer_auth(&api_key)
+                .send()
+                .await;
+            sleep(PROXY_ACK_POLL_INTERVAL).await;
         }
     }
-
-    async fn proxy_management_endpoint(
-        &self,
-        id: &str,
-        pod_name: &str,
-    ) -> Option<ProxyManagementEndpoint> {
-        let pod = match self.pods().get(pod_name).await {
-            Ok(pod) => pod,
-            Err(error) => {
-                warn!(%pod_name, %error, "failed to read hand pod for proxy management endpoint");
-                return None;
-            }
-        };
-        // The management key lives in the per-hand Secret and reaches the
-        // proxy container as a secretKeyRef, so the pod spec has no literal
-        // value to read back.
-        let api_key = match self.secrets().get(&secret_name_for_hand(id)).await {
-            Ok(secret) => secret
-                .data
-                .as_ref()
-                .and_then(|data| data.get("management-api-key"))
-                .map(|value| String::from_utf8_lossy(&value.0).into_owned()),
-            Err(error) => {
-                warn!(%id, %error, "failed to read hand Secret for proxy management key");
-                None
-            }
-        };
-        proxy_management_endpoint_from_pod(&pod, api_key.as_deref(), self.config.management_port)
-    }
 }
 
-struct ProxyManagementEndpoint {
-    base_url: String,
-    api_key: String,
-}
-
+/// The part of the sidecar's `/v1/status` the binding barrier reads.
 #[derive(serde::Deserialize)]
-struct ProxyManagedStatus {
+struct ProxyStatus {
     #[serde(default)]
     principal_id: String,
     #[serde(default)]
     synced_once: bool,
-    #[serde(default)]
-    last_sync_at: Option<String>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum ProxyAck {
-    Applied,
-    ManagementUnavailable,
-    TimedOut,
-}
-
-async fn wait_for_proxy_ack(
-    endpoint: &ProxyManagementEndpoint,
-    principal_id: &str,
-    fresh_syncs: usize,
-    ack_timeout: Duration,
-    probe_window: Duration,
-    poll_interval: Duration,
-) -> ProxyAck {
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(1))
-        .timeout(Duration::from_secs(2))
-        .build()
-    else {
-        return ProxyAck::ManagementUnavailable;
-    };
-    let started = Instant::now();
-    let mut management_confirmed = false;
-    let mut last_sync: Option<Option<String>> = None;
-    let mut syncs_seen = 0;
-    let mut poke_pending = true;
-    loop {
-        let status = client
-            .get(format!("{}/v1/status", endpoint.base_url))
-            .bearer_auth(&endpoint.api_key)
-            .send()
-            .await;
-        if let Ok(response) = status
-            && response.status().is_success()
-        {
-            management_confirmed = true;
-            if let Ok(status) = response.json::<ProxyManagedStatus>().await {
-                match &last_sync {
-                    None => last_sync = Some(status.last_sync_at.clone()),
-                    Some(previous) if *previous != status.last_sync_at => {
-                        syncs_seen += 1;
-                        last_sync = Some(status.last_sync_at.clone());
-                        poke_pending = true;
-                    }
-                    Some(_) => {}
-                }
-                if syncs_seen >= fresh_syncs
-                    && status.synced_once
-                    && status.principal_id == principal_id
-                {
-                    return ProxyAck::Applied;
-                }
-            }
-        }
-        if poke_pending
-            && last_sync.is_some()
-            && !matches!(
-                client
-                    .post(format!("{}/v1/sync", endpoint.base_url))
-                    .bearer_auth(&endpoint.api_key)
-                    .send()
-                    .await,
-                Ok(response) if response.status().is_success()
-            )
-        {
-            poke_pending = true;
-        } else if last_sync.is_some() {
-            poke_pending = false;
-        }
-        let elapsed = started.elapsed();
-        if !management_confirmed && elapsed >= probe_window {
-            return ProxyAck::ManagementUnavailable;
-        }
-        if elapsed >= ack_timeout {
-            return ProxyAck::TimedOut;
-        }
-        sleep(poll_interval).await;
-    }
-}
-
-fn proxy_management_endpoint_from_pod(
-    pod: &Pod,
-    fallback_api_key: Option<&str>,
-    default_port: u16,
-) -> Option<ProxyManagementEndpoint> {
-    let status = pod.status.as_ref()?;
-    let phase = status.phase.as_deref()?;
-    if !phase.eq_ignore_ascii_case("running") {
-        return None;
-    }
-    let pod_ip = status
-        .pod_ip
-        .as_deref()
-        .filter(|ip| !ip.trim().is_empty())?;
-    let env = pod
-        .spec
-        .as_ref()?
-        .containers
-        .iter()
-        .find(|container| container.name == "iron-proxy")?
-        .env
-        .as_ref()?;
-    let env_value = |name: &str| {
-        env.iter()
-            .find(|env| env.name == name)
-            .and_then(|env| env.value.as_deref())
-    };
-    let api_key = env_value("IRON_MANAGEMENT_API_KEY")
-        .or(fallback_api_key)
-        .filter(|key| !key.is_empty())?
-        .to_owned();
-    let port = env_value("IRON_MANAGEMENT_LISTEN")
-        .and_then(listen_port)
-        .unwrap_or(default_port);
-    let host = if pod_ip.contains(':') {
-        format!("[{pod_ip}]")
-    } else {
-        pod_ip.to_owned()
-    };
-    Some(ProxyManagementEndpoint {
-        base_url: format!("http://{host}:{port}"),
-        api_key,
-    })
-}
-
-fn listen_port(listen: &str) -> Option<u16> {
-    listen.rsplit_once(':')?.1.parse().ok()
 }
 
 fn old_enough(metadata: &ObjectMeta, now: SystemTime, grace: Duration) -> bool {
@@ -1258,12 +1070,5 @@ mod tests {
         let labels = KubernetesHandInfra::labels(&id, HandSize::Large);
         assert_eq!(labels.get(HAND_ID_LABEL), Some(&id));
         assert_eq!(labels.get(HAND_SIZE_LABEL), Some(&"large".to_owned()));
-    }
-
-    #[test]
-    fn parses_management_listen_ports() {
-        assert_eq!(listen_port(":9092"), Some(9092));
-        assert_eq!(listen_port("0.0.0.0:9092"), Some(9092));
-        assert_eq!(listen_port("nonsense"), None);
     }
 }

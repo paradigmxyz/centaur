@@ -266,20 +266,11 @@ fn endpoint_address(endpoint: &str) -> Option<SocketAddr> {
 
 fn log_event(event: &nanocode::hand::HandEvent) {
     use nanocode::hand::HandEvent;
+    // The daemon only listens; dial-side events never occur here.
     match event {
-        HandEvent::Connecting { endpoint } => info!(%endpoint, "hand connecting"),
-        HandEvent::Connected { endpoint, .. } => info!(%endpoint, "hand attached"),
-        HandEvent::Moving { endpoint } => info!(%endpoint, "hand moving"),
         HandEvent::Listening { endpoint } => info!(%endpoint, "hand listener bound"),
         HandEvent::BrainConnected { peer } => info!(%peer, "brain connected"),
         HandEvent::Disconnected { reason } => info!(%reason, "brain disconnected"),
-        HandEvent::Retrying { delay } => info!(?delay, "hand retrying"),
-        HandEvent::Revoked => info!("hand revoked by the brain"),
-        HandEvent::Replaced => info!("hand replaced by another hand"),
-        HandEvent::Rejected { status } => warn!(status, "hand attachment rejected"),
-        HandEvent::Unconfirmed { status, retry } => {
-            warn!(status, ?retry, "hand attachment unconfirmed");
-        }
         other => info!(?other, "hand event"),
     }
 }

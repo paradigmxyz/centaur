@@ -227,9 +227,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hand_lease_routes_report_404_before_the_pool_is_ready() {
+    async fn hand_lease_routes_report_503_before_the_pool_is_ready() {
         for (method, uri) in [
-            (Method::DELETE, "/api/hands/leases/hls_test"),
+            (Method::POST, "/api/hands/leases"),
             (Method::POST, "/api/hands/leases/hls_test/touch"),
         ] {
             let app = build_router_with_app_state(
@@ -245,7 +245,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
         }
     }
 

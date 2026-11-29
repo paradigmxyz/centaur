@@ -30,7 +30,7 @@ pub const BRAIN_AUDIENCE: &str = "centaur-brain";
 /// the brain.
 pub const HANDS_AUDIENCE: &str = "centaur-hands";
 /// How long a turn token is valid: the longest a turn is expected to run.
-/// Steers reuse the running turn's token, which a new turn mints again.
+/// A steer re-mints it, so a turn that keeps being steered never runs out.
 pub const TTL_SECS: i64 = 60 * 60;
 /// How long a brain request token is valid. api-rs mints one per HTTP request.
 pub const BRAIN_TTL_SECS: i64 = 60;
@@ -110,7 +110,9 @@ pub enum TokenError {
 #[derive(Clone)]
 pub struct TurnTokenSigner {
     key: EncodingKey,
-    verifier: TurnTokenVerifier,
+    /// The public half, so api-rs can verify the tokens it mints without a
+    /// second copy of the key pair.
+    public: DecodingKey,
 }
 
 impl std::fmt::Debug for TurnTokenSigner {
@@ -130,26 +132,17 @@ impl TurnTokenSigner {
             .public_key()
             .as_der()
             .map_err(|error| TokenError::Key(error.to_string()))?;
-        let verifier = TurnTokenVerifier {
-            key: DecodingKey::from_ed_der(public_der.as_ref()),
-            audience: AUDIENCE.to_owned(),
-        };
-        Ok(Self { key, verifier })
+        Ok(Self {
+            key,
+            public: DecodingKey::from_ed_der(public_der.as_ref()),
+        })
     }
 
-    /// A verifier for tokens this signer mints, derived from the private key's
-    /// public half. api-rs uses this for its own protected routes so it needs
-    /// no second copy of the deployment key pair.
-    #[must_use]
-    pub fn verifier(&self) -> TurnTokenVerifier {
-        self.verifier.clone()
-    }
-
-    /// A verifier that accepts only tokens minted for `audience`.
+    /// A verifier that accepts only tokens this signer minted for `audience`.
     #[must_use]
     pub fn verifier_for(&self, audience: &str) -> TurnTokenVerifier {
         TurnTokenVerifier {
-            key: self.verifier.key.clone(),
+            key: self.public.clone(),
             audience: audience.to_owned(),
         }
     }
@@ -405,7 +398,13 @@ mod tests {
         let (private, _) = testing::pair();
         let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
         let (token, claims) = signer.sign(&grant(), now()).expect("sign");
-        assert_eq!(signer.verifier().verify(&token).expect("verify"), claims);
+        assert_eq!(
+            signer
+                .verifier_for(AUDIENCE)
+                .verify(&token)
+                .expect("verify"),
+            claims
+        );
     }
 
     #[test]
@@ -418,7 +417,7 @@ mod tests {
         assert_eq!(claims.aud, HANDS_AUDIENCE);
         assert_eq!(claims.exp - claims.iat, TTL_SECS);
         assert!(
-            signer.verifier().verify(&hands).is_err(),
+            signer.verifier_for(AUDIENCE).verify(&hands).is_err(),
             "the Code Mode verifier rejects a hands token"
         );
         assert_eq!(

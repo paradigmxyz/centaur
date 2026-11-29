@@ -52,7 +52,6 @@ impl From<centaur_hands::HandsError> for ApiError {
             centaur_hands::HandsError::Capacity => {
                 Self::ServiceUnavailable("all hands are in use".to_owned())
             }
-            centaur_hands::HandsError::Invalid(message) => Self::BadRequest(message),
             centaur_hands::HandsError::NotReady(message) => Self::ServiceUnavailable(message),
             centaur_hands::HandsError::Backend(message) => Self::Internal(message),
             centaur_hands::HandsError::ThreadBusy => Self::ServiceUnavailable(

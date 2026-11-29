@@ -479,7 +479,6 @@
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
-        "namespace": { "type": "string" },
         "replenishIntervalSeconds": { "type": "integer", "minimum": 1 },
         "sweepIntervalSeconds": { "type": "integer", "minimum": 1 },
         "coldCreateTimeoutSeconds": { "type": "integer", "minimum": 1 },

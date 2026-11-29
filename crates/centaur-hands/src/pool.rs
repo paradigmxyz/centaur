@@ -48,18 +48,14 @@ pub struct HandPool {
     config: HandPoolConfig,
 }
 
+/// What the thread's current `binding` or `leased` row means for a checkout.
 enum ThreadHand {
+    /// The thread's own live hand.
     Lease(Box<HandLease>),
-    Retired,
-    Absent,
+    /// The thread has no usable hand (any stale one was retired): acquire one.
+    Free,
+    /// Another checkout is binding the thread's hand: wait for it.
     Wait,
-}
-
-enum WaitOutcome {
-    Lease(Box<HandLease>),
-    Retired,
-    Absent,
-    TimedOut,
 }
 
 /// The result of waiting for a cold hand to become ready. A row that left
@@ -121,16 +117,12 @@ impl HandPool {
             if let Some(hand) = self.store.find_thread_live(request.thread_key).await? {
                 match self.reconcile_thread_hand(hand, &request).await? {
                     ThreadHand::Lease(lease) => return Ok(*lease),
-                    ThreadHand::Retired | ThreadHand::Absent => {}
-                    ThreadHand::Wait => match self.wait_for_thread(&request).await? {
-                        WaitOutcome::Lease(lease) => return Ok(*lease),
-                        WaitOutcome::Retired | WaitOutcome::Absent => {}
-                        WaitOutcome::TimedOut => {
-                            return Err(HandsError::NotReady(
-                                "timed out waiting for this thread's hand".to_owned(),
-                            ));
+                    ThreadHand::Free => {}
+                    ThreadHand::Wait => {
+                        if let Some(lease) = self.wait_for_thread(&request).await? {
+                            return Ok(lease);
                         }
-                    },
+                    }
                 }
             }
 
@@ -142,15 +134,13 @@ impl HandPool {
             match self.store.claim_ready(size, &claim).await {
                 Ok(Some(binding)) => return self.bind_claimed(binding, &claim).await,
                 Ok(None) => {}
-                Err(HandsError::ThreadBusy) => match self.wait_for_thread(&request).await? {
-                    WaitOutcome::Lease(lease) => return Ok(*lease),
-                    WaitOutcome::Retired | WaitOutcome::Absent => continue,
-                    WaitOutcome::TimedOut => {
-                        return Err(HandsError::NotReady(
-                            "timed out waiting for this thread's hand".to_owned(),
-                        ));
+                // Another checkout won the thread's claim: its hand is ours.
+                Err(HandsError::ThreadBusy) => {
+                    if let Some(lease) = self.wait_for_thread(&request).await? {
+                        return Ok(lease);
                     }
-                },
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
 
@@ -169,15 +159,13 @@ impl HandPool {
                 // Another checkout claimed this hand first. Never destroy it;
                 // fall back to the pool (and possibly one more cold create).
                 Ok(None) => continue,
-                Err(HandsError::ThreadBusy) => match self.wait_for_thread(&request).await? {
-                    WaitOutcome::Lease(lease) => return Ok(*lease),
-                    WaitOutcome::Retired | WaitOutcome::Absent => continue,
-                    WaitOutcome::TimedOut => {
-                        return Err(HandsError::NotReady(
-                            "timed out waiting for this thread's hand".to_owned(),
-                        ));
+                // Another checkout won the thread's claim: its hand is ours.
+                Err(HandsError::ThreadBusy) => {
+                    if let Some(lease) = self.wait_for_thread(&request).await? {
+                        return Ok(lease);
                     }
-                },
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -210,68 +198,10 @@ impl HandPool {
         Ok(LeaseExpiry { expires_at })
     }
 
-    /// Release a lease. Only the owning thread and principal may release it.
-    /// The row is durably `deleting` when this returns; the remaining resource
-    /// deletion may continue in the background and is retried by the sweeper.
-    pub async fn release(
-        &self,
-        lease_id: &str,
-        thread_key: &str,
-        principal: &str,
-    ) -> HandsResult<()> {
-        let Some(hand) = self.store.find_by_lease(lease_id).await? else {
-            return Err(HandsError::NotFound);
-        };
-        if !hand.belongs_to(thread_key, principal) {
-            return Err(HandsError::NotFound);
-        }
-        if hand.is_deleting() {
-            return Ok(());
-        }
-        let Some(claim_id) = hand.lease_id.as_deref() else {
-            return Err(HandsError::NotFound);
-        };
-        let retired = if hand.is_leased() {
-            self.store.retire_leased(&hand.id, claim_id).await?
-        } else if hand.is_binding() {
-            self.store.retire_binding(&hand.id, claim_id).await?
-        } else {
-            return Err(HandsError::NotFound);
-        };
-        if let Some(row) = retired {
-            // The row is durably `deleting`, so the API can answer 202 now.
-            // Resource deletion continues in the background; the sweeper
-            // retries the row until every resource is gone.
-            self.spawn_delete(row);
-            return Ok(());
-        }
-        match self.store.find_by_lease(lease_id).await? {
-            None => Ok(()),
-            Some(row) if row.is_deleting() => Ok(()),
-            Some(_) => Err(HandsError::NotFound),
-        }
-    }
-
     /// Bring each size pool back to its target and reconcile warming hands
     /// whose pods became ready or vanished.
     pub async fn replenish_once(&self) -> HandsResult<()> {
-        for hand in self.store.list_warming().await? {
-            match self.infra.observe_hand(&hand.id, &hand.pod_name).await {
-                HandObservation::Ready { pod_ip } => {
-                    if let Some(ready) = self.store.mark_ready(&hand.id, &pod_ip).await? {
-                        info!(hand_id = %ready.id, size = %ready.size, "hand became ready");
-                    }
-                }
-                HandObservation::Gone => {
-                    warn!(hand_id = %hand.id, "warming hand pod disappeared");
-                    self.retire_unleased(&hand, "warming").await;
-                }
-                HandObservation::Pending => {}
-                HandObservation::Unknown(error) => {
-                    warn!(hand_id = %hand.id, %error, "failed to observe warming hand");
-                }
-            }
-        }
+        self.reconcile_warming(None).await?;
 
         for size in HandSize::ALL {
             let target = self.config.pool_sizes.get(&size).copied().unwrap_or(0);
@@ -309,32 +239,8 @@ impl HandPool {
             self.retire_unleased(&hand, "creating").await;
         }
 
-        let warming_before = now - self.config.warming_timeout;
-        for hand in self.store.list_warming().await? {
-            match self.infra.observe_hand(&hand.id, &hand.pod_name).await {
-                HandObservation::Ready { pod_ip } => {
-                    if let Some(ready) = self.store.mark_ready(&hand.id, &pod_ip).await? {
-                        info!(hand_id = %ready.id, size = %ready.size, "hand became ready");
-                    }
-                }
-                HandObservation::Gone => {
-                    warn!(hand_id = %hand.id, "warming hand pod disappeared");
-                    self.retire_unleased(&hand, "warming").await;
-                }
-                HandObservation::Pending => {
-                    // Only a confirmed Pending observation may age out. An
-                    // unknown observation must wait for a later sweep even if
-                    // the row is already past its warming deadline.
-                    if hand.updated_at < warming_before {
-                        warn!(hand_id = %hand.id, "deleting a hand stuck warming");
-                        self.retire_unleased(&hand, "warming").await;
-                    }
-                }
-                HandObservation::Unknown(error) => {
-                    warn!(hand_id = %hand.id, %error, "failed to observe warming hand");
-                }
-            }
-        }
+        self.reconcile_warming(Some(now - self.config.warming_timeout))
+            .await?;
 
         for hand in self.store.list_ready().await? {
             if matches!(
@@ -402,6 +308,35 @@ impl HandPool {
         Ok(())
     }
 
+    /// Promote warming hands whose pods became ready and retire those whose
+    /// pods are gone. With `stuck_before`, a hand still confirmed `Pending`
+    /// since before then is retired too; an `Unknown` observation never is.
+    async fn reconcile_warming(&self, stuck_before: Option<OffsetDateTime>) -> HandsResult<()> {
+        for hand in self.store.list_warming().await? {
+            match self.infra.observe_hand(&hand.id, &hand.pod_name).await {
+                HandObservation::Ready { pod_ip } => {
+                    if let Some(ready) = self.store.mark_ready(&hand.id, &pod_ip).await? {
+                        info!(hand_id = %ready.id, size = %ready.size, "hand became ready");
+                    }
+                }
+                HandObservation::Gone => {
+                    warn!(hand_id = %hand.id, "warming hand pod disappeared");
+                    self.retire_unleased(&hand, "warming").await;
+                }
+                HandObservation::Pending => {
+                    if stuck_before.is_some_and(|before| hand.updated_at < before) {
+                        warn!(hand_id = %hand.id, "deleting a hand stuck warming");
+                        self.retire_unleased(&hand, "warming").await;
+                    }
+                }
+                HandObservation::Unknown(error) => {
+                    warn!(hand_id = %hand.id, %error, "failed to observe warming hand");
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn reconcile_thread_hand(
         &self,
         hand: HandBox,
@@ -416,15 +351,15 @@ impl HandPool {
                 if let Some(row) = self.store.retire_binding(&hand.id, lease_id).await? {
                     self.finish_delete(&row).await;
                 }
-                return Ok(ThreadHand::Absent);
+                return Ok(ThreadHand::Free);
             }
             return Ok(ThreadHand::Wait);
         }
         if !hand.is_leased() {
-            return Ok(ThreadHand::Absent);
+            return Ok(ThreadHand::Free);
         }
         let Some(lease_id) = hand.lease_id.as_deref() else {
-            return Ok(ThreadHand::Absent);
+            return Ok(ThreadHand::Free);
         };
         let now = OffsetDateTime::now_utc();
         if !hand.is_live_lease(now) {
@@ -438,7 +373,7 @@ impl HandPool {
         if !hand.belongs_to(request.thread_key, request.principal) {
             if let Some(row) = self.store.retire_leased(&hand.id, lease_id).await? {
                 self.finish_delete(&row).await;
-                return Ok(ThreadHand::Retired);
+                return Ok(ThreadHand::Free);
             }
             return Ok(ThreadHand::Wait);
         }
@@ -469,7 +404,7 @@ impl HandPool {
                 if let Some(row) = self.store.retire_leased(&hand.id, lease_id).await? {
                     self.finish_delete(&row).await;
                 }
-                Ok(ThreadHand::Absent)
+                Ok(ThreadHand::Free)
             }
             HandObservation::Unknown(error) => Err(HandsError::NotReady(format!(
                 "cannot observe hand {} right now: {error}",
@@ -478,21 +413,23 @@ impl HandPool {
         }
     }
 
-    async fn wait_for_thread(&self, request: &LeaseRequest<'_>) -> HandsResult<WaitOutcome> {
+    /// Wait (bounded) for another checkout's hand for this thread. `None`
+    /// means the thread has no usable hand and the caller should acquire one.
+    async fn wait_for_thread(&self, request: &LeaseRequest<'_>) -> HandsResult<Option<HandLease>> {
         let deadline = Instant::now() + self.config.cold_create_timeout;
         loop {
-            if let Some(hand) = self.store.find_thread_live(request.thread_key).await? {
-                match self.reconcile_thread_hand(hand, request).await? {
-                    ThreadHand::Lease(lease) => return Ok(WaitOutcome::Lease(lease)),
-                    ThreadHand::Retired => return Ok(WaitOutcome::Retired),
-                    ThreadHand::Absent => return Ok(WaitOutcome::Absent),
-                    ThreadHand::Wait => {}
-                }
-            } else {
-                return Ok(WaitOutcome::Absent);
+            let Some(hand) = self.store.find_thread_live(request.thread_key).await? else {
+                return Ok(None);
+            };
+            match self.reconcile_thread_hand(hand, request).await? {
+                ThreadHand::Lease(lease) => return Ok(Some(*lease)),
+                ThreadHand::Free => return Ok(None),
+                ThreadHand::Wait => {}
             }
             if Instant::now() >= deadline {
-                return Ok(WaitOutcome::TimedOut);
+                return Err(HandsError::NotReady(
+                    "timed out waiting for this thread's hand".to_owned(),
+                ));
             }
             sleep(READY_POLL_INTERVAL).await;
         }
@@ -519,18 +456,14 @@ impl HandPool {
                 "hand row left creating before its proxy was recorded".to_owned(),
             ));
         };
-        let resources = match self.infra.create_hand_pod(&id, size, &proxy).await {
-            Ok(resources) => resources,
+        let pod_ip = match self.infra.create_hand_pod(&id, size, &proxy).await {
+            Ok(pod_ip) => pod_ip,
             Err(error) => {
                 self.retire_unleased(&row, "creating").await;
                 return Err(error);
             }
         };
-        let Some(warming) = self
-            .store
-            .mark_warming(&id, resources.pod_ip.as_deref())
-            .await?
-        else {
+        let Some(warming) = self.store.mark_warming(&id, pod_ip.as_deref()).await? else {
             // A sweep or another actor won the transition. Do not touch the
             // resources; whoever owns the row is responsible for them.
             return Err(HandsError::Backend(
@@ -580,7 +513,7 @@ impl HandPool {
 
     async fn bind_claimed(&self, hand: HandBox, claim: &LeaseClaim) -> HandsResult<HandLease> {
         if let Err(error) = self.infra.bind_principal(&hand, &claim.principal).await {
-            if let Some(row) = self.store.fail_binding(&hand.id, &claim.lease_id).await? {
+            if let Some(row) = self.store.retire_binding(&hand.id, &claim.lease_id).await? {
                 self.finish_delete(&row).await;
             }
             return Err(error);
@@ -647,15 +580,6 @@ impl HandPool {
     /// deletion keeps the row so the sweeper retries it.
     async fn finish_delete(&self, hand: &HandBox) {
         finish_delete_with(self.store.as_ref(), self.infra.as_ref(), hand).await;
-    }
-
-    /// Start cleanup for a row that is already durably `deleting`.
-    fn spawn_delete(&self, hand: HandBox) {
-        let store = Arc::clone(&self.store);
-        let infra = Arc::clone(&self.infra);
-        tokio::spawn(async move {
-            finish_delete_with(store.as_ref(), infra.as_ref(), &hand).await;
-        });
     }
 }
 
@@ -953,10 +877,6 @@ mod tests {
             Ok(Some(hand.clone()))
         }
 
-        async fn fail_binding(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>> {
-            self.retire_binding(id, lease_id).await
-        }
-
         async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>> {
             Ok(self
                 .hands()
@@ -1050,7 +970,10 @@ mod tests {
             Ok(self
                 .hands()
                 .iter()
-                .filter(|hand| hand.size() == size && (hand.is_ready() || hand.is_warming()))
+                .filter(|hand| {
+                    hand.size() == size
+                        && matches!(hand.state.as_str(), "creating" | "warming" | "ready")
+                })
                 .count())
         }
 
@@ -1128,7 +1051,6 @@ mod tests {
         delete_attempts: Vec<String>,
         deleted: Vec<String>,
         delete_failures: BTreeMap<String, usize>,
-        delete_delay: Duration,
         bound: Vec<(String, String)>,
         fail_bind: BTreeSet<String>,
         observation: BTreeMap<String, HandObservation>,
@@ -1152,10 +1074,6 @@ mod tests {
             self.state().delete_failures.insert(id.to_owned(), times);
         }
 
-        fn delay_delete(&self, delay: Duration) {
-            self.state().delete_delay = delay;
-        }
-
         fn lose_token(&self, id: &str) {
             self.state().missing_tokens.insert(id.to_owned());
         }
@@ -1175,14 +1093,10 @@ mod tests {
             &self,
             id: &str,
             _size: HandSize,
-            proxy: &crate::HandProxy,
-        ) -> HandsResult<crate::HandResources> {
+            _proxy: &crate::HandProxy,
+        ) -> HandsResult<Option<String>> {
             self.state().pods.push(id.to_owned());
-            Ok(crate::HandResources {
-                pod_name: crate::model::pod_name_for_hand(id),
-                pod_ip: Some("10.0.0.50".to_owned()),
-                iron_proxy_id: proxy.id.clone(),
-            })
+            Ok(Some("10.0.0.50".to_owned()))
         }
 
         async fn observe_hand(&self, id: &str, _pod_name: &str) -> HandObservation {
@@ -1220,10 +1134,6 @@ mod tests {
         }
 
         async fn delete_hand(&self, id: &str, _proxy_id: Option<&str>) -> HandsResult<()> {
-            let delay = self.state().delete_delay;
-            if !delay.is_zero() {
-                sleep(delay).await;
-            }
             let mut state = self.state();
             state.delete_attempts.push(id.to_owned());
             if let Some(remaining) = state.delete_failures.get_mut(id)
@@ -1575,85 +1485,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn release_returns_once_the_row_is_durably_deleting() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        let lease = pool
-            .lease(request("thread:a", "prn_channel"))
-            .await
-            .expect("lease");
-        pool.release(&lease.lease_id, "thread:a", "prn_channel")
-            .await
-            .expect("release");
-        assert!(
-            pool.store_hands()
-                .iter()
-                .any(|hand| hand.id == lease.hand_id && hand.is_deleting()),
-            "release returns once the row is durably deleting"
-        );
-        // Cleanup runs in the background; the sweeper is the durable retry.
-        pool.sweep_once().await.expect("sweep");
-        assert!(pool.store_hands().is_empty());
-        assert!(
-            pool.infra_deleted()
-                .iter()
-                .any(|deleted| deleted == &lease.hand_id)
-        );
-        assert!(matches!(
-            pool.release(&lease.lease_id, "thread:a", "prn_channel")
-                .await,
-            Err(HandsError::NotFound)
-        ));
-    }
-
-    #[tokio::test]
-    async fn release_returns_before_slow_resource_deletion_finishes() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        let lease = pool
-            .lease(request("thread:a", "prn_channel"))
-            .await
-            .expect("lease");
-        pool.infra.delay_delete(Duration::from_secs(5));
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            pool.release(&lease.lease_id, "thread:a", "prn_channel"),
-        )
-        .await
-        .expect("release must not await external cleanup")
-        .expect("release");
-        assert!(
-            pool.store_hands()
-                .iter()
-                .any(|hand| hand.id == lease.hand_id && hand.is_deleting())
-        );
-    }
-
-    #[tokio::test]
-    async fn release_by_another_thread_does_not_delete_the_hand() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        let lease = pool
-            .lease(request("thread:a", "prn_channel"))
-            .await
-            .expect("lease");
-        assert!(matches!(
-            pool.release(&lease.lease_id, "thread:b", "prn_channel")
-                .await,
-            Err(HandsError::NotFound)
-        ));
-        assert!(matches!(
-            pool.release(&lease.lease_id, "thread:a", "prn_other").await,
-            Err(HandsError::NotFound)
-        ));
-        assert!(pool.infra_deleted().is_empty());
-        assert_eq!(pool.store.total_hands().await.unwrap(), 1);
-    }
-
-    #[tokio::test]
     async fn replenisher_fills_each_size_to_target_and_respects_the_cap() {
         let store = FakeStore::default();
         let infra = FakeInfra::default();
@@ -1662,6 +1493,19 @@ mod tests {
         assert_eq!(pool.store.count_pool(HandSize::Default).await.unwrap(), 2);
         assert_eq!(pool.store.count_pool(HandSize::Large).await.unwrap(), 0);
         assert_eq!(pool.infra_created().len(), 2);
+    }
+
+    /// A hand still being created counts toward the target, so a create that
+    /// outlasts the replenish interval does not make the pool overshoot.
+    #[tokio::test]
+    async fn the_replenisher_counts_hands_still_being_created() {
+        let store = FakeStore::default();
+        store.insert_raw(hand("hnd_slow", HandSize::Default, "creating", None));
+        let infra = FakeInfra::default();
+        let pool = pool(store, infra, 15);
+        pool.replenish_once().await.expect("replenish");
+        assert_eq!(pool.infra_created().len(), 1, "one more, not two");
+        assert_eq!(pool.store.count_pool(HandSize::Default).await.unwrap(), 2);
     }
 
     #[tokio::test]

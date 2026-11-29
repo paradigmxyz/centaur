@@ -180,14 +180,14 @@ impl Args {
         let iron_control_client = self.sandbox.iron_control.required_client()?;
         let proxy = self.sandbox.iron_proxy.to_config()?;
         let control_url = self.sandbox.iron_control.settings()?.control_url;
-        let namespace = clean_optional_value(self.hands.namespace.as_deref())
-            .unwrap_or_else(|| self.sandbox.k8s_namespace.clone());
         let kube = self.sandbox.kube_client().await?;
         let infra = KubernetesHandInfra::new(
             kube,
             iron_control_client,
             HandK8sConfig {
-                namespace,
+                // Hand pods live with the release: its RBAC and
+                // NetworkPolicies are namespace scoped.
+                namespace: self.sandbox.k8s_namespace.clone(),
                 image: clean_optional_value(self.hands.image.as_deref())
                     .unwrap_or_else(|| "centaur-hand:latest".to_owned()),
                 image_pull_policy: clean_optional_value(self.hands.image_pull_policy.as_deref())
@@ -1131,13 +1131,6 @@ struct HandsArgs {
         default_value_t = 20
     )]
     max_hands: usize,
-    /// Namespace hand pods run in. Defaults to the sandbox namespace.
-    #[arg(
-        id = "hands_namespace",
-        long = "hands-namespace",
-        env = "CENTAUR_HANDS_NAMESPACE"
-    )]
-    namespace: Option<String>,
     /// iron-proxy management port used by hand sidecars and the ack client.
     #[arg(
         id = "hands_management_port",

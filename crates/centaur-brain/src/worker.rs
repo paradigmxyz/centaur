@@ -425,11 +425,9 @@ impl Brain {
             .as_ref()
             .map(|hands| hands.thread(thread_key, session_id, Arc::clone(&log)));
         if let Some(hands) = &hands {
-            for tool in hands.tools() {
-                // Checkout is direct only: a Code Mode cell must not re-enter
-                // the hand lifecycle.
-                tools = tools.tool_with_exposure(tool, ToolExposure::DirectOnly);
-            }
+            // Checkout is direct only: a Code Mode cell must not re-enter
+            // the hand lifecycle.
+            tools = tools.tool_with_exposure(hands.tool(), ToolExposure::DirectOnly);
         }
         let tools = tools.build()?;
         let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
@@ -720,11 +718,14 @@ impl InboxHost for Host {
         })
     }
 
-    /// nanocode calls this when a turn starts running. A turn counts as use
-    /// of the thread's hand; extending its lease runs detached, so the turn
-    /// never waits on the lease API.
+    /// nanocode calls this when a turn starts running, before the turn
+    /// executes. The thread's hand is held back until this turn's access to it
+    /// is confirmed.
     fn place(&self, _session_id: &str, _hand: Option<&str>) {
         if let Some(hands) = &self.hands {
+            // Fail closed first, synchronously, before the turn runs; the
+            // access check and lease touch then run without blocking it.
+            hands.suspend();
             let hands = Arc::clone(hands);
             nanocode_executor::spawn(async move { hands.turn_started().await });
         }

@@ -342,10 +342,6 @@ hands:
   clusterCidrs:
     - "10.42.0.0/16"
     - "10.43.0.0/16"
-  # Namespace hand pods run in. Empty uses the release namespace; a different
-  # namespace is rejected because the chart's RBAC and NetworkPolicies are
-  # release-namespace scoped.
-  namespace: ""
   replenishIntervalSeconds: 5
   sweepIntervalSeconds: 30
   coldCreateTimeoutSeconds: 60

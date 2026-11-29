@@ -21,8 +21,6 @@ pub enum HandsError {
     Capacity,
     #[error("no hand became ready: {0}")]
     NotReady(String),
-    #[error("invalid hand request: {0}")]
-    Invalid(String),
     /// Another checkout won the per-thread unique claim. The caller must wait
     /// for that hand rather than touching it.
     #[error("another checkout is claiming a hand for this thread")]
@@ -69,8 +67,6 @@ pub trait HandStore: Send + Sync {
         lease_id: &str,
         lease_duration: std::time::Duration,
     ) -> HandsResult<Option<HandBox>>;
-    /// `binding -> deleting` when proxy assignment or acknowledgement failed.
-    async fn fail_binding(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>>;
     /// The thread's `binding` or `leased` row; at most one by construction.
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     async fn find_by_lease(&self, lease_id: &str) -> HandsResult<Option<HandBox>>;
@@ -89,7 +85,8 @@ pub trait HandStore: Send + Sync {
     async fn delete_deleting(&self, id: &str) -> HandsResult<bool>;
     /// Hands that count against the global cap, excluding `deleting`.
     async fn total_hands(&self) -> HandsResult<usize>;
-    /// Warming plus ready rows for one size.
+    /// Creating, warming, and ready rows for one size: everything that will
+    /// become a ready hand, so a slow create is never counted twice.
     async fn count_pool(&self, size: HandSize) -> HandsResult<usize>;
     async fn list_stuck_creating(&self, older_than: OffsetDateTime) -> HandsResult<Vec<HandBox>>;
     async fn list_warming(&self) -> HandsResult<Vec<HandBox>>;
@@ -310,10 +307,6 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn fail_binding(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>> {
-        self.retire_binding(id, lease_id).await
-    }
-
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
@@ -420,7 +413,7 @@ impl HandStore for PgHandStore {
     async fn count_pool(&self, size: HandSize) -> HandsResult<usize> {
         let count: i64 = sqlx::query_scalar(
             "select count(*) from hand_boxes \
-             where size = $1 and state in ('warming', 'ready')",
+             where size = $1 and state in ('creating', 'warming', 'ready')",
         )
         .bind(size.as_str())
         .fetch_one(&self.pool)
@@ -919,13 +912,13 @@ mod tests {
             .expect("ready row");
         assert!(
             store
-                .fail_binding(&id, "hls_wrong")
+                .retire_binding(&id, "hls_wrong")
                 .await
                 .expect("wrong lease")
                 .is_none()
         );
         let failed = store
-            .fail_binding(&id, &claim.lease_id)
+            .retire_binding(&id, &claim.lease_id)
             .await
             .expect("fail binding")
             .expect("binding row");

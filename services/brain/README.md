@@ -157,15 +157,18 @@ session's cells, and writes the lease's `env` to `~/.centaur/env.sh` on the
 hand. A checkout that finds the hand already connected returns it without
 reconnecting.
 
-When a turn starts, the brain checks it may use the attached hand: the turn
-must carry a live hands token for the principal the hand is bound to. If it
-does not, or the hand's connection dropped, the brain lets the hand go locally
-(the lease stays, and expires unless a later checkout picks it up). A permitted
-turn counts as use and extends the lease with
+When a turn starts, nanocode's `place` hook first holds the hand back,
+synchronously, before the turn runs: the session's cells stop being routed to
+it, and the runner pool's authorizer refuses calls that name it. The brain
+then checks, in the background, that the turn carries a live hands token for
+the principal the hand is bound to. If it does, the hand is routed and callable
+again; if it does not, or the hand's connection dropped, the brain lets the
+hand go locally (the lease stays, and expires unless a later checkout picks it
+up). A permitted turn counts as use and extends the lease with
 `POST /api/hands/leases/{id}/touch`, at most once a minute; when the lease is
-gone (`404`) the hand is let go too. This runs in the background, so a turn
-never waits on the lease API. Every local detach is tied to one attachment, so
-a stale decision never detaches a later reattachment of the same lease.
+gone (`404`) the hand is let go too. A turn never waits on the lease API. Every
+local detach is tied to one attachment, so a stale decision never detaches a
+later reattachment of the same lease.
 
 Hands need nanocode's own code mode, so with hands on a thread is exposed
 `DirectAndCodeMode` (`exec` and `wait` in addition to the direct tools) instead
@@ -178,6 +181,8 @@ nanocode refuses a plaintext attachment target whose host is not literal
 loopback, while a lease names the hand by its pod IP. The brain therefore opens
 a loopback relay per hand and connects through that; the relay forwards bytes
 unchanged, and the hand token still authenticates the WebSocket handshake.
+nanocode dials a hand once and never redials it, so a relay serves exactly one
+connection and ends with it.
 
 `centaur_hand_checkout` is an external effect: its call is committed to the
 session log before it runs, and a turn resumed after a crash mid-call records

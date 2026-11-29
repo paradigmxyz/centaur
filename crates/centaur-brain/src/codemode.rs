@@ -352,7 +352,7 @@ fn too_large() -> String {
 }
 
 /// The `error` of a JSON error body, or its text, shortened.
-fn error_message(bytes: &[u8]) -> String {
+pub(crate) fn error_message(bytes: &[u8]) -> String {
     let text = serde_json::from_slice::<Value>(bytes)
         .ok()
         .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
@@ -365,7 +365,7 @@ fn error_message(bytes: &[u8]) -> String {
 }
 
 /// A transport error without its URL, which names in-cluster hosts.
-fn without_url(error: &reqwest::Error) -> String {
+pub(crate) fn without_url(error: &reqwest::Error) -> String {
     use std::error::Error as _;
     let mut message = String::new();
     let mut source = error.source();
@@ -390,7 +390,7 @@ fn now_secs() -> i64 {
 }
 
 /// A tokio task the dropped future cancels.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
 
 impl<T> Future for AbortOnDrop<T> {
     type Output = Result<T, tokio::task::JoinError>;

@@ -12,9 +12,7 @@ mod model;
 mod pool;
 mod store;
 
-pub use k8s::{
-    HandInfra, HandK8sConfig, HandObservation, HandProxy, HandResources, KubernetesHandInfra,
-};
+pub use k8s::{HandInfra, HandK8sConfig, HandObservation, HandProxy, KubernetesHandInfra};
 pub use model::{
     HandBox, HandLease, HandSize, LeaseClaim, LeaseExpiry, LeaseRequest, new_hand_id, new_lease_id,
     pod_name_for_hand, secret_name_for_hand,

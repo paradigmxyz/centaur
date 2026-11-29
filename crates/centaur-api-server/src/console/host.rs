@@ -253,7 +253,7 @@ mod tests {
             "/mcp",
             "/oauth/token",
             "/api/session/slack:1",
-            "/api/hands/leases/hls_test",
+            "/api/hands/leases/hls_test/touch",
             "/api/webhooks/hook",
             "/api/v1/api_keys",
             "/api/v1/console/me",

@@ -27,12 +27,12 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use nanocode::{
-    ExecutorSelection, Runner, RunnerPool,
+    ExecutorSelection, HandAuthorizer, HandCallDecision, HandRequestDecision, HostFuture, Runner,
+    RunnerPool,
     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
     turnlog::{EffectClass, Effects},
 };
@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::codemode::{self, HandsToken, Turns};
+use crate::codemode::{self, AbortOnDrop, HandsToken, Turns, error_message, without_url};
 
 /// The api-rs base URL; hands are off when unset.
 pub const URL_ENV: &str = "CENTAUR_HANDS_URL";
@@ -130,6 +130,7 @@ impl Hands {
             log,
             pool: OnceLock::new(),
             attached: Mutex::new(None),
+            admitted: Arc::new(AtomicBool::new(false)),
             generations: AtomicU64::new(0),
             checking_out: AtomicBool::new(false),
             touch_interval: TOUCH_INTERVAL,
@@ -236,6 +237,10 @@ pub struct ThreadHands {
     pool: OnceLock<RunnerPool>,
     /// The thread's attached hand. Never held across an await.
     attached: Mutex<Option<Attached>>,
+    /// Whether the running turn may use the attached hand. Cleared the moment
+    /// a turn starts and set again only once its access is confirmed, so a
+    /// turn never reaches the hand before that check (fail closed).
+    admitted: Arc<AtomicBool>,
     generations: AtomicU64,
     /// One checkout at a time; the tool is direct-only and not parallel, so
     /// this is defensive.
@@ -244,17 +249,53 @@ pub struct ThreadHands {
 }
 
 impl ThreadHands {
-    /// The tools of this thread, as native nanocode tools.
-    pub fn tools(self: &Arc<Self>) -> Vec<HandTool> {
-        vec![HandTool {
+    /// The thread's checkout tool, as a native nanocode tool.
+    pub fn tool(self: &Arc<Self>) -> HandTool {
+        HandTool {
             hands: Arc::clone(self),
-        }]
+        }
     }
 
-    /// Bind the runtime's runner pool, once the runtime is built.
+    /// Bind the runtime's runner pool, once the runtime is built. Explicit
+    /// calls that name a hand go through the pool's authorizer, which refuses
+    /// them while the running turn is not admitted to the hand.
     pub fn bind(&self, pool: RunnerPool) {
+        pool.code_mode_executors()
+            .set_authorizer(Some(Arc::new(Admission(Arc::clone(&self.admitted)))));
         if self.pool.set(pool).is_err() {
             warn!(thread_key = %self.thread_key, "the hand runtime was bound twice");
+        }
+    }
+
+    /// Route this session's cells to the attached hand, and admit calls that
+    /// name it.
+    fn admit(&self, pool: &RunnerPool, hand_id: &str) {
+        self.admitted.store(true, Ordering::Release);
+        pool.code_mode_executors().select(
+            &self.session_id,
+            Some(ExecutorSelection::Executor(Arc::from(hand_id))),
+        );
+    }
+
+    /// A turn is starting: stop routing anything to the hand until
+    /// [`Self::turn_started`] confirms this turn may use it. Synchronous, so it
+    /// takes effect before the turn runs.
+    pub fn suspend(&self) {
+        self.admitted.store(false, Ordering::Release);
+        let Some(pool) = self.pool.get() else {
+            return;
+        };
+        let Some(hand_id) = self
+            .slot()
+            .as_ref()
+            .map(|attached| attached.hand_id.clone())
+        else {
+            return;
+        };
+        let executors = pool.code_mode_executors();
+        if executors.selection(&self.session_id) == ExecutorSelection::Executor(Arc::from(hand_id))
+        {
+            executors.select(&self.session_id, None);
         }
     }
 
@@ -273,18 +314,17 @@ impl ThreadHands {
     /// The attachment's generation, lease, principal, and last touch, while
     /// its connection is still up. A hand whose pod is gone drops off the
     /// runner pool on its own.
-    fn live_attachment(&self, pool: &RunnerPool) -> Option<(u64, String, String, Instant)> {
+    fn live_attachment(&self, pool: &RunnerPool) -> Option<LiveAttachment> {
         let slot = self.slot();
         let attached = slot.as_ref()?;
         pool.code_mode_executors()
             .get(attached.hand_id.as_str())
-            .map(|_| {
-                (
-                    attached.generation,
-                    attached.lease_id.clone(),
-                    attached.principal.clone(),
-                    attached.touched,
-                )
+            .map(|_| LiveAttachment {
+                generation: attached.generation,
+                lease_id: attached.lease_id.clone(),
+                hand_id: attached.hand_id.clone(),
+                principal: attached.principal.clone(),
+                touched: attached.touched,
             })
     }
 
@@ -331,6 +371,7 @@ impl ThreadHands {
             }
         };
         if let Some(summary) = reused {
+            self.admit(&pool, &summary.hand_id);
             return Ok(description(&summary, true));
         }
         // An attachment to an older lease, or one whose connection dropped,
@@ -370,12 +411,6 @@ impl ThreadHands {
         let description = host
             .describe()
             .and_then(|description| serde_json::to_value(description).ok());
-        executors.select(
-            &self.session_id,
-            Some(ExecutorSelection::Executor(Arc::from(
-                lease.hand_id.as_str(),
-            ))),
-        );
         let attached = Attached {
             generation: self.generations.fetch_add(1, Ordering::Relaxed) + 1,
             lease_id: lease.lease_id.clone(),
@@ -389,6 +424,7 @@ impl ThreadHands {
         };
         let summary = summary(&attached);
         *self.slot() = Some(attached);
+        self.admit(pool, &lease.hand_id);
         info!(
             thread_key = %self.thread_key,
             hand_id = %lease.hand_id,
@@ -447,6 +483,7 @@ impl ThreadHands {
         let Some(attached) = taken else {
             return;
         };
+        self.admitted.store(false, Ordering::Release);
         let executors = pool.code_mode_executors();
         let name: Arc<str> = Arc::from(attached.hand_id.as_str());
         if executors.selection(&self.session_id) == ExecutorSelection::Executor(name) {
@@ -460,61 +497,63 @@ impl ThreadHands {
         info!(thread_key = %self.thread_key, "hand detached");
     }
 
-    /// A turn started running. The hand stays attached only if this turn may
-    /// use it: the turn must carry a live hands token for the principal the
-    /// hand is bound to. Otherwise, or when the hand's connection dropped, the
-    /// hand is let go locally; the next checkout attaches the thread's current
-    /// hand or a new one. A permitted turn counts as use, extending the lease
-    /// at most once per touch interval.
-    ///
-    /// nanocode calls the hook as the turn starts and the brain runs this
-    /// detached, before the model's first answer can reach the hand, so a
-    /// turn never waits on the lease API.
+    /// A turn started running, and [`Self::suspend`] already stopped routing to
+    /// the hand. Admit the turn to the hand again only if it carries a live
+    /// hands token for the principal the hand is bound to; otherwise, or when
+    /// the hand's connection dropped, let the hand go locally (the next
+    /// checkout attaches the thread's current hand or a new one). A permitted
+    /// turn counts as use, extending the lease at most once per touch interval.
+    /// Runs detached, so a turn never waits on the lease API.
     pub async fn turn_started(&self) {
         let Ok(pool) = self.pool().cloned() else {
             return;
         };
-        let Some((generation, lease_id, principal, touched)) = self.live_attachment(&pool) else {
+        let Some(live) = self.live_attachment(&pool) else {
             if let Some(generation) = self.attached_generation() {
                 self.detach(&pool, Some(generation)).await;
             }
             return;
         };
-        let token = match self.log.running().await {
-            Ok(running) => running.and_then(|running| running.hands_token),
+        let running = match self.log.running().await {
+            Ok(Some(running)) => running,
+            // The turn already ended: nothing to admit. The next turn decides.
+            Ok(None) => return,
             Err(error) => {
-                // Without the running turn, the turn's access is unknown:
-                // never leave a hand usable on an unknown access.
+                // The turn's access is unknown: stay suspended.
                 warn!(thread_key = %self.thread_key, %error, "cannot read the running turn");
-                None
-            }
-        };
-        let token = match token {
-            Some(token) if token.live() && token.principal == principal => token,
-            _ => {
-                info!(thread_key = %self.thread_key, lease_id, "this turn may not use the hand");
-                self.detach(&pool, Some(generation)).await;
                 return;
             }
         };
-        if touched.elapsed() < self.touch_interval {
+        let token = match running.hands_token {
+            Some(token) if token.live() && token.principal == live.principal => token,
+            _ => {
+                info!(thread_key = %self.thread_key, lease_id = live.lease_id, "this turn may not use the hand");
+                self.detach(&pool, Some(live.generation)).await;
+                return;
+            }
+        };
+        if self.attached_generation() != Some(live.generation) {
             return;
         }
-        match self.touch(&token, &lease_id).await {
+        self.admit(&pool, &live.hand_id);
+        if live.touched.elapsed() < self.touch_interval {
+            return;
+        }
+        match self.touch(&token, &live.lease_id).await {
             Ok(expires_at) => {
                 if let Some(attached) = self.slot().as_mut()
-                    && attached.generation == generation
+                    && attached.generation == live.generation
                 {
                     attached.expires_at = Some(expires_at);
                     attached.touched = Instant::now();
                 }
             }
             Err(Touch::Gone) => {
-                info!(thread_key = %self.thread_key, lease_id, "hand lease is gone");
-                self.detach(&pool, Some(generation)).await;
+                info!(thread_key = %self.thread_key, lease_id = live.lease_id, "hand lease is gone");
+                self.detach(&pool, Some(live.generation)).await;
             }
             Err(Touch::Failed(message)) => {
-                warn!(thread_key = %self.thread_key, lease_id, %message, "hand lease touch failed");
+                warn!(thread_key = %self.thread_key, lease_id = live.lease_id, %message, "hand lease touch failed");
             }
         }
     }
@@ -558,6 +597,64 @@ impl ThreadHands {
             Reply::Status(StatusCode::NOT_FOUND, _) => Err(Touch::Gone),
             Reply::Status(status, message) => Err(Touch::Failed(lease_failure(status, &message))),
         }
+    }
+}
+
+/// A snapshot of a connected attachment, read without holding the slot.
+struct LiveAttachment {
+    generation: u64,
+    lease_id: String,
+    hand_id: String,
+    principal: String,
+    touched: Instant,
+}
+
+/// Refuses calls that name a hand, and capability requests, while the
+/// running turn is not admitted to the thread's hand. Cells routed to the
+/// hand are already held back by deselecting it.
+struct Admission(Arc<AtomicBool>);
+
+impl Admission {
+    fn admitted(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+const NOT_ADMITTED: &str = "This turn may not use the hand yet; call centaur_hand_checkout first.";
+
+impl HandAuthorizer for Admission {
+    fn authorize_request<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _hand: &'a str,
+        _capability: &'a str,
+        _reason: &'a str,
+    ) -> HostFuture<'a, HandRequestDecision> {
+        let admitted = self.admitted();
+        Box::pin(async move {
+            if admitted {
+                HandRequestDecision::Allow
+            } else {
+                HandRequestDecision::Deny(NOT_ADMITTED.to_owned())
+            }
+        })
+    }
+
+    fn authorize_call<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _hand: &'a str,
+        _name: &'a str,
+        _input: &'a Value,
+    ) -> HostFuture<'a, HandCallDecision> {
+        let admitted = self.admitted();
+        Box::pin(async move {
+            if admitted {
+                HandCallDecision::Allow
+            } else {
+                HandCallDecision::Refuse(NOT_ADMITTED.to_owned())
+            }
+        })
     }
 }
 
@@ -810,7 +907,7 @@ fn lease_failure(status: StatusCode, message: &str) -> String {
 /// nanocode's plaintext attachment targets must be literal loopback hosts,
 /// while the lease names the hand by its pod IP. The relay forwards the
 /// WebSocket bytes unchanged; the hand token still authenticates the
-/// handshake. Dropping it closes the listener and every open connection.
+/// handshake. It serves one connection; dropping it closes that connection.
 struct Relay {
     /// `ws://127.0.0.1:<port>/`, what the runner pool connects to.
     endpoint: String,
@@ -853,22 +950,18 @@ impl Hands {
             if sender.send(Ok(local)).is_err() {
                 return;
             }
-            // The relay owns every connection: dropping it drops this
-            // JoinSet, which aborts each pump and closes the socket.
-            let mut connections = tokio::task::JoinSet::new();
-            loop {
-                let Ok((mut downstream, _)) = listener.accept().await else {
-                    break;
-                };
-                connections.spawn(async move {
-                    let Ok(mut upstream) = tokio::net::TcpStream::connect(upstream).await else {
-                        return;
-                    };
-                    let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
-                });
-                while connections.try_join_next().is_some() {}
-            }
-            connections.abort_all();
+            // nanocode dials a hand once and never redials it (a reconnect is
+            // a new checkout with a new relay), so the relay serves exactly
+            // one connection: the listener closes as soon as it is accepted,
+            // and the task ends with the connection.
+            let Ok((mut downstream, _)) = listener.accept().await else {
+                return;
+            };
+            drop(listener);
+            let Ok(mut upstream) = tokio::net::TcpStream::connect(upstream).await else {
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
         });
         let local = receiver
             .await
@@ -903,7 +996,7 @@ fn endpoint_parts(url: &str) -> Result<(String, u16), String> {
 }
 
 enum Reply {
-    /// A successful response, with its JSON body (`null` when empty).
+    /// A successful response, with its JSON body.
     Ok(Value),
     /// A non-2xx status and the body's error message.
     Status(StatusCode, String),
@@ -937,7 +1030,7 @@ impl Hands {
                         timeout.as_secs()
                     )
                 } else {
-                    format!("The hand service is unreachable: {error}")
+                    format!("The hand service is unreachable: {}", without_url(&error))
                 }
             };
             let mut response = request.send().await.map_err(unreachable)?;
@@ -958,9 +1051,6 @@ impl Hands {
             if !status.is_success() {
                 return Ok(Reply::Status(status, error_message(&bytes)));
             }
-            if bytes.iter().all(u8::is_ascii_whitespace) {
-                return Ok(Reply::Ok(Value::Null));
-            }
             serde_json::from_slice(&bytes)
                 .map(Reply::Ok)
                 .map_err(|error| format!("The hand service answered unreadable JSON: {error}"))
@@ -976,36 +1066,6 @@ fn too_large() -> String {
         "The hand service's answer is larger than {} KiB.",
         MAX_RESPONSE_BYTES / 1024
     )
-}
-
-/// The `error` of a JSON error body, or its text, shortened.
-fn error_message(bytes: &[u8]) -> String {
-    let text = serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
-    let text = text.trim();
-    match text.char_indices().nth(500) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
-/// A tokio task the dropped future cancels.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
-
-impl<T> Future for AbortOnDrop<T> {
-    type Output = Result<T, tokio::task::JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(context)
-    }
-}
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 #[cfg(test)]
@@ -1143,7 +1203,7 @@ pub(crate) mod tests {
         ] {
             let thread = hands.thread("thread-1", "session-1", Arc::new(Fixed(running)));
             thread.bind(RunnerPool::new());
-            let tool = thread.tools().into_iter().next().unwrap();
+            let tool = thread.tool();
             let output = executor.block_on(async {
                 tool.execute(
                     ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap()),
@@ -1282,9 +1342,9 @@ pub(crate) mod tests {
         assert_eq!(touches[0].2, json!("hls_1"));
     }
 
-    /// A turn that may not use the hand (no hands token, an expired one, or one
-    /// for another principal) lets it go before the model can reach it, and
-    /// leaves the lease alone.
+    /// A running turn that may not use the hand (no hands token, an expired
+    /// one, or one for another principal) lets it go, and leaves the lease
+    /// alone.
     #[test]
     fn a_turn_without_access_to_the_hand_lets_it_go() {
         let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1301,7 +1361,6 @@ pub(crate) mod tests {
         };
         let expired = hands_token("hands-token", now_secs() - 1);
         for turn in [
-            None,
             Some(running("exe_2", None)),
             Some(running("exe_2", Some(expired))),
             Some(running("exe_2", Some(other_principal))),
@@ -1328,6 +1387,75 @@ pub(crate) mod tests {
                 .all(|call| call.0 == format!("POST {LEASES_PATH}")),
             "letting a hand go locally never releases or touches its lease: {seen:?}"
         );
+    }
+
+    /// From the moment a turn starts until its access is confirmed, nothing
+    /// reaches the hand: cells are not routed to it, and a call that names it
+    /// is refused. A confirmed turn restores both; when the turn already ended
+    /// the hand stays attached and held back for the next turn.
+    #[test]
+    fn a_starting_turn_is_held_back_until_its_access_is_confirmed() {
+        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
+        let executor = executor();
+        let (endpoint, workspace, _home) = start_hand(&executor);
+        let seen = Seen::default();
+        let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
+        let hands =
+            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
+        let token = hands_token("hands-token", now_secs() + 600);
+        let log = Arc::new(Mutex::new(Some(running("exe_1", Some(token.clone())))));
+        let pool = RunnerPool::new();
+        let thread = hands.thread("thread-1", "session-1", Arc::new(Shared(Arc::clone(&log))));
+        thread.bind(pool.clone());
+        executor.block_on(async {
+            thread.checkout(None, &token).await.unwrap();
+            let hand = ExecutorSelection::Executor("hnd_1".into());
+            assert_eq!(pool.code_mode_executors().selection("session-1"), hand);
+
+            // The next turn starts: held back before anything else runs.
+            thread.suspend();
+            assert_eq!(
+                pool.code_mode_executors().selection("session-1"),
+                ExecutorSelection::Local
+            );
+            let named = pool
+                .code_mode_executors()
+                .call_on(
+                    "hnd_1",
+                    "exec_command",
+                    json!({"cmd": "touch named"}),
+                    ToolContext::new("luna", "session-1", "call", &[], usize::MAX),
+                )
+                .await;
+            assert!(
+                !named.success,
+                "a call naming the hand ran: {}",
+                output_text(&named)
+            );
+            assert!(
+                output_text(&named).contains("may not use the hand"),
+                "{}",
+                output_text(&named)
+            );
+            assert!(!workspace.path().join("named").exists());
+
+            // Its access is confirmed: routed and callable again.
+            thread.turn_started().await;
+            assert_eq!(pool.code_mode_executors().selection("session-1"), hand);
+            run_cell(&pool, "touch confirmed").await;
+            assert!(workspace.path().join("confirmed").exists());
+
+            // A turn that already ended by the time of the check: the hand
+            // stays attached but held back.
+            thread.suspend();
+            *log.lock().unwrap() = None;
+            thread.turn_started().await;
+            assert!(thread.slot().is_some());
+            assert_eq!(
+                pool.code_mode_executors().selection("session-1"),
+                ExecutorSelection::Local
+            );
+        });
     }
 
     /// A session log whose running turn a test changes.
@@ -1384,7 +1512,7 @@ pub(crate) mod tests {
         let hands =
             Arc::new(Hands::new("http://127.0.0.1:1", tokio_runtime.handle().clone()).unwrap());
         let thread = hands.thread("thread-1", "session-1", Arc::new(Fixed(None)));
-        let tool = thread.tools().into_iter().next().unwrap();
+        let tool = thread.tool();
         let tools = Tools::builder()
             .without_defaults()
             .exposure(ToolExposure::DirectAndCodeMode)

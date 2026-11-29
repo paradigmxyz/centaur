@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, header},
 };
 use centaur_codemode_protocol::token::{
     HANDS_AUDIENCE, TurnClaims, TurnTokenSigner, TurnTokenVerifier, bearer,
@@ -93,22 +93,11 @@ pub(crate) async fn touch_hand_lease(
     Ok(Json(expiry))
 }
 
-pub(crate) async fn release_hand_lease(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(lease_id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let hands = hands(&state)?;
-    let claims = hands.claims(&headers)?;
-    hands
-        .pool
-        .release(&lease_id, &claims.thread_key, claims.principal())
-        .await?;
-    Ok(StatusCode::ACCEPTED)
-}
-
+/// The routes exist only when hands are enabled, so a missing runtime means
+/// api-rs is still starting: a retryable 503, never a 404 that a caller could
+/// read as "this lease is gone".
 fn hands(state: &AppState) -> Result<HandsRuntime, ApiError> {
     state
         .hands()
-        .ok_or_else(|| ApiError::NotFound("hands are not enabled".to_owned()))
+        .ok_or_else(|| ApiError::ServiceUnavailable("api-rs is still starting".to_owned()))
 }
