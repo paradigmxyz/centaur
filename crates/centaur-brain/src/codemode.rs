@@ -964,6 +964,12 @@ pub(crate) mod tests {
             assert_eq!(parts.gate.effect(tools::EXECUTE), EffectClass::External);
             assert!(parts.gate.effect(tools::EXECUTE).needs_row());
             assert!(!parts.gate.effect(tools::SEARCH).needs_row());
+            // The first store in the process starts nanocode's shared store
+            // runtime from a task on this runtime. Wait for the store to answer
+            // so that task runs before this runtime drops; otherwise later
+            // stores in this test binary report "shared durability store
+            // stopped".
+            assert!(parts.store.summary(&session_id).await.unwrap().is_none());
         });
     }
 
