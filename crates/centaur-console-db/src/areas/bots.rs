@@ -369,44 +369,46 @@ pub async fn create_bot(
         .map_err(|error| BotError::Internal(format!("failed to create bot principal: {error:?}")))?;
     let principal_id = principal.row.id;
 
-    let now = timestamp::now();
-    let mut tx = pool.begin().await?;
-    let insert_result = sqlx::query_as::<_, BotRow>(&format!(
-        "INSERT INTO public.bots (
-            slug, name, description, principal_id, system_prompt, access_mode,
-            slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
-            enabled, created_by_id, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-         RETURNING {BOT_COLUMNS}"
-    ))
-    .bind(&slug)
-    .bind(&name)
-    .bind(&description)
-    .bind(principal_id)
-    .bind(&system_prompt)
-    .bind(&access_mode)
-    .bind(&slack_app_id)
-    .bind(&slack_bot_user_id)
-    .bind(&encrypted_token)
-    .bind(&encrypted_secret)
-    .bind(input.enabled)
-    .bind(created_by)
-    .bind(now)
-    .bind(now)
-    .fetch_one(&mut *tx)
+    let persist_result: std::result::Result<BotRow, sqlx::Error> = async {
+        let now = timestamp::now();
+        let mut tx = pool.begin().await?;
+        let row = sqlx::query_as::<_, BotRow>(&format!(
+            "INSERT INTO public.bots (
+                slug, name, description, principal_id, system_prompt, access_mode,
+                slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
+                enabled, created_by_id, created_at, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+             RETURNING {BOT_COLUMNS}"
+        ))
+        .bind(&slug)
+        .bind(&name)
+        .bind(&description)
+        .bind(principal_id)
+        .bind(&system_prompt)
+        .bind(&access_mode)
+        .bind(&slack_app_id)
+        .bind(&slack_bot_user_id)
+        .bind(&encrypted_token)
+        .bind(&encrypted_secret)
+        .bind(input.enabled)
+        .bind(created_by)
+        .bind(now)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        replace_allowed_roles(&mut tx, row.id, &allowed_role_ids, now).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
     .await;
 
-    let row = match insert_result {
+    let row = match persist_result {
         Ok(row) => row,
         Err(error) => {
-            let _ = tx.rollback().await;
             let _ = delete_principal(pool, &principal).await;
             return Err(BotError::Database(error));
         }
     };
-
-    replace_allowed_roles(&mut tx, row.id, &allowed_role_ids, now).await?;
-    tx.commit().await?;
 
     show_bot(pool, &BotModel::oid(row.id)).await
 }
@@ -615,39 +617,11 @@ pub async fn find_bot_runtime_by_slug(
     }))
 }
 
-/// Look up a bot's decrypted Slack bot token by its principal OID or foreign ID.
-/// Used by `/api/slack/*` proxy routes so bot tool calls act as the bot's Slack app.
-pub async fn find_bot_slack_token_by_principal_ident(
-    pool: &PgPool,
-    principal_ident: &str,
-) -> Result<Option<String>> {
-    let principal_id = if let Some(id) = PrincipalModel::decode_oid(principal_ident) {
-        id
-    } else {
-        let Some(id): Option<i64> =
-            sqlx::query_scalar("SELECT id FROM public.principals WHERE foreign_id = $1")
-                .bind(principal_ident)
-                .fetch_optional(pool)
-                .await?
-        else {
-            return Ok(None);
-        };
-        id
-    };
-    let enc_token: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT slack_bot_token FROM public.bots WHERE principal_id = $1 AND enabled = true",
-    )
-    .bind(principal_id)
-    .fetch_optional(pool)
-    .await?;
-    match enc_token.flatten() {
-        Some(ciphertext) => Ok(Some(encryption::decrypt(&ciphertext)?)),
-        None => Ok(None),
-    }
-}
-
 /// Resolve the Console roles held by the Slack acting user's `slack_dm` principal
 /// and the Slack channel's `slack_channel` principal.
+///
+/// Requires `slack_team_id` so user/channel lookups never match principals from
+/// another Slack workspace.
 pub async fn resolve_slack_caller_roles(
     pool: &PgPool,
     slack_team_id: Option<&str>,
@@ -655,39 +629,25 @@ pub async fn resolve_slack_caller_roles(
     slack_channel_id: Option<&str>,
 ) -> Result<SlackCallerRoles> {
     let mut roles = SlackCallerRoles::default();
+    let Some(team_id) = slack_team_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(roles);
+    };
 
     if let Some(user_id) = slack_user_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let user_rows: Vec<RoleIdNameRow> = if let Some(team_id) =
-            slack_team_id.map(str::trim).filter(|s| !s.is_empty())
-        {
-            sqlx::query_as(
-                "SELECT DISTINCT r.id, r.foreign_id, r.name
-                 FROM public.principals p
-                 JOIN public.principal_roles pr ON pr.principal_id = p.id
-                 JOIN public.roles r ON r.id = pr.role_id
-                 WHERE p.kind = 'slack_dm'
-                   AND p.slack_user_id = $1
-                   AND (p.slack_team_id = $2 OR p.slack_team_id IS NULL)
-                 ORDER BY r.id ASC",
-            )
-            .bind(user_id)
-            .bind(team_id)
-            .fetch_all(pool)
-            .await?
-        } else {
-            sqlx::query_as(
-                "SELECT DISTINCT r.id, r.foreign_id, r.name
-                 FROM public.principals p
-                 JOIN public.principal_roles pr ON pr.principal_id = p.id
-                 JOIN public.roles r ON r.id = pr.role_id
-                 WHERE p.kind = 'slack_dm'
-                   AND p.slack_user_id = $1
-                 ORDER BY r.id ASC",
-            )
-            .bind(user_id)
-            .fetch_all(pool)
-            .await?
-        };
+        let user_rows: Vec<RoleIdNameRow> = sqlx::query_as(
+            "SELECT DISTINCT r.id, r.foreign_id, r.name
+             FROM public.principals p
+             JOIN public.principal_roles pr ON pr.principal_id = p.id
+             JOIN public.roles r ON r.id = pr.role_id
+             WHERE p.kind = 'slack_dm'
+               AND p.slack_user_id = $1
+               AND p.slack_team_id = $2
+             ORDER BY r.id ASC",
+        )
+        .bind(user_id)
+        .bind(team_id)
+        .fetch_all(pool)
+        .await?;
         for row in user_rows {
             roles.user_role_ids.push(row.id);
             if let Some(label) = row.foreign_id.or(row.name) {
@@ -707,9 +667,11 @@ pub async fn resolve_slack_caller_roles(
              JOIN public.roles r ON r.id = pr.role_id
              WHERE p.kind = 'slack_channel'
                AND p.slack_channel_id = $1
+               AND (p.slack_team_id = $2 OR p.slack_team_id IS NULL)
              ORDER BY r.id ASC",
         )
         .bind(channel_id)
+        .bind(team_id)
         .fetch_all(pool)
         .await?;
         for row in channel_rows {
@@ -752,7 +714,7 @@ async fn replace_allowed_roles(
     bot_id: i64,
     role_ids: &[i64],
     now: PrimitiveDateTime,
-) -> Result<()> {
+) -> std::result::Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM public.bot_allowed_roles WHERE bot_id = $1")
         .bind(bot_id)
         .execute(&mut *conn)

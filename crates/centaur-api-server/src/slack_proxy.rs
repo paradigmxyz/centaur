@@ -181,8 +181,6 @@ struct SlackUsersQuery {
 
 #[derive(Debug, Deserialize)]
 struct SlackFileProxyClaims {
-    #[serde(default)]
-    sub: Option<String>,
     slack: SlackProxyClaims,
 }
 
@@ -350,7 +348,6 @@ struct SlackResponseMetadata {
 }
 
 async fn upload_slack_file(
-    axum::extract::State(state): axum::extract::State<AppState>,
     headers: HeaderMap,
     Query(query): Query<SlackFileUploadQuery>,
     body: Body,
@@ -364,8 +361,7 @@ async fn upload_slack_file(
     if let Some(content_type) = query.content_type.as_deref() {
         validate_content_type(content_type)?;
     }
-    let config = slack_proxy_config_for_principal(&state, claims.sub.as_deref()).await?;
-    let config = &config;
+    let config = slack_proxy_config()?;
     let content_length = content_length(&headers)?;
     ensure_upload_size(content_length, config.max_upload_bytes)?;
     let client = http_client();
@@ -695,7 +691,6 @@ fn paginate_slack_channels(
 }
 
 async fn get_slack_channel_history(
-    axum::extract::State(state): axum::extract::State<AppState>,
     headers: HeaderMap,
     Path(channel_id): Path<String>,
     Query(query): Query<SlackChannelHistoryQuery>,
@@ -704,8 +699,7 @@ async fn get_slack_channel_history(
     validate_slack_channel_id(&channel_id)?;
     validate_slack_channel_history_query(&query)?;
 
-    let config = slack_proxy_config_for_principal(&state, claims.sub.as_deref()).await?;
-    let config = &config;
+    let config = slack_proxy_config()?;
     let client = http_client();
     ensure_slack_channel_allowed(
         &claims,
@@ -720,7 +714,6 @@ async fn get_slack_channel_history(
 }
 
 async fn get_slack_channel_members(
-    axum::extract::State(state): axum::extract::State<AppState>,
     headers: HeaderMap,
     Path(channel_id): Path<String>,
     Query(query): Query<SlackChannelMembersQuery>,
@@ -729,8 +722,7 @@ async fn get_slack_channel_members(
     validate_slack_channel_id(&channel_id)?;
     validate_slack_channel_members_query(&query)?;
 
-    let config = slack_proxy_config_for_principal(&state, claims.sub.as_deref()).await?;
-    let config = &config;
+    let config = slack_proxy_config()?;
     let client = http_client();
     ensure_slack_channel_allowed(
         &claims,
@@ -745,7 +737,6 @@ async fn get_slack_channel_members(
 }
 
 async fn get_slack_thread_replies(
-    axum::extract::State(state): axum::extract::State<AppState>,
     headers: HeaderMap,
     Path((channel_id, thread_ts)): Path<(String, String)>,
     Query(query): Query<SlackChannelHistoryQuery>,
@@ -755,8 +746,7 @@ async fn get_slack_thread_replies(
     validate_slack_thread_ts(&thread_ts)?;
     validate_slack_channel_history_query(&query)?;
 
-    let config = slack_proxy_config_for_principal(&state, claims.sub.as_deref()).await?;
-    let config = &config;
+    let config = slack_proxy_config()?;
     let client = http_client();
     ensure_slack_channel_allowed(
         &claims,
@@ -834,12 +824,10 @@ async fn slack_message_permalink(
 }
 
 async fn add_slack_reaction(
-    axum::extract::State(state): axum::extract::State<AppState>,
     headers: HeaderMap,
     Path((channel_id, message_ts, name)): Path<(String, String, String)>,
 ) -> Result<Json<SlackReactionResponse>, ApiError> {
     handle_slack_reaction(
-        &state,
         &headers,
         SlackReactionAction::Add,
         channel_id,
@@ -850,12 +838,10 @@ async fn add_slack_reaction(
 }
 
 async fn remove_slack_reaction(
-    axum::extract::State(state): axum::extract::State<AppState>,
     headers: HeaderMap,
     Path((channel_id, message_ts, name)): Path<(String, String, String)>,
 ) -> Result<Json<SlackReactionResponse>, ApiError> {
     handle_slack_reaction(
-        &state,
         &headers,
         SlackReactionAction::Remove,
         channel_id,
@@ -866,7 +852,6 @@ async fn remove_slack_reaction(
 }
 
 async fn handle_slack_reaction(
-    state: &AppState,
     headers: &HeaderMap,
     action: SlackReactionAction,
     channel_id: String,
@@ -877,12 +862,11 @@ async fn handle_slack_reaction(
     validate_slack_channel_id(&channel_id)?;
     validate_slack_thread_ts(&message_ts)?;
     let name = normalize_slack_reaction_name(name)?;
-    let config = slack_proxy_config_for_principal(state, claims.sub.as_deref()).await?;
 
     let changed = authorized_slack_reaction(
         &claims,
         http_client(),
-        &config,
+        slack_proxy_config()?,
         action,
         &channel_id,
         &message_ts,
@@ -1140,27 +1124,10 @@ fn slack_public_channel_cache() -> &'static SlackPublicChannelCache {
 }
 
 // No Debug derive: bot_token must not end up in logs via {:?} formatting.
-#[derive(Clone)]
 struct SlackFileProxyConfig {
     api_url: String,
     bot_token: String,
     max_upload_bytes: u64,
-}
-
-async fn slack_proxy_config_for_principal(
-    state: &AppState,
-    principal_ident: Option<&str>,
-) -> Result<SlackFileProxyConfig, ApiError> {
-    let mut config = slack_proxy_config()?.clone();
-    if let Some(ident) = principal_ident
-        && let Ok(pool) = state.console_db()
-        && let Ok(Some(bot_token)) =
-            centaur_console_db::areas::bots::find_bot_slack_token_by_principal_ident(&pool, ident)
-                .await
-    {
-        config.bot_token = bot_token;
-    }
-    Ok(config)
 }
 
 fn slack_proxy_config() -> Result<&'static SlackFileProxyConfig, ApiError> {
@@ -1801,7 +1768,6 @@ fn authorize_slack_file_proxy(headers: &HeaderMap) -> Result<SlackFileProxyClaim
     let claims = verify_sandbox_token(token, &config)
         .ok_or_else(|| ApiError::Unauthorized("invalid JWT".to_owned()))?;
     Ok(SlackFileProxyClaims {
-        sub: Some(claims.sub),
         slack: SlackProxyClaims {
             upload_channels: claims.slack.upload_channels,
             download_channels: claims.slack.download_channels,
@@ -2230,7 +2196,6 @@ mod tests {
 
     fn test_claims() -> SlackFileProxyClaims {
         SlackFileProxyClaims {
-            sub: None,
             slack: SlackProxyClaims {
                 upload_channels: vec![],
                 download_channels: vec![],
@@ -2288,7 +2253,6 @@ mod tests {
     #[test]
     fn extracts_deduped_channel_ids_from_all_slack_claims() {
         let claims = SlackFileProxyClaims {
-            sub: None,
             slack: SlackProxyClaims {
                 upload_channels: vec!["C123456789".to_owned()],
                 download_channels: vec!["G123456789".to_owned(), "C123456789".to_owned()],
@@ -2309,7 +2273,6 @@ mod tests {
     #[test]
     fn channel_item_enriches_slack_metadata_with_permissions() {
         let claims = SlackFileProxyClaims {
-            sub: None,
             slack: SlackProxyClaims {
                 upload_channels: vec!["C123456789".to_owned()],
                 download_channels: vec![],
@@ -2436,7 +2399,6 @@ mod tests {
             max_upload_bytes: 1,
         };
         let mut claims = SlackFileProxyClaims {
-            sub: None,
             slack: SlackProxyClaims {
                 upload_channels: vec![],
                 download_channels: vec![],
@@ -3139,7 +3101,6 @@ mod tests {
             );
         let (config, server) = spawn_slack_api(app).await;
         let claims = |upload: &[&str], history: &[&str]| SlackFileProxyClaims {
-            sub: None,
             slack: SlackProxyClaims {
                 upload_channels: upload.iter().map(|id| (*id).to_owned()).collect(),
                 // Download never grants either operation.
@@ -3228,14 +3189,12 @@ mod tests {
                 "eyes".to_owned(),
             ))
         };
-        let state =
-            axum::extract::State(AppState::unready(crate::ApiAuthConfig::testing("test-secret")));
         assert!(matches!(
-            add_slack_reaction(state.clone(), HeaderMap::new(), reaction()).await,
+            add_slack_reaction(HeaderMap::new(), reaction()).await,
             Err(ApiError::Unauthorized(_))
         ));
         assert!(matches!(
-            remove_slack_reaction(state, HeaderMap::new(), reaction()).await,
+            remove_slack_reaction(HeaderMap::new(), reaction()).await,
             Err(ApiError::Unauthorized(_))
         ));
         assert!(matches!(

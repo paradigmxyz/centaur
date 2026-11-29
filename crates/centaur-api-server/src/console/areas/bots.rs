@@ -134,65 +134,75 @@ fn slack_setup_for_bot(bot: &BotPayload) -> BotSlackSetup {
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| "https://your-centaur-host".to_owned());
     let webhook_url = format!("{base_url}/api/webhooks/slack/bots/{}", bot.slug);
-    let display_name = bot.name.replace('"', "\\\"");
     let description = bot
         .description
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Centaur Slack bot")
-        .replace('"', "\\\"");
-    let manifest_yaml = format!(
-        r#"display_information:
-  name: "{display_name}"
-  description: "{description}"
-features:
-  app_home:
-    messages_tab_enabled: true
-    messages_tab_read_only_enabled: false
-  assistant_view:
-    assistant_description: "{description}"
-  bot_user:
-    display_name: "{display_name}"
-    always_online: true
-oauth_config:
-  scopes:
-    bot:
-      - app_mentions:read
-      - assistant:write
-      - channels:history
-      - channels:read
-      - chat:write
-      - files:read
-      - files:write
-      - groups:history
-      - groups:read
-      - im:history
-      - im:read
-      - im:write
-      - mpim:history
-      - mpim:read
-      - reactions:read
-      - reactions:write
-      - users:read
-settings:
-  event_subscriptions:
-    request_url: "{webhook_url}"
-    bot_events:
-      - app_mention
-      - assistant_thread_started
-      - assistant_thread_context_changed
-      - message.channels
-      - message.groups
-      - message.im
-      - message.mpim
-  interactivity:
-    is_enabled: true
-    request_url: "{webhook_url}"
-  org_deploy_enabled: false
-  socket_mode_enabled: false
-"#
-    );
+        .unwrap_or("Centaur Slack bot");
+    let manifest = json!({
+        "display_information": {
+            "name": bot.name,
+            "description": description,
+        },
+        "features": {
+            "app_home": {
+                "messages_tab_enabled": true,
+                "messages_tab_read_only_enabled": false,
+            },
+            "assistant_view": {
+                "assistant_description": description,
+            },
+            "bot_user": {
+                "display_name": bot.name,
+                "always_online": true,
+            },
+        },
+        "oauth_config": {
+            "scopes": {
+                "bot": [
+                    "app_mentions:read",
+                    "assistant:write",
+                    "channels:history",
+                    "channels:read",
+                    "chat:write",
+                    "files:read",
+                    "files:write",
+                    "groups:history",
+                    "groups:read",
+                    "im:history",
+                    "im:read",
+                    "im:write",
+                    "mpim:history",
+                    "mpim:read",
+                    "reactions:read",
+                    "reactions:write",
+                    "users:read",
+                ],
+            },
+        },
+        "settings": {
+            "event_subscriptions": {
+                "request_url": webhook_url,
+                "bot_events": [
+                    "app_mention",
+                    "assistant_thread_started",
+                    "assistant_thread_context_changed",
+                    "message.channels",
+                    "message.groups",
+                    "message.im",
+                    "message.mpim",
+                ],
+            },
+            "interactivity": {
+                "is_enabled": true,
+                "request_url": webhook_url,
+            },
+            "org_deploy_enabled": false,
+            "socket_mode_enabled": false,
+        },
+    });
+    let manifest_yaml = serde_yaml::to_string(&manifest).unwrap_or_default();
     let manifest_url = format!(
         "https://api.slack.com/apps?new_app=1&manifest_yaml={}",
         urlencoding::encode(&manifest_yaml)

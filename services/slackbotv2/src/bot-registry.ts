@@ -38,6 +38,7 @@ export type BotRegistry = {
 }
 
 const DEFAULT_POLL_INTERVAL_MS = 30_000
+const UNKNOWN_SLUG_REFRESH_COOLDOWN_MS = 5_000
 
 function botFingerprint(bot: ActiveSlackBotConfig): string {
   return createHash('sha256')
@@ -64,6 +65,7 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
   const bots = new Map<string, ManagedBot>()
   let timer: ReturnType<typeof setInterval> | undefined
   let refreshing: Promise<void> | undefined
+  let lastOnDemandRefreshAt = 0
 
   async function fetchActiveBots(): Promise<ActiveSlackBotConfig[] | undefined> {
     const url = new URL('/api/slack/bots', baseOptions.apiUrl.endsWith('/') ? baseOptions.apiUrl : `${baseOptions.apiUrl}/`)
@@ -184,8 +186,12 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
     const normalized = slug.trim().toLowerCase()
     let bot = bots.get(normalized)?.instance
     if (!bot) {
-      await refresh()
-      bot = bots.get(normalized)?.instance
+      const now = Date.now()
+      if (now - lastOnDemandRefreshAt >= UNKNOWN_SLUG_REFRESH_COOLDOWN_MS) {
+        lastOnDemandRefreshAt = now
+        await refresh()
+        bot = bots.get(normalized)?.instance
+      }
     }
     if (!bot) {
       return new Response(JSON.stringify({ error: `Unknown bot: ${normalized}` }), {

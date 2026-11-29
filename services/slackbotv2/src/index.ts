@@ -929,13 +929,27 @@ async function interruptThreadExecution(
   traceLog(options, 'slackbotv2_stop_command_started', trace, { trigger })
   const latest = (await thread.state) ?? {}
   const reason = `Interrupted from Slack by ${trace.slackUserId ?? 'unknown user'}`
+  const slackChannelId = thread.channelId?.split(':').pop()
+  const interruptMetadata = {
+    ...(trace.slackUserId ? { slack_user_id: trace.slackUserId } : {}),
+    ...(slackChannelId ? { slack_channel_id: slackChannelId } : {}),
+    ...(options.slackHomeTeamId ? { slack_team_id: options.slackHomeTeamId } : {})
+  }
   try {
-    // Record the stop before interrupting: an execution api-rs has not
-    // started yet sees it in its handoff (see stopRequestedFor), and one it
-    // has started is visible to the interrupt below. A stop also ends
-    // proactive replies until the next mention.
-    await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
-    const response = await interruptSessionExecution(options, thread.id, reason)
+    // For named bots, authorize the interrupt on api-rs before mutating thread state
+    // so an unauthorized caller cannot silence or poison an active bot thread.
+    if (!options.botSlug) {
+      await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
+    }
+    const response = await interruptSessionExecution(
+      options,
+      thread.id,
+      reason,
+      Object.keys(interruptMetadata).length > 0 ? interruptMetadata : undefined
+    )
+    if (options.botSlug) {
+      await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
+    }
     // With nothing interrupted, a handoff may still own this state.
     if (response.interrupted) {
       await thread.setState({

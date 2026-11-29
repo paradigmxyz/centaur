@@ -332,7 +332,7 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .methods(
             "/api/slack/bots",
             get(get_active_slack_bots),
-            [(Method::GET, Capability::SlackExternalTeamsRead)],
+            [(Method::GET, Capability::SlackBotsRead)],
         )
         .merge_guarded(slack_proxy_router(), Capability::SlackProxy)
         .methods(
@@ -564,6 +564,7 @@ fn session_thread_key_from_path(path: &str) -> Option<ThreadKey> {
 
 async fn create_or_get_session(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<CreateSessionRequest>,
@@ -575,8 +576,14 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
+    let target = SessionTarget::for_create(&thread_key, request.bot.as_deref())?;
     let outcome = match api_client {
         Some(Extension(client)) => {
+            if matches!(target, SessionTarget::SlackBot { .. }) {
+                return Err(ApiError::Forbidden(
+                    "named Slack bot sessions may only be created by Slack ingress".to_owned(),
+                ));
+            }
             let bound = match runtime.session(&thread_key).await {
                 Ok(session) => session.iron_control_principal,
                 Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
@@ -601,33 +608,32 @@ async fn create_or_get_session(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
-        None if request.bot.is_some() => {
-            let bot_slug = request.bot.as_deref().unwrap_or_default().trim();
-            let (bot, _caller_roles) =
-                admit_slack_bot(&state, bot_slug, request.metadata.as_ref()).await?;
-            let metadata = merge_bot_metadata(request.metadata, &bot);
-            runtime
-                .create_or_get_session_with_principal(
-                    &thread_key,
-                    &harness_type,
-                    request.persona_id.as_deref(),
-                    Some(metadata),
-                    on_harness_conflict,
-                    Some(&bot.principal_foreign_id),
-                )
-                .await?
-        }
-        None => {
-            runtime
-                .create_or_get_admitted_session(
-                    &thread_key,
-                    &harness_type,
-                    request.persona_id.as_deref(),
-                    request.metadata,
-                    on_harness_conflict,
-                )
-                .await?
-        }
+        None => match target.admit(&state, &caller, request.metadata.as_ref()).await? {
+            Some(admitted) => {
+                let metadata = merge_bot_metadata(request.metadata, &admitted.bot);
+                runtime
+                    .create_or_get_session_with_principal(
+                        &thread_key,
+                        &harness_type,
+                        request.persona_id.as_deref(),
+                        Some(metadata),
+                        on_harness_conflict,
+                        Some(admitted.principal_foreign_id()),
+                    )
+                    .await?
+            }
+            None => {
+                runtime
+                    .create_or_get_admitted_session(
+                        &thread_key,
+                        &harness_type,
+                        request.persona_id.as_deref(),
+                        request.metadata,
+                        on_harness_conflict,
+                    )
+                    .await?
+            }
+        },
     };
     let persona_model = runtime.persona_model(&outcome.session).map(str::to_owned);
     Ok(Json(CreateSessionResponse {
@@ -737,10 +743,20 @@ async fn get_session_context(
 
 async fn append_messages(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    let caller_metadata = request
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == centaur_session_core::MessageRole::User)
+        .map(|m| &m.metadata);
+    SessionTarget::from_thread_key(&thread_key)
+        .admit(&state, &caller, caller_metadata)
+        .await?;
     let outcome = state
         .runtime()?
         .append_messages_with_steering(&thread_key, &request.messages)
@@ -769,9 +785,11 @@ async fn execute_session(
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
     let mut input_lines = request.input_lines;
-    if let Some(bot_slug) = thread_key.slack_bot_slug() {
-        let (_bot, caller_roles) = admit_slack_bot(&state, bot_slug, metadata.as_ref()).await?;
-        inject_verified_caller_roles(&mut input_lines, bot_slug, &caller_roles);
+    if let Some(admitted) = SessionTarget::from_thread_key(&thread_key)
+        .admit(&state, &caller, metadata.as_ref())
+        .await?
+    {
+        inject_verified_caller_roles(&mut input_lines, &admitted.bot.slug, &admitted.caller_roles);
     }
     let execution = runtime
         .enqueue_session_execution(
@@ -823,6 +841,69 @@ async fn get_active_slack_bots(
         .await
         .map_err(|error| ApiError::Internal(format!("failed to load active Slack bots: {error}")))?;
     Ok(Json(serde_json::json!({ "bots": bots })))
+}
+
+enum SessionTarget<'a> {
+    Default,
+    SlackBot { slug: &'a str },
+}
+
+struct AdmittedBotCaller {
+    bot: centaur_console_db::areas::bots::BotSessionRuntime,
+    caller_roles: centaur_console_db::areas::bots::SlackCallerRoles,
+}
+
+impl AdmittedBotCaller {
+    fn principal_foreign_id(&self) -> &str {
+        &self.bot.principal_foreign_id
+    }
+}
+
+impl<'a> SessionTarget<'a> {
+    fn from_thread_key(thread_key: &'a ThreadKey) -> Self {
+        match thread_key.slack_bot_slug() {
+            Some(slug) => Self::SlackBot { slug },
+            None => Self::Default,
+        }
+    }
+
+    fn for_create(
+        thread_key: &'a ThreadKey,
+        requested_bot: Option<&'a str>,
+    ) -> Result<Self, ApiError> {
+        let key_slug = thread_key.slack_bot_slug();
+        let req_slug = requested_bot.map(str::trim);
+        match (key_slug, req_slug) {
+            (None, None) => Ok(Self::Default),
+            (Some(slug), None) => Ok(Self::SlackBot { slug }),
+            (Some(k), Some(r)) if k == r => Ok(Self::SlackBot { slug: k }),
+            (Some(k), Some(r)) => Err(ApiError::BadRequest(format!(
+                "bot {r:?} does not match thread key bot namespace {k:?}"
+            ))),
+            (None, Some(_)) => Err(ApiError::BadRequest(
+                "named bot sessions must use the slack:bot:<slug>:... thread key namespace"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    async fn admit(
+        &self,
+        state: &AppState,
+        caller: &AuthenticatedCaller,
+        metadata: Option<&Value>,
+    ) -> Result<Option<AdmittedBotCaller>, ApiError> {
+        let Self::SlackBot { slug } = *self else {
+            return Ok(None);
+        };
+        if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
+            return Err(ApiError::Forbidden(
+                "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
+            ));
+        }
+        let (bot, caller_roles) = admit_slack_bot(state, slug, metadata).await?;
+        Ok(Some(AdmittedBotCaller { bot, caller_roles }))
+    }
 }
 
 async fn admit_slack_bot(
@@ -960,10 +1041,14 @@ fn sanitize_execute_metadata(
 
 async fn interrupt_session_execution(
     State(state): State<AppState>,
+    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<InterruptSessionExecutionRequest>,
 ) -> Result<Json<InterruptSessionExecutionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    SessionTarget::from_thread_key(&thread_key)
+        .admit(&state, &caller, request.metadata.as_ref())
+        .await?;
     let reason = request
         .reason
         .as_deref()
