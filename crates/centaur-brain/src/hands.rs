@@ -31,8 +31,7 @@ use std::{
 };
 
 use nanocode::{
-    ExecutorSelection, HandAuthorizer, HandCallDecision, HandRequestDecision, HostFuture, Runner,
-    RunnerPool,
+    ExecutorSelection, Runner, RunnerPool,
     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
     turnlog::{EffectClass, Effects},
 };
@@ -137,8 +136,6 @@ impl Hands {
             log,
             pool: OnceLock::new(),
             attached: Mutex::new(None),
-            admitted: Arc::new(AtomicBool::new(false)),
-            epoch: AtomicU64::new(0),
             generations: AtomicU64::new(0),
             checking_out: AtomicBool::new(false),
             touch_interval: TOUCH_INTERVAL,
@@ -243,19 +240,13 @@ pub struct ThreadHands {
     /// The runtime's runner pool, bound once the runtime exists. The hand
     /// attaches to it like any nanocode hand.
     pool: OnceLock<RunnerPool>,
-    /// The thread's attached hand. Never held across an await.
+    /// The thread's attached hand. Never held across an await. A turn
+    /// without access to it never runs while it is attached: see
+    /// [`Self::turn_starting`].
     attached: Mutex<Option<Attached>>,
-    /// Whether the running turn may use the attached hand. Cleared the moment
-    /// a turn starts and set again only once its access is confirmed, so a
-    /// turn never reaches the hand before that check (fail closed).
-    admitted: Arc<AtomicBool>,
-    /// Bumped by every [`Self::suspend`]. An admission carries the epoch it
-    /// was decided in and lands only if no turn has started since, so a slow
-    /// check from one turn can never admit a later turn.
-    epoch: AtomicU64,
     generations: AtomicU64,
-    /// One checkout at a time; the tool is direct-only and not parallel, so
-    /// this is defensive.
+    /// One checkout at a time: a harness may run a turn's tool calls in
+    /// parallel even when a tool asks not to be.
     checking_out: AtomicBool,
     touch_interval: Duration,
 }
@@ -268,60 +259,19 @@ impl ThreadHands {
         }
     }
 
-    /// Bind the runtime's runner pool, once the runtime is built. Explicit
-    /// calls that name a hand go through the pool's authorizer, which refuses
-    /// them while the running turn is not admitted to the hand.
+    /// Bind the runtime's runner pool, once the runtime is built.
     pub fn bind(&self, pool: RunnerPool) {
-        pool.code_mode_executors()
-            .set_authorizer(Some(Arc::new(Admission(Arc::clone(&self.admitted)))));
         if self.pool.set(pool).is_err() {
             warn!(thread_key = %self.thread_key, "the hand runtime was bound twice");
         }
     }
 
-    /// The current turn epoch, for an admission decided in this turn.
-    fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
-
-    /// Route this session's cells to the attachment `generation`, and admit
-    /// calls that name it, if it is still attached and no turn has started
-    /// since `epoch`. The check and the admission happen under the slot lock,
-    /// which [`Self::suspend`] also takes, so the two never interleave.
-    fn admit(&self, pool: &RunnerPool, generation: u64, epoch: u64) -> bool {
-        let slot = self.slot();
-        let Some(attached) = slot.as_ref() else {
-            return false;
-        };
-        if attached.generation != generation || self.epoch() != epoch {
-            return false;
-        }
-        self.admitted.store(true, Ordering::Release);
+    /// Route this session's cells to the hand.
+    fn select(&self, pool: &RunnerPool, hand_id: &str) {
         pool.code_mode_executors().select(
             &self.session_id,
-            Some(ExecutorSelection::Executor(Arc::from(
-                attached.hand_id.as_str(),
-            ))),
+            Some(ExecutorSelection::Executor(Arc::from(hand_id))),
         );
-        true
-    }
-
-    /// A turn is starting: stop routing anything to the hand until
-    /// [`Self::turn_started`] confirms this turn may use it. Synchronous, so it
-    /// takes effect before the turn runs. Returns the new turn's epoch, which
-    /// that turn's check must present to admit it.
-    pub fn suspend(&self) -> u64 {
-        let slot = self.slot();
-        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.admitted.store(false, Ordering::Release);
-        if let (Some(pool), Some(attached)) = (self.pool.get(), slot.as_ref()) {
-            let executors = pool.code_mode_executors();
-            let hand = ExecutorSelection::Executor(Arc::from(attached.hand_id.as_str()));
-            if executors.selection(&self.session_id) == hand {
-                executors.select(&self.session_id, None);
-            }
-        }
-        epoch
     }
 
     fn pool(&self) -> Result<&RunnerPool, String> {
@@ -363,7 +313,6 @@ impl ThreadHands {
             return Err(EXPIRED.to_owned());
         }
         let _checking = CheckingOut::begin(&self.checking_out)?;
-        let epoch = self.epoch();
         let pool = self.pool()?.clone();
         // api-rs answers with the thread's live hand when there is one, and
         // extends it; otherwise it leases a fresh one.
@@ -390,25 +339,25 @@ impl ThreadHands {
                 {
                     attached.expires_at.clone_from(&lease.expires_at);
                     attached.touched = Instant::now();
-                    Some((attached.generation, summary(attached)))
+                    Some(summary(attached))
                 }
                 _ => None,
             }
         };
-        if let Some((generation, summary)) = reused {
-            self.admit(&pool, generation, epoch);
+        if let Some(summary) = reused {
+            self.select(&pool, &summary.hand_id);
             return Ok(description(&summary, true));
         }
         // An attachment to an older lease, or one whose connection dropped,
         // is stale: let it go before attaching the thread's current hand.
         self.detach(&pool, None).await;
-        let summary = self.attach(&pool, lease, epoch).await?;
+        let summary = self.attach(&pool, lease).await?;
         Ok(description(&summary, false))
     }
 
     /// Connect to a leased hand, route this session's cells to it, and give it
     /// the lease's placeholder environment.
-    async fn attach(&self, pool: &RunnerPool, lease: Lease, epoch: u64) -> Result<Summary, String> {
+    async fn attach(&self, pool: &RunnerPool, lease: Lease) -> Result<Summary, String> {
         // nanocode refuses a plaintext attachment whose host is not literal
         // loopback, and a hand is addressed by its pod IP: relay through a
         // local listener.
@@ -448,9 +397,8 @@ impl ThreadHands {
             _relay: relay,
         };
         let summary = summary(&attached);
-        let generation = attached.generation;
         *self.slot() = Some(attached);
-        self.admit(pool, generation, epoch);
+        self.select(pool, &lease.hand_id);
         info!(
             thread_key = %self.thread_key,
             hand_id = %lease.hand_id,
@@ -506,7 +454,6 @@ impl ThreadHands {
         let Some(attached) = taken else {
             return;
         };
-        self.admitted.store(false, Ordering::Release);
         let executors = pool.code_mode_executors();
         let name: Arc<str> = Arc::from(attached.hand_id.as_str());
         if executors.selection(&self.session_id) == ExecutorSelection::Executor(name) {
@@ -520,50 +467,44 @@ impl ThreadHands {
         info!(thread_key = %self.thread_key, "hand detached");
     }
 
-    /// A turn started running, and [`Self::suspend`] already stopped routing to
-    /// the hand. Admit the turn to the hand again only if it carries a live
-    /// hands token for the principal the hand is bound to; otherwise, or when
-    /// the hand's connection dropped, let the hand go locally (the next
-    /// checkout attaches the thread's current hand or a new one). A permitted
-    /// turn counts as use, extending the lease at most once per touch interval.
-    /// Runs detached, so a turn never waits on the lease API.
-    pub async fn turn_started(&self, epoch: u64) {
-        let Ok(pool) = self.pool().cloned() else {
-            return;
-        };
+    /// A turn is about to run with `token`. The turn may use the attached hand
+    /// only with a live hands token for the principal the hand is bound to;
+    /// otherwise, or when the hand's connection dropped, the hand is let go
+    /// locally before the turn runs (the next checkout attaches the thread's
+    /// current hand or a new one). The lease is untouched. Returns the token
+    /// when the turn keeps the hand, for [`Self::keep_alive`].
+    pub async fn turn_starting(&self, token: Option<HandsToken>) -> Option<HandsToken> {
+        let pool = self.pool().ok()?.clone();
         let Some(live) = self.live_attachment(&pool) else {
             if let Some(generation) = self.attached_generation() {
                 self.detach(&pool, Some(generation)).await;
             }
-            return;
+            return None;
         };
-        let running = match self.log.running().await {
-            Ok(Some(running)) => running,
-            // The turn already ended: nothing to admit. The next turn decides.
-            Ok(None) => return,
-            Err(error) => {
-                // The turn's access is unknown: stay suspended.
-                warn!(thread_key = %self.thread_key, %error, "cannot read the running turn");
-                return;
-            }
-        };
-        let token = match running.hands_token {
-            Some(token) if token.live() && token.principal == live.principal => token,
+        match token {
+            Some(token) if token.live() && token.principal == live.principal => Some(token),
             _ => {
                 info!(thread_key = %self.thread_key, lease_id = live.lease_id, "this turn may not use the hand");
                 self.detach(&pool, Some(live.generation)).await;
-                return;
+                None
             }
+        }
+    }
+
+    /// A turn that kept the hand counts as use: extend the lease, at most once
+    /// per touch interval, and let the hand go when the lease is gone. Runs
+    /// beside the turn, which never waits on the lease API.
+    pub async fn keep_alive(&self, token: &HandsToken) {
+        let Ok(pool) = self.pool().cloned() else {
+            return;
         };
-        if !self.admit(&pool, live.generation, epoch) {
-            // Another attachment, or a later turn already started: this check
-            // is stale and admits nothing.
+        let Some(live) = self.live_attachment(&pool) else {
+            return;
+        };
+        if live.principal != token.principal || live.touched.elapsed() < self.touch_interval {
             return;
         }
-        if live.touched.elapsed() < self.touch_interval {
-            return;
-        }
-        match self.touch(&token, &live.lease_id).await {
+        match self.touch(token, &live.lease_id).await {
             Ok(expires_at) => {
                 if let Some(attached) = self.slot().as_mut()
                     && attached.generation == live.generation
@@ -620,55 +561,6 @@ struct LiveAttachment {
     lease_id: String,
     principal: String,
     touched: Instant,
-}
-
-/// Refuses calls that name a hand, and capability requests, while the
-/// running turn is not admitted to the thread's hand. Cells routed to the
-/// hand are already held back by deselecting it.
-struct Admission(Arc<AtomicBool>);
-
-impl Admission {
-    fn admitted(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-}
-
-const NOT_ADMITTED: &str = "This turn may not use the hand yet; call centaur_hand_checkout first.";
-
-impl HandAuthorizer for Admission {
-    fn authorize_request<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _hand: &'a str,
-        _capability: &'a str,
-        _reason: &'a str,
-    ) -> HostFuture<'a, HandRequestDecision> {
-        let admitted = self.admitted();
-        Box::pin(async move {
-            if admitted {
-                HandRequestDecision::Allow
-            } else {
-                HandRequestDecision::Deny(NOT_ADMITTED.to_owned())
-            }
-        })
-    }
-
-    fn authorize_call<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _hand: &'a str,
-        _name: &'a str,
-        _input: &'a Value,
-    ) -> HostFuture<'a, HandCallDecision> {
-        let admitted = self.admitted();
-        Box::pin(async move {
-            if admitted {
-                HandCallDecision::Allow
-            } else {
-                HandCallDecision::Refuse(NOT_ADMITTED.to_owned())
-            }
-        })
-    }
 }
 
 enum Touch {
@@ -1252,11 +1144,13 @@ pub(crate) mod tests {
         thread.bind(pool.clone());
         executor.block_on(async {
             thread.checkout(None, &token).await.unwrap();
-            thread.turn_started(thread.epoch()).await;
+            let kept = thread.turn_starting(Some(token.clone())).await.unwrap();
+            thread.keep_alive(&kept).await;
             assert!(thread.slot().is_some(), "a live lease stays attached");
 
             *touch_status.lock().unwrap() = 404;
-            thread.turn_started(thread.epoch()).await;
+            let kept = thread.turn_starting(Some(token.clone())).await.unwrap();
+            thread.keep_alive(&kept).await;
             assert!(thread.slot().is_none(), "a gone lease is let go");
             assert!(pool.code_mode_executors().names().is_empty());
             assert_eq!(
@@ -1274,14 +1168,15 @@ pub(crate) mod tests {
         assert_eq!(touches[0].2, json!("hls_1"));
     }
 
-    /// A running turn that may not use the hand (no hands token, an expired
-    /// one, or one for another principal) lets it go, and leaves the lease
-    /// alone.
+    /// A turn that may not use the hand (no hands token, an expired one, or
+    /// one for another principal) lets it go before it runs, so nothing of
+    /// the turn reaches the hand, and leaves the lease alone. A turn with
+    /// access keeps the hand routed.
     #[test]
     fn a_turn_without_access_to_the_hand_lets_it_go() {
         let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
         let executor = executor();
-        let (endpoint, _workspace, _home) = start_hand(&executor);
+        let (endpoint, workspace, _home) = start_hand(&executor);
         let seen = Seen::default();
         let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
         let hands =
@@ -1292,116 +1187,6 @@ pub(crate) mod tests {
             ..token.clone()
         };
         let expired = hands_token("hands-token", now_secs() - 1);
-        for turn in [
-            Some(running("exe_2", None)),
-            Some(running("exe_2", Some(expired))),
-            Some(running("exe_2", Some(other_principal))),
-        ] {
-            let pool = RunnerPool::new();
-            let log = Arc::new(Mutex::new(Some(running("exe_1", Some(token.clone())))));
-            let thread = hands.thread("thread-1", "session-1", Arc::new(Shared(Arc::clone(&log))));
-            thread.bind(pool.clone());
-            executor.block_on(async {
-                thread.checkout(None, &token).await.unwrap();
-                *log.lock().unwrap() = turn.clone();
-                thread.turn_started(thread.epoch()).await;
-                assert!(thread.slot().is_none(), "{turn:?} kept the hand");
-                assert!(pool.code_mode_executors().names().is_empty());
-                assert_eq!(
-                    pool.code_mode_executors().selection("session-1"),
-                    ExecutorSelection::Local
-                );
-            });
-        }
-        assert!(
-            seen.calls()
-                .iter()
-                .all(|call| call.0 == format!("POST {LEASES_PATH}")),
-            "letting a hand go locally never releases or touches its lease: {seen:?}"
-        );
-    }
-
-    /// From the moment a turn starts until its access is confirmed, nothing
-    /// reaches the hand: cells are not routed to it, and a call that names it
-    /// is refused. A confirmed turn restores both; when the turn already ended
-    /// the hand stays attached and held back for the next turn.
-    #[test]
-    fn a_starting_turn_is_held_back_until_its_access_is_confirmed() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let executor = executor();
-        let (endpoint, workspace, _home) = start_hand(&executor);
-        let seen = Seen::default();
-        let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
-        let hands =
-            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
-        let token = hands_token("hands-token", now_secs() + 600);
-        let log = Arc::new(Mutex::new(Some(running("exe_1", Some(token.clone())))));
-        let pool = RunnerPool::new();
-        let thread = hands.thread("thread-1", "session-1", Arc::new(Shared(Arc::clone(&log))));
-        thread.bind(pool.clone());
-        executor.block_on(async {
-            thread.checkout(None, &token).await.unwrap();
-            let hand = ExecutorSelection::Executor("hnd_1".into());
-            assert_eq!(pool.code_mode_executors().selection("session-1"), hand);
-
-            // The next turn starts: held back before anything else runs.
-            let epoch = thread.suspend();
-            assert_eq!(
-                pool.code_mode_executors().selection("session-1"),
-                ExecutorSelection::Local
-            );
-            let named = pool
-                .code_mode_executors()
-                .call_on(
-                    "hnd_1",
-                    "exec_command",
-                    json!({"cmd": "touch named"}),
-                    ToolContext::new("luna", "session-1", "call", &[], usize::MAX),
-                )
-                .await;
-            assert!(
-                !named.success,
-                "a call naming the hand ran: {}",
-                output_text(&named)
-            );
-            assert!(
-                output_text(&named).contains("may not use the hand"),
-                "{}",
-                output_text(&named)
-            );
-            assert!(!workspace.path().join("named").exists());
-
-            // Its access is confirmed: routed and callable again.
-            thread.turn_started(epoch).await;
-            assert_eq!(pool.code_mode_executors().selection("session-1"), hand);
-            run_cell(&pool, "touch confirmed").await;
-            assert!(workspace.path().join("confirmed").exists());
-
-            // A turn that already ended by the time of the check: the hand
-            // stays attached but held back.
-            let epoch = thread.suspend();
-            *log.lock().unwrap() = None;
-            thread.turn_started(epoch).await;
-            assert!(thread.slot().is_some());
-            assert_eq!(
-                pool.code_mode_executors().selection("session-1"),
-                ExecutorSelection::Local
-            );
-        });
-    }
-
-    /// A slow check from an earlier turn never admits a later one: only the
-    /// check for the turn that is running now can route to the hand.
-    #[test]
-    fn a_stale_check_from_an_earlier_turn_admits_nothing() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let executor = executor();
-        let (endpoint, _workspace, _home) = start_hand(&executor);
-        let seen = Seen::default();
-        let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
-        let hands =
-            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
-        let token = hands_token("hands-token", now_secs() + 600);
         let pool = RunnerPool::new();
         let thread = hands.thread(
             "thread-1",
@@ -1411,39 +1196,45 @@ pub(crate) mod tests {
         thread.bind(pool.clone());
         executor.block_on(async {
             thread.checkout(None, &token).await.unwrap();
-            // Turn N starts; its check is slow. Turn N+1 starts before it
-            // lands.
-            let turn_n = thread.suspend();
-            let turn_next = thread.suspend();
-
-            // Turn N's check finally lands: stale, so nothing is admitted.
-            thread.turn_started(turn_n).await;
             assert_eq!(
-                pool.code_mode_executors().selection("session-1"),
-                ExecutorSelection::Local
+                thread.turn_starting(Some(token.clone())).await,
+                Some(token.clone())
             );
-            assert!(!thread.admitted.load(Ordering::Acquire));
-
-            // Turn N+1's own check admits it.
-            thread.turn_started(turn_next).await;
             assert_eq!(
                 pool.code_mode_executors().selection("session-1"),
                 ExecutorSelection::Executor("hnd_1".into())
             );
-            assert!(thread.admitted.load(Ordering::Acquire));
+            run_cell(&pool, "touch allowed").await;
+            assert!(workspace.path().join("allowed").exists());
+
+            for turn in [None, Some(expired), Some(other_principal)] {
+                thread.checkout(None, &token).await.unwrap();
+                assert_eq!(thread.turn_starting(turn.clone()).await, None);
+                assert!(thread.slot().is_none(), "{turn:?} kept the hand");
+                assert!(pool.code_mode_executors().names().is_empty());
+                assert_eq!(
+                    pool.code_mode_executors().selection("session-1"),
+                    ExecutorSelection::Local
+                );
+                let named = pool
+                    .code_mode_executors()
+                    .call_on(
+                        "hnd_1",
+                        "exec_command",
+                        json!({"cmd": "touch named"}),
+                        ToolContext::new("luna", "session-1", "call", &[], usize::MAX),
+                    )
+                    .await;
+                assert!(!named.success, "{turn:?} reached the hand");
+                assert!(!workspace.path().join("named").exists());
+            }
         });
-    }
-
-    /// A session log whose running turn a test changes.
-    struct Shared(Arc<Mutex<Option<Running>>>);
-
-    impl Turns for Shared {
-        fn running(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = Result<Option<Running>, String>> + Send + '_>> {
-            let running = self.0.lock().unwrap().clone();
-            Box::pin(async move { Ok(running) })
-        }
+        assert!(
+            seen.calls()
+                .iter()
+                .all(|call| call.0 == format!("POST {LEASES_PATH}")),
+            "letting a hand go locally never releases or touches its lease: {seen:?}"
+        );
     }
 
     /// A hand whose connection dropped is reattached by the next checkout.

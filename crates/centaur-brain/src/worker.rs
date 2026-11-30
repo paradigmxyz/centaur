@@ -215,6 +215,8 @@ struct Thread {
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
+    /// The thread's hands, checked before each turn runs.
+    hands: Option<Arc<hands::ThreadHands>>,
     /// Kept alive for the inbox's lifetime, and for the runner pool the hand
     /// tools attach hands to.
     _runtime: Nanocode,
@@ -458,7 +460,6 @@ impl Brain {
         let host = Arc::new(Host {
             log: Arc::clone(&parts.log),
             wake: wake.clone(),
-            hands,
         });
         let record = SessionRecord::root(
             session_id,
@@ -485,6 +486,7 @@ impl Brain {
             inbox,
             wake,
             driving: AtomicBool::new(false),
+            hands,
             _runtime: runtime,
         }))
     }
@@ -644,6 +646,34 @@ impl Thread {
         });
     }
 
+    /// The turn the next drive runs: the running one, else the first queued.
+    /// The thread's hand is checked against it before it runs, so a turn
+    /// without access to the hand never reaches it; the lease touch runs
+    /// beside the turn.
+    async fn next_turn(&self) -> Result<Option<String>, String> {
+        let pending = self
+            .inbox
+            .log()
+            .pending()
+            .await
+            .map_err(|error| error.to_string())?;
+        let next = pending
+            .iter()
+            .position(|record| record.state == TurnState::Running)
+            .or((!pending.is_empty()).then_some(0))
+            .map(|index| codemode::Running::from(pending[index].clone()));
+        let Some(next) = next else {
+            return Ok(None);
+        };
+        if let Some(hands) = &self.hands
+            && let Some(token) = hands.turn_starting(next.hands_token).await
+        {
+            let hands = Arc::clone(hands);
+            nanocode_executor::spawn(async move { hands.keep_alive(&token).await });
+        }
+        Ok(Some(next.request_id))
+    }
+
     /// Run queued turns until the inbox is idle. One driver per thread.
     fn drive(self: &Arc<Self>) {
         if self.driving.swap(true, Ordering::AcqRel) {
@@ -652,7 +682,15 @@ impl Thread {
         let thread = Arc::clone(self);
         nanocode_executor::spawn(async move {
             loop {
-                match thread.inbox.drive(None).await {
+                let next = match thread.next_turn().await {
+                    Ok(next) => next,
+                    Err(error) => {
+                        warn!(session_id = %thread.session_id, %error, "drive failed");
+                        nanocode_executor::sleep(DRIVE_POLL).await;
+                        continue;
+                    }
+                };
+                match thread.inbox.drive(next.as_deref()).await {
                     Ok(Driven::Idle) => {
                         let pending = thread.inbox.log().pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {
@@ -691,8 +729,6 @@ struct Host {
     log: Arc<OneLog>,
     /// The highest committed seq.
     wake: watch::Sender<u64>,
-    /// The thread's hands, told when a turn starts running.
-    hands: Option<Arc<hands::ThreadHands>>,
 }
 
 impl InboxHost for Host {
@@ -716,19 +752,6 @@ impl InboxHost for Host {
             });
             Ok(())
         })
-    }
-
-    /// nanocode calls this when a turn starts running, before the turn
-    /// executes. The thread's hand is held back until this turn's access to it
-    /// is confirmed.
-    fn place(&self, _session_id: &str, _hand: Option<&str>) {
-        if let Some(hands) = &self.hands {
-            // Fail closed first, synchronously, before the turn runs; the
-            // access check and lease touch then run without blocking it.
-            let epoch = hands.suspend();
-            let hands = Arc::clone(hands);
-            nanocode_executor::spawn(async move { hands.turn_started(epoch).await });
-        }
     }
 }
 

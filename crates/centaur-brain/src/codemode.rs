@@ -24,7 +24,7 @@ use centaur_codemode_protocol::{
     wire::{EXEC_PATH, ExecRequest, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest},
 };
 use nanocode::{
-    session_host::TurnState,
+    session_host::{TurnRecord, TurnState},
     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
     turnlog::{EffectClass, Effects, OneLog},
 };
@@ -400,29 +400,33 @@ impl Turns for OneLog {
     fn running(&self) -> RunningFuture<'_> {
         Box::pin(async move {
             let pending = self.pending().await.map_err(|error| error.to_string())?;
-            let Some(record) = pending
+            Ok(pending
                 .into_iter()
                 .find(|record| record.state == TurnState::Running)
-            else {
-                return Ok(None);
-            };
-            #[derive(Deserialize)]
-            struct Metadata {
-                #[serde(default)]
-                tool_token: Option<TurnToken>,
-                #[serde(default)]
-                hands_token: Option<HandsToken>,
-            }
-            // Metadata the brain did not write reads as no token.
-            let metadata = serde_json::from_str::<Metadata>(record.metadata.get()).ok();
-            Ok(Some(Running {
-                request_id: record.request_id,
-                token: metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.tool_token.clone()),
-                hands_token: metadata.and_then(|metadata| metadata.hands_token),
-            }))
+                .map(Running::from))
         })
+    }
+}
+
+impl From<TurnRecord> for Running {
+    /// A turn's tokens, from the metadata the brain gave it. Metadata the
+    /// brain did not write reads as no token.
+    fn from(record: TurnRecord) -> Self {
+        #[derive(Deserialize)]
+        struct Metadata {
+            #[serde(default)]
+            tool_token: Option<TurnToken>,
+            #[serde(default)]
+            hands_token: Option<HandsToken>,
+        }
+        let metadata = serde_json::from_str::<Metadata>(record.metadata.get()).ok();
+        Self {
+            request_id: record.request_id,
+            token: metadata
+                .as_ref()
+                .and_then(|metadata| metadata.tool_token.clone()),
+            hands_token: metadata.and_then(|metadata| metadata.hands_token),
+        }
     }
 }
 
