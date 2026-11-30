@@ -47,6 +47,10 @@ function BotNew() {
   const [systemPrompt, setSystemPrompt] = useState("");
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
+  const [slackAppId, setSlackAppId] = useState("");
+  const [slackBotUserId, setSlackBotUserId] = useState("");
+  const [slackBotToken, setSlackBotToken] = useState("");
+  const [slackSigningSecret, setSlackSigningSecret] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -60,21 +64,29 @@ function BotNew() {
     event.preventDefault();
     setSubmitting(true);
     setError(null);
+    const token = slackBotToken.trim();
+    const secret = slackSigningSecret.trim();
     try {
-      const res = await createBot(qc, {
+      const bot = await createBot(qc, {
         name,
         slug: slug || slugify(name),
         description: description.trim() || null,
         system_prompt: systemPrompt.trim() || null,
         access_mode: accessMode,
         allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
+        slack_app_id: slackAppId.trim(),
+        slack_bot_user_id: slackBotUserId.trim(),
+        slack_bot_token: token,
+        slack_signing_secret: secret,
         enabled: true,
       });
-      toast.success(`Bot "${res.data.name}" created. Connect its Slack app next.`);
-      navigate(`/console/bots/${res.data.id}`);
+      toast.success(`Bot "${bot.name}" created.`);
+      navigate(`/console/bots/${bot.id}`);
     } catch (err) {
       setError(errorMessage(err));
     } finally {
+      setSlackBotToken("");
+      setSlackSigningSecret("");
       setSubmitting(false);
     }
   }
@@ -84,7 +96,7 @@ function BotNew() {
       <BackLink to="/console/bots">Bots</BackLink>
       <PageHeader
         title="New bot"
-        subtitle="Creates a dedicated principal and generates a Slack App Manifest so you can connect a Slack identity in one click."
+        subtitle="Connects a Slack app to a dedicated principal and prompt."
       />
 
       {error && <ErrorAlert>{error}</ErrorAlert>}
@@ -204,6 +216,62 @@ function BotNew() {
                 )}
               </div>
             )}
+          </div>
+        </Card>
+
+        <Card className="p-6 space-y-4">
+          <div>
+            <h2 className="text-base font-semibold">Slack App</h2>
+            <p className="text-sm text-muted-foreground">
+              Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
+              <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
+            </p>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="bot-slack-app-id">Slack App ID</Label>
+              <Input
+                id="bot-slack-app-id"
+                required
+                className="font-mono"
+                placeholder="A0123456789"
+                value={slackAppId}
+                onChange={(e) => setSlackAppId(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="bot-slack-user-id">Slack Bot User ID</Label>
+              <Input
+                id="bot-slack-user-id"
+                required
+                className="font-mono"
+                placeholder="U0123456789"
+                value={slackBotUserId}
+                onChange={(e) => setSlackBotUserId(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="bot-slack-token">Bot User OAuth Token</Label>
+              <Input
+                id="bot-slack-token"
+                type="password"
+                required
+                placeholder="xoxb-..."
+                value={slackBotToken}
+                onChange={(e) => setSlackBotToken(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="bot-slack-secret">Signing Secret</Label>
+              <Input
+                id="bot-slack-secret"
+                type="password"
+                required
+                placeholder="Signing secret"
+                value={slackSigningSecret}
+                onChange={(e) => setSlackSigningSecret(e.target.value)}
+              />
+            </div>
           </div>
         </Card>
 

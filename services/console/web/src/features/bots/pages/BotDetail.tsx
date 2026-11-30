@@ -6,7 +6,6 @@ import { toast } from "sonner";
 import { ErrorAlert } from "@/components/alerts";
 import { BackLink } from "@/components/back-link";
 import { ConfirmDialog } from "@/components/confirm-dialog";
-import { CopyButton } from "@/components/copy-button";
 import { PageHeader } from "@/components/page-header";
 import { RequireAccess } from "@/components/require-access";
 import { Badge } from "@/components/ui/badge";
@@ -35,8 +34,7 @@ function BotDetail() {
   const { id = "" } = useParams();
   const qc = useQueryClient();
   const navigate = useNavigate();
-  const { data: detail } = useBot(id);
-  const { data: bot, meta: setup } = detail;
+  const { data: bot } = useBot(id);
   const rolesQuery = useRoleList(1);
   const roles = rolesQuery.data?.data ?? [];
 
@@ -48,8 +46,8 @@ function BotDetail() {
     bot.allowed_roles.map((r) => r.id),
   );
   const [enabled, setEnabled] = useState(bot.enabled);
-  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id ?? "");
-  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id ?? "");
+  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id);
+  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id);
   const [slackBotToken, setSlackBotToken] = useState("");
   const [slackSigningSecret, setSlackSigningSecret] = useState("");
   const [saving, setSaving] = useState(false);
@@ -91,8 +89,8 @@ function BotDetail() {
     const secret = slackSigningSecret.trim();
     try {
       await updateBot(qc, bot.id, {
-        slack_app_id: slackAppId.trim() || null,
-        slack_bot_user_id: slackBotUserId.trim() || null,
+        slack_app_id: slackAppId.trim(),
+        slack_bot_user_id: slackBotUserId.trim(),
         ...(token ? { slack_bot_token: token } : {}),
         ...(secret ? { slack_signing_secret: secret } : {}),
       });
@@ -124,8 +122,8 @@ function BotDetail() {
         subtitle={`@${bot.slug} · Principal ${bot.principal_foreign_id}`}
         actions={
           <div className="flex items-center gap-2">
-            <Badge variant={bot.slack_configured ? "default" : "secondary"}>
-              {bot.slack_configured ? "Slack connected" : "Slack not configured"}
+            <Badge variant={bot.enabled ? "outline" : "secondary"}>
+              {bot.enabled ? "Enabled" : "Disabled"}
             </Badge>
             <Button variant="outline" asChild>
               <Link to={`/console/principals/${bot.principal_id}`}>Manage permissions →</Link>
@@ -146,101 +144,68 @@ function BotDetail() {
 
       <Card className="p-6 space-y-4">
         <div>
-          <h2 className="text-base font-semibold">Slack App Setup</h2>
+          <h2 className="text-base font-semibold">Slack App</h2>
           <p className="text-sm text-muted-foreground">
-            Create a Slack app from the pre-filled manifest, install it to your workspace, then paste its Bot Token and Signing Secret below.
+            Webhook path: <code className="font-mono">/api/webhooks/slack/bots/{bot.slug}</code>
           </p>
         </div>
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <Button asChild>
-              <a href={setup.manifest_url} target="_blank" rel="noreferrer">
-                Create Slack App from Manifest ↗
-              </a>
-            </Button>
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span>Webhook:</span>
-              <code className="rounded bg-muted px-2 py-1 font-mono text-foreground">
-                {setup.webhook_url}
-              </code>
-              <CopyButton value={setup.webhook_url} label="webhook URL" />
+        <form onSubmit={onSaveSlack} className="space-y-4">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="slack-app-id">Slack App ID</Label>
+              <Input
+                id="slack-app-id"
+                required
+                className="font-mono"
+                value={slackAppId}
+                onChange={(e) => setSlackAppId(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="slack-bot-user-id">Slack Bot User ID</Label>
+              <Input
+                id="slack-bot-user-id"
+                required
+                className="font-mono"
+                value={slackBotUserId}
+                onChange={(e) => setSlackBotUserId(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="slack-bot-token">Bot User OAuth Token</Label>
+              <Input
+                id="slack-bot-token"
+                type="password"
+                placeholder="•••••••• (saved, paste to rotate)"
+                value={slackBotToken}
+                onChange={(e) => setSlackBotToken(e.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="slack-signing-secret">Signing Secret</Label>
+              <Input
+                id="slack-signing-secret"
+                type="password"
+                placeholder="•••••••• (saved, paste to rotate)"
+                value={slackSigningSecret}
+                onChange={(e) => setSlackSigningSecret(e.target.value)}
+              />
             </div>
           </div>
-
-          <details className="rounded-md border p-3">
-            <summary className="cursor-pointer text-sm font-medium">View Slack App Manifest YAML</summary>
-            <div className="mt-2 flex justify-end">
-              <CopyButton value={setup.manifest_yaml} label="manifest YAML" />
-            </div>
-            <pre className="mt-1 max-h-64 overflow-auto rounded bg-muted p-3 font-mono text-xs">
-              {setup.manifest_yaml}
-            </pre>
-          </details>
-
-          <form onSubmit={onSaveSlack} className="space-y-3 border-t pt-4">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="slack-app-id">Slack App ID</Label>
-                <Input
-                  id="slack-app-id"
-                  required
-                  className="font-mono"
-                  placeholder="A0123456789"
-                  value={slackAppId}
-                  onChange={(e) => setSlackAppId(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="slack-bot-user-id">Slack Bot User ID</Label>
-                <Input
-                  id="slack-bot-user-id"
-                  required
-                  className="font-mono"
-                  placeholder="U0123456789"
-                  value={slackBotUserId}
-                  onChange={(e) => setSlackBotUserId(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="slack-bot-token">Bot User OAuth Token</Label>
-                <Input
-                  id="slack-bot-token"
-                  type="password"
-                  placeholder={bot.slack_configured ? "•••••••• (saved, paste to rotate)" : "xoxb-..."}
-                  value={slackBotToken}
-                  onChange={(e) => setSlackBotToken(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="slack-signing-secret">Signing Secret</Label>
-                <Input
-                  id="slack-signing-secret"
-                  type="password"
-                  placeholder={bot.slack_configured ? "•••••••• (saved, paste to rotate)" : "Signing secret"}
-                  value={slackSigningSecret}
-                  onChange={(e) => setSlackSigningSecret(e.target.value)}
-                />
-              </div>
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              {bot.slack_app_id ? (
-                <a
-                  href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="text-xs text-primary hover:underline"
-                >
-                  Open in Slack App Dashboard ↗
-                </a>
-              ) : (
-                <span />
-              )}
-              <Button type="submit" disabled={savingSlack}>
-                {savingSlack ? "Saving..." : "Save Slack settings"}
-              </Button>
-            </div>
-          </form>
-        </div>
+          <div className="flex items-center justify-between gap-2">
+            <a
+              href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
+              target="_blank"
+              rel="noreferrer"
+              className="text-xs text-primary hover:underline"
+            >
+              Open in Slack App Dashboard ↗
+            </a>
+            <Button type="submit" disabled={savingSlack}>
+              {savingSlack ? "Saving..." : "Save Slack settings"}
+            </Button>
+          </div>
+        </form>
       </Card>
 
       <form onSubmit={onSaveSettings} className="space-y-6">

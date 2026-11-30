@@ -1,35 +1,33 @@
 //! Console area: named Slack bots backed by Centaur brain + Code Mode.
 
 use axum::{
-    Json,
     extract::{Path, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
+    response::Response,
     routing::get,
 };
 use centaur_console_db::{
     ConsoleUser,
     areas::bots::{
-        BotError, BotPayload, CreateBotInput, UpdateBotInput, create_bot, delete_bot, list_bots,
-        show_bot, update_bot,
+        BotError, CreateBotInput, UpdateBotInput, create_bot, delete_bot, list_bots, show_bot,
+        update_bot,
     },
     model::{ConsoleModel, Role as RoleModel},
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
     AppState,
     console::{
         guard::GuardedRoutes,
-        http::{ConsoleError, json_data, no_content},
+        http::{ConsoleError, created_data, json_data, no_content},
         request::ConsoleData,
     },
 };
 
 pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     routes
-        .console_admin("/bots", get(list_handler).post(create_console_handler))
+        .console_admin("/bots", get(list_handler).post(create_handler))
         .console_admin(
             "/bots/{id}",
             get(show_handler)
@@ -50,14 +48,10 @@ struct CreateBotBody {
     access_mode: String,
     #[serde(default)]
     allowed_role_ids: Vec<String>,
-    #[serde(default)]
-    slack_app_id: Option<String>,
-    #[serde(default)]
-    slack_bot_user_id: Option<String>,
-    #[serde(default)]
-    slack_bot_token: Option<String>,
-    #[serde(default)]
-    slack_signing_secret: Option<String>,
+    slack_app_id: String,
+    slack_bot_user_id: String,
+    slack_bot_token: String,
+    slack_signing_secret: String,
     #[serde(default = "default_enabled")]
     enabled: bool,
 }
@@ -82,14 +76,14 @@ struct UpdateBotBody {
     access_mode: Option<String>,
     #[serde(default)]
     allowed_role_ids: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    slack_app_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    slack_bot_user_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    slack_bot_token: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    slack_signing_secret: Option<Option<String>>,
+    #[serde(default)]
+    slack_app_id: Option<String>,
+    #[serde(default)]
+    slack_bot_user_id: Option<String>,
+    #[serde(default)]
+    slack_bot_token: Option<String>,
+    #[serde(default)]
+    slack_signing_secret: Option<String>,
     #[serde(default)]
     enabled: Option<bool>,
 }
@@ -100,108 +94,6 @@ where
     T: Deserialize<'de>,
 {
     Ok(Some(Option::deserialize(deserializer)?))
-}
-
-#[derive(Serialize)]
-struct BotSlackSetup {
-    webhook_url: String,
-    manifest_yaml: String,
-    manifest_url: String,
-}
-
-#[derive(Serialize)]
-struct BotDetailResponse {
-    data: BotPayload,
-    meta: BotSlackSetup,
-}
-
-fn slack_setup_for_bot(bot: &BotPayload) -> BotSlackSetup {
-    let base_url = std::env::var("CENTAUR_SLACKBOT_PUBLIC_URL")
-        .ok()
-        .map(|u| u.trim().trim_end_matches('/').to_owned())
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| "https://your-slackbot-host".to_owned());
-    let webhook_url = format!("{base_url}/api/webhooks/slack/bots/{}", bot.slug);
-    let description = bot
-        .description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Centaur Slack bot");
-    let manifest = json!({
-        "display_information": {
-            "name": bot.name,
-            "description": description,
-        },
-        "features": {
-            "app_home": {
-                "messages_tab_enabled": true,
-                "messages_tab_read_only_enabled": false,
-            },
-            "assistant_view": {
-                "assistant_description": description,
-            },
-            "bot_user": {
-                "display_name": bot.name,
-                "always_online": true,
-            },
-        },
-        "oauth_config": {
-            "scopes": {
-                "bot": [
-                    "app_mentions:read",
-                    "assistant:write",
-                    "channels:history",
-                    "channels:read",
-                    "chat:write",
-                    "files:read",
-                    "files:write",
-                    "groups:history",
-                    "groups:read",
-                    "im:history",
-                    "im:read",
-                    "im:write",
-                    "mpim:history",
-                    "mpim:read",
-                    "reactions:read",
-                    "reactions:write",
-                    "users:read",
-                    "users:read.email",
-                    "users.profile:read",
-                ],
-            },
-        },
-        "settings": {
-            "event_subscriptions": {
-                "request_url": webhook_url,
-                "bot_events": [
-                    "app_mention",
-                    "assistant_thread_started",
-                    "assistant_thread_context_changed",
-                    "message.channels",
-                    "message.groups",
-                    "message.im",
-                    "message.mpim",
-                ],
-            },
-            "interactivity": {
-                "is_enabled": true,
-                "request_url": webhook_url,
-            },
-            "org_deploy_enabled": false,
-            "socket_mode_enabled": false,
-        },
-    });
-    let manifest_yaml = serde_yaml::to_string(&manifest).unwrap_or_default();
-    let manifest_url = format!(
-        "https://api.slack.com/apps?new_app=1&manifest_yaml={}",
-        urlencoding::encode(&manifest_yaml)
-    );
-    BotSlackSetup {
-        webhook_url,
-        manifest_yaml,
-        manifest_url,
-    }
 }
 
 fn map_bot_error(error: BotError) -> ConsoleError {
@@ -254,11 +146,10 @@ async fn show_handler(
 ) -> Result<Response, ConsoleError> {
     let pool = state.console_session_db().map_err(ConsoleError::internal)?;
     let bot = show_bot(&pool, &id).await.map_err(map_bot_error)?;
-    let meta = slack_setup_for_bot(&bot);
-    Ok(Json(BotDetailResponse { data: bot, meta }).into_response())
+    Ok(json_data(bot))
 }
 
-async fn create_console_handler(
+async fn create_handler(
     State(state): State<AppState>,
     user: ConsoleUser,
     ConsoleData(body): ConsoleData<CreateBotBody>,
@@ -284,12 +175,7 @@ async fn create_console_handler(
     )
     .await
     .map_err(map_bot_error)?;
-    let meta = slack_setup_for_bot(&bot);
-    Ok((
-        StatusCode::CREATED,
-        Json(BotDetailResponse { data: bot, meta }),
-    )
-        .into_response())
+    Ok(created_data(bot))
 }
 
 async fn update_handler(
@@ -320,8 +206,7 @@ async fn update_handler(
     )
     .await
     .map_err(map_bot_error)?;
-    let meta = slack_setup_for_bot(&bot);
-    Ok(Json(BotDetailResponse { data: bot, meta }).into_response())
+    Ok(json_data(bot))
 }
 
 async fn delete_handler(

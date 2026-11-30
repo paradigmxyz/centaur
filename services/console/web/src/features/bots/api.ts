@@ -22,23 +22,11 @@ export interface Bot {
   system_prompt: string | null;
   access_mode: "everyone" | "roles";
   allowed_roles: BotRoleRef[];
-  slack_app_id: string | null;
-  slack_bot_user_id: string | null;
-  slack_configured: boolean;
+  slack_app_id: string;
+  slack_bot_user_id: string;
   enabled: boolean;
   created_at: string;
   updated_at: string;
-}
-
-export interface BotSlackSetup {
-  webhook_url: string;
-  manifest_yaml: string;
-  manifest_url: string;
-}
-
-export interface BotDetailResponse {
-  data: Bot;
-  meta: BotSlackSetup;
 }
 
 export interface CreateBotPayload {
@@ -48,8 +36,10 @@ export interface CreateBotPayload {
   system_prompt?: string | null;
   access_mode: "everyone" | "roles";
   allowed_role_ids: string[];
-  slack_bot_token?: string | null;
-  slack_signing_secret?: string | null;
+  slack_app_id: string;
+  slack_bot_user_id: string;
+  slack_bot_token: string;
+  slack_signing_secret: string;
   enabled?: boolean;
 }
 
@@ -59,10 +49,10 @@ export interface UpdateBotPayload {
   system_prompt?: string | null;
   access_mode?: "everyone" | "roles";
   allowed_role_ids?: string[];
-  slack_app_id?: string | null;
-  slack_bot_user_id?: string | null;
-  slack_bot_token?: string | null;
-  slack_signing_secret?: string | null;
+  slack_app_id?: string;
+  slack_bot_user_id?: string;
+  slack_bot_token?: string;
+  slack_signing_secret?: string;
   enabled?: boolean;
 }
 
@@ -79,26 +69,23 @@ export function useBotList() {
 export function useBot(id: string) {
   return useSuspenseQuery({
     queryKey: botKeys.detail(id),
-    queryFn: ({ signal }) => api.get<BotDetailResponse>(`${base}/${id}`, undefined, signal),
+    queryFn: ({ signal }) => api.get<DataEnvelope<Bot>>(`${base}/${id}`, undefined, signal),
+    select: (body) => body.data,
   });
 }
 
-export async function createBot(qc: QueryClient, data: CreateBotPayload): Promise<BotDetailResponse> {
-  const res = await api.post<BotDetailResponse>(base, { data });
-  await qc.invalidateQueries({ queryKey: botKeys.all });
+export async function createBot(qc: QueryClient, data: CreateBotPayload): Promise<Bot> {
+  const res = await api.post<DataEnvelope<Bot>>(base, { data });
+  await qc.invalidateQueries({ queryKey: botKeys.lists() });
   await qc.invalidateQueries({ queryKey: ["principals"] });
-  return res;
+  return res.data;
 }
 
-export async function updateBot(
-  qc: QueryClient,
-  id: string,
-  data: UpdateBotPayload,
-): Promise<BotDetailResponse> {
-  const res = await api.patch<BotDetailResponse>(`${base}/${id}`, { data });
+export async function updateBot(qc: QueryClient, id: string, data: UpdateBotPayload): Promise<Bot> {
+  const res = await api.patch<DataEnvelope<Bot>>(`${base}/${id}`, { data });
   qc.setQueryData(botKeys.detail(id), res);
   await qc.invalidateQueries({ queryKey: botKeys.lists() });
-  return res;
+  return res.data;
 }
 
 export async function deleteBot(qc: QueryClient, id: string): Promise<void> {

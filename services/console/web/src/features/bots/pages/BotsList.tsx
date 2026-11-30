@@ -57,14 +57,14 @@ const columns: Column<Bot>[] = [
   },
   {
     id: "slack",
-    header: "Slack",
-    className: "whitespace-nowrap",
-    cell: (bot) =>
-      bot.slack_configured ? (
-        <Badge variant="default">Connected</Badge>
-      ) : (
-        <Badge variant="secondary">Needs Slack app</Badge>
-      ),
+    header: "Slack App",
+    className: "font-mono text-xs whitespace-nowrap",
+    cell: (bot) => (
+      <div>
+        <div>{bot.slack_app_id}</div>
+        <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
+      </div>
+    ),
   },
   {
     id: "status",
