@@ -215,11 +215,8 @@ struct Thread {
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
-    /// The thread's hands, checked before each turn runs.
-    hands: Option<Arc<hands::ThreadHands>>,
-    /// Kept alive for the inbox's lifetime, and for the runner pool the hand
-    /// tools attach hands to.
-    runtime: Nanocode,
+    /// Kept alive for the inbox's lifetime.
+    _runtime: Nanocode,
 }
 
 impl Brain {
@@ -407,29 +404,22 @@ impl Brain {
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
         // calls; with direct tools, the subagent tools are direct functions
-        // too. Hands need nanocode's code mode as well, because a hand's shell
-        // and file tools are called from a cell that runs on the hand.
+        // too.
         let mut tools = Tools::builder()
             .without_defaults()
             .effect_gate(Arc::clone(&parts.gate))
             .cell_journals(parts.journals.clone())
-            .exposure(if hands_on {
-                ToolExposure::DirectAndCodeMode
-            } else {
-                ToolExposure::DirectOnly
-            });
+            .exposure(ToolExposure::DirectOnly);
         let log: Arc<dyn codemode::Turns> = parts.log.clone();
-        for tool in self.code_mode.tools(thread_key, &log) {
-            tools = tools.tool(tool);
-        }
         let hands = self
             .hands
             .as_ref()
-            .map(|hands| hands.thread(thread_key, session_id, Arc::clone(&log)));
+            .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
+        for tool in self.code_mode.tools(thread_key, &log, hands.clone()) {
+            tools = tools.tool(tool);
+        }
         if let Some(hands) = &hands {
-            // Checkout is direct only: a Code Mode cell must not re-enter
-            // the hand lifecycle.
-            tools = tools.tool_with_exposure(hands.tool(), ToolExposure::DirectOnly);
+            tools = tools.tool(hands.tool());
         }
         let tools = tools.build()?;
         let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
@@ -449,10 +439,6 @@ impl Brain {
             .without_subagents()
             .build_async()
             .await?;
-        if let Some(hands) = &hands {
-            // The pool belongs to the runtime, which exists only now.
-            hands.bind(runtime.runner_pool());
-        }
         // Everything already in the log is durable; later events become
         // visible only once the host has committed them.
         let durable = last_seq(&parts.log).await?;
@@ -486,8 +472,7 @@ impl Brain {
             inbox,
             wake,
             driving: AtomicBool::new(false),
-            hands,
-            runtime,
+            _runtime: runtime,
         }))
     }
 }
@@ -646,52 +631,6 @@ impl Thread {
         });
     }
 
-    /// The turn the next drive runs, chosen as the inbox chooses it: a turn
-    /// the runtime left pending first, then the running turn, then the first
-    /// queued one. The thread's hand is checked against that turn before it
-    /// runs, so a turn without access to the hand never reaches it; a resumed
-    /// turn whose record has ended has no live caller and is not let near it.
-    /// The lease touch runs beside the turn. `None` means nothing is pending:
-    /// the caller must not drive, since a turn submitted since would run
-    /// unchecked.
-    async fn next_turn(&self) -> Result<Option<String>, String> {
-        let log = self.inbox.log();
-        let (id, turn) = if let Some(first) = self
-            .runtime
-            .pending_turns(&self.session_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .next()
-        {
-            let record = log.turn(&first).await.map_err(|error| error.to_string())?;
-            let turn = record
-                .filter(|record| !record.state.is_terminal())
-                .map(codemode::Running::from);
-            (first, turn)
-        } else {
-            let pending = log.pending().await.map_err(|error| error.to_string())?;
-            let index = pending
-                .iter()
-                .position(|record| record.state == TurnState::Running)
-                .or((!pending.is_empty()).then_some(0));
-            let Some(index) = index else {
-                return Ok(None);
-            };
-            let turn = codemode::Running::from(pending[index].clone());
-            (turn.request_id.clone(), Some(turn))
-        };
-        if let Some(hands) = &self.hands
-            && let Some(token) = hands
-                .turn_starting(turn.and_then(|turn| turn.hands_token))
-                .await
-        {
-            let hands = Arc::clone(hands);
-            nanocode_executor::spawn(async move { hands.keep_alive(&token).await });
-        }
-        Ok(Some(id))
-    }
-
     /// Run queued turns until the inbox is idle. One driver per thread.
     fn drive(self: &Arc<Self>) {
         if self.driving.swap(true, Ordering::AcqRel) {
@@ -700,17 +639,7 @@ impl Thread {
         let thread = Arc::clone(self);
         nanocode_executor::spawn(async move {
             loop {
-                let next = match thread.next_turn().await {
-                    Ok(Some(next)) => next,
-                    // Idle; a turn submitted since is picked up below.
-                    Ok(None) => break,
-                    Err(error) => {
-                        warn!(session_id = %thread.session_id, %error, "drive failed");
-                        nanocode_executor::sleep(DRIVE_POLL).await;
-                        continue;
-                    }
-                };
-                match thread.inbox.drive(Some(&next)).await {
+                match thread.inbox.drive(None).await {
                     Ok(Driven::Idle) => {
                         let pending = thread.inbox.log().pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {

@@ -21,7 +21,9 @@ use centaur_codemode_protocol::{
     EXECUTOR_URL_ENV, TOKEN_PUBLIC_KEY_ENV,
     token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
-    wire::{EXEC_PATH, ExecRequest, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest},
+    wire::{
+        EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+    },
 };
 use nanocode::{
     session_host::{TurnRecord, TurnState},
@@ -169,8 +171,15 @@ impl CodeMode {
 
     /// The three tools, bound to one thread. `log` is the thread's session
     /// log: a call reads the running turn from it and uses the token stored
-    /// in that turn's own record, never another turn's.
-    pub fn tools(self: &Arc<Self>, thread_key: &str, log: &Arc<dyn Turns>) -> Vec<CentaurTool> {
+    /// in that turn's own record, never another turn's. When `hands` is
+    /// present, `centaur_execute` attaches the thread's cached hand whenever
+    /// the running turn's hands token matches it.
+    pub fn tools(
+        self: &Arc<Self>,
+        thread_key: &str,
+        log: &Arc<dyn Turns>,
+        hands: Option<Arc<crate::hands::ThreadHands>>,
+    ) -> Vec<CentaurTool> {
         Kind::ALL
             .into_iter()
             .map(|kind| CentaurTool {
@@ -179,6 +188,7 @@ impl CodeMode {
                 spec: kind.spec(),
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
+                hands: hands.clone(),
             })
             .collect()
     }
@@ -207,7 +217,9 @@ impl CodeMode {
             return Rendered::error(EXPIRED);
         }
         let started = std::time::Instant::now();
-        let rendered = self.request(kind, &token.token, call_id, args).await;
+        let rendered = self
+            .request(kind, &token.token, call_id, args, turn.hand.clone())
+            .await;
         info!(
             thread_key,
             request_id,
@@ -220,7 +232,14 @@ impl CodeMode {
         rendered
     }
 
-    async fn request(&self, kind: Kind, token: &str, call_id: &str, args: Value) -> Rendered {
+    async fn request(
+        &self,
+        kind: Kind,
+        token: &str,
+        call_id: &str,
+        args: Value,
+        hand: Option<HandTarget>,
+    ) -> Rendered {
         let invalid = |error: serde_json::Error| {
             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
         };
@@ -264,7 +283,7 @@ impl CodeMode {
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
-                    hand: None,
+                    hand,
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
                 match self.post(&url, token, &body, EXEC_TIMEOUT).await {
@@ -340,6 +359,7 @@ pub struct CentaurTool {
     spec: ToolSpec,
     thread_key: String,
     log: Arc<dyn Turns>,
+    hands: Option<Arc<crate::hands::ThreadHands>>,
 }
 
 /// A turn's Code Mode token and its expiry, in unix seconds. The brain keeps
@@ -374,6 +394,7 @@ pub struct Turn {
     pub thread_key: String,
     pub request_id: String,
     pub token: Option<TurnToken>,
+    pub hand: Option<HandTarget>,
 }
 
 /// The thread's running turn, as a tool call sees it.
@@ -475,10 +496,18 @@ impl Tool for CentaurTool {
                     )));
                 }
             };
+            let hand = (self.kind == Kind::Execute)
+                .then(|| {
+                    self.hands
+                        .as_ref()
+                        .and_then(|hands| hands.target_for(running.hands_token.as_ref()))
+                })
+                .flatten();
             let turn = Turn {
                 thread_key: self.thread_key.clone(),
                 request_id: running.request_id,
                 token: running.token,
+                hand,
             };
             let rendered = match args {
                 Ok(args) => self.code_mode.run(self.kind, turn, &call_id, args).await,
@@ -571,6 +600,7 @@ pub(crate) mod tests {
                 token: token.into(),
                 expires_at,
             }),
+            hand: None,
         }
     }
 
@@ -862,7 +892,7 @@ pub(crate) mod tests {
         turns: Arc<dyn Turns>,
         code: &str,
     ) -> ToolOutput {
-        let tools = code_mode.tools("thread-1", &turns);
+        let tools = code_mode.tools("thread-1", &turns, None);
         let input =
             ToolInput::Function(serde_json::value::to_raw_value(&json!({ "code": code })).unwrap());
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -971,6 +1001,119 @@ pub(crate) mod tests {
             })
             .starts_with(TOKEN_PUBLIC_KEY_ENV)
         );
+    }
+
+    #[tokio::test]
+    async fn execute_attaches_hand_only_when_cached_and_principal_matches() {
+        use axum::{Router, routing::get};
+
+        let hand_app = Router::new().route(
+            "/tools",
+            get(|| async {
+                Json(json!([{"name": "exec_command", "description": "run", "input_schema": {}}]))
+            }),
+        );
+        let hand_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hand_addr = hand_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(hand_listener, hand_app).await;
+        });
+
+        let api_seen = crate::hands::tests::Seen::default();
+        let api_addr = crate::hands::tests::fake_api(
+            Some(json!({
+                "lease_id": "hls_cm",
+                "hand_id": "hnd_cm",
+                "size": "default",
+                "principal": "prn_ok",
+                "url": format!("http://{hand_addr}"),
+                "token": "hand-tok",
+                "expires_at": "2099-01-01T00:00:00Z"
+            })),
+            200,
+            api_seen,
+        )
+        .await;
+
+        let exec_seen = Seen::default();
+        let executor = serve(
+            vec![(EXEC_PATH, 200, json!({"ok": true, "result": 1, "logs": []}))],
+            &exec_seen,
+        )
+        .await;
+        let code_mode = code_mode(&executor);
+        let hands = Arc::new(
+            crate::hands::Hands::new(
+                &format!("http://{api_addr}"),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap(),
+        );
+
+        let running_state = Arc::new(Mutex::new(Some(Running {
+            request_id: "exe_1".into(),
+            token: Some(TurnToken {
+                token: "cm-tok".into(),
+                expires_at: now_secs() + 600,
+            }),
+            hands_token: Some(HandsToken {
+                token: "h-tok".into(),
+                expires_at: now_secs() + 600,
+                principal: "prn_ok".into(),
+            }),
+        })));
+
+        struct MutableTurns(Arc<Mutex<Option<Running>>>);
+        impl Turns for MutableTurns {
+            fn running(&self) -> RunningFuture<'_> {
+                let value = self.0.lock().unwrap().clone();
+                Box::pin(async move { Ok(value) })
+            }
+        }
+        let log: Arc<dyn Turns> = Arc::new(MutableTurns(Arc::clone(&running_state)));
+        let thread_hands = hands.thread("thread-1", Arc::clone(&log));
+        let checkout = thread_hands.tool();
+        let exec_tool = code_mode
+            .tools("thread-1", &log, Some(Arc::clone(&thread_hands)))
+            .into_iter()
+            .find(|tool| tool.kind() == Kind::Execute)
+            .unwrap();
+
+        async fn call_exec(tool: &CentaurTool) {
+            let input = ToolInput::Function(
+                serde_json::value::to_raw_value(&json!({"code": "1"})).unwrap(),
+            );
+            let ctx = ToolContext::new("", "sess", "call-1", &[], usize::MAX);
+            tool.execute(input, ctx).await.unwrap();
+        }
+
+        // Before checkout: ExecRequest has no `hand`.
+        call_exec(&exec_tool).await;
+        assert!(exec_seen.lock().unwrap()[0].2.get("hand").is_none());
+
+        // Check out hand.
+        let checkout_in = ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap());
+        let ctx = ToolContext::new("", "sess", "call-co", &[], usize::MAX);
+        assert!(checkout.execute(checkout_in, ctx).await.unwrap().success);
+
+        // After checkout with matching principal: ExecRequest carries `hand`.
+        call_exec(&exec_tool).await;
+        let attached = exec_seen.lock().unwrap()[1].2["hand"].clone();
+        assert_eq!(attached["url"], format!("http://{hand_addr}"));
+        assert_eq!(attached["token"], "hand-tok");
+
+        // Different principal on next turn: ExecRequest omits `hand`.
+        running_state
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .hands_token
+            .as_mut()
+            .unwrap()
+            .principal = "prn_other".into();
+        call_exec(&exec_tool).await;
+        assert!(exec_seen.lock().unwrap()[2].2.get("hand").is_none());
     }
 
     /// Ed25519 test keys, as PEM.

@@ -1,37 +1,23 @@
-//! Hands: a Linux machine a nanocode conversation checks out on demand.
+//! Hands: a Linux machine a nanocode conversation checks out on demand and
+//! drives from `centaur_execute` Code Mode cells via `tools.hand.*`.
 //!
 //! A hand is a pod from api-rs's warm pool, leased to one thread and bound
-//! once to the thread's principal. It stays with the thread across turns,
-//! workspace included, for as long as it is used: every checkout and every
-//! turn that starts while it is attached extends the lease, and api-rs deletes
-//! a hand whose lease expired without use. A hand is never rebound to another
-//! identity and never reused by another thread.
-//!
-//! `centaur_hand_checkout` leases the thread's hand (api-rs returns the live
-//! one if there is one, so this is also how a restarted brain finds it again),
-//! connects to it through the runtime's runner pool, selects it for this
-//! session's cells, and writes the lease's placeholder environment to
-//! `~/.centaur/env.sh` on the hand. That is nanocode's own model: a session
-//! attaches a hand and its `exec` cells run there.
-//!
-//! The tools run on nanocode's executor, which is not tokio, while reqwest
-//! needs a tokio reactor; each HTTP call therefore runs as a task on the
-//! brain's tokio runtime (see `codemode`). Everything the runner pool does
-//! stays on nanocode's executor, where its reactor and timers live.
+//! once to the thread's principal. `centaur_hand_checkout` leases the thread's
+//! hand through api-rs, verifies it answers `GET /tools`, and caches the lease
+//! in memory on the thread. Each `centaur_execute` cell attaches the cached
+//! hand when the running turn's hands token is live and matches the lease's
+//! principal, and touches the lease at most once a minute without delaying the
+//! cell.
 
 use std::{
-    collections::BTreeMap,
     future::Future,
     pin::Pin,
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use centaur_codemode_protocol::wire::HandTarget;
 use nanocode::{
-    ExecutorSelection, Runner, RunnerPool,
     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
     turnlog::{EffectClass, Effects},
 };
@@ -51,34 +37,36 @@ pub const CHECKOUT: &str = "centaur_hand_checkout";
 
 /// Long enough for a pool miss, which may create and wait for a hand.
 const LEASE_TIMEOUT: Duration = Duration::from_secs(120);
+const TOOLS_TIMEOUT: Duration = Duration::from_secs(15);
 const TOUCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a turn start may extend the thread's lease. Leases last much
-/// longer than this, so a busy thread keeps its hand without a call per turn.
+/// Extend a cached lease at most once a minute.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
-const SERVICE: http::Service = http::Service {
+
+const LEASE_SERVICE: http::Service = http::Service {
     name: "The hand service",
     max_response_bytes: 1024 * 1024,
     too_large: "The hand service's answer is larger than 1 MiB.",
 };
+const HAND_SERVICE: http::Service = http::Service {
+    name: "The hand",
+    max_response_bytes: 1024 * 1024,
+    too_large: "The hand's answer is larger than 1 MiB.",
+};
 
 const LEASES_PATH: &str = "/api/hands/leases";
-
-/// The environment file the hand image sources from every shell.
-const ENV_FILE: &str = "$HOME/.centaur/env.sh";
-const ENV_HEREDOC: &str = "CENTAUR_HAND_ENV_EOF";
 
 pub const UNAVAILABLE: &str = "Hands are not available for this turn.";
 pub const EXPIRED: &str = "This turn's hand access expired, so no hand was checked out.";
 pub const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.";
 
-pub const INSTRUCTIONS: &str = "Hands: this conversation can check out a hand, a Linux machine with a shell, files, git, and network access whose credentials are injected for this conversation's principal, by calling `centaur_hand_checkout`. Once a hand is checked out, `exec` cells run on it, and its tools are called from inside a cell, for example `return await tools.exec_command({ cmd: \"pwd\" })`; `tools.hands()` lists the attached hand and its tools. The hand stays with this conversation across turns, files included, and is deleted after a while without use. If hand tools are missing or fail because no hand is attached, call `centaur_hand_checkout` again: it returns this conversation's hand while it lives, or a fresh one. Check one out only when the task needs a machine of its own.";
+pub const INSTRUCTIONS: &str = "Hands: when a task needs a Linux machine (shell, files, git, builds), call `centaur_hand_checkout` once per conversation. Then call `tools.hand.exec_command`, `tools.hand.write_stdin`, and `tools.hand.apply_patch` from `centaur_execute` cells, chaining multiple calls per cell (and mixing in connectors when useful). The hand keeps its files and running processes across turns and is deleted after 72 hours without use. If a cell fails because no hand is attached (for example after a restart), call `centaur_hand_checkout` again to reconnect to the same hand. For builds, tests, or any command that may take more than ~1 minute, pass `yield_time_ms` (e.g. `30000`) to `tools.hand.exec_command` so it returns a session id while the process keeps running, then poll with `tools.hand.write_stdin({ session_id, chars: \"\", yield_time_ms: 30000 })` in the same or later cells until it exits; never block a single call for minutes.";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// How the session log treats the hand tool. Checkout acts on the pool, whose
 /// effects a crash cannot take back, so its call is committed before it runs
 /// and an interrupted call is recorded as unknown. Checking out again is
-/// always safe: it returns the thread's hand.
+/// always safe: it returns the thread's live hand.
 pub fn effects() -> Effects {
     codemode::effects().declare(CHECKOUT, EffectClass::External)
 }
@@ -94,14 +82,13 @@ pub fn from_env() -> Result<Option<Arc<Hands>>, Error> {
     )?)))
 }
 
-/// The api-rs base URL: `None` when hands are off.
 fn settings(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
     lookup(URL_ENV)
         .filter(|value| !value.trim().is_empty())
         .map(|value| value.trim_end_matches('/').to_owned())
 }
 
-/// The lease API shared by every thread.
+/// The lease API client shared by every thread.
 pub struct Hands {
     base_url: String,
     client: reqwest::Client,
@@ -116,28 +103,19 @@ impl Hands {
             .connect_timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {
-            base_url: base_url.to_owned(),
+            base_url: base_url.trim_end_matches('/').to_owned(),
             client,
             runtime,
         })
     }
 
-    /// One thread's hands, bound to the session whose cells they run.
-    pub fn thread(
-        self: &Arc<Self>,
-        thread_key: &str,
-        session_id: &str,
-        log: Arc<dyn Turns>,
-    ) -> Arc<ThreadHands> {
+    /// Per-thread hand state.
+    pub fn thread(self: &Arc<Self>, thread_key: &str, log: Arc<dyn Turns>) -> Arc<ThreadHands> {
         Arc::new(ThreadHands {
             hands: Arc::clone(self),
             thread_key: thread_key.to_owned(),
-            session_id: session_id.to_owned(),
             log,
-            pool: OnceLock::new(),
-            attached: Mutex::new(None),
-            generations: AtomicU64::new(0),
-            checking_out: AtomicBool::new(false),
+            cached: Mutex::new(None),
             touch_interval: TOUCH_INTERVAL,
         })
     }
@@ -161,10 +139,10 @@ impl Size {
     }
 }
 
-/// A live lease. `token` is the hand's bearer and `env` its placeholders:
-/// neither is ever logged or returned to the model.
+/// A live lease from api-rs. `token` is the hand's bearer and is never logged
+/// or returned to the model.
 #[derive(Clone, Deserialize)]
-pub struct Lease {
+struct Lease {
     lease_id: String,
     hand_id: String,
     principal: String,
@@ -173,23 +151,7 @@ pub struct Lease {
     #[serde(default)]
     size: Option<Size>,
     #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
     expires_at: Option<String>,
-}
-
-impl std::fmt::Debug for Lease {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Lease")
-            .field("lease_id", &self.lease_id)
-            .field("hand_id", &self.hand_id)
-            .field("principal", &self.principal)
-            .field("url", &self.url)
-            .field("env", &self.env.keys().collect::<Vec<_>>())
-            .field("expires_at", &self.expires_at)
-            .finish_non_exhaustive()
-    }
 }
 
 #[derive(Serialize)]
@@ -199,415 +161,277 @@ struct LeaseRequest {
 }
 
 #[derive(Deserialize)]
+struct ToolDescriptor {
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct Touched {
     expires_at: String,
 }
 
-/// The hand a thread has attached, and the relay its connection runs through.
-struct Attached {
-    /// Unique per attachment, so a decision about one attachment never
-    /// detaches a later one, even a reattachment of the same lease.
-    generation: u64,
+struct CachedLease {
     lease_id: String,
-    hand_id: String,
-    /// The principal the hand is bound to. A turn may use the hand only with a
-    /// hands token for this principal.
     principal: String,
-    size: Option<Size>,
+    url: String,
+    token: String,
     expires_at: Option<String>,
-    /// The hand's own description: platform, shell, working directory, tools.
-    description: Option<Value>,
-    /// When the lease was last extended.
     touched: Instant,
-    /// Dropping it closes the hand's connection.
-    _relay: Relay,
 }
 
-/// What a checkout reports, read from the attachment without holding it.
-struct Summary {
-    hand_id: String,
-    size: Option<Size>,
-    expires_at: Option<String>,
-    description: Option<Value>,
-}
-
-/// One thread's hands: the runtime's runner pool and the thread's one hand.
+/// One thread's cached hand lease.
 pub struct ThreadHands {
     hands: Arc<Hands>,
     thread_key: String,
-    session_id: String,
     log: Arc<dyn Turns>,
-    /// The runtime's runner pool, bound once the runtime exists. The hand
-    /// attaches to it like any nanocode hand.
-    pool: OnceLock<RunnerPool>,
-    /// The thread's attached hand. Never held across an await. A turn
-    /// without access to it never runs while it is attached: see
-    /// [`Self::turn_starting`].
-    attached: Mutex<Option<Attached>>,
-    generations: AtomicU64,
-    /// One checkout at a time: a harness may run a turn's tool calls in
-    /// parallel even when a tool asks not to be.
-    checking_out: AtomicBool,
+    cached: Mutex<Option<CachedLease>>,
     touch_interval: Duration,
 }
 
 impl ThreadHands {
-    /// The thread's checkout tool, as a native nanocode tool.
-    pub fn tool(self: &Arc<Self>) -> HandTool {
-        HandTool {
-            hands: Arc::clone(self),
+    /// The `centaur_hand_checkout` tool, registered direct-only on the thread.
+    pub fn tool(self: &Arc<Self>) -> CheckoutTool {
+        CheckoutTool {
+            thread: Arc::clone(self),
         }
     }
 
-    /// Bind the runtime's runner pool, once the runtime is built.
-    pub fn bind(&self, pool: RunnerPool) {
-        if self.pool.set(pool).is_err() {
-            warn!(thread_key = %self.thread_key, "the hand runtime was bound twice");
-        }
-    }
-
-    /// Route this session's cells to the hand.
-    fn select(&self, pool: &RunnerPool, hand_id: &str) {
-        pool.code_mode_executors().select(
-            &self.session_id,
-            Some(ExecutorSelection::Executor(Arc::from(hand_id))),
-        );
-    }
-
-    fn pool(&self) -> Result<&RunnerPool, String> {
-        self.pool
-            .get()
-            .ok_or_else(|| "The hand runtime is not ready yet; retry in a few seconds.".to_owned())
-    }
-
-    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Attached>> {
-        self.attached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// The attachment's generation, lease, principal, and last touch, while
-    /// its connection is still up. A hand whose pod is gone drops off the
-    /// runner pool on its own.
-    fn live_attachment(&self, pool: &RunnerPool) -> Option<LiveAttachment> {
-        let slot = self.slot();
-        let attached = slot.as_ref()?;
-        pool.code_mode_executors()
-            .get(attached.hand_id.as_str())
-            .map(|_| LiveAttachment {
-                generation: attached.generation,
-                lease_id: attached.lease_id.clone(),
-                principal: attached.principal.clone(),
-                touched: attached.touched,
-            })
-    }
-
-    /// The attached generation, connected or not.
-    fn attached_generation(&self) -> Option<u64> {
-        self.slot().as_ref().map(|attached| attached.generation)
-    }
-
-    /// `centaur_hand_checkout`.
-    async fn checkout(&self, size: Option<Size>, token: &HandsToken) -> Result<String, String> {
-        if !token.live() {
-            return Err(EXPIRED.to_owned());
-        }
-        let _checking = CheckingOut::begin(&self.checking_out)?;
-        let pool = self.pool()?.clone();
-        // api-rs answers with the thread's live hand when there is one, and
-        // extends it; otherwise it leases a fresh one.
-        let lease = self.lease(token, size).await?;
-        if lease.principal != token.principal {
-            return Err(
-                "The hand service returned a hand for another principal; nothing was attached."
-                    .to_owned(),
-            );
-        }
-        // The same lease, for the same principal, still connected: reuse it.
-        // The check and the update happen under one lock, so a concurrent
-        // detach either happens before (and this attaches again) or after.
-        let reused = {
-            let mut slot = self.slot();
-            match slot.as_mut() {
-                Some(attached)
-                    if attached.lease_id == lease.lease_id
-                        && attached.principal == lease.principal
-                        && pool
-                            .code_mode_executors()
-                            .get(attached.hand_id.as_str())
-                            .is_some() =>
-                {
-                    attached.expires_at.clone_from(&lease.expires_at);
-                    attached.touched = Instant::now();
-                    Some(summary(attached))
-                }
-                _ => None,
+    /// Return the hand target to attach to a `centaur_execute` cell when the
+    /// thread has a cached lease and `hands_token` is live for the same
+    /// principal. Extends the lease at most once per `touch_interval` in the
+    /// background without delaying the cell.
+    pub fn target_for(self: &Arc<Self>, hands_token: Option<&HandsToken>) -> Option<HandTarget> {
+        let token = hands_token.filter(|token| token.live())?;
+        let (target, touch_lease_id) = {
+            let mut guard = self.cached.lock().expect("hand cache lock");
+            let cached = guard.as_mut()?;
+            if cached.principal != token.principal {
+                return None;
             }
+            let target = HandTarget {
+                url: cached.url.clone(),
+                token: cached.token.clone(),
+            };
+            let touch_lease_id = if cached.touched.elapsed() >= self.touch_interval {
+                cached.touched = Instant::now();
+                Some(cached.lease_id.clone())
+            } else {
+                None
+            };
+            (target, touch_lease_id)
         };
-        if let Some(summary) = reused {
-            self.select(&pool, &summary.hand_id);
-            return Ok(description(&summary, true));
+        if let Some(lease_id) = touch_lease_id {
+            let this = Arc::clone(self);
+            let bearer = token.token.clone();
+            self.hands.runtime.spawn(async move {
+                this.touch(&lease_id, &bearer).await;
+            });
         }
-        // An attachment to an older lease, or one whose connection dropped,
-        // is stale: let it go before attaching the thread's current hand.
-        self.detach(&pool, None).await;
-        let summary = self.attach(&pool, lease).await?;
-        Ok(description(&summary, false))
+        Some(target)
     }
 
-    /// Connect to a leased hand, route this session's cells to it, and give it
-    /// the lease's placeholder environment.
-    async fn attach(&self, pool: &RunnerPool, lease: Lease) -> Result<Summary, String> {
-        // nanocode refuses a plaintext attachment whose host is not literal
-        // loopback, and a hand is addressed by its pod IP: relay through a
-        // local listener.
-        let relay = self.hands.relay(&lease.url).await?;
-        let runner = Runner::connect(relay.endpoint.as_str())
-            .token(lease.token.as_str())
-            .name(lease.hand_id.as_str());
-        if let Err(error) = pool.connect(runner).await {
-            return Err(attach_error(&lease, &error));
-        }
-        let executors = pool.code_mode_executors();
-        let Some(host) = executors.get(lease.hand_id.as_str()) else {
-            // A runner that is not a Code Mode executor cannot run cells, and
-            // a hand's tools live there; do not leave it registered.
-            pool.disconnect(&lease.hand_id).await.ok();
-            return Err(format!(
-                "the hand at {} does not speak the hand protocol; nothing was attached",
-                lease.url
-            ));
+    async fn checkout(self: &Arc<Self>, size: Option<Size>, token: &HandsToken) -> ToolOutput {
+        let lease = match self.lease(size, &token.token).await {
+            Ok(lease) => lease,
+            Err(message) => return ToolOutput::error(message),
         };
-        if let Err(message) = self.write_env(host.as_ref(), &lease).await {
-            pool.disconnect(&lease.hand_id).await.ok();
-            return Err(message);
+        let base_url = lease.url.trim_end_matches('/').to_owned();
+        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            return ToolOutput::error("The hand lease returned an unsupported hand URL.");
         }
-        let description = host
-            .describe()
-            .and_then(|description| serde_json::to_value(description).ok());
-        let attached = Attached {
-            generation: self.generations.fetch_add(1, Ordering::Relaxed) + 1,
-            lease_id: lease.lease_id.clone(),
-            hand_id: lease.hand_id.clone(),
-            principal: lease.principal.clone(),
-            size: lease.size,
-            expires_at: lease.expires_at.clone(),
-            description,
-            touched: Instant::now(),
-            _relay: relay,
+        let tool_names = match self.verify_hand(&base_url, &lease.token).await {
+            Ok(names) => names,
+            Err(message) => return ToolOutput::error(message),
         };
-        let summary = summary(&attached);
-        *self.slot() = Some(attached);
-        self.select(pool, &lease.hand_id);
+        {
+            let mut guard = self.cached.lock().expect("hand cache lock");
+            *guard = Some(CachedLease {
+                lease_id: lease.lease_id.clone(),
+                principal: lease.principal.clone(),
+                url: base_url,
+                token: lease.token.clone(),
+                expires_at: lease.expires_at.clone(),
+                touched: Instant::now(),
+            });
+        }
         info!(
             thread_key = %self.thread_key,
             hand_id = %lease.hand_id,
             lease_id = %lease.lease_id,
             principal = %lease.principal,
-            size = lease.size.map_or("default", Size::as_str),
-            "hand attached"
+            tools = tool_names.len(),
+            "hand checked out"
         );
-        Ok(summary)
+        ToolOutput::text(format_checkout(&lease, &tool_names))
     }
 
-    /// Write the lease's placeholders where the hand image's shells source
-    /// them. Values are placeholders, never real credentials.
-    async fn write_env(
-        &self,
-        host: &dyn nanocode::CodeModeHost,
-        lease: &Lease,
-    ) -> Result<(), String> {
-        let call_id = format!("{}-env", lease.lease_id);
-        let context = ToolContext::new("centaur-hand", &self.session_id, &call_id, &[], usize::MAX);
-        let output = host
-            .call(
-                "exec_command",
-                json!({ "cmd": env_script(&lease.env) }),
-                context,
-            )
-            .await
-            .map_err(|error| {
-                format!("The hand could not write its environment: {error}; nothing was attached.")
-            })?;
-        if !output.success {
-            return Err(format!(
-                "The hand could not write its environment: {}; nothing was attached.",
-                output_text(&output)
-            ));
-        }
-        Ok(())
-    }
-
-    /// Let go of the attached hand locally: stop routing this session's cells
-    /// to it, disconnect, and close its relay. The lease is untouched; it
-    /// expires on its own when nothing uses it. With `only`, only that
-    /// attachment generation is let go, so a stale decision never detaches a
-    /// newer attachment, not even a reattachment of the same lease.
-    async fn detach(&self, pool: &RunnerPool, only: Option<u64>) {
-        let taken = {
-            let mut slot = self.slot();
-            match (slot.as_ref(), only) {
-                (Some(attached), Some(generation)) if attached.generation != generation => None,
-                _ => slot.take(),
+    async fn lease(&self, size: Option<Size>, bearer: &str) -> Result<Lease, String> {
+        let url = format!("{}{LEASES_PATH}", self.hands.base_url);
+        let body = LeaseRequest { size };
+        let reply = http::post_json(
+            &self.hands.client,
+            &LEASE_SERVICE,
+            &url,
+            bearer,
+            &body,
+            LEASE_TIMEOUT,
+        )
+        .await?;
+        match reply {
+            Reply::Ok(value) => serde_json::from_value(value)
+                .map_err(|error| format!("The hand service answered an unreadable lease: {error}")),
+            Reply::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
+                Err(UNAVAILABLE.to_owned())
             }
-        };
-        let Some(attached) = taken else {
-            return;
-        };
-        let executors = pool.code_mode_executors();
-        let name: Arc<str> = Arc::from(attached.hand_id.as_str());
-        if executors.selection(&self.session_id) == ExecutorSelection::Executor(name) {
-            executors.select(&self.session_id, None);
-        }
-        if let Err(error) = pool.disconnect(&attached.hand_id).await {
-            // Already gone (for example its pod was deleted): nothing to do.
-            info!(thread_key = %self.thread_key, hand_id = %attached.hand_id, %error, "hand was already disconnected");
-        }
-        drop(attached);
-        info!(thread_key = %self.thread_key, "hand detached");
-    }
-
-    /// A turn is about to run with `token`. The turn may use the attached hand
-    /// only with a live hands token for the principal the hand is bound to;
-    /// otherwise, or when the hand's connection dropped, the hand is let go
-    /// locally before the turn runs (the next checkout attaches the thread's
-    /// current hand or a new one). The lease is untouched. Returns the token
-    /// when the turn keeps the hand, for [`Self::keep_alive`].
-    pub async fn turn_starting(&self, token: Option<HandsToken>) -> Option<HandsToken> {
-        let pool = self.pool().ok()?.clone();
-        let Some(live) = self.live_attachment(&pool) else {
-            if let Some(generation) = self.attached_generation() {
-                self.detach(&pool, Some(generation)).await;
-            }
-            return None;
-        };
-        match token {
-            Some(token) if token.live() && token.principal == live.principal => Some(token),
-            _ => {
-                info!(thread_key = %self.thread_key, lease_id = live.lease_id, "this turn may not use the hand");
-                self.detach(&pool, Some(live.generation)).await;
-                None
-            }
+            Reply::Status(StatusCode::SERVICE_UNAVAILABLE, message) => Err(if message.is_empty() {
+                NOT_READY.to_owned()
+            } else {
+                message
+            }),
+            Reply::Status(status, message) => Err(if message.is_empty() {
+                format!("Checking out a hand failed (HTTP {}).", status.as_u16())
+            } else {
+                format!("Checking out a hand failed: {message}")
+            }),
         }
     }
 
-    /// A turn that kept the hand counts as use: extend the lease, at most once
-    /// per touch interval, and let the hand go when the lease is gone. Runs
-    /// beside the turn, which never waits on the lease API.
-    pub async fn keep_alive(&self, token: &HandsToken) {
-        let Ok(pool) = self.pool().cloned() else {
-            return;
-        };
-        let Some(live) = self.live_attachment(&pool) else {
-            return;
-        };
-        if live.principal != token.principal || live.touched.elapsed() < self.touch_interval {
-            return;
+    /// Call `GET /tools` on the hand directly to verify it answers and learn
+    /// its advertised tool names.
+    async fn verify_hand(&self, base_url: &str, hand_token: &str) -> Result<Vec<String>, String> {
+        let url = format!("{base_url}/tools");
+        let reply = http::get_json(
+            &self.hands.client,
+            &HAND_SERVICE,
+            &url,
+            hand_token,
+            TOOLS_TIMEOUT,
+        )
+        .await?;
+        match reply {
+            Reply::Ok(value) => {
+                let descriptors: Vec<ToolDescriptor> =
+                    serde_json::from_value(value).map_err(|error| {
+                        format!("The hand answered an unreadable tool list: {error}")
+                    })?;
+                Ok(descriptors.into_iter().map(|d| d.name).collect())
+            }
+            Reply::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, _) => {
+                Err("The hand rejected the lease token.".to_owned())
+            }
+            Reply::Status(status, message) => Err(if message.is_empty() {
+                format!(
+                    "The hand failed readiness check (HTTP {}).",
+                    status.as_u16()
+                )
+            } else {
+                format!("The hand failed readiness check: {message}")
+            }),
         }
-        match self.touch(token, &live.lease_id).await {
-            Ok(expires_at) => {
-                if let Some(attached) = self.slot().as_mut()
-                    && attached.generation == live.generation
-                {
-                    attached.expires_at = Some(expires_at);
-                    attached.touched = Instant::now();
+    }
+
+    async fn touch(&self, lease_id: &str, bearer: &str) {
+        let url = format!("{}{LEASES_PATH}/{lease_id}/touch", self.hands.base_url);
+        let reply = http::post_json(
+            &self.hands.client,
+            &LEASE_SERVICE,
+            &url,
+            bearer,
+            &json!({}),
+            TOUCH_TIMEOUT,
+        )
+        .await;
+        match reply {
+            Ok(Reply::Ok(value)) => {
+                if let Ok(touched) = serde_json::from_value::<Touched>(value) {
+                    let mut guard = self.cached.lock().expect("hand cache lock");
+                    if let Some(cached) = guard.as_mut()
+                        && cached.lease_id == lease_id
+                    {
+                        cached.expires_at = Some(touched.expires_at);
+                    }
                 }
             }
-            Err(Touch::Gone) => {
-                info!(thread_key = %self.thread_key, lease_id = live.lease_id, "hand lease is gone");
-                self.detach(&pool, Some(live.generation)).await;
+            Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => {
+                warn!(
+                    thread_key = %self.thread_key,
+                    lease_id,
+                    "hand lease expired; clearing cached lease"
+                );
+                let mut guard = self.cached.lock().expect("hand cache lock");
+                if guard
+                    .as_ref()
+                    .is_some_and(|cached| cached.lease_id == lease_id)
+                {
+                    *guard = None;
+                }
             }
-            Err(Touch::Failed(message)) => {
-                warn!(thread_key = %self.thread_key, lease_id = live.lease_id, %message, "hand lease touch failed");
+            Ok(Reply::Status(status, message)) => {
+                warn!(
+                    thread_key = %self.thread_key,
+                    lease_id,
+                    status = status.as_u16(),
+                    %message,
+                    "extending hand lease failed"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    thread_key = %self.thread_key,
+                    lease_id,
+                    %error,
+                    "extending hand lease failed"
+                );
             }
         }
     }
+}
 
-    async fn lease(&self, token: &HandsToken, size: Option<Size>) -> Result<Lease, String> {
-        let url = format!("{}{LEASES_PATH}", self.hands.base_url);
-        let body =
-            serde_json::to_value(LeaseRequest { size }).map_err(|error| error.to_string())?;
-        match self.hands.post(&url, token, &body, LEASE_TIMEOUT).await? {
-            Reply::Ok(body) => serde_json::from_value(body)
-                .map_err(|error| format!("The hand service answered an unreadable lease: {error}")),
-            Reply::Status(status, message) => Err(lease_failure(status, &message)),
-        }
+fn format_checkout(lease: &Lease, tool_names: &[String]) -> String {
+    let mut details = Vec::new();
+    if let Some(size) = lease.size {
+        details.push(format!("size: {}", size.as_str()));
     }
-
-    async fn touch(&self, token: &HandsToken, lease_id: &str) -> Result<String, Touch> {
-        let url = format!(
-            "{}{LEASES_PATH}/{}/touch",
-            self.hands.base_url,
-            urlencoding::encode(lease_id)
-        );
-        match self
-            .hands
-            .post(&url, token, &json!({}), TOUCH_TIMEOUT)
-            .await
-            .map_err(Touch::Failed)?
-        {
-            Reply::Ok(body) => serde_json::from_value::<Touched>(body)
-                .map(|touched| touched.expires_at)
-                .map_err(|error| Touch::Failed(format!("unreadable touch answer: {error}"))),
-            Reply::Status(StatusCode::NOT_FOUND, _) => Err(Touch::Gone),
-            Reply::Status(status, message) => Err(Touch::Failed(lease_failure(status, &message))),
-        }
+    if let Some(expires_at) = lease.expires_at.as_deref() {
+        details.push(format!("expires: {expires_at}"));
     }
+    let meta = if details.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", details.join(", "))
+    };
+    let tools = if tool_names.is_empty() {
+        String::new()
+    } else {
+        format!(" Available tools: {}.", tool_names.join(", "))
+    };
+    format!(
+        "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`.{tools}",
+        lease.hand_id
+    )
 }
 
-/// A snapshot of a connected attachment, read without holding the slot.
-struct LiveAttachment {
-    generation: u64,
-    lease_id: String,
-    principal: String,
-    touched: Instant,
+pub struct CheckoutTool {
+    thread: Arc<ThreadHands>,
 }
 
-enum Touch {
-    /// The lease expired or is unknown: the hand is gone.
-    Gone,
-    Failed(String),
-}
-
-fn summary(attached: &Attached) -> Summary {
-    Summary {
-        hand_id: attached.hand_id.clone(),
-        size: attached.size,
-        expires_at: attached.expires_at.clone(),
-        description: attached.description.clone(),
-    }
-}
-
-/// A checkout in progress, cleared even when checkout fails.
-struct CheckingOut<'a>(&'a AtomicBool);
-
-impl<'a> CheckingOut<'a> {
-    fn begin(flag: &'a AtomicBool) -> Result<Self, String> {
-        if flag.swap(true, Ordering::AcqRel) {
-            return Err("A hand is already being checked out; try again.".to_owned());
-        }
-        Ok(Self(flag))
-    }
-}
-
-impl Drop for CheckingOut<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-/// The checkout tool of one thread, as a native nanocode tool.
-pub struct HandTool {
-    hands: Arc<ThreadHands>,
-}
-
-impl Tool for HandTool {
+impl Tool for CheckoutTool {
     fn definition(&self) -> ToolDefinition {
-        ToolDefinition::function(CHECKOUT, CHECKOUT_DESCRIPTION, checkout_schema())
-    }
-
-    fn supports_parallel_tool_calls(&self) -> bool {
-        false
+        ToolDefinition::function(
+            CHECKOUT,
+            "Check out a Linux machine (hand) for this conversation, or reconnect to its existing live hand. Once checked out, call tools.hand.<name>(...) from centaur_execute cells.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "size": {
+                        "type": "string",
+                        "enum": ["default", "large"],
+                        "description": "Machine size when creating a new hand. Ignored if this conversation already has a live hand."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        )
     }
 
     fn execute<'life0, 'life1, 'async_trait>(
@@ -620,315 +444,86 @@ impl Tool for HandTool {
         'life1: 'async_trait,
         Self: 'async_trait,
     {
-        let args = input.decode_json::<Value>();
         Box::pin(async move {
-            // Read here, on nanocode's executor, where the session log lives.
-            let token = match self.hands.log.running().await {
-                Ok(Some(running)) => running.hands_token,
-                Ok(None) => None,
+            #[derive(Default, Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                #[serde(default)]
+                size: Option<Size>,
+            }
+            let args: Value = match input.function_json() {
+                Ok(raw) => match serde_json::from_str(raw.get()) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return Ok(ToolOutput::error(format!(
+                            "Invalid arguments for {CHECKOUT}: {error}"
+                        )));
+                    }
+                },
                 Err(error) => {
-                    warn!(thread_key = %self.hands.thread_key, %error, "cannot read the running turn");
-                    return Ok(ToolOutput::error(
-                        "The hand tools could not load this turn's access; retry in a few seconds.",
-                    ));
+                    return Ok(ToolOutput::error(format!(
+                        "Invalid arguments for {CHECKOUT}: {error}"
+                    )));
                 }
             };
-            // The lease API takes the hands token, never the Code Mode token
-            // that goes to the executor and proxy.
-            let Some(token) = token else {
+            let Args { size } = match serde_json::from_value(args) {
+                Ok(args) => args,
+                Err(error) => {
+                    return Ok(ToolOutput::error(format!(
+                        "Invalid arguments for {CHECKOUT}: {error}"
+                    )));
+                }
+            };
+            let running = match self.thread.log.running().await {
+                Ok(Some(running)) => running,
+                Ok(None) => return Ok(ToolOutput::error(UNAVAILABLE)),
+                Err(error) => {
+                    return Ok(ToolOutput::error(format!(
+                        "Could not read the running turn: {error}"
+                    )));
+                }
+            };
+            let Some(token) = running.hands_token else {
                 return Ok(ToolOutput::error(UNAVAILABLE));
             };
-            let size = args
-                .map_err(|error| error.to_string())
-                .and_then(|args| {
-                    serde_json::from_value::<CheckoutArgs>(args).map_err(|error| error.to_string())
-                })
-                .map(|args| args.size);
-            let result = match size {
-                Ok(size) => self.hands.checkout(size, &token).await,
-                Err(error) => Err(format!("Invalid arguments for {CHECKOUT}: {error}")),
-            };
-            Ok(match result {
-                Ok(text) => ToolOutput::text(text),
-                Err(message) => ToolOutput::error(message),
-            })
-        })
-    }
-}
-
-const CHECKOUT_DESCRIPTION: &str = "Checks out this conversation's hand: a Linux machine with a shell, files, git, and network access whose credentials are injected for this conversation's principal. Once checked out, `exec` cells run on it and its tools are called from inside a cell, for example `return await tools.exec_command({ cmd: \"pwd\" })`. The hand stays with this conversation across turns, files included, and is deleted after a while without use; calling this again returns the same hand while it lives, or a fresh one.";
-
-fn checkout_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "size": {
-                "type": "string",
-                "enum": ["default", "large"],
-                "description": "The machine's size when a new hand is created; `large` for heavy builds. Defaults to `default`. An existing hand keeps its size."
+            if !token.live() {
+                return Ok(ToolOutput::error(EXPIRED));
             }
-        },
-        "additionalProperties": false
-    })
-}
-
-#[derive(Deserialize)]
-struct CheckoutArgs {
-    #[serde(default)]
-    size: Option<Size>,
-}
-
-/// The shell script that writes the lease's placeholders to the hand's
-/// environment file. A quoted heredoc keeps every value literal.
-fn env_script(env: &BTreeMap<String, String>) -> String {
-    let mut script =
-        format!("mkdir -p \"$(dirname {ENV_FILE})\" && cat > {ENV_FILE} <<'{ENV_HEREDOC}'\n");
-    for (name, value) in env {
-        if !valid_name(name) {
-            warn!(name, "skipping an environment name the hand cannot export");
-            continue;
-        }
-        script.push_str(&format!("export {name}={}\n", quoted(value)));
-    }
-    script.push_str(ENV_HEREDOC);
-    script.push('\n');
-    script
-}
-
-fn valid_name(name: &str) -> bool {
-    let mut characters = name.chars();
-    characters
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
-}
-
-fn quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn output_text(output: &ToolOutput) -> &str {
-    match &output.output {
-        nanocode::tool_contract::ToolOutputBody::Text(text) => text,
-        nanocode::tool_contract::ToolOutputBody::Content(_) => "non-text output",
-    }
-}
-
-fn description(summary: &Summary, already_attached: bool) -> String {
-    let mut text = format!(
-        "Hand `{}` is {}",
-        summary.hand_id,
-        if already_attached {
-            "already checked out"
-        } else {
-            "checked out"
-        }
-    );
-    if let Some(size) = summary.size
-        && size != Size::Default
-    {
-        text.push_str(&format!(" ({})", size.as_str()));
-    }
-    if let Some(expires_at) = &summary.expires_at {
-        text.push_str(&format!(
-            "; unless it is used, it is deleted at {expires_at}"
-        ));
-    }
-    text.push_str(
-        ".\nThis conversation's `exec` cells now run on it; call its tools from inside a cell, \
-         for example `return await tools.exec_command({ cmd: \"ls\" })`. It keeps its files \
-         across turns while it lives.",
-    );
-    if let Some(description) = &summary.description {
-        if let Some(workspace) = description.get("workspace").and_then(Value::as_str) {
-            text.push_str(&format!("\nWorking directory: {workspace}"));
-        }
-        if let Some(tools) = description.get("tools").and_then(Value::as_array) {
-            let names = tools.iter().filter_map(Value::as_str).collect::<Vec<_>>();
-            if !names.is_empty() {
-                text.push_str(&format!("\nTools: {}", names.join(", ")));
+            let thread = Arc::clone(&self.thread);
+            let task = self
+                .thread
+                .hands
+                .runtime
+                .spawn(async move { thread.checkout(size, &token).await });
+            match AbortOnDrop(task).await {
+                Ok(output) => Ok(output),
+                Err(error) => Ok(ToolOutput::error(format!(
+                    "Checking out a hand did not finish: {error}"
+                ))),
             }
-        }
-        if let Some(environment) = description.get("environment")
-            && let (Some(platform), Some(shell)) = (
-                environment.get("platform").and_then(Value::as_str),
-                environment.get("shell").and_then(Value::as_str),
-            )
-        {
-            text.push_str(&format!("\n{platform}, {shell}"));
-        }
-    }
-    text
-}
-
-fn attach_error(lease: &Lease, error: &nanocode::AttachmentError) -> String {
-    match error {
-        nanocode::AttachmentError::Authentication(_) => {
-            "The hand refused this lease's token; it was not attached.".to_owned()
-        }
-        nanocode::AttachmentError::Transport(_) | nanocode::AttachmentError::Timeout { .. } => {
-            format!(
-                "The hand at {} is not reachable; it was not attached.",
-                lease.url
-            )
-        }
-        other => format!("The hand could not be attached: {other}"),
-    }
-}
-
-fn lease_failure(status: StatusCode, message: &str) -> String {
-    match status {
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => EXPIRED.to_owned(),
-        StatusCode::SERVICE_UNAVAILABLE => NOT_READY.to_owned(),
-        StatusCode::NOT_FOUND => {
-            "Hands are not enabled on the hand service, so no hand was checked out.".to_owned()
-        }
-        _ if message.is_empty() => {
-            format!(
-                "The hand service failed this request (HTTP {}).",
-                status.as_u16()
-            )
-        }
-        _ => format!(
-            "The hand service failed this request (HTTP {}): {message}",
-            status.as_u16()
-        ),
-    }
-}
-
-/// A loopback relay in front of a hand.
-///
-/// nanocode's plaintext attachment targets must be literal loopback hosts,
-/// while the lease names the hand by its pod IP. The relay forwards the
-/// WebSocket bytes unchanged; the hand token still authenticates the
-/// handshake. It serves one connection; dropping it closes that connection.
-struct Relay {
-    /// `ws://127.0.0.1:<port>/`, what the runner pool connects to.
-    endpoint: String,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl Hands {
-    /// Open a loopback relay to the hand at `url`.
-    async fn relay(&self, url: &str) -> Result<Relay, String> {
-        let (host, port) = endpoint_parts(url)?;
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let url = url.to_owned();
-        let task = self.runtime.spawn(async move {
-            let Ok(addresses) = tokio::net::lookup_host((host.as_str(), port)).await else {
-                let _ = sender.send(Err(format!("The hand at {url} cannot be resolved.")));
-                return;
-            };
-            let Some(upstream) = addresses.into_iter().next() else {
-                let _ = sender.send(Err(format!("The hand at {url} has no address.")));
-                return;
-            };
-            let listener =
-                match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        let _ = sender.send(Err(format!("The hand relay cannot listen: {error}")));
-                        return;
-                    }
-                };
-            let Ok(local) = listener.local_addr() else {
-                let _ = sender.send(Err("The hand relay has no address.".to_owned()));
-                return;
-            };
-            if sender.send(Ok(local)).is_err() {
-                return;
-            }
-            // nanocode dials a hand once and never redials it (a reconnect is
-            // a new checkout with a new relay), so the relay serves exactly
-            // one connection: the listener closes as soon as it is accepted,
-            // and the task ends with the connection.
-            let Ok((mut downstream, _)) = listener.accept().await else {
-                return;
-            };
-            drop(listener);
-            let Ok(mut upstream) = tokio::net::TcpStream::connect(upstream).await else {
-                return;
-            };
-            let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
-        });
-        let local = receiver
-            .await
-            .map_err(|_| "The hand relay stopped before it listened.".to_owned())??;
-        Ok(Relay {
-            endpoint: format!("ws://{local}/"),
-            task,
         })
-    }
-}
-
-/// The host and port of a hand's `ws://` endpoint.
-fn endpoint_parts(url: &str) -> Result<(String, u16), String> {
-    let invalid = || format!("The lease names an unusable hand endpoint: {url}");
-    let parsed = url::Url::parse(url).map_err(|_| invalid())?;
-    if parsed.scheme() != "ws" {
-        return Err(format!(
-            "The lease's hand endpoint uses {}; the brain relays plaintext ws:// only.",
-            parsed.scheme()
-        ));
-    }
-    let host = parsed
-        .host_str()
-        .map(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_owned()
-        })
-        .ok_or_else(invalid)?;
-    let port = parsed.port_or_known_default().ok_or_else(invalid)?;
-    Ok((host, port))
-}
-
-impl Hands {
-    /// One lease API call, on the tokio runtime, from any executor.
-    async fn post(
-        &self,
-        url: &str,
-        token: &HandsToken,
-        body: &Value,
-        timeout: Duration,
-    ) -> Result<Reply, String> {
-        let client = self.client.clone();
-        let url = url.to_owned();
-        let bearer = token.token.clone();
-        let body = body.clone();
-        let task = self.runtime.spawn(async move {
-            http::post_json(&client, &SERVICE, &url, &bearer, &body, timeout).await
-        });
-        AbortOnDrop(task)
-            .await
-            .map_err(|error| format!("The hand service call did not finish: {error}"))?
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::codemode::Running;
+    use std::net::SocketAddr;
+
     use axum::{
         Json, Router,
-        extract::{Path as AxumPath, State},
-        http::{HeaderMap, StatusCode as AxumStatus},
-        response::IntoResponse,
-        routing::post,
+        extract::{Path, State},
+        http::{HeaderMap, header::AUTHORIZATION},
+        routing::{get, post},
     };
-    use nanocode::CodeModeHost as _;
-    use std::path::PathBuf;
 
-    /// A thread's running turn, fixed for a test.
-    struct Fixed(Option<Running>);
+    use crate::codemode::Running;
 
-    impl Turns for Fixed {
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, Option<String>, Option<Value>)>>>;
+
+    struct FixedTurns(Option<Running>);
+
+    impl Turns for FixedTurns {
         fn running(
             &self,
         ) -> Pin<Box<dyn Future<Output = Result<Option<Running>, String>> + Send + '_>> {
@@ -937,605 +532,308 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) async fn fake_api(
+        lease: Option<Value>,
+        touch_status: u16,
+        seen: Seen,
+    ) -> SocketAddr {
+        #[derive(Clone)]
+        struct ApiState {
+            lease: Option<Value>,
+            touch_status: u16,
+            seen: Seen,
+        }
+        let state = ApiState {
+            lease,
+            touch_status,
+            seen,
+        };
+        let app =
+            Router::new()
+                .route(
+                    "/api/hands/leases",
+                    post(
+                        |State(state): State<ApiState>,
+                         headers: HeaderMap,
+                         Json(body): Json<Value>| async move {
+                            let auth = headers
+                                .get(AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            state
+                                .seen
+                                .lock()
+                                .unwrap()
+                                .push(("lease".into(), auth, Some(body)));
+                            match state.lease {
+                                Some(lease) => (StatusCode::OK, Json(lease)),
+                                None => (
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    Json(json!({"error": "pool empty"})),
+                                ),
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/api/hands/leases/{id}/touch",
+                    post(
+                        |State(state): State<ApiState>,
+                         Path(id): Path<String>,
+                         headers: HeaderMap| async move {
+                            let auth = headers
+                                .get(AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            state
+                                .seen
+                                .lock()
+                                .unwrap()
+                                .push((format!("touch:{id}"), auth, None));
+                            let status = StatusCode::from_u16(state.touch_status)
+                                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                            if status.is_success() {
+                                (status, Json(json!({"expires_at": "2099-01-01T00:00:00Z"})))
+                            } else {
+                                (status, Json(json!({"error": "gone"})))
+                            }
+                        },
+                    ),
+                )
+                .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
+    async fn fake_hand(expected_token: &str, status: StatusCode, tools: Value) -> SocketAddr {
+        let expected = format!("Bearer {expected_token}");
+        let app = Router::new().route(
+            "/tools",
+            get(move |headers: HeaderMap| {
+                let expected = expected.clone();
+                let tools = tools.clone();
+                async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != expected {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(json!({"error": "unauthorized"})),
+                        );
+                    }
+                    (status, Json(tools))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        addr
+    }
+
     fn now_secs() -> i64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs() as i64)
-    }
-
-    fn hands_token(token: &str, expires_at: i64) -> HandsToken {
-        HandsToken {
-            token: token.into(),
-            expires_at,
-            principal: "prn_channel".into(),
-        }
-    }
-
-    fn running(request_id: &str, hands_token: Option<HandsToken>) -> Running {
-        Running {
-            request_id: request_id.into(),
-            token: None,
-            hands_token,
-        }
-    }
-
-    fn executor() -> nanocode_executor::Runtime {
-        nanocode_executor::Builder::new_multi_thread()
-            .enable_all()
-            .build()
             .unwrap()
+            .as_secs() as i64
     }
 
-    #[test]
-    fn the_environment_script_is_literal_and_shell_quoted() {
-        let env = BTreeMap::from([
-            ("GITHUB_TOKEN".to_owned(), "ghp_placeholder".to_owned()),
-            ("ODD".to_owned(), "it's".to_owned()),
-            ("not-a-name".to_owned(), "x".to_owned()),
-        ]);
-        let script = env_script(&env);
-        assert!(
-            script.starts_with("mkdir -p \"$(dirname $HOME/.centaur/env.sh)\" && cat > $HOME/.centaur/env.sh <<'CENTAUR_HAND_ENV_EOF'\n"),
-            "{script}"
-        );
-        assert!(script.contains("export GITHUB_TOKEN='ghp_placeholder'\n"));
-        assert!(script.contains("export ODD='it'\\''s'\n"));
-        assert!(!script.contains("not-a-name"), "{script}");
-        assert!(script.ends_with("CENTAUR_HAND_ENV_EOF\n"));
-    }
-
-    #[test]
-    fn hands_are_off_when_the_url_is_unset() {
-        assert_eq!(settings(|_| None), None);
-        assert_eq!(settings(|_| Some("  ".into())), None);
-        assert_eq!(
-            settings(|_| Some("http://api-rs:8080/".into())).as_deref(),
-            Some("http://api-rs:8080")
-        );
-    }
-
-    #[test]
-    fn lease_failures_are_readable() {
-        assert_eq!(lease_failure(StatusCode::UNAUTHORIZED, ""), EXPIRED);
-        assert_eq!(
-            lease_failure(StatusCode::SERVICE_UNAVAILABLE, ""),
-            NOT_READY
-        );
-        assert!(lease_failure(StatusCode::INTERNAL_SERVER_ERROR, "boom").contains("boom"));
-    }
-
-    /// Checkout needs the running turn's live hands token; without one it
-    /// refuses before calling the lease API.
-    #[test]
-    fn checkout_needs_a_running_turn_with_a_live_hands_token() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let seen = Seen::default();
-        let api = tokio_runtime.block_on(fake_api(None, 503, seen.clone()));
-        let hands =
-            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
-        let executor = executor();
-        for (running, expected) in [
-            (None, UNAVAILABLE),
-            (Some(running("exe_1", None)), UNAVAILABLE),
-            (
-                Some(running(
-                    "exe_1",
-                    Some(hands_token("hands-token", now_secs() - 1)),
-                )),
-                EXPIRED,
-            ),
-        ] {
-            let thread = hands.thread("thread-1", "session-1", Arc::new(Fixed(running)));
-            thread.bind(RunnerPool::new());
-            let tool = thread.tool();
-            let output = executor.block_on(async {
-                tool.execute(
-                    ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap()),
-                    ToolContext::new("luna", "session-1", "call-1", &[], usize::MAX),
-                )
-                .await
-                .unwrap()
-            });
-            assert!(!output.success);
-            assert_eq!(output_text(&output), expected);
-        }
-        assert!(seen.calls().is_empty(), "no lease call: {seen:?}");
-    }
-
-    /// The whole path against a real nanocode hand on localhost: checkout
-    /// attaches through the runtime's runner pool and selects the hand for the
-    /// session; a cell runs there; a later turn's checkout returns the same
-    /// hand over the same connection; and a restarted brain (a new runtime)
-    /// finds the same hand, files included, through the lease API.
-    #[test]
-    fn a_threads_hand_persists_across_turns_and_restarts() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let executor = executor();
-        let (endpoint, workspace, home) = start_hand(&executor);
-        let seen = Seen::default();
-        let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
-        let hands =
-            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
-        let token = hands_token("hands-token", now_secs() + 600);
-        let log: Arc<dyn Turns> = Arc::new(Fixed(Some(running("exe_1", Some(token.clone())))));
-
-        let first_pool = RunnerPool::new();
-        let thread = hands.thread("thread-1", "session-1", Arc::clone(&log));
-        thread.bind(first_pool.clone());
-        executor.block_on(async {
-            let checked_out = thread.checkout(None, &token).await.unwrap();
-            assert!(
-                checked_out.contains("Hand `hnd_1` is checked out"),
-                "{checked_out}"
-            );
-            assert!(checked_out.contains("exec_command"), "{checked_out}");
-            assert_eq!(
-                first_pool.code_mode_executors().selection("session-1"),
-                ExecutorSelection::Executor("hnd_1".into())
-            );
-            run_cell(&first_pool, "touch kept").await;
-
-            // A later turn checks out again: the same hand, no reconnect.
-            let again = thread.checkout(None, &token).await.unwrap();
-            assert!(again.contains("already checked out"), "{again}");
-            assert_eq!(first_pool.code_mode_executors().names().len(), 1);
-
-            // The brain process goes away.
-            thread.detach(&first_pool, None).await;
-        });
-
-        // A restarted brain: a new runtime pool and thread state. Checkout
-        // finds the thread's live hand through the lease API.
-        let second_pool = RunnerPool::new();
-        let restarted = hands.thread("thread-1", "session-1", log);
-        restarted.bind(second_pool.clone());
-        executor.block_on(async {
-            let checked_out = restarted.checkout(None, &token).await.unwrap();
-            assert!(checked_out.contains("hnd_1"), "{checked_out}");
-            let listing = run_cell(&second_pool, "ls").await;
-            assert!(
-                listing.contains("kept"),
-                "the workspace survived: {listing}"
-            );
-        });
-
-        // The lease's placeholders are on the hand, and nothing secret is.
-        let env = std::fs::read_to_string(home.path().join(".centaur/env.sh")).unwrap();
-        assert!(
-            env.contains("export GITHUB_TOKEN='ghp_placeholder'"),
-            "{env}"
-        );
-        assert!(!env.contains("hand-token"), "{env}");
-        assert!(workspace.path().join("kept").exists());
-        let posts = seen
-            .calls()
-            .into_iter()
-            .filter(|call| call.0 == format!("POST {LEASES_PATH}"))
-            .collect::<Vec<_>>();
-        assert_eq!(posts.len(), 3, "every checkout asks the lease API");
-        assert!(posts.iter().all(|call| call.1 == "Bearer hands-token"));
-    }
-
-    /// A turn start extends the lease once per interval, and lets go of the
-    /// hand locally when the lease API says the lease is gone.
-    #[test]
-    fn turn_start_touches_the_lease_and_drops_a_gone_hand() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let executor = executor();
-        let (endpoint, _workspace, _home) = start_hand(&executor);
-        let seen = Seen::default();
-        let touch_status = Arc::new(Mutex::new(200u16));
-        let api = tokio_runtime.block_on(fake_api_with_touch(
-            Some(lease_json(&endpoint)),
-            200,
-            Arc::clone(&touch_status),
-            seen.clone(),
-        ));
-        let hands =
-            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
-        let token = hands_token("hands-token", now_secs() + 600);
-        let pool = RunnerPool::new();
-        let mut thread = hands.thread(
-            "thread-1",
-            "session-1",
-            Arc::new(Fixed(Some(running("exe_2", Some(token.clone()))))),
-        );
-        Arc::get_mut(&mut thread).unwrap().touch_interval = Duration::ZERO;
-        thread.bind(pool.clone());
-        executor.block_on(async {
-            thread.checkout(None, &token).await.unwrap();
-            let kept = thread.turn_starting(Some(token.clone())).await.unwrap();
-            thread.keep_alive(&kept).await;
-            assert!(thread.slot().is_some(), "a live lease stays attached");
-
-            *touch_status.lock().unwrap() = 404;
-            let kept = thread.turn_starting(Some(token.clone())).await.unwrap();
-            thread.keep_alive(&kept).await;
-            assert!(thread.slot().is_none(), "a gone lease is let go");
-            assert!(pool.code_mode_executors().names().is_empty());
-            assert_eq!(
-                pool.code_mode_executors().selection("session-1"),
-                ExecutorSelection::Local
-            );
-        });
-        let touches = seen
-            .calls()
-            .into_iter()
-            .filter(|call| call.0 == "POST /api/hands/leases/{lease_id}/touch")
-            .collect::<Vec<_>>();
-        assert_eq!(touches.len(), 2, "{seen:?}");
-        assert_eq!(touches[0].1, "Bearer hands-token");
-        assert_eq!(touches[0].2, json!("hls_1"));
-    }
-
-    /// A turn that may not use the hand (no hands token, an expired one, or
-    /// one for another principal) lets it go before it runs, so nothing of
-    /// the turn reaches the hand, and leaves the lease alone. A turn with
-    /// access keeps the hand routed.
-    #[test]
-    fn a_turn_without_access_to_the_hand_lets_it_go() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let executor = executor();
-        let (endpoint, workspace, _home) = start_hand(&executor);
-        let seen = Seen::default();
-        let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
-        let hands =
-            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
-        let token = hands_token("hands-token", now_secs() + 600);
-        let other_principal = HandsToken {
-            principal: "prn_other".into(),
-            ..token.clone()
-        };
-        let expired = hands_token("hands-token", now_secs() - 1);
-        let pool = RunnerPool::new();
-        let thread = hands.thread(
-            "thread-1",
-            "session-1",
-            Arc::new(Fixed(Some(running("exe_1", Some(token.clone()))))),
-        );
-        thread.bind(pool.clone());
-        executor.block_on(async {
-            thread.checkout(None, &token).await.unwrap();
-            assert_eq!(
-                thread.turn_starting(Some(token.clone())).await,
-                Some(token.clone())
-            );
-            assert_eq!(
-                pool.code_mode_executors().selection("session-1"),
-                ExecutorSelection::Executor("hnd_1".into())
-            );
-            run_cell(&pool, "touch allowed").await;
-            assert!(workspace.path().join("allowed").exists());
-
-            for turn in [None, Some(expired), Some(other_principal)] {
-                thread.checkout(None, &token).await.unwrap();
-                assert_eq!(thread.turn_starting(turn.clone()).await, None);
-                assert!(thread.slot().is_none(), "{turn:?} kept the hand");
-                assert!(pool.code_mode_executors().names().is_empty());
-                assert_eq!(
-                    pool.code_mode_executors().selection("session-1"),
-                    ExecutorSelection::Local
-                );
-                let named = pool
-                    .code_mode_executors()
-                    .call_on(
-                        "hnd_1",
-                        "exec_command",
-                        json!({"cmd": "touch named"}),
-                        ToolContext::new("luna", "session-1", "call", &[], usize::MAX),
-                    )
-                    .await;
-                assert!(!named.success, "{turn:?} reached the hand");
-                assert!(!workspace.path().join("named").exists());
-            }
-        });
-        assert!(
-            seen.calls()
-                .iter()
-                .all(|call| call.0 == format!("POST {LEASES_PATH}")),
-            "letting a hand go locally never releases or touches its lease: {seen:?}"
-        );
-    }
-
-    /// A hand whose connection dropped is reattached by the next checkout.
-    #[test]
-    fn checkout_reattaches_a_dropped_hand() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let executor = executor();
-        let (endpoint, _workspace, _home) = start_hand(&executor);
-        let seen = Seen::default();
-        let api = tokio_runtime.block_on(fake_api(Some(lease_json(&endpoint)), 200, seen.clone()));
-        let hands =
-            Arc::new(Hands::new(&format!("http://{api}"), tokio_runtime.handle().clone()).unwrap());
-        let token = hands_token("hands-token", now_secs() + 600);
-        let pool = RunnerPool::new();
-        let thread = hands.thread("thread-1", "session-1", Arc::new(Fixed(None)));
-        thread.bind(pool.clone());
-        executor.block_on(async {
-            thread.checkout(None, &token).await.unwrap();
-            let stale = thread.attached_generation().unwrap();
-            pool.disconnect("hnd_1").await.unwrap();
-            assert!(pool.code_mode_executors().get("hnd_1").is_none());
-            let again = thread.checkout(None, &token).await.unwrap();
-            assert!(again.contains("Hand `hnd_1` is checked out"), "{again}");
-            // A decision about the dropped attachment of the same lease never
-            // detaches the reattachment.
-            thread.detach(&pool, Some(stale)).await;
-            assert!(
-                thread.slot().is_some(),
-                "the stale detach left the new attachment"
-            );
-            let output = run_cell(&pool, "echo reattached").await;
-            assert!(output.contains("reattached"), "{output}");
-        });
-    }
-
-    /// Dropping the relay closes an open connection, not just its listener.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn dropping_the_relay_closes_an_open_connection() {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_address = upstream.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut socket, _) = upstream.accept().await.unwrap();
-            socket.write_all(b"hello").await.unwrap();
-            let mut byte = [0u8; 1];
-            let _ = socket.read(&mut byte).await;
-        });
-        let hands = Hands::new("http://127.0.0.1:1", tokio::runtime::Handle::current()).unwrap();
-        let relay = hands
-            .relay(&format!("ws://{upstream_address}/"))
-            .await
-            .unwrap();
-        let local = relay
-            .endpoint
-            .trim_start_matches("ws://")
-            .trim_end_matches('/')
-            .to_owned();
-        let mut client = tokio::net::TcpStream::connect(local).await.unwrap();
-        let mut greeting = [0u8; 5];
-        client.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(&greeting, b"hello");
-
-        drop(relay);
-        let closed = tokio::time::timeout(Duration::from_secs(2), client.read(&mut greeting)).await;
-        match closed {
-            Ok(Ok(0)) | Ok(Err(_)) => {}
-            Ok(Ok(read)) => panic!("the dropped relay left the connection open ({read} bytes)"),
-            Err(_) => panic!("the dropped relay did not close the connection"),
+    fn hands_token(principal: &str, expires_at: i64) -> HandsToken {
+        HandsToken {
+            token: format!("tok-{principal}"),
+            expires_at,
+            principal: principal.to_owned(),
         }
     }
 
-    /// The lease API is called with the turn's hands token, and the hand's
-    /// own bearer never shows in debug output.
-    #[test]
-    fn the_lease_api_carries_the_hands_token() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let seen = Seen::default();
-        let address = tokio_runtime.block_on(fake_api(
-            Some(lease_json("ws://127.0.0.1:1")),
-            200,
-            seen.clone(),
-        ));
-        let hands = Arc::new(
-            Hands::new(&format!("http://{address}"), tokio_runtime.handle().clone()).unwrap(),
-        );
-        let thread = hands.thread("thread-1", "session-1", Arc::new(Fixed(None)));
-        let lease = executor().block_on(async {
-            thread
-                .lease(
-                    &hands_token("turn-token", now_secs() + 600),
-                    Some(Size::Large),
-                )
-                .await
-                .unwrap()
-        });
-        assert_eq!(lease.lease_id, "hls_1");
-        assert_eq!(lease.principal, "prn_channel");
-        assert_eq!(lease.env["GITHUB_TOKEN"], "ghp_placeholder");
-        assert!(
-            !format!("{lease:?}").contains("hand-token"),
-            "the debug form hides the hand token"
-        );
-        let calls = seen.calls();
-        assert_eq!(calls[0].0, format!("POST {LEASES_PATH}"));
-        assert_eq!(calls[0].1, "Bearer turn-token");
-        assert_eq!(calls[0].2, json!({"size": "large"}));
-    }
-
-    /// A refused lease reads as a tool error, not a panic.
-    #[test]
-    fn a_refused_lease_is_a_tool_error() {
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let seen = Seen::default();
-        let address = tokio_runtime.block_on(fake_api(None, 503, seen.clone()));
-        let hands = Arc::new(
-            Hands::new(&format!("http://{address}"), tokio_runtime.handle().clone()).unwrap(),
-        );
-        let thread = hands.thread("thread-1", "session-1", Arc::new(Fixed(None)));
-        thread.bind(RunnerPool::new());
-        let message = executor().block_on(async {
-            thread
-                .checkout(None, &hands_token("turn-token", now_secs() + 600))
-                .await
-                .unwrap_err()
-        });
-        assert_eq!(message, NOT_READY);
-        assert_eq!(seen.calls()[0].2, json!({}));
-    }
-
-    /// Run one shell command in a cell routed to the session's hand, and
-    /// return the cell's output as text.
-    async fn run_cell(pool: &RunnerPool, command: &str) -> String {
-        let context = ToolContext::new("luna", "session-1", "cell", &[], usize::MAX);
-        let source = format!(
-            "return await tools.exec_command({{ cmd: {} }});",
-            serde_json::to_string(command).unwrap()
-        );
-        let cell = pool
-            .code_mode_executors()
-            .execute(&source, context)
-            .await
-            .unwrap();
-        assert!(cell.success, "the cell ran on the hand: {:?}", cell.output);
-        format!("{:?}", cell.output)
-    }
-
-    /// Start a real nanocode hand on localhost. Its shell runs with `HOME`
-    /// pointed at a temp directory so the environment file lands there.
-    fn start_hand(
-        executor: &nanocode_executor::Runtime,
-    ) -> (String, tempfile::TempDir, tempfile::TempDir) {
-        let workspace = tempfile::tempdir().unwrap();
-        let home = tempfile::tempdir().unwrap();
-        let home_path = home.path().to_path_buf();
-
-        // nanocode's process tools refuse to spawn until a shell is chosen;
-        // the hand daemon selects bash, so the test hand does the same.
-        let shell = if std::path::Path::new("/bin/bash").exists() {
-            PathBuf::from("/bin/bash")
-        } else {
-            PathBuf::from("/bin/sh")
-        };
-        let _ = nanocode_home::shell::choose(nanocode_home::shell::Shell::psh(shell, Vec::new()));
-
-        let (address_sender, address_receiver) = std::sync::mpsc::channel();
-        let tools = nanocode::hand::tools_with(
-            workspace.path().to_path_buf(),
-            nanocode::hand::HandFiles::Machine,
+    #[tokio::test]
+    async fn checkout_verifies_hand_caches_lease_and_gates_target_by_principal_and_expiry() {
+        let hand_addr = fake_hand(
+            "hand-secret",
+            StatusCode::OK,
+            json!([
+                {"name": "apply_patch", "description": "patch", "input_schema": {}},
+                {"name": "exec_command", "description": "exec", "input_schema": {}},
+                {"name": "write_stdin", "description": "stdin", "input_schema": {}},
+            ]),
         )
-        .unwrap()
-        .into_builder()
-        .process_environment([("HOME", home_path.as_os_str())])
-        .build()
-        .unwrap();
-        let hand =
-            nanocode::hand::Hand::listen("127.0.0.1:0".parse().unwrap(), "hand-token", tools)
-                .name("hand-test")
-                .directory(workspace.path().to_path_buf());
-        executor.spawn(async move {
-            let _ = hand
-                .run(move |event| {
-                    if let nanocode::hand::HandEvent::Listening { endpoint } = event {
-                        let _ = address_sender.send(endpoint);
-                    }
-                })
-                .await;
-        });
-        let endpoint = address_receiver
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the hand listens");
-        (endpoint, workspace, home)
+        .await;
+        let seen = Seen::default();
+        let api_addr = fake_api(
+            Some(json!({
+                "lease_id": "hls_1",
+                "hand_id": "hnd_1",
+                "size": "default",
+                "principal": "prn_a",
+                "url": format!("http://{hand_addr}"),
+                "token": "hand-secret",
+                "expires_at": "2099-01-01T00:00:00Z"
+            })),
+            200,
+            seen.clone(),
+        )
+        .await;
+
+        let hands = Arc::new(
+            Hands::new(
+                &format!("http://{api_addr}"),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap(),
+        );
+        let token = hands_token("prn_a", now_secs() + 600);
+        let log: Arc<dyn Turns> = Arc::new(FixedTurns(Some(Running {
+            request_id: "exe_1".into(),
+            token: None,
+            hands_token: Some(token.clone()),
+        })));
+        let thread = hands.thread("slack:T:C:1", log);
+
+        // Before checkout, no hand target is attached.
+        assert!(thread.target_for(Some(&token)).is_none());
+
+        let out = thread.checkout(None, &token).await;
+        assert!(out.success);
+        let text = match out.output {
+            nanocode::tool_contract::ToolOutputBody::Text(text) => text,
+            _ => panic!("expected text output"),
+        };
+        assert!(text.contains("hnd_1"), "{text}");
+        assert!(text.contains("exec_command"), "{text}");
+        assert!(text.contains("apply_patch"), "{text}");
+        assert!(!text.contains("hand-secret"), "never leak hand token");
+
+        // Matching live token gets the hand target.
+        let target = thread.target_for(Some(&token)).expect("cached hand");
+        assert_eq!(target.url, format!("http://{hand_addr}"));
+        assert_eq!(target.token, "hand-secret");
+
+        // Missing, expired, or different-principal token gets no hand.
+        assert!(thread.target_for(None).is_none());
+        assert!(
+            thread
+                .target_for(Some(&hands_token("prn_a", now_secs() - 10)))
+                .is_none()
+        );
+        assert!(
+            thread
+                .target_for(Some(&hands_token("prn_b", now_secs() + 600)))
+                .is_none()
+        );
     }
 
-    /// What the fake lease API saw: route, authorization, and body.
-    #[derive(Clone, Debug, Default)]
-    pub(crate) struct Seen(Arc<Mutex<Vec<(String, String, Value)>>>);
+    #[tokio::test]
+    async fn touch_is_throttled_and_404_clears_cached_lease() {
+        let hand_addr = fake_hand("hand-secret", StatusCode::OK, json!([])).await;
+        let seen = Seen::default();
+        let api_addr = fake_api(
+            Some(json!({
+                "lease_id": "hls_gone",
+                "hand_id": "hnd_gone",
+                "size": "default",
+                "principal": "prn_a",
+                "url": format!("http://{hand_addr}"),
+                "token": "hand-secret",
+                "expires_at": "2099-01-01T00:00:00Z"
+            })),
+            404,
+            seen.clone(),
+        )
+        .await;
 
-    impl Seen {
-        fn push(&self, route: &str, headers: &HeaderMap, body: Value) {
-            let authorization = headers
-                .get("authorization")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or_default()
-                .to_owned();
-            self.0
+        let hands = Arc::new(
+            Hands::new(
+                &format!("http://{api_addr}"),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap(),
+        );
+        let token = hands_token("prn_a", now_secs() + 600);
+        let thread = Arc::new(ThreadHands {
+            hands,
+            thread_key: "slack:T:C:2".into(),
+            log: Arc::new(FixedTurns(None)),
+            cached: Mutex::new(None),
+            touch_interval: Duration::from_millis(20),
+        });
+
+        let out = thread.checkout(None, &token).await;
+        assert!(out.success);
+
+        // Immediately after checkout, touch is throttled.
+        assert!(thread.target_for(Some(&token)).is_some());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            !seen
                 .lock()
                 .unwrap()
-                .push((route.to_owned(), authorization, body));
+                .iter()
+                .any(|(k, _, _)| k.starts_with("touch:")),
+            "should not touch before interval"
+        );
+
+        // After the interval, target_for triggers a detached touch; 404 clears the cache.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(thread.target_for(Some(&token)).is_some());
+        for _ in 0..40 {
+            if thread.target_for(Some(&token)).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-
-        pub(crate) fn calls(&self) -> Vec<(String, String, Value)> {
-            self.0.lock().unwrap().clone()
-        }
+        assert!(
+            thread.target_for(Some(&token)).is_none(),
+            "404 from touch must clear cached lease"
+        );
+        assert_eq!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _, _)| k == "touch:hls_gone")
+                .count(),
+            1
+        );
     }
 
-    /// The fake lease API's settings, shared by its handlers.
-    #[derive(Clone)]
-    struct Api {
-        lease: Option<Value>,
-        status: u16,
-        touch_status: Arc<Mutex<u16>>,
-        seen: Seen,
-    }
+    #[tokio::test]
+    async fn checkout_does_not_cache_when_hand_tools_check_fails() {
+        let hand_addr = fake_hand("different-token", StatusCode::OK, json!([])).await;
+        let seen = Seen::default();
+        let api_addr = fake_api(
+            Some(json!({
+                "lease_id": "hls_bad",
+                "hand_id": "hnd_bad",
+                "size": "default",
+                "principal": "prn_a",
+                "url": format!("http://{hand_addr}"),
+                "token": "hand-secret",
+                "expires_at": "2099-01-01T00:00:00Z"
+            })),
+            200,
+            seen,
+        )
+        .await;
 
-    pub(crate) async fn fake_api(
-        lease: Option<Value>,
-        status: u16,
-        seen: Seen,
-    ) -> std::net::SocketAddr {
-        fake_api_with_touch(lease, status, Arc::new(Mutex::new(200)), seen).await
-    }
-
-    async fn fake_api_with_touch(
-        lease: Option<Value>,
-        status: u16,
-        touch_status: Arc<Mutex<u16>>,
-        seen: Seen,
-    ) -> std::net::SocketAddr {
-        async fn checkout(
-            State(api): State<Api>,
-            headers: HeaderMap,
-            body: Option<Json<Value>>,
-        ) -> impl IntoResponse {
-            api.seen.push(
-                &format!("POST {LEASES_PATH}"),
-                &headers,
-                body.map(|Json(body)| body).unwrap_or(Value::Null),
-            );
-            (
-                AxumStatus::from_u16(api.status).unwrap(),
-                Json(
-                    api.lease
-                        .unwrap_or_else(|| json!({"error": "no hand is ready"})),
-                ),
+        let hands = Arc::new(
+            Hands::new(
+                &format!("http://{api_addr}"),
+                tokio::runtime::Handle::current(),
             )
-        }
-        async fn touch(
-            State(api): State<Api>,
-            AxumPath(lease_id): AxumPath<String>,
-            headers: HeaderMap,
-        ) -> impl IntoResponse {
-            api.seen.push(
-                "POST /api/hands/leases/{lease_id}/touch",
-                &headers,
-                json!(lease_id),
-            );
-            let status = *api.touch_status.lock().unwrap();
-            let body = if status == 200 {
-                json!({"expires_at": "2026-11-25T20:00:00Z"})
-            } else {
-                json!({"error": "no such hand lease"})
-            };
-            (AxumStatus::from_u16(status).unwrap(), Json(body))
-        }
-        let router = Router::new()
-            .route(LEASES_PATH, post(checkout))
-            .route("/api/hands/leases/{lease_id}/touch", post(touch))
-            .with_state(Api {
-                lease,
-                status,
-                touch_status,
-                seen,
-            });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
-        });
-        address
-    }
+            .unwrap(),
+        );
+        let token = hands_token("prn_a", now_secs() + 600);
+        let thread = hands.thread("slack:T:C:3", Arc::new(FixedTurns(None)));
 
-    pub(crate) fn lease_json(url: &str) -> Value {
-        json!({
-            "lease_id": "hls_1",
-            "hand_id": "hnd_1",
-            "principal": "prn_channel",
-            "size": "default",
-            "url": url,
-            "token": "hand-token",
-            "env": {"GITHUB_TOKEN": "ghp_placeholder"},
-            "expires_at": "2026-11-25T19:00:00Z",
-        })
+        let out = thread.checkout(None, &token).await;
+        assert!(!out.success);
+        assert!(thread.target_for(Some(&token)).is_none());
     }
 }

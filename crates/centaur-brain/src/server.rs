@@ -707,8 +707,9 @@ mod tests {
         assert_eq!(seen.lock().unwrap()[0].1, format!("Bearer {first}"));
     }
 
-    /// With hands on, a thread's model sees the hand tools, nanocode's code
-    /// mode, and instructions that explain hands.
+    /// With hands on, a thread's model sees `centaur_hand_checkout` alongside
+    /// the Code Mode tools (still direct-only, never nanocode's own `exec`) and
+    /// instructions that explain hands.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn hand_tools_and_instructions_reach_the_model_only_when_enabled() {
         use crate::hands::tests::{Seen, fake_api};
@@ -738,16 +739,22 @@ mod tests {
         let stream = events(&brain, thread, "exe_1").await;
         assert!(stream.contains("The answer is 42."), "{stream}");
 
-        // nanocode sends the catalog as a namespaced developer item.
         let request = bodies.lock().unwrap()[0].to_string();
-        for name in [crate::hands::CHECKOUT, "exec", "wait"] {
+        for name in [crate::hands::CHECKOUT, "centaur_execute"] {
             let definition = format!("\"name\":\"{name}\"");
             assert!(
                 request.contains(&definition),
                 "{name} is offered: {request}"
             );
         }
-        assert!(request.contains("Hands: this conversation"), "{request}");
+        for name in ["exec", "wait"] {
+            let definition = format!("\"name\":\"{name}\"");
+            assert!(
+                !request.contains(&definition),
+                "{name} must not be offered: {request}"
+            );
+        }
+        assert!(request.contains("Hands: when a task needs"), "{request}");
 
         // Without hands, the same thread gets the Code Mode tools and neither
         // nanocode's code mode nor the hand tools.
@@ -767,7 +774,7 @@ mod tests {
             let definition = format!("\"name\":\"{name}\"");
             assert!(!request.contains(&definition), "{name} is off: {request}");
         }
-        assert!(!request.contains("Hands: this conversation"), "{request}");
+        assert!(!request.contains("Hands: when a task needs"), "{request}");
     }
 
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
