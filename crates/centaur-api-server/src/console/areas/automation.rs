@@ -1723,6 +1723,7 @@ struct SkillSummaryPayload<'a> {
     name: &'a str,
     description: &'a str,
     visibility: &'a str,
+    listed_in_prompt: bool,
     author: String,
     owner: UserPayload<'a>,
     updated_at: &'a str,
@@ -1736,6 +1737,7 @@ impl<'a> SkillSummaryPayload<'a> {
             name: skill.name.as_str(),
             description: skill.description.as_str(),
             visibility: skill.visibility.as_str(),
+            listed_in_prompt: skill.listed_in_prompt,
             author: skill.author_label(),
             owner: UserPayload::author(skill),
             updated_at: skill.updated_at.as_str(),
@@ -1792,8 +1794,9 @@ fn skill_detail<'a>(
 }
 
 /// The writable skill fields (`name`, `description`, `instructions`,
-/// `lock_version`) plus the sandbox create action's `visibility` and the
-/// owner's `editor_ids`. Each handler reads only the fields it permits.
+/// `listed_in_prompt`, `lock_version`) plus the sandbox create action's
+/// `visibility` and the owner's `editor_ids`. Each handler reads only the
+/// fields it permits.
 #[derive(Debug, Default, serde::Deserialize)]
 struct SkillData {
     #[serde(default)]
@@ -1802,6 +1805,9 @@ struct SkillData {
     description: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
+    /// Absent keeps the current setting (unlisted, for a new skill).
+    #[serde(default)]
+    listed_in_prompt: Option<bool>,
     /// Absent keeps the current optimistic lock check.
     #[serde(default, deserialize_with = "nullable_field")]
     lock_version: Option<Option<i32>>,
@@ -1819,6 +1825,7 @@ fn skill_draft(data: &SkillData, lock_version: bool, visibility: bool) -> db::Sk
         name: data.name.clone(),
         description: data.description.clone(),
         content: data.instructions.clone(),
+        listed_in_prompt: data.listed_in_prompt,
         visibility: visibility.then(|| data.visibility.clone()).flatten(),
         ..db::SkillDraft::default()
     };
@@ -2141,6 +2148,7 @@ struct CatalogPayload<'a> {
     name: &'a str,
     description: &'a str,
     visibility: &'a str,
+    listed_in_prompt: bool,
     author: String,
     updated_at: &'a str,
     checksum: String,
@@ -2156,6 +2164,7 @@ impl<'a> CatalogPayload<'a> {
             name: skill.name.as_str(),
             description: skill.description.as_str(),
             visibility: skill.visibility.as_str(),
+            listed_in_prompt: skill.listed_in_prompt,
             author: skill.author_label(),
             updated_at: skill.updated_at.as_str(),
             checksum: db::skill_checksum(&skill.name, &skill.description, &skill.content),
@@ -2867,6 +2876,7 @@ mod tests {
             description: "a skill".to_owned(),
             content: "# Docs".to_owned(),
             visibility: "shared".to_owned(),
+            listed_in_prompt: true,
             lock_version: 2,
             created_at: "2026-01-10T12:00:00Z".to_owned(),
             updated_at: "2026-01-10T12:01:00Z".to_owned(),
@@ -2886,6 +2896,7 @@ mod tests {
                 "name": "demo",
                 "description": "a skill",
                 "visibility": "shared",
+                "listed_in_prompt": true,
                 "author": "Ada",
                 "owner": {
                     "id": UserModel::oid(3),
@@ -2920,6 +2931,7 @@ mod tests {
                 "name": "demo",
                 "description": "a skill",
                 "visibility": "shared",
+                "listed_in_prompt": true,
                 "author": "Ada",
                 "owner": {
                     "id": UserModel::oid(3),
@@ -2948,6 +2960,7 @@ mod tests {
                 "name": "demo",
                 "description": "a skill",
                 "visibility": "shared",
+                "listed_in_prompt": true,
                 "author": "Ada",
                 "updated_at": "2026-01-10T12:01:00Z",
                 "checksum": db::skill_checksum(

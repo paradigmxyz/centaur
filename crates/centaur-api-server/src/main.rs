@@ -6,7 +6,7 @@ use centaur_api_server::{
     spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
     warm_slack_public_channel_cache,
 };
-use centaur_session_runtime::{SessionRuntime, SystemPromptSource};
+use centaur_session_runtime::{PromptSkill, SessionRuntime, SystemPromptSource};
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{TelemetryConfig, init_telemetry};
 use centaur_workflows::WorkflowRuntime;
@@ -173,6 +173,25 @@ impl SystemPromptSource for ConsoleSystemPrompt {
         centaur_console_db::areas::bots::find_bot_runtime_by_slug(&self.0, bot_slug)
             .await
             .map(|bot| bot.and_then(|b| b.system_prompt))
+            .map_err(|error| error.to_string())
+    }
+
+    async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+        // The sandbox skill API refuses a principal it cannot decode.
+        let Some(principal_id) = centaur_console_db::decode_oid("prn", principal_id) else {
+            return Ok(Vec::new());
+        };
+        centaur_console_db::areas::automation::prompt_skills(&self.0, principal_id)
+            .await
+            .map(|skills| {
+                skills
+                    .into_iter()
+                    .map(|skill| PromptSkill {
+                        name: skill.name,
+                        description: skill.description,
+                    })
+                    .collect()
+            })
             .map_err(|error| error.to_string())
     }
 }

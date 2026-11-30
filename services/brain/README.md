@@ -67,7 +67,10 @@ instructions are, separated by horizontal rules:
 
 The custom prompt is edited on the Console's System Settings page. api-rs reads
 it for every `nanocode` turn and sends it as `system_prompt`, absent when none
-is set or it cannot be read (the turn then runs without it).
+is set or it cannot be read (the turn then runs without it). When the turn may
+call `centaur_skills`, api-rs puts a `[Console skills]` section first: the name
+and description of each Console skill marked `listed_in_prompt` that the turn's
+principal may read.
 
 A thread's first turn pins the prompt it brings, empty for none, in
 `nanocode.thread_sessions.system_prompt`, and the thread keeps that prompt for
