@@ -7,8 +7,9 @@
 //!   workspace;
 //! - a plaintext public listener for that protocol, on
 //!   `CENTAUR_HAND_LISTEN`/`0.0.0.0:7070`;
-//! - `GET /healthz` on `CENTAUR_HAND_HEALTH_LISTEN`, ready once the public
-//!   listener is serving.
+//! - `GET /healthz` on `CENTAUR_HAND_HEALTH_LISTEN`. It is bound only once the
+//!   hand is serving, and the process exits when the hand stops, so answering
+//!   at all means ready.
 //!
 //! nanocode's plaintext listener only binds a loopback address (a remote hand
 //! is expected to sit behind a TLS terminator). A hand pod is addressed
@@ -19,18 +20,15 @@
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
+use axum::{Router, routing::get};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
+    sync::oneshot,
     task::JoinHandle,
 };
 use tracing::{info, warn};
@@ -57,9 +55,8 @@ pub struct Config {
 pub struct RunningHand {
     listen: SocketAddr,
     health: SocketAddr,
-    ready: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
-    stopped: tokio::sync::mpsc::UnboundedReceiver<Result<SocketAddr, String>>,
+    stopped: oneshot::Receiver<String>,
 }
 
 impl RunningHand {
@@ -75,24 +72,17 @@ impl RunningHand {
         self.health
     }
 
-    /// Wait until nanocode's listener stops, and return why. Readiness drops
-    /// first, so a hand that can no longer serve never looks healthy.
+    /// Wait until nanocode's listener stops, and return why. The caller exits,
+    /// which takes the health listener down with it.
     pub async fn stopped(&mut self) -> String {
-        let reason = loop {
-            match self.stopped.recv().await {
-                Some(Ok(_)) => {}
-                Some(Err(reason)) => break reason,
-                None => break "the hand listener thread exited".to_owned(),
-            }
-        };
-        self.ready.store(false, Ordering::SeqCst);
-        reason
+        (&mut self.stopped)
+            .await
+            .unwrap_or_else(|_| "the hand listener thread exited".to_owned())
     }
 }
 
 impl Drop for RunningHand {
     fn drop(&mut self) {
-        self.ready.store(false, Ordering::SeqCst);
         for task in &self.tasks {
             task.abort();
         }
@@ -121,32 +111,19 @@ pub async fn start(config: Config) -> Result<RunningHand> {
     std::fs::create_dir_all(&config.workspace)
         .with_context(|| format!("create workspace {}", config.workspace.display()))?;
 
-    let ready = Arc::new(AtomicBool::new(false));
+    let (internal, stopped) = spawn_hand(config.clone(), token).await?;
+    let public_listener = TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("bind hand listener on {}", config.listen))?;
+    let public_addr = public_listener.local_addr()?;
+    let proxy_task = tokio::spawn(serve_public(public_listener, internal));
+
+    // Last: the readiness probe answers only once the hand is serving.
     let health_listener = TcpListener::bind(config.health_listen)
         .await
         .with_context(|| format!("bind health listener on {}", config.health_listen))?;
     let health_addr = health_listener.local_addr()?;
-    let health_task = tokio::spawn(serve_health(health_listener, Arc::clone(&ready)));
-
-    let public_listener = match TcpListener::bind(config.listen).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            health_task.abort();
-            return Err(error).with_context(|| format!("bind hand listener on {}", config.listen));
-        }
-    };
-    let public_addr = public_listener.local_addr()?;
-
-    let (internal, stopped) = match spawn_hand(config.clone(), token).await {
-        Ok(started) => started,
-        Err(error) => {
-            health_task.abort();
-            return Err(error);
-        }
-    };
-
-    let proxy_task = tokio::spawn(serve_public(public_listener, internal));
-    ready.store(true, Ordering::SeqCst);
+    let health_task = tokio::spawn(serve_health(health_listener));
     info!(
         listen = %public_addr,
         health = %health_addr,
@@ -156,84 +133,70 @@ pub async fn start(config: Config) -> Result<RunningHand> {
     Ok(RunningHand {
         listen: public_addr,
         health: health_addr,
-        ready,
         tasks: vec![health_task, proxy_task],
         stopped,
     })
 }
 
-/// Start nanocode's hand listener on an ephemeral loopback port and wait for
-/// it to report that the port is bound.
+/// Start nanocode's hand listener on an ephemeral loopback port. Returns the
+/// bound address once nanocode reports it, and a receiver for why the listener
+/// later stopped.
 async fn spawn_hand(
     config: Config,
     token: String,
-) -> Result<(
-    SocketAddr,
-    tokio::sync::mpsc::UnboundedReceiver<Result<SocketAddr, String>>,
-)> {
-    let (startup_tx, mut startup_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Result<SocketAddr, String>>();
-    let event_tx = startup_tx.clone();
-    let thread = std::thread::Builder::new()
+) -> Result<(SocketAddr, oneshot::Receiver<String>)> {
+    let (started_tx, started_rx) = oneshot::channel::<Result<SocketAddr, String>>();
+    let (stopped_tx, stopped_rx) = oneshot::channel::<String>();
+    std::thread::Builder::new()
         .name("centaur-hand".into())
         .spawn(move || {
+            // Before the listener runs, a failure is a failed start.
             let runtime = match nanocode_executor::Builder::new_multi_thread()
                 .enable_all()
                 .build()
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    let _ = startup_tx.send(Err(format!("nanocode executor: {error}")));
+                    let _ = started_tx.send(Err(format!("nanocode executor: {error}")));
                     return;
                 }
             };
             choose_shell();
-            let workspace = config.workspace;
-            let name = config.name;
-            let outcome: Result<(), String> = runtime.block_on(async move {
-                let mut hand = match nanocode::hand::listen(
-                    SocketAddr::from(([127, 0, 0, 1], 0)),
-                    token,
-                    workspace,
-                ) {
-                    Ok(hand) => hand,
-                    Err(error) => return Err(error.to_string()),
-                };
-                if let Some(name) = name {
-                    hand = hand.name(name);
-                }
-                let mut reported = false;
-                hand.run(move |event| {
-                    log_event(&event);
-                    if let nanocode::hand::HandEvent::Listening { endpoint } = &event
-                        && !reported
-                    {
-                        reported = true;
-                        let _ = event_tx.send(endpoint_address(endpoint).ok_or_else(|| {
-                            format!("nanocode reported an unparsable listener endpoint {endpoint}")
-                        }));
-                    }
-                })
-                .await
-                .map_err(|error| error.to_string())
-            });
-            match outcome {
-                Ok(()) => {
-                    let _ = startup_tx.send(Err("the hand listener stopped".into()));
-                }
+            let listen = SocketAddr::from(([127, 0, 0, 1], 0));
+            let mut hand = match nanocode::hand::listen(listen, token, config.workspace) {
+                Ok(hand) => hand,
                 Err(error) => {
-                    warn!(%error, "hand listener failed");
-                    let _ = startup_tx.send(Err(error));
+                    let _ = started_tx.send(Err(error.to_string()));
+                    return;
                 }
+            };
+            if let Some(name) = config.name {
+                hand = hand.name(name);
             }
+            let mut on_listening = Some(started_tx);
+            let outcome = runtime.block_on(hand.run(move |event| {
+                log_event(&event);
+                if let nanocode::hand::HandEvent::Listening { endpoint } = &event
+                    && let Some(started) = on_listening.take()
+                {
+                    let _ = started.send(endpoint_address(endpoint).ok_or_else(|| {
+                        format!("nanocode reported an unparsable listener endpoint {endpoint}")
+                    }));
+                }
+            }));
+            let reason = match outcome {
+                Ok(()) => "the hand listener stopped".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            warn!(%reason, "hand listener stopped");
+            let _ = stopped_tx.send(reason);
         })
         .context("spawn hand listener thread")?;
     // The thread is detached: a hand serves for the life of the process.
-    drop(thread);
-    match startup_rx.recv().await {
-        Some(Ok(internal)) => Ok((internal, startup_rx)),
-        Some(Err(error)) => bail!("hand listener failed to start: {error}"),
-        None => bail!("hand listener thread exited before reporting its address"),
+    match started_rx.await {
+        Ok(Ok(internal)) => Ok((internal, stopped_rx)),
+        Ok(Err(error)) => bail!("hand listener failed to start: {error}"),
+        Err(_) => bail!("hand listener thread exited before reporting its address"),
     }
 }
 
@@ -275,20 +238,10 @@ fn log_event(event: &nanocode::hand::HandEvent) {
     }
 }
 
-async fn serve_health(listener: TcpListener, ready: Arc<AtomicBool>) {
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .with_state(ready);
+async fn serve_health(listener: TcpListener) {
+    let app = Router::new().route("/healthz", get(|| async { "ok" }));
     if let Err(error) = axum::serve(listener, app).await {
         warn!(%error, "health server stopped");
-    }
-}
-
-async fn healthz(State(ready): State<Arc<AtomicBool>>) -> impl IntoResponse {
-    if ready.load(Ordering::SeqCst) {
-        (StatusCode::OK, "ok")
-    } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "starting")
     }
 }
 
