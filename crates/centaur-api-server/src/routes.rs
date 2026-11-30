@@ -793,20 +793,16 @@ async fn execute_session(
         }
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
-    let mut input_lines = request.input_lines;
-    if let Some(admitted) = SessionTarget::from_thread_key(&thread_key)
+    SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, metadata.as_ref())
-        .await?
-    {
-        inject_verified_caller_roles(&mut input_lines, &admitted.bot.slug, &admitted.caller_roles);
-    }
+        .await?;
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
             ExecuteSessionInput {
                 idempotency_key: request.idempotency_key,
                 metadata,
-                input_lines,
+                input_lines: request.input_lines,
                 idle_timeout_ms: request.idle_timeout_ms,
                 max_duration_ms: request.max_duration_ms,
             },
@@ -861,7 +857,6 @@ enum SessionTarget<'a> {
 
 struct AdmittedBotCaller {
     bot: centaur_console_db::areas::bots::BotSessionRuntime,
-    caller_roles: centaur_console_db::areas::bots::SlackCallerRoles,
 }
 
 impl AdmittedBotCaller {
@@ -912,8 +907,8 @@ impl<'a> SessionTarget<'a> {
                 "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
             ));
         }
-        let (bot, caller_roles) = admit_slack_bot(state, slug, metadata).await?;
-        Ok(Some(AdmittedBotCaller { bot, caller_roles }))
+        let bot = admit_slack_bot(state, slug, metadata).await?;
+        Ok(Some(AdmittedBotCaller { bot }))
     }
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
         let Self::SlackBot { .. } = *self else {
@@ -932,13 +927,7 @@ async fn admit_slack_bot(
     state: &AppState,
     bot_slug: &str,
     metadata: Option<&Value>,
-) -> Result<
-    (
-        centaur_console_db::areas::bots::BotSessionRuntime,
-        centaur_console_db::areas::bots::SlackCallerRoles,
-    ),
-    ApiError,
-> {
+) -> Result<centaur_console_db::areas::bots::BotSessionRuntime, ApiError> {
     if bot_slug.is_empty() {
         return Err(ApiError::BadRequest(
             "bot slug must not be empty".to_owned(),
@@ -973,7 +962,7 @@ async fn admit_slack_bot(
             "caller does not have a role permitted to invoke bot {bot_slug:?}"
         )));
     }
-    Ok((bot, caller_roles))
+    Ok(bot)
 }
 
 fn metadata_str<'a>(metadata: Option<&'a Value>, keys: &[&str]) -> Option<&'a str> {
@@ -1010,47 +999,6 @@ fn merge_bot_metadata(
     Value::Object(map)
 }
 
-fn inject_verified_caller_roles(
-    input_lines: &mut [String],
-    bot_slug: &str,
-    caller_roles: &centaur_console_db::areas::bots::SlackCallerRoles,
-) {
-    let user_roles = if caller_roles.user_role_names.is_empty() {
-        "none".to_owned()
-    } else {
-        caller_roles.user_role_names.join(", ")
-    };
-    let channel_roles = if caller_roles.channel_role_names.is_empty() {
-        "none".to_owned()
-    } else {
-        caller_roles.channel_role_names.join(", ")
-    };
-    let context_note = format!(
-        "[Verified caller context: bot={bot_slug}, user_roles={user_roles}, channel_roles={channel_roles}]"
-    );
-    for line in input_lines.iter_mut() {
-        let Ok(mut value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if value.get("type").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        if let Some(content) = value
-            .pointer_mut("/message/content")
-            .and_then(Value::as_array_mut)
-        {
-            content.insert(
-                0,
-                serde_json::json!({ "type": "text", "text": context_note }),
-            );
-            if let Ok(serialized) = serde_json::to_string(&value) {
-                *line = serialized;
-            }
-        }
-        break;
-    }
-}
-
 /// `requester_principal_foreign_id` is an identity assertion made by the
 /// authenticated Console service, not ordinary caller-controlled metadata.
 /// Strip it from every other caller class before the execution is persisted so
@@ -1069,14 +1017,10 @@ fn sanitize_execute_metadata(
 
 async fn interrupt_session_execution(
     State(state): State<AppState>,
-    Extension(caller): Extension<AuthenticatedCaller>,
     Path(raw_thread_key): Path<String>,
     Json(request): Json<InterruptSessionExecutionRequest>,
 ) -> Result<Json<InterruptSessionExecutionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    SessionTarget::from_thread_key(&thread_key)
-        .admit(&state, &caller, request.metadata.as_ref())
-        .await?;
     let reason = request
         .reason
         .as_deref()

@@ -147,9 +147,7 @@ pub struct BotSessionRuntime {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SlackCallerRoles {
     pub user_role_ids: Vec<i64>,
-    pub user_role_names: Vec<String>,
     pub channel_role_ids: Vec<i64>,
-    pub channel_role_names: Vec<String>,
 }
 
 impl SlackCallerRoles {
@@ -207,13 +205,6 @@ struct PrincipalBrief {
 struct AllowedRoleRow {
     bot_id: i64,
     role_id: i64,
-    foreign_id: Option<String>,
-    name: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct RoleIdNameRow {
-    id: i64,
     foreign_id: Option<String>,
     name: Option<String>,
 }
@@ -649,8 +640,8 @@ pub async fn resolve_slack_caller_roles(
     };
 
     if let Some(user_id) = slack_user_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let user_rows: Vec<RoleIdNameRow> = sqlx::query_as(
-            "SELECT DISTINCT r.id, r.foreign_id, r.name
+        roles.user_role_ids = sqlx::query_scalar(
+            "SELECT DISTINCT r.id
              FROM public.principals p
              JOIN public.principal_roles pr ON pr.principal_id = p.id
              JOIN public.roles r ON r.id = pr.role_id
@@ -663,20 +654,14 @@ pub async fn resolve_slack_caller_roles(
         .bind(team_id)
         .fetch_all(pool)
         .await?;
-        for row in user_rows {
-            roles.user_role_ids.push(row.id);
-            if let Some(label) = row.foreign_id.or(row.name) {
-                roles.user_role_names.push(label);
-            }
-        }
     }
 
     if let Some(channel_id) = slack_channel_id
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.starts_with('D'))
     {
-        let channel_rows: Vec<RoleIdNameRow> = sqlx::query_as(
-            "SELECT DISTINCT r.id, r.foreign_id, r.name
+        roles.channel_role_ids = sqlx::query_scalar(
+            "SELECT DISTINCT r.id
              FROM public.principals p
              JOIN public.principal_roles pr ON pr.principal_id = p.id
              JOIN public.roles r ON r.id = pr.role_id
@@ -689,12 +674,6 @@ pub async fn resolve_slack_caller_roles(
         .bind(team_id)
         .fetch_all(pool)
         .await?;
-        for row in channel_rows {
-            roles.channel_role_ids.push(row.id);
-            if let Some(label) = row.foreign_id.or(row.name) {
-                roles.channel_role_names.push(label);
-            }
-        }
     }
 
     Ok(roles)
@@ -836,18 +815,14 @@ mod tests {
     fn caller_roles_allow_matching_user_or_channel_role() {
         let user_only = SlackCallerRoles {
             user_role_ids: vec![10],
-            user_role_names: vec!["ea".to_owned()],
             channel_role_ids: vec![],
-            channel_role_names: vec![],
         };
         assert!(user_only.is_allowed("roles", &[10, 20]));
         assert!(!user_only.is_allowed("roles", &[30]));
 
         let channel_only = SlackCallerRoles {
             user_role_ids: vec![],
-            user_role_names: vec![],
             channel_role_ids: vec![20],
-            channel_role_names: vec!["incidents".to_owned()],
         };
         assert!(channel_only.is_allowed("roles", &[10, 20]));
         assert!(!channel_only.is_allowed("roles", &[30]));

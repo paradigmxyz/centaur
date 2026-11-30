@@ -158,7 +158,7 @@ function BotNew() {
           <div>
             <h2 className="text-base font-semibold">Who can invoke this bot</h2>
             <p className="text-sm text-muted-foreground">
-              Verified caller roles are also passed to the bot on every turn so it can distinguish privileged users (e.g. EAs) from general requesters.
+              Choose whether anyone in Slack can invoke this bot, or only principals holding one of the selected roles.
             </p>
           </div>
           <div className="space-y-4">

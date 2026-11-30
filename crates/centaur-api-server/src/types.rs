@@ -140,9 +140,6 @@ pub struct ExecuteSessionResponse {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct InterruptSessionExecutionRequest {
     pub reason: Option<String>,
-    /// Optional ingress caller metadata used to authorize interrupting a named bot session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize)]

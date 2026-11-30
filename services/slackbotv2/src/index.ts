@@ -653,30 +653,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       threadId: thread.id
     }
     try {
-      let senderTeamId: string | undefined
-      if (options.botSlug && event.userId) {
-        try {
-          const info = await withSlackApiTimeout(options, 'users.info for stop', () =>
-            callSlackApi<{ ok: boolean; user?: { team_id?: string; profile?: { team?: string } } }>(
-              'users.info',
-              { user: event.userId },
-              { apiUrl: options.slackApiUrl, token: options.botToken }
-            )
-          )
-          senderTeamId = stringValue(info.user?.team_id) ?? stringValue(info.user?.profile?.team)
-        } catch (error) {
-          traceWarn(options, 'slackbotv2_stop_user_team_lookup_failed', trace, {
-            error: errorMessage(error)
-          })
-        }
-      }
-      await interruptThreadExecution(
-        thread,
-        options,
-        trace,
-        'agent_session_stopped',
-        senderTeamId
-      )
+      await interruptThreadExecution(thread, options, trace, 'agent_session_stopped')
     } catch {
       // Slack already shows the session as stopped, so say the stop may
       // not have taken effect.
@@ -939,16 +916,7 @@ async function handleStopCommand(
   trigger: string
 ): Promise<boolean> {
   if (!isSlackStopCommand(message)) return false
-  const raw = isJsonObject(message.raw) ? message.raw : undefined
-  const senderTeamId =
-    stringValue(raw?.user_team) ?? stringValue(raw?.team) ?? stringValue(raw?.source_team)
-  await interruptThreadExecution(
-    thread,
-    options,
-    createHandoffTrace(thread, message, 'append'),
-    trigger,
-    senderTeamId
-  )
+  await interruptThreadExecution(thread, options, createHandoffTrace(thread, message, 'append'), trigger)
   return true
 }
 
@@ -956,35 +924,18 @@ async function interruptThreadExecution(
   thread: Thread<SlackbotV2ThreadState>,
   options: SlackbotV2Options,
   trace: SlackbotV2Trace,
-  trigger: string,
-  senderTeamId?: string
+  trigger: string
 ): Promise<void> {
   traceLog(options, 'slackbotv2_stop_command_started', trace, { trigger })
   const latest = (await thread.state) ?? {}
   const reason = `Interrupted from Slack by ${trace.slackUserId ?? 'unknown user'}`
-  const slackChannelId = thread.channelId?.split(':').pop()
-  const interruptMetadata = options.botSlug
-    ? {
-        ...(trace.slackUserId ? { slack_user_id: trace.slackUserId } : {}),
-        ...(slackChannelId ? { slack_channel_id: slackChannelId } : {}),
-        ...(senderTeamId ? { slack_team_id: senderTeamId } : {})
-      }
-    : undefined
   try {
-    // For named bots, authorize the interrupt on api-rs before mutating thread state
-    // so an unauthorized caller cannot silence or poison an active bot thread.
-    if (!options.botSlug) {
-      await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
-    }
-    const response = await interruptSessionExecution(
-      options,
-      thread.id,
-      reason,
-      interruptMetadata && Object.keys(interruptMetadata).length > 0 ? interruptMetadata : undefined
-    )
-    if (options.botSlug) {
-      await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
-    }
+    // Record the stop before interrupting: an execution api-rs has not
+    // started yet sees it in its handoff (see stopRequestedFor), and one it
+    // has started is visible to the interrupt below. A stop also ends
+    // proactive replies until the next mention.
+    await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })
+    const response = await interruptSessionExecution(options, thread.id, reason)
     // With nothing interrupted, a handoff may still own this state.
     if (response.interrupted) {
       await thread.setState({
