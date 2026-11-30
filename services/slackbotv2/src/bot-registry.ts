@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
 import { createSlackbotV2 } from './index'
+import { fetchWithTimeout } from './session-api'
 import type { SlackbotV2, SlackbotV2Options } from './types'
 import { errorMessage } from './utils'
 
@@ -37,20 +37,17 @@ export type BotRegistry = {
 
 const DEFAULT_POLL_INTERVAL_MS = 30_000
 const UNKNOWN_SLUG_REFRESH_COOLDOWN_MS = 5_000
+const BOTS_FETCH_TIMEOUT_MS = 5_000
 
 function botFingerprint(bot: ActiveSlackBotConfig): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify([
-        bot.slug,
-        bot.name,
-        bot.bot_token,
-        bot.signing_secret,
-        bot.bot_user_id,
-        bot.app_id
-      ])
-    )
-    .digest('hex')
+  return JSON.stringify([
+    bot.slug,
+    bot.name,
+    bot.bot_token,
+    bot.signing_secret,
+    bot.bot_user_id,
+    bot.app_id
+  ])
 }
 
 export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
@@ -72,7 +69,13 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
       headers.authorization = `Bearer ${baseOptions.apiKey}`
     }
     try {
-      const response = await fetchFn(url.toString(), { headers })
+      const response = await fetchWithTimeout(
+        fetchFn,
+        url.toString(),
+        { headers },
+        baseOptions.sessionApiTimeoutMs ?? BOTS_FETCH_TIMEOUT_MS,
+        'fetch active Slack bots'
+      )
       if (!response.ok) {
         logger?.warn('slackbotv2_bots_fetch_failed', { status: response.status })
         return undefined

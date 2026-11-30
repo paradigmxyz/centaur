@@ -2234,7 +2234,7 @@ impl SessionRuntime {
         let tool_token = self
             .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
             .await;
-        let system_prompt = self.brain_system_prompt(thread_key).await;
+        let system_prompt = self.brain_system_prompt(thread_key).await?;
         let submitted = brain
             .submit_turn(
                 thread_key,
@@ -2263,11 +2263,15 @@ impl SessionRuntime {
 
     /// The custom system prompt for one `nanocode` turn, or `None` when there
     /// is no source or none is set. For named bot sessions, the bot's prompt
-    /// is appended after the deployment-wide prompt. A prompt that cannot be
-    /// read is logged and treated as none: the turn still runs, and a thread's
-    /// first turn pins what it brings.
-    async fn brain_system_prompt(&self, thread_key: &ThreadKey) -> Option<String> {
-        let source = self.system_prompts.as_ref()?;
+    /// is appended after the deployment-wide prompt, and failing to load a
+    /// bot's prompt fails the turn rather than running without its instructions.
+    async fn brain_system_prompt(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Option<String>, SessionRuntimeError> {
+        let Some(source) = self.system_prompts.as_ref() else {
+            return Ok(None);
+        };
         let deployment_prompt = match source.system_prompt().await {
             Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
             Err(error) => {
@@ -2282,29 +2286,24 @@ impl SessionRuntime {
             }
         };
         let bot_prompt = if let Some(slug) = thread_key.slack_bot_slug() {
-            match source.bot_system_prompt(slug).await {
-                Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
-                Err(error) => {
-                    warn!(
-                        component = COMPONENT_SESSION_RUNTIME,
-                        event = "session_brain_bot_system_prompt_failed",
-                        thread_key = %thread_key,
-                        bot_slug = slug,
-                        %error,
-                        "reading the bot system prompt failed; the turn runs without it"
-                    );
-                    None
-                }
-            }
+            source
+                .bot_system_prompt(slug)
+                .await
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load system prompt for bot {slug:?}: {error}"
+                    ))
+                })?
+                .filter(|p| !p.trim().is_empty())
         } else {
             None
         };
-        match (deployment_prompt, bot_prompt) {
+        Ok(match (deployment_prompt, bot_prompt) {
             (Some(deployment), Some(bot)) => Some(format!("{deployment}\n\n---\n\n{bot}")),
             (Some(deployment), None) => Some(deployment),
             (None, Some(bot)) => Some(bot),
             (None, None) => None,
-        }
+        })
     }
 
     /// The Code Mode turn token for one `nanocode` turn, or `None` when the
@@ -6304,6 +6303,7 @@ fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::IronControl(_) => "iron_control",
         SessionRuntimeError::Brain(_) => "brain",
         SessionRuntimeError::CapacityExceeded { .. } => "capacity",
+        SessionRuntimeError::SystemPrompt(_) => "system_prompt",
     }
 }
 
@@ -7549,6 +7549,8 @@ fn brain_execution_status(status: &str) -> ExecutionStatus {
 pub enum SessionRuntimeError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("{0}")]
+    SystemPrompt(String),
     #[error("control plane is shutting down")]
     ShuttingDown,
     #[error(transparent)]

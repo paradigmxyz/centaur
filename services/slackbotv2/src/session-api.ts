@@ -935,13 +935,11 @@ async function postCreateSession(
       ? await resolveRequesterIdentity(options, message)
       : undefined
   const body: SlackbotV2CreateSessionRequest = {
-    ...(options.botSlug ? { bot: options.botSlug } : {}),
     harness_type: harnessType,
     metadata: {
       source: 'slackbotv2',
       platform: 'slack',
       thread_id: threadId,
-      ...(options.botSlug ? { bot_slug: options.botSlug } : {}),
       ...slackHomeTeamMetadata(options),
       ...sessionRequesterMetadata(message, requesterIdentity),
       ...(conversationName ? { slack_conversation_name: conversationName } : {})

@@ -9,9 +9,7 @@ use sqlx::{PgConnection, PgPool};
 use time::PrimitiveDateTime;
 
 use crate::areas::encryption;
-use crate::areas::principals::{
-    PrincipalWrite, create_principal, delete_principal, load_principal_view,
-};
+use crate::areas::principals::{PrincipalWrite, create_principal_in_tx, delete_principal_in_tx};
 use crate::model::{Bot as BotModel, ConsoleModel, Principal as PrincipalModel, Role as RoleModel};
 use crate::timestamp;
 use crate::validation::rules::matches;
@@ -221,7 +219,7 @@ fn validate_slug(slug: &str, errors: &mut FieldErrors) {
     } else if !matches(BOT_SLUG_PATTERN, slug) {
         errors.add(
             "slug",
-            "must be lowercase letters, numbers, and hyphens (2-63 chars)",
+            "must be lowercase letters, numbers, and hyphens (1-63 chars)",
         );
     }
 }
@@ -359,53 +357,40 @@ pub async fn create_bot(
         kind: Some(Some("bot".to_owned())),
         ..PrincipalWrite::default()
     };
-    let principal = create_principal(pool, &principal_write, created_by)
+
+    let now = timestamp::now();
+    let mut tx = pool.begin().await?;
+    let principal = create_principal_in_tx(&mut tx, &principal_write, created_by)
         .await
         .map_err(|error| {
             BotError::Internal(format!("failed to create bot principal: {error:?}"))
         })?;
-    let principal_id = principal.row.id;
-
-    let persist_result: std::result::Result<BotRow, sqlx::Error> = async {
-        let now = timestamp::now();
-        let mut tx = pool.begin().await?;
-        let row = sqlx::query_as::<_, BotRow>(&format!(
-            "INSERT INTO public.bots (
-                slug, name, description, principal_id, system_prompt, access_mode,
-                slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
-                enabled, created_by_id, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-             RETURNING {BOT_COLUMNS}"
-        ))
-        .bind(&slug)
-        .bind(&name)
-        .bind(&description)
-        .bind(principal_id)
-        .bind(&system_prompt)
-        .bind(&access_mode)
-        .bind(&slack_app_id)
-        .bind(&slack_bot_user_id)
-        .bind(&encrypted_token)
-        .bind(&encrypted_secret)
-        .bind(input.enabled)
-        .bind(created_by)
-        .bind(now)
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await?;
-        replace_allowed_roles(&mut tx, row.id, &allowed_role_ids, now).await?;
-        tx.commit().await?;
-        Ok(row)
-    }
-    .await;
-
-    let row = match persist_result {
-        Ok(row) => row,
-        Err(error) => {
-            let _ = delete_principal(pool, &principal).await;
-            return Err(BotError::Database(error));
-        }
-    };
+    let row = sqlx::query_as::<_, BotRow>(&format!(
+        "INSERT INTO public.bots (
+            slug, name, description, principal_id, system_prompt, access_mode,
+            slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
+            enabled, created_by_id, created_at, updated_at
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         RETURNING {BOT_COLUMNS}"
+    ))
+    .bind(&slug)
+    .bind(&name)
+    .bind(&description)
+    .bind(principal.id)
+    .bind(&system_prompt)
+    .bind(&access_mode)
+    .bind(&slack_app_id)
+    .bind(&slack_bot_user_id)
+    .bind(&encrypted_token)
+    .bind(&encrypted_secret)
+    .bind(input.enabled)
+    .bind(created_by)
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    replace_allowed_roles(&mut tx, row.id, &allowed_role_ids, now).await?;
+    tx.commit().await?;
 
     show_bot(pool, &BotModel::oid(row.id)).await
 }
@@ -526,18 +511,17 @@ pub async fn delete_bot(pool: &PgPool, ident: &str) -> BotResult<()> {
     let existing = find_bot_by_ident(pool, ident)
         .await?
         .ok_or_else(|| BotError::NotFound("Bot not found".to_owned()))?;
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM public.bots WHERE id = $1")
         .bind(existing.id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    if let Some(view) = load_principal_view(pool, existing.principal_id)
+    delete_principal_in_tx(&mut tx, existing.principal_id)
         .await
-        .map_err(|error| BotError::Internal(format!("failed to load bot principal: {error:?}")))?
-    {
-        delete_principal(pool, &view).await.map_err(|error| {
+        .map_err(|error| {
             BotError::Internal(format!("failed to delete bot principal: {error:?}"))
         })?;
-    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -581,12 +565,18 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
     Ok(out)
 }
 
-/// Look up a bot by slug for session creation / execution admission.
+/// Look up a bot strictly by slug for session creation / execution admission.
 pub async fn find_bot_runtime_by_slug(
     pool: &PgPool,
     slug: &str,
 ) -> Result<Option<BotSessionRuntime>> {
-    let Some(row) = find_bot_by_ident(pool, slug).await? else {
+    let Some(row): Option<BotRow> = sqlx::query_as(&format!(
+        "SELECT {BOT_COLUMNS} FROM public.bots WHERE slug = $1"
+    ))
+    .bind(slug.trim())
+    .fetch_optional(pool)
+    .await?
+    else {
         return Ok(None);
     };
     let principal: Option<PrincipalBrief> =

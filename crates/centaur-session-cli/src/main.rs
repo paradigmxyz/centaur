@@ -116,7 +116,6 @@ async fn main() -> Result<()> {
                 })),
                 on_harness_conflict: None,
                 principal: None,
-                bot: None,
             },
         )
         .await

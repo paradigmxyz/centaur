@@ -86,8 +86,6 @@ export type SlackbotV2AppendSteering = {
 }
 
 export type SlackbotV2CreateSessionRequest = {
-  /** Named Slack bot slug (e.g. `ea`) when this session is owned by a DB-configured bot. */
-  bot?: string
   harness_type: string
   metadata: JsonObject
   /** 'restart': switch the thread to harness_type if it's pinned to another harness. */

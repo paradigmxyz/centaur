@@ -576,7 +576,7 @@ async fn create_or_get_session(
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
         Some(OnHarnessConflict::Reject) | None => HarnessConflictPolicy::Reject,
     };
-    let target = SessionTarget::for_create(&thread_key, request.bot.as_deref())?;
+    let target = SessionTarget::from_thread_key(&thread_key);
     let outcome = match api_client {
         Some(Extension(client)) => {
             if matches!(target, SessionTarget::SlackBot { .. }) {
@@ -609,7 +609,7 @@ async fn create_or_get_session(
             ));
         }
         None => match target
-            .admit(&state, &caller, request.metadata.as_ref())
+            .admit(&state, &caller, &thread_key, request.metadata.as_ref())
             .await?
         {
             Some(admitted) => {
@@ -618,13 +618,12 @@ async fn create_or_get_session(
                         "named Slack bots only support the nanocode harness".to_owned(),
                     ));
                 }
-                let metadata = merge_bot_metadata(request.metadata, &admitted.bot);
                 runtime
                     .create_or_get_session_with_principal(
                         &thread_key,
                         &harness_type,
                         None,
-                        Some(metadata),
+                        request.metadata,
                         on_harness_conflict,
                         Some(admitted.principal_foreign_id()),
                     )
@@ -757,15 +756,28 @@ async fn append_messages(
     Json(request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let caller_metadata = request
-        .messages
-        .iter()
-        .rev()
-        .find(|m| m.role == centaur_session_core::MessageRole::User)
-        .map(|m| &m.metadata);
-    SessionTarget::from_thread_key(&thread_key)
-        .admit(&state, &caller, caller_metadata)
-        .await?;
+    let target = SessionTarget::from_thread_key(&thread_key);
+    if matches!(target, SessionTarget::SlackBot { .. }) {
+        // Only check human user messages in the batch; thread-history backfills
+        // can contain prior messages from other Slack bots.
+        let human_metadata = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.role == centaur_session_core::MessageRole::User
+                    && m.metadata.pointer("/author/isBot").and_then(Value::as_bool) != Some(true)
+                    && m.metadata.get("is_bot").and_then(Value::as_bool) != Some(true)
+            })
+            .map(|m| &m.metadata);
+        if let Some(meta) = human_metadata {
+            target
+                .admit(&state, &caller, &thread_key, Some(meta))
+                .await?;
+        } else {
+            target.admit_ingress_only(&caller)?;
+        }
+    }
     let outcome = state
         .runtime()?
         .append_messages_with_steering(&thread_key, &request.messages)
@@ -794,7 +806,7 @@ async fn execute_session(
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
     SessionTarget::from_thread_key(&thread_key)
-        .admit(&state, &caller, metadata.as_ref())
+        .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
     let execution = runtime
         .enqueue_session_execution(
@@ -873,43 +885,33 @@ impl<'a> SessionTarget<'a> {
         }
     }
 
-    fn for_create(
-        thread_key: &'a ThreadKey,
-        requested_bot: Option<&'a str>,
-    ) -> Result<Self, ApiError> {
-        let key_slug = thread_key.slack_bot_slug();
-        let req_slug = requested_bot.map(str::trim);
-        match (key_slug, req_slug) {
-            (None, None) => Ok(Self::Default),
-            (Some(slug), None) => Ok(Self::SlackBot { slug }),
-            (Some(k), Some(r)) if k == r => Ok(Self::SlackBot { slug: k }),
-            (Some(k), Some(r)) => Err(ApiError::BadRequest(format!(
-                "bot {r:?} does not match thread key bot namespace {k:?}"
-            ))),
-            (None, Some(_)) => Err(ApiError::BadRequest(
-                "named bot sessions must use the slack:bot:<slug>:... thread key namespace"
-                    .to_owned(),
-            )),
-        }
-    }
-
-    async fn admit(
-        &self,
-        state: &AppState,
-        caller: &AuthenticatedCaller,
-        metadata: Option<&Value>,
-    ) -> Result<Option<AdmittedBotCaller>, ApiError> {
-        let Self::SlackBot { slug } = *self else {
-            return Ok(None);
+    fn admit_ingress_only(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
+        let Self::SlackBot { .. } = *self else {
+            return Ok(());
         };
         if caller.class() != CallerClass::Ingress || caller.identity() != "slackbot" {
             return Err(ApiError::Forbidden(
                 "named Slack bot sessions may only be accessed by Slack ingress".to_owned(),
             ));
         }
-        let bot = admit_slack_bot(state, slug, metadata).await?;
+        Ok(())
+    }
+
+    async fn admit(
+        &self,
+        state: &AppState,
+        caller: &AuthenticatedCaller,
+        thread_key: &ThreadKey,
+        metadata: Option<&Value>,
+    ) -> Result<Option<AdmittedBotCaller>, ApiError> {
+        let Self::SlackBot { slug } = *self else {
+            return Ok(None);
+        };
+        self.admit_ingress_only(caller)?;
+        let bot = admit_slack_bot(state, slug, thread_key, metadata).await?;
         Ok(Some(AdmittedBotCaller { bot }))
     }
+
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
         let Self::SlackBot { .. } = *self else {
             return Ok(());
@@ -926,6 +928,7 @@ impl<'a> SessionTarget<'a> {
 async fn admit_slack_bot(
     state: &AppState,
     bot_slug: &str,
+    thread_key: &ThreadKey,
     metadata: Option<&Value>,
 ) -> Result<centaur_console_db::areas::bots::BotSessionRuntime, ApiError> {
     if bot_slug.is_empty() {
@@ -943,17 +946,17 @@ async fn admit_slack_bot(
             "bot {bot_slug:?} is disabled"
         )));
     }
-    let slack_team_id = metadata_str(metadata, &["slack_team_id", "team_id"]);
-    let slack_user_id = metadata_str(metadata, &["actor_user_id", "slack_user_id", "user_id"]);
-    let slack_channel_id = metadata_str(
-        metadata,
-        &["slack_channel_id", "channel_id", "conversation_id"],
-    );
+    let slack_team_id = metadata_str(metadata, "slack_team_id");
+    let slack_user_id = metadata_str(metadata, "slack_user_id");
+    let slack_channel_id = match thread_key.chat_destination() {
+        Some(ChatDestination::Slack { channel_id, .. }) => Some(channel_id),
+        _ => None,
+    };
     let caller_roles = centaur_console_db::areas::bots::resolve_slack_caller_roles(
         &pool,
         slack_team_id,
         slack_user_id,
-        slack_channel_id,
+        slack_channel_id.as_deref(),
     )
     .await
     .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))?;
@@ -965,38 +968,13 @@ async fn admit_slack_bot(
     Ok(bot)
 }
 
-fn metadata_str<'a>(metadata: Option<&'a Value>, keys: &[&str]) -> Option<&'a str> {
-    let obj = metadata?.as_object()?;
-    for key in keys {
-        if let Some(value) = obj
-            .get(*key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            return Some(value);
-        }
-    }
-    None
-}
-
-fn merge_bot_metadata(
-    metadata: Option<Value>,
-    bot: &centaur_console_db::areas::bots::BotSessionRuntime,
-) -> Value {
-    let mut map = match metadata {
-        Some(Value::Object(map)) => map,
-        _ => serde_json::Map::new(),
-    };
-    map.insert(
-        "bot".to_owned(),
-        serde_json::json!({
-            "id": bot.oid,
-            "slug": bot.slug,
-            "name": bot.name,
-        }),
-    );
-    Value::Object(map)
+fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {
+    metadata?
+        .as_object()?
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
 }
 
 /// `requester_principal_foreign_id` is an identity assertion made by the
