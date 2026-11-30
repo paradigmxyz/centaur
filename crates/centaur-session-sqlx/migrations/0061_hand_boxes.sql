@@ -14,7 +14,6 @@ create table if not exists hand_boxes (
     lease_id text,
     thread_key text,
     principal text,
-    binding_at timestamptz,
     leased_at timestamptz,
     lease_expires_at timestamptz,
     created_at timestamptz not null default now(),

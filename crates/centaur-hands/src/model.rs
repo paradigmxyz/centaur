@@ -53,7 +53,6 @@ pub struct HandBox {
     pub lease_id: Option<String>,
     pub thread_key: Option<String>,
     pub principal: Option<String>,
-    pub binding_at: Option<OffsetDateTime>,
     pub leased_at: Option<OffsetDateTime>,
     pub lease_expires_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
@@ -97,14 +96,6 @@ impl HandBox {
     pub fn belongs_to(&self, thread_key: &str, principal: &str) -> bool {
         self.thread_key.as_deref() == Some(thread_key)
             && self.principal.as_deref() == Some(principal)
-    }
-
-    #[must_use]
-    pub fn is_live_lease(&self, now: OffsetDateTime) -> bool {
-        self.is_leased()
-            && self
-                .lease_expires_at
-                .is_some_and(|expires_at| expires_at > now)
     }
 }
 

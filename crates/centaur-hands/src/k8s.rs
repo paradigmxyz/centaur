@@ -85,14 +85,9 @@ pub enum HandObservation {
 pub trait HandInfra: Send + Sync {
     /// Register the hand's proxy. The durable row already exists in `creating`.
     async fn create_proxy(&self, id: &str, size: HandSize) -> HandsResult<HandProxy>;
-    /// Create the Secret and pod for an already-registered proxy. Returns the
-    /// pod IP when the API server already assigned one.
-    async fn create_hand_pod(
-        &self,
-        id: &str,
-        size: HandSize,
-        proxy: &HandProxy,
-    ) -> HandsResult<Option<String>>;
+    /// Create the Secret and pod for an already-registered proxy.
+    async fn create_hand_pod(&self, id: &str, size: HandSize, proxy: &HandProxy)
+    -> HandsResult<()>;
     async fn observe_hand(&self, id: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
     /// the proxy reports that principal's configuration applied. No requester
@@ -222,7 +217,7 @@ impl HandInfra for KubernetesHandInfra {
         id: &str,
         size: HandSize,
         proxy: &HandProxy,
-    ) -> HandsResult<Option<String>> {
+    ) -> HandsResult<()> {
         let pod_name = pod_name_for_hand(id);
         let secret_name = secret_name_for_hand(id);
         let labels = Self::labels(id, size);
@@ -259,19 +254,16 @@ impl HandInfra for KubernetesHandInfra {
         }
 
         let pod = self.build_pod(size, &pod_name, &secret_name, &labels);
-        let created = match self.pods().create(&PostParams::default(), &pod).await {
-            Ok(pod) => pod,
-            Err(error) => {
-                let _ = self
-                    .secrets()
-                    .delete(&secret_name, &DeleteParams::default())
-                    .await;
-                return Err(backend("create hand pod", error));
-            }
-        };
+        if let Err(error) = self.pods().create(&PostParams::default(), &pod).await {
+            let _ = self
+                .secrets()
+                .delete(&secret_name, &DeleteParams::default())
+                .await;
+            return Err(backend("create hand pod", error));
+        }
         // The Secret is deleted with the hand, and the orphan sweep removes
         // one whose row is gone, so it needs no owner reference.
-        Ok(created.status.and_then(|status| status.pod_ip))
+        Ok(())
     }
 
     async fn observe_hand(&self, id: &str) -> HandObservation {

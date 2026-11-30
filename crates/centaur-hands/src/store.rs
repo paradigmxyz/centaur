@@ -1,9 +1,6 @@
-use std::collections::BTreeSet;
-
 use async_trait::async_trait;
 use sqlx::PgPool;
 use thiserror::Error;
-use time::OffsetDateTime;
 
 use crate::model::{HandBox, HandSize, LeaseClaim};
 
@@ -27,11 +24,17 @@ pub enum HandsError {
     ThreadBusy,
 }
 
-/// The durable pool and lease state. Kept behind a trait so pool decisions are
-/// testable without Postgres; [`PgHandStore`] carries the SQL that makes every
-/// state transition conditional.
+/// The durable pool and lease state. Every state change is one conditional
+/// update that returns the row only to the caller that made it, so only that
+/// caller touches the hand's resources. Kept behind a trait so pool decisions
+/// are testable without Postgres.
 #[async_trait]
 pub trait HandStore: Send + Sync {
+    /// Every row. The table holds at most the pool's cap of hands, so the
+    /// pool filters in memory.
+    async fn list_all(&self) -> HandsResult<Vec<HandBox>>;
+    /// The thread's `binding` or `leased` row; at most one by construction.
+    async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     /// Insert the authoritative row before any proxy, Secret, or pod exists.
     async fn insert_creating(
         &self,
@@ -39,17 +42,13 @@ pub trait HandStore: Send + Sync {
         size: HandSize,
         pod_name: &str,
     ) -> HandsResult<HandBox>;
-    /// Record the proxy id once the proxy exists, while still `creating`.
-    async fn record_proxy(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
-    /// Move `creating` to `warming` once the pod exists.
-    async fn mark_warming(&self, id: &str, pod_ip: Option<&str>) -> HandsResult<Option<HandBox>>;
-    /// `warming -> ready`, idempotent when the row is already `ready`.
+    /// `creating -> warming` once the proxy and pod exist, recording the proxy.
+    async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
+    /// `warming -> ready` with the pod's IP.
     async fn mark_ready(&self, id: &str, pod_ip: &str) -> HandsResult<Option<HandBox>>;
-    /// `ready -> binding` for one hand from the pool.
+    /// `ready -> binding` for the oldest ready hand of `size`.
     async fn claim_ready(&self, size: HandSize, claim: &LeaseClaim)
     -> HandsResult<Option<HandBox>>;
-    /// `ready -> binding` for a specific hand.
-    async fn claim_specific(&self, id: &str, claim: &LeaseClaim) -> HandsResult<Option<HandBox>>;
     /// `binding -> leased`, only for the winning `lease_id`.
     async fn mark_leased(
         &self,
@@ -57,44 +56,29 @@ pub trait HandStore: Send + Sync {
         lease_id: &str,
         lease_duration: std::time::Duration,
     ) -> HandsResult<Option<HandBox>>;
-    /// Push a live lease's expiry to `now + lease_duration`. Only a lease that
-    /// is still `leased` under this `lease_id` and not yet expired is
-    /// extended, so the sweeper's expiry transition and an extension can never
-    /// both win.
+    /// Push the owner's live lease to `now + lease_duration`. Only a lease
+    /// still `leased` to this thread and principal, and not yet expired, is
+    /// extended: an expired lease is never revived.
     async fn extend_lease(
         &self,
-        id: &str,
         lease_id: &str,
+        thread_key: &str,
+        principal: &str,
         lease_duration: std::time::Duration,
     ) -> HandsResult<Option<HandBox>>;
-    /// The thread's `binding` or `leased` row; at most one by construction.
-    async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
-    async fn find_by_lease(&self, lease_id: &str) -> HandsResult<Option<HandBox>>;
     /// `leased -> deleting` for exactly this lease, only when it is expired.
     /// The database's clock decides expiry, the same clock `mark_leased` and
     /// `extend_lease` use, so the two can never disagree about a lease.
     async fn expire_lease(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>>;
-    /// `leased -> deleting` for exactly this lease.
-    async fn retire_leased(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>>;
-    /// `binding -> deleting` for exactly this claim.
-    async fn retire_binding(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>>;
-    /// A named unleased state (`creating`, `warming`, or `ready`) to `deleting`.
-    async fn retire_unleased(&self, id: &str, expected_state: &str)
-    -> HandsResult<Option<HandBox>>;
+    /// `expected_state -> deleting`, for exactly this lease when one is given.
+    async fn retire(
+        &self,
+        id: &str,
+        expected_state: &str,
+        lease_id: Option<&str>,
+    ) -> HandsResult<Option<HandBox>>;
     /// Delete the row only after its resources are gone.
     async fn delete_deleting(&self, id: &str) -> HandsResult<bool>;
-    /// Hands that count against the global cap, excluding `deleting`.
-    async fn total_hands(&self) -> HandsResult<usize>;
-    /// Creating, warming, and ready rows for one size: everything that will
-    /// become a ready hand, so a slow create is never counted twice.
-    async fn count_pool(&self, size: HandSize) -> HandsResult<usize>;
-    async fn list_stuck_creating(&self, older_than: OffsetDateTime) -> HandsResult<Vec<HandBox>>;
-    async fn list_warming(&self) -> HandsResult<Vec<HandBox>>;
-    async fn list_ready(&self) -> HandsResult<Vec<HandBox>>;
-    async fn list_binding(&self) -> HandsResult<Vec<HandBox>>;
-    async fn list_leased(&self) -> HandsResult<Vec<HandBox>>;
-    async fn list_deleting(&self) -> HandsResult<Vec<HandBox>>;
-    async fn live_ids(&self) -> HandsResult<BTreeSet<String>>;
 }
 
 /// Postgres-backed pool and lease state. api-rs applies the `hand_boxes`
@@ -123,16 +107,25 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
     )
 }
 
-fn busy_or(error: sqlx::Error) -> HandsError {
-    if is_unique_violation(&error) {
-        HandsError::ThreadBusy
-    } else {
-        error.into()
-    }
-}
-
 #[async_trait]
 impl HandStore for PgHandStore {
+    async fn list_all(&self) -> HandsResult<Vec<HandBox>> {
+        Ok(
+            sqlx::query_as::<_, HandBox>("select * from hand_boxes order by created_at")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>> {
+        Ok(sqlx::query_as::<_, HandBox>(
+            "select * from hand_boxes where thread_key = $1 and state in ('binding', 'leased')",
+        )
+        .bind(thread_key)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn insert_creating(
         &self,
         id: &str,
@@ -153,11 +146,11 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn record_proxy(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>> {
+    async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
-            set iron_proxy_id = $2, updated_at = now()
+            set state = 'warming', iron_proxy_id = $2, updated_at = now()
             where id = $1 and state = 'creating'
             returning *
             "#,
@@ -168,31 +161,12 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn mark_warming(&self, id: &str, pod_ip: Option<&str>) -> HandsResult<Option<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            r#"
-            update hand_boxes
-            set state = 'warming',
-                pod_ip = coalesce($2, pod_ip),
-                updated_at = now()
-            where id = $1 and state = 'creating'
-            returning *
-            "#,
-        )
-        .bind(id)
-        .bind(pod_ip)
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
     async fn mark_ready(&self, id: &str, pod_ip: &str) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
-            set state = 'ready',
-                pod_ip = case when state = 'warming' then $2 else pod_ip end,
-                updated_at = case when state = 'warming' then now() else updated_at end
-            where id = $1 and state in ('warming', 'ready')
+            set state = 'ready', pod_ip = $2, updated_at = now()
+            where id = $1 and state = 'warming'
             returning *
             "#,
         )
@@ -207,14 +181,13 @@ impl HandStore for PgHandStore {
         size: HandSize,
         claim: &LeaseClaim,
     ) -> HandsResult<Option<HandBox>> {
-        let claimed = sqlx::query_as::<_, HandBox>(
+        sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
             set state = 'binding',
                 lease_id = $2,
                 thread_key = $3,
                 principal = $4,
-                binding_at = now(),
                 updated_at = now()
             where id = (
                 select id from hand_boxes
@@ -231,31 +204,14 @@ impl HandStore for PgHandStore {
         .bind(&claim.thread_key)
         .bind(&claim.principal)
         .fetch_optional(&self.pool)
-        .await;
-        claimed.map_err(busy_or)
-    }
-
-    async fn claim_specific(&self, id: &str, claim: &LeaseClaim) -> HandsResult<Option<HandBox>> {
-        let claimed = sqlx::query_as::<_, HandBox>(
-            r#"
-            update hand_boxes
-            set state = 'binding',
-                lease_id = $2,
-                thread_key = $3,
-                principal = $4,
-                binding_at = now(),
-                updated_at = now()
-            where id = $1 and state = 'ready'
-            returning *
-            "#,
-        )
-        .bind(id)
-        .bind(&claim.lease_id)
-        .bind(&claim.thread_key)
-        .bind(&claim.principal)
-        .fetch_optional(&self.pool)
-        .await;
-        claimed.map_err(busy_or)
+        .await
+        .map_err(|error| {
+            if is_unique_violation(&error) {
+                HandsError::ThreadBusy
+            } else {
+                error.into()
+            }
+        })
     }
 
     async fn mark_leased(
@@ -284,50 +240,30 @@ impl HandStore for PgHandStore {
 
     async fn extend_lease(
         &self,
-        id: &str,
         lease_id: &str,
+        thread_key: &str,
+        principal: &str,
         lease_duration: std::time::Duration,
     ) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
-            set lease_expires_at = now() + $3,
+            set lease_expires_at = now() + $4,
                 updated_at = now()
-            where id = $1
+            where lease_id = $1
+              and thread_key = $2
+              and principal = $3
               and state = 'leased'
-              and lease_id = $2
               and lease_expires_at > now()
             returning *
             "#,
         )
-        .bind(id)
         .bind(lease_id)
+        .bind(thread_key)
+        .bind(principal)
         .bind(lease_duration)
         .fetch_optional(&self.pool)
         .await?)
-    }
-
-    async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            r#"
-            select * from hand_boxes
-            where thread_key = $1 and state in ('binding', 'leased')
-            order by binding_at desc nulls last
-            limit 1
-            "#,
-        )
-        .bind(thread_key)
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    async fn find_by_lease(&self, lease_id: &str) -> HandsResult<Option<HandBox>> {
-        Ok(
-            sqlx::query_as::<_, HandBox>("select * from hand_boxes where lease_id = $1 limit 1")
-                .bind(lease_id)
-                .fetch_optional(&self.pool)
-                .await?,
-        )
     }
 
     async fn expire_lease(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>> {
@@ -345,51 +281,23 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn retire_leased(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            r#"
-            update hand_boxes
-            set state = 'deleting', updated_at = now()
-            where id = $1 and lease_id = $2 and state = 'leased'
-            returning *
-            "#,
-        )
-        .bind(id)
-        .bind(lease_id)
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    async fn retire_binding(&self, id: &str, lease_id: &str) -> HandsResult<Option<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            r#"
-            update hand_boxes
-            set state = 'deleting', updated_at = now()
-            where id = $1 and lease_id = $2 and state = 'binding'
-            returning *
-            "#,
-        )
-        .bind(id)
-        .bind(lease_id)
-        .fetch_optional(&self.pool)
-        .await?)
-    }
-
-    async fn retire_unleased(
+    async fn retire(
         &self,
         id: &str,
         expected_state: &str,
+        lease_id: Option<&str>,
     ) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
             set state = 'deleting', updated_at = now()
-            where id = $1 and state = $2
+            where id = $1 and state = $2 and ($3::text is null or lease_id = $3)
             returning *
             "#,
         )
         .bind(id)
         .bind(expected_state)
+        .bind(lease_id)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -401,99 +309,18 @@ impl HandStore for PgHandStore {
             .await?;
         Ok(result.rows_affected() > 0)
     }
-
-    async fn total_hands(&self) -> HandsResult<usize> {
-        let count: i64 =
-            sqlx::query_scalar("select count(*) from hand_boxes where state <> 'deleting'")
-                .fetch_one(&self.pool)
-                .await?;
-        Ok(count.max(0) as usize)
-    }
-
-    async fn count_pool(&self, size: HandSize) -> HandsResult<usize> {
-        let count: i64 = sqlx::query_scalar(
-            "select count(*) from hand_boxes \
-             where size = $1 and state in ('creating', 'warming', 'ready')",
-        )
-        .bind(size.as_str())
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(count.max(0) as usize)
-    }
-
-    async fn list_stuck_creating(&self, older_than: OffsetDateTime) -> HandsResult<Vec<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            "select * from hand_boxes \
-             where state = 'creating' and updated_at < $1 order by updated_at",
-        )
-        .bind(older_than)
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    async fn list_warming(&self) -> HandsResult<Vec<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            "select * from hand_boxes where state = 'warming' order by created_at",
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    async fn list_ready(&self) -> HandsResult<Vec<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            "select * from hand_boxes where state = 'ready' order by created_at",
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    async fn list_binding(&self) -> HandsResult<Vec<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            "select * from hand_boxes where state = 'binding' order by binding_at",
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    async fn list_leased(&self) -> HandsResult<Vec<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            "select * from hand_boxes where state = 'leased' order by leased_at",
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    async fn list_deleting(&self) -> HandsResult<Vec<HandBox>> {
-        Ok(sqlx::query_as::<_, HandBox>(
-            "select * from hand_boxes where state = 'deleting' order by updated_at",
-        )
-        .fetch_all(&self.pool)
-        .await?)
-    }
-
-    async fn live_ids(&self) -> HandsResult<BTreeSet<String>> {
-        let ids: Vec<String> = sqlx::query_scalar("select id from hand_boxes")
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(ids.into_iter().collect())
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use centaur_session_sqlx::{PgSessionStore, TextSearchBackend};
     use sqlx::postgres::PgPoolOptions;
+    use time::OffsetDateTime;
 
     use super::*;
     use crate::model::new_lease_id;
-
-    /// Postgres stores microseconds; truncate so round-tripped timestamps
-    /// compare equal.
-    fn now_micros() -> OffsetDateTime {
-        let now = OffsetDateTime::now_utc();
-        now.replace_nanosecond(now.nanosecond() / 1_000 * 1_000)
-            .expect("a truncated nanosecond is valid")
-    }
 
     /// Migrations take an advisory lock; concurrent tests running them on one
     /// database deadlock, so run them once per process.
@@ -538,18 +365,13 @@ mod tests {
         }
     }
 
-    async fn ready_hand(store: &PgHandStore, id: &str, size: HandSize) -> HandBox {
+    async fn ready_hand(store: &PgHandStore, id: &str) -> HandBox {
         store
-            .insert_creating(id, size, "hand-test")
+            .insert_creating(id, HandSize::Default, "hand-test")
             .await
             .expect("insert creating");
         store
-            .record_proxy(id, &format!("prx_{id}"))
-            .await
-            .expect("record proxy")
-            .expect("creating row");
-        store
-            .mark_warming(id, Some("10.0.0.9"))
+            .mark_warming(id, &format!("prx_{id}"))
             .await
             .expect("mark warming")
             .expect("creating row");
@@ -560,409 +382,247 @@ mod tests {
             .expect("warming row")
     }
 
+    async fn leased_hand(store: &PgHandStore, id: &str, thread: &str) -> LeaseClaim {
+        ready_hand(store, id).await;
+        let claim = claim(thread);
+        store
+            .claim_ready(HandSize::Default, &claim)
+            .await
+            .expect("claim")
+            .expect("ready row");
+        store
+            .mark_leased(id, &claim.lease_id, Duration::from_secs(60))
+            .await
+            .expect("mark leased")
+            .expect("binding row");
+        claim
+    }
+
     #[tokio::test]
-    async fn every_state_transition_is_conditional() {
+    async fn the_lifecycle_moves_one_state_at_a_time() {
         let Some((store, _exclusive)) = test_store().await else {
             eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
             return;
         };
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("hnd_{}", &suffix[..10]);
-        let thread = format!("test:hands:{suffix}");
-        let claim = claim(&thread);
-
-        let creating = store
-            .insert_creating(&id, HandSize::Default, "hand-test")
+        let claim = claim("test:hands:lifecycle");
+        store
+            .insert_creating("hnd_life", HandSize::Default, "hand-test")
             .await
-            .expect("insert creating");
-        assert_eq!(creating.state, "creating");
+            .expect("insert");
+        assert!(
+            store
+                .mark_ready("hnd_life", "10.0.0.1")
+                .await
+                .unwrap()
+                .is_none(),
+            "creating cannot skip warming"
+        );
+        let warming = store
+            .mark_warming("hnd_life", "prx_life")
+            .await
+            .unwrap()
+            .expect("creating row");
+        assert_eq!(warming.iron_proxy_id.as_deref(), Some("prx_life"));
         assert!(
             store
                 .claim_ready(HandSize::Default, &claim)
                 .await
-                .expect("claim before ready")
-                .is_none()
+                .unwrap()
+                .is_none(),
+            "a warming hand is not claimable"
         );
-
-        let recorded = store
-            .record_proxy(&id, "prx_conditional")
-            .await
-            .expect("record proxy")
-            .expect("creating row");
-        assert_eq!(recorded.iron_proxy_id.as_deref(), Some("prx_conditional"));
         store
-            .mark_warming(&id, Some("10.0.0.10"))
+            .mark_ready("hnd_life", "10.0.0.1")
             .await
-            .expect("mark warming")
-            .expect("creating row");
+            .unwrap()
+            .expect("warming row");
         assert!(
             store
-                .record_proxy(&id, "prx_late")
+                .mark_ready("hnd_life", "10.0.0.2")
                 .await
-                .expect("late record")
+                .unwrap()
                 .is_none(),
-            "record_proxy is creating-only"
+            "mark_ready is warming-only"
         );
-        store
-            .mark_ready(&id, "10.0.0.10")
-            .await
-            .expect("mark ready")
-            .expect("warming row");
-        // Idempotent, but does not rewrite the pod IP of an already-ready row.
-        let ready_again = store
-            .mark_ready(&id, "10.0.0.99")
-            .await
-            .expect("mark ready again")
-            .expect("ready row");
-        assert_eq!(ready_again.pod_ip.as_deref(), Some("10.0.0.10"));
-
+        assert!(
+            store
+                .claim_ready(HandSize::Large, &claim)
+                .await
+                .unwrap()
+                .is_none(),
+            "claims match the size"
+        );
         let binding = store
             .claim_ready(HandSize::Default, &claim)
             .await
-            .expect("claim")
+            .unwrap()
             .expect("ready row");
         assert_eq!(binding.state, "binding");
-        assert_eq!(binding.lease_id.as_deref(), Some(claim.lease_id.as_str()));
         assert_eq!(binding.principal.as_deref(), Some("prn_hand_test"));
-        assert!(binding.binding_at.is_some());
-        assert!(binding.leased_at.is_none());
         assert!(
             store
-                .find_thread_live(&thread)
+                .mark_leased("hnd_life", "hls_wrong", Duration::from_secs(60))
                 .await
-                .expect("find live")
-                .expect("binding row")
-                .principal
-                .as_deref()
-                == Some("prn_hand_test")
-        );
-        assert!(
-            store
-                .mark_leased(&id, "hls_wrong", std::time::Duration::from_secs(60))
-                .await
-                .expect("wrong lease")
+                .unwrap()
                 .is_none()
         );
-
         let leased = store
-            .mark_leased(&id, &claim.lease_id, std::time::Duration::from_secs(60))
+            .mark_leased("hnd_life", &claim.lease_id, Duration::from_secs(60))
             .await
-            .expect("mark leased")
+            .unwrap()
             .expect("binding row");
-        assert_eq!(leased.state, "leased");
-        let leased_at = leased.leased_at.expect("leased_at is set");
-        let expires_at = leased.lease_expires_at.expect("expiry is set");
-        let ttl = expires_at - leased_at;
+        let ttl = leased.lease_expires_at.unwrap() - leased.leased_at.unwrap();
+        assert!(ttl >= time::Duration::seconds(59) && ttl <= time::Duration::seconds(61));
         assert!(
-            ttl >= time::Duration::seconds(59) && ttl <= time::Duration::seconds(61),
-            "expiry is leased_at + the configured lease duration, got {ttl:?}"
+            !store.delete_deleting("hnd_life").await.unwrap(),
+            "only a deleting row is deleted"
         );
         assert!(
             store
-                .mark_leased(&id, &claim.lease_id, std::time::Duration::from_secs(60))
+                .retire("hnd_life", "leased", Some("hls_wrong"))
                 .await
-                .expect("mark leased twice")
-                .is_none(),
-            "mark_leased is binding-only"
-        );
-
-        assert!(
-            store
-                .retire_unleased(&id, "ready")
-                .await
-                .expect("wrong state")
+                .unwrap()
                 .is_none()
-        );
-        assert!(
-            store
-                .delete_deleting(&id)
-                .await
-                .expect("delete leased")
-                .eq(&false),
-            "a leased row is not deleted by delete_deleting"
         );
         let deleting = store
-            .retire_leased(&id, &claim.lease_id)
+            .retire("hnd_life", "leased", Some(&claim.lease_id))
             .await
-            .expect("retire")
+            .unwrap()
             .expect("leased row");
         assert_eq!(deleting.state, "deleting");
         assert!(
             store
-                .delete_deleting(&id)
+                .retire("hnd_life", "leased", Some(&claim.lease_id))
                 .await
-                .expect("delete deleting row")
+                .unwrap()
+                .is_none(),
+            "a second retire loses"
         );
-        assert!(
-            store
-                .find_by_lease(&claim.lease_id)
-                .await
-                .expect("find deleted")
-                .is_none()
-        );
+        assert!(store.delete_deleting("hnd_life").await.unwrap());
+        assert!(store.list_all().await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn the_partial_unique_index_guards_binding_and_leased_rows() {
+    async fn one_thread_has_at_most_one_binding_or_leased_hand() {
         let Some((store, _exclusive)) = test_store().await else {
             eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
             return;
         };
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let thread = format!("test:hands:unique:{suffix}");
-        let first_id = format!("hnd_{}", &suffix[..10]);
-        let second_id = format!("hnd_{}", &suffix[10..20]);
-        let third_id = format!("hnd_{}", &suffix[20..30]);
-        for id in [&first_id, &second_id, &third_id] {
-            ready_hand(&store, id, HandSize::Default).await;
+        for id in ["hnd_one", "hnd_two", "hnd_three"] {
+            ready_hand(&store, id).await;
         }
-
-        let first = claim(&thread);
+        let thread = "test:hands:unique";
+        let first = claim(thread);
         let winner = store
             .claim_ready(HandSize::Default, &first)
             .await
-            .expect("first claim")
+            .unwrap()
             .expect("a hand");
-        assert_eq!(winner.state, "binding");
-
-        let duplicate = claim(&thread);
-        assert!(
-            matches!(
-                store.claim_ready(HandSize::Default, &duplicate).await,
-                Err(HandsError::ThreadBusy)
-            ),
-            "a second binding row for one thread violates the unique index"
-        );
-        assert!(
-            matches!(
-                store.claim_specific(&second_id, &duplicate).await,
-                Err(HandsError::ThreadBusy)
-            ),
-            "a specific claim honors the same index"
-        );
-
-        // Once leased, the thread still owns exactly one row.
-        let leased = store
-            .mark_leased(
-                &winner.id,
-                &first.lease_id,
-                std::time::Duration::from_secs(60),
-            )
+        assert!(matches!(
+            store.claim_ready(HandSize::Default, &claim(thread)).await,
+            Err(HandsError::ThreadBusy)
+        ));
+        store
+            .mark_leased(&winner.id, &first.lease_id, Duration::from_secs(60))
             .await
-            .expect("mark leased")
+            .unwrap()
             .expect("binding row");
         assert!(matches!(
-            store.claim_ready(HandSize::Default, &duplicate).await,
+            store.claim_ready(HandSize::Default, &claim(thread)).await,
             Err(HandsError::ThreadBusy)
         ));
         assert_eq!(
-            store
-                .find_thread_live(&thread)
-                .await
-                .expect("find live")
-                .expect("leased row")
-                .id,
-            leased.id
+            store.find_thread_live(thread).await.unwrap().unwrap().id,
+            winner.id
         );
-
-        // A different thread is not blocked by the index.
-        let other = claim(&format!("test:hands:other:{suffix}"));
         assert!(
             store
-                .claim_ready(HandSize::Default, &other)
+                .claim_ready(HandSize::Default, &claim("test:hands:other"))
                 .await
-                .expect("other thread claims")
-                .is_some()
+                .unwrap()
+                .is_some(),
+            "another thread is not blocked"
         );
-
-        // Deleting the first row releases the thread's slot.
         store
-            .retire_leased(&leased.id, &first.lease_id)
+            .retire(&winner.id, "leased", Some(&first.lease_id))
             .await
-            .expect("retire")
+            .unwrap()
             .expect("leased row");
-        store
-            .delete_deleting(&leased.id)
-            .await
-            .expect("delete retired row");
-        let retry = claim(&thread);
+        store.delete_deleting(&winner.id).await.unwrap();
         assert!(
             store
-                .claim_specific(&third_id, &retry)
+                .claim_ready(HandSize::Default, &claim(thread))
                 .await
-                .expect("retry after deletion")
-                .is_some()
-                || store
-                    .claim_ready(HandSize::Default, &retry)
-                    .await
-                    .expect("claim ready after deletion")
-                    .is_some()
+                .unwrap()
+                .is_some(),
+            "a deleted hand frees the thread"
         );
     }
 
     #[tokio::test]
-    async fn retire_and_expiry_require_the_exact_lease() {
+    async fn only_the_owner_extends_and_only_an_expired_lease_expires() {
         let Some((store, _exclusive)) = test_store().await else {
             eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
             return;
         };
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("hnd_{}", &suffix[..10]);
-        let thread = format!("test:hands:expiry:{suffix}");
-        ready_hand(&store, &id, HandSize::Default).await;
-        let claim = claim(&thread);
-        store
-            .claim_ready(HandSize::Default, &claim)
-            .await
-            .expect("claim")
-            .expect("ready row");
-        store
-            .mark_leased(&id, &claim.lease_id, std::time::Duration::from_secs(60))
-            .await
-            .expect("mark leased")
-            .expect("binding row");
-
-        let live = store
-            .find_thread_live(&thread)
-            .await
-            .expect("find live")
-            .expect("leased row");
-        assert!(live.belongs_to(&thread, "prn_hand_test"));
+        let thread = "test:hands:expiry";
+        let claim = leased_hand(&store, "hnd_expiry", thread).await;
+        let extend = |lease: &str, thread: &str, principal: &str| {
+            let store = store.clone();
+            let (lease, thread, principal) =
+                (lease.to_owned(), thread.to_owned(), principal.to_owned());
+            async move {
+                store
+                    .extend_lease(&lease, &thread, &principal, Duration::from_secs(600))
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(extend("hls_wrong", thread, "prn_hand_test").await.is_none());
         assert!(
-            store
-                .extend_lease(&id, "hls_wrong", std::time::Duration::from_secs(600))
+            extend(&claim.lease_id, "other", "prn_hand_test")
                 .await
-                .expect("wrong lease extension")
-                .is_none(),
-            "only the exact lease is extended"
-        );
-        let extended = store
-            .extend_lease(&id, &claim.lease_id, std::time::Duration::from_secs(600))
-            .await
-            .expect("extend")
-            .expect("live lease");
-        assert!(
-            extended.lease_expires_at > live.lease_expires_at,
-            "extension pushes the expiry out"
-        );
-        assert!(
-            store
-                .retire_leased(&id, "hls_wrong")
-                .await
-                .expect("wrong lease")
                 .is_none()
         );
-
-        // An expired lease is only expired for its exact lease id.
-        sqlx::query("update hand_boxes set lease_expires_at = $2 where id = $1")
-            .bind(&id)
-            .bind(now_micros() - time::Duration::seconds(1))
-            .execute(store.pool())
+        assert!(extend(&claim.lease_id, thread, "prn_other").await.is_none());
+        let extended = extend(&claim.lease_id, thread, "prn_hand_test")
             .await
-            .expect("expire row");
+            .expect("the owner extends");
+        assert!(
+            extended.lease_expires_at.unwrap()
+                > OffsetDateTime::now_utc() + time::Duration::seconds(500)
+        );
         assert!(
             store
-                .extend_lease(&id, &claim.lease_id, std::time::Duration::from_secs(600))
+                .expire_lease("hnd_expiry", &claim.lease_id)
                 .await
-                .expect("extend expired")
+                .unwrap()
+                .is_none(),
+            "a live lease does not expire"
+        );
+        sqlx::query("update hand_boxes set lease_expires_at = now() - interval '1 second'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            extend(&claim.lease_id, thread, "prn_hand_test")
+                .await
                 .is_none(),
             "an expired lease is never revived"
         );
         assert!(
             store
-                .expire_lease(&id, "hls_wrong")
+                .expire_lease("hnd_expiry", "hls_wrong")
                 .await
-                .expect("wrong lease expiry")
+                .unwrap()
                 .is_none()
         );
         let expired = store
-            .expire_lease(&id, &claim.lease_id)
+            .expire_lease("hnd_expiry", &claim.lease_id)
             .await
-            .expect("expire")
+            .unwrap()
             .expect("expired row");
         assert_eq!(expired.state, "deleting");
-        assert!(
-            store
-                .retire_leased(&id, &claim.lease_id)
-                .await
-                .expect("retire already deleting")
-                .is_none()
-        );
-        store
-            .delete_deleting(&id)
-            .await
-            .expect("delete expired row");
-    }
-
-    #[tokio::test]
-    async fn bind_failure_and_wrong_lease_retirement_only_touch_the_winner() {
-        let Some((store, _exclusive)) = test_store().await else {
-            eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
-            return;
-        };
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("hnd_{}", &suffix[..10]);
-        let thread = format!("test:hands:binding:{suffix}");
-        ready_hand(&store, &id, HandSize::Default).await;
-        let claim = claim(&thread);
-        store
-            .claim_ready(HandSize::Default, &claim)
-            .await
-            .expect("claim")
-            .expect("ready row");
-        assert!(
-            store
-                .retire_binding(&id, "hls_wrong")
-                .await
-                .expect("wrong lease")
-                .is_none()
-        );
-        let failed = store
-            .retire_binding(&id, &claim.lease_id)
-            .await
-            .expect("fail binding")
-            .expect("binding row");
-        assert_eq!(failed.state, "deleting");
-        assert!(
-            store
-                .retire_binding(&id, &claim.lease_id)
-                .await
-                .expect("second retire")
-                .is_none()
-        );
-        store
-            .delete_deleting(&id)
-            .await
-            .expect("delete failed binding");
-    }
-
-    #[tokio::test]
-    async fn stale_binding_rows_are_listed_by_binding_time() {
-        let Some((store, _exclusive)) = test_store().await else {
-            eprintln!("skipping: set HANDS_TEST_DATABASE_URL to a Postgres URL");
-            return;
-        };
-        let suffix = uuid::Uuid::new_v4().simple().to_string();
-        let id = format!("hnd_{}", &suffix[..10]);
-        let thread = format!("test:hands:stale:{suffix}");
-        ready_hand(&store, &id, HandSize::Default).await;
-        let claim = claim(&thread);
-        store
-            .claim_ready(HandSize::Default, &claim)
-            .await
-            .expect("claim")
-            .expect("ready row");
-        let binding = store.list_binding().await.expect("list binding");
-        assert_eq!(binding.len(), 1);
-        assert!(binding[0].binding_at.is_some());
-        store
-            .retire_binding(&id, &claim.lease_id)
-            .await
-            .expect("retire stale binding")
-            .expect("binding row");
-        store
-            .delete_deleting(&id)
-            .await
-            .expect("delete stale binding");
+        store.delete_deleting("hnd_expiry").await.unwrap();
     }
 }
