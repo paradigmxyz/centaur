@@ -1174,12 +1174,34 @@ impl HandsArgs {
         else {
             return Ok(BTreeMap::new());
         };
-        serde_json::from_str::<BTreeMap<String, String>>(raw).map_err(|error| {
+        let map = serde_json::from_str::<BTreeMap<String, String>>(raw).map_err(|error| {
             ServerError::UnsupportedConfig(format!(
                 "CENTAUR_HANDS_EXTRA_ENV must be a JSON object of string key/value pairs: {error}"
             ))
-        })
+        })?;
+        for name in map.keys() {
+            if is_reserved_hand_env(name) {
+                return Err(ServerError::UnsupportedConfig(format!(
+                    "CENTAUR_HANDS_EXTRA_ENV cannot override reserved hand variable `{name}`"
+                )));
+            }
+        }
+        Ok(map)
     }
+}
+
+fn is_reserved_hand_env(name: &str) -> bool {
+    name.starts_with("CENTAUR_HAND_")
+        || matches!(
+            name,
+            "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "NO_PROXY"
+                | "no_proxy"
+                | "HOME"
+        )
 }
 
 #[derive(Debug, ClapArgs)]
@@ -4881,7 +4903,7 @@ mod tests {
             "--database-url",
             "postgres://postgres:postgres@localhost/centaur",
             "--hands-extra-env",
-            r#"{"FOO":"bar","GH_TOKEN":"placeholder"}"#,
+            r#"{"FOO":"bar","GITHUB_TOKEN":"GITHUB_TOKEN"}"#,
         ])
         .unwrap();
 
@@ -4890,8 +4912,45 @@ mod tests {
             args.hands.extra_env().unwrap(),
             BTreeMap::from([
                 ("FOO".to_owned(), "bar".to_owned()),
-                ("GH_TOKEN".to_owned(), "placeholder".to_owned()),
+                ("GITHUB_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn hands_extra_env_rejects_reserved_daemon_and_proxy_vars() {
+        for reserved in [
+            "CENTAUR_HAND_LISTEN",
+            "CENTAUR_HAND_HEALTH_LISTEN",
+            "CENTAUR_HAND_TOKEN_FILE",
+            "CENTAUR_HAND_WORKSPACE",
+            "CENTAUR_HAND_CUSTOM",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "HOME",
+        ] {
+            let json = format!(r#"{{"{reserved}":"override"}}"#);
+            let args = Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--hands-extra-env",
+                &json,
+            ])
+            .unwrap();
+            let err = args
+                .hands
+                .extra_env()
+                .expect_err(&format!("expected {reserved} to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("CENTAUR_HANDS_EXTRA_ENV") && msg.contains(reserved),
+                "unexpected error for {reserved}: {msg}"
+            );
+        }
     }
 }
