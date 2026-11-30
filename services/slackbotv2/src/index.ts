@@ -653,7 +653,30 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       threadId: thread.id
     }
     try {
-      await interruptThreadExecution(thread, options, trace, 'agent_session_stopped')
+      let senderTeamId: string | undefined
+      if (options.botSlug && event.userId) {
+        try {
+          const info = await withSlackApiTimeout(options, 'users.info for stop', () =>
+            callSlackApi<{ ok: boolean; user?: { team_id?: string; profile?: { team?: string } } }>(
+              'users.info',
+              { user: event.userId },
+              { apiUrl: options.slackApiUrl, token: options.botToken }
+            )
+          )
+          senderTeamId = stringValue(info.user?.team_id) ?? stringValue(info.user?.profile?.team)
+        } catch (error) {
+          traceWarn(options, 'slackbotv2_stop_user_team_lookup_failed', trace, {
+            error: errorMessage(error)
+          })
+        }
+      }
+      await interruptThreadExecution(
+        thread,
+        options,
+        trace,
+        'agent_session_stopped',
+        senderTeamId
+      )
     } catch {
       // Slack already shows the session as stopped, so say the stop may
       // not have taken effect.
