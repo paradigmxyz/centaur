@@ -225,10 +225,7 @@ fn map_bot_error(error: BotError) -> ConsoleError {
     }
 }
 
-async fn resolve_role_refs(
-    pool: &sqlx::PgPool,
-    refs: &[String],
-) -> Result<Vec<i64>, ConsoleError> {
+async fn resolve_role_refs(pool: &sqlx::PgPool, refs: &[String]) -> Result<Vec<i64>, ConsoleError> {
     let mut ids = Vec::with_capacity(refs.len());
     for raw in refs {
         let trimmed = raw.trim();
@@ -314,7 +311,11 @@ async fn create_with_actor(
     .await
     .map_err(map_bot_error)?;
     let meta = slack_setup_for_bot(&bot);
-    Ok((StatusCode::CREATED, Json(BotDetailResponse { data: bot, meta })).into_response())
+    Ok((
+        StatusCode::CREATED,
+        Json(BotDetailResponse { data: bot, meta }),
+    )
+        .into_response())
 }
 
 async fn update_handler(

@@ -963,11 +963,13 @@ async function interruptThreadExecution(
   const latest = (await thread.state) ?? {}
   const reason = `Interrupted from Slack by ${trace.slackUserId ?? 'unknown user'}`
   const slackChannelId = thread.channelId?.split(':').pop()
-  const interruptMetadata = {
-    ...(trace.slackUserId ? { slack_user_id: trace.slackUserId } : {}),
-    ...(slackChannelId ? { slack_channel_id: slackChannelId } : {}),
-    ...(senderTeamId ? { slack_team_id: senderTeamId } : {})
-  }
+  const interruptMetadata = options.botSlug
+    ? {
+        ...(trace.slackUserId ? { slack_user_id: trace.slackUserId } : {}),
+        ...(slackChannelId ? { slack_channel_id: slackChannelId } : {}),
+        ...(senderTeamId ? { slack_team_id: senderTeamId } : {})
+      }
+    : undefined
   try {
     // For named bots, authorize the interrupt on api-rs before mutating thread state
     // so an unauthorized caller cannot silence or poison an active bot thread.
@@ -978,7 +980,7 @@ async function interruptThreadExecution(
       options,
       thread.id,
       reason,
-      Object.keys(interruptMetadata).length > 0 ? interruptMetadata : undefined
+      interruptMetadata && Object.keys(interruptMetadata).length > 0 ? interruptMetadata : undefined
     )
     if (options.botSlug) {
       await thread.setState({ proactiveEligible: false, stopRequestedAt: Date.now() })

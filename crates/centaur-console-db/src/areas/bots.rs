@@ -366,7 +366,9 @@ pub async fn create_bot(
     };
     let principal = create_principal(pool, &principal_write, created_by)
         .await
-        .map_err(|error| BotError::Internal(format!("failed to create bot principal: {error:?}")))?;
+        .map_err(|error| {
+            BotError::Internal(format!("failed to create bot principal: {error:?}"))
+        })?;
     let principal_id = principal.row.id;
 
     let persist_result: std::result::Result<BotRow, sqlx::Error> = async {
@@ -413,7 +415,11 @@ pub async fn create_bot(
     show_bot(pool, &BotModel::oid(row.id)).await
 }
 
-pub async fn update_bot(pool: &PgPool, ident: &str, input: UpdateBotInput) -> BotResult<BotPayload> {
+pub async fn update_bot(
+    pool: &PgPool,
+    ident: &str,
+    input: UpdateBotInput,
+) -> BotResult<BotPayload> {
     let existing = find_bot_by_ident(pool, ident)
         .await?
         .ok_or_else(|| BotError::NotFound("Bot not found".to_owned()))?;

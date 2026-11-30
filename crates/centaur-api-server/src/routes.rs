@@ -608,7 +608,10 @@ async fn create_or_get_session(
                 "principal is accepted only from API clients".to_owned(),
             ));
         }
-        None => match target.admit(&state, &caller, request.metadata.as_ref()).await? {
+        None => match target
+            .admit(&state, &caller, request.metadata.as_ref())
+            .await?
+        {
             Some(admitted) => {
                 let metadata = merge_bot_metadata(request.metadata, &admitted.bot);
                 runtime
@@ -842,7 +845,9 @@ async fn get_active_slack_bots(
     };
     let bots = centaur_console_db::areas::bots::list_active_slack_bots(&pool)
         .await
-        .map_err(|error| ApiError::Internal(format!("failed to load active Slack bots: {error}")))?;
+        .map_err(|error| {
+            ApiError::Internal(format!("failed to load active Slack bots: {error}"))
+        })?;
     Ok(Json(serde_json::json!({ "bots": bots })))
 }
 
@@ -944,7 +949,9 @@ async fn admit_slack_bot(
     ApiError,
 > {
     if bot_slug.is_empty() {
-        return Err(ApiError::BadRequest("bot slug must not be empty".to_owned()));
+        return Err(ApiError::BadRequest(
+            "bot slug must not be empty".to_owned(),
+        ));
     }
     let pool = state.console_db()?;
     let bot = centaur_console_db::areas::bots::find_bot_runtime_by_slug(&pool, bot_slug)
@@ -956,8 +963,10 @@ async fn admit_slack_bot(
     }
     let slack_team_id = metadata_str(metadata, &["slack_team_id", "team_id"]);
     let slack_user_id = metadata_str(metadata, &["actor_user_id", "slack_user_id", "user_id"]);
-    let slack_channel_id =
-        metadata_str(metadata, &["slack_channel_id", "channel_id", "conversation_id"]);
+    let slack_channel_id = metadata_str(
+        metadata,
+        &["slack_channel_id", "channel_id", "conversation_id"],
+    );
     let caller_roles = centaur_console_db::areas::bots::resolve_slack_caller_roles(
         &pool,
         slack_team_id,
