@@ -126,17 +126,19 @@ arguments and result text or error.
 
 ## Hands
 
-With `CENTAUR_HANDS_URL` set (api-rs's base URL), every thread gets one native
-nanocode tool, `centaur_hand_checkout {size?}`. A hand is a Linux machine that
-api-rs leases from a warm pool: a shell, files, git, and network access whose
-credentials its own proxy injects, so the hand holds placeholders only.
+With `CENTAUR_HANDS_URL` set (api-rs's base URL), every thread gets one direct
+tool, `centaur_hand_checkout {size?}`, alongside the Code Mode tools
+(`ToolExposure::DirectOnly`). A hand is a Linux machine that api-rs leases from
+a warm pool: workspace tools (`exec_command`, `write_stdin`, `apply_patch`,
+etc.) served over HTTP on `:7070`, with a per-hand iron-proxy sidecar injecting
+credentials on egress.
 
 A hand belongs to its thread and the thread's principal. api-rs binds the
 hand's proxy once, to that principal and never to a requesting user, so a hand
 never changes credentials while it lives and the same machine can safely serve
-every turn of the conversation. The hand keeps its files across turns for as
-long as it is used: each checkout, and each turn that starts while it is
-attached (at most once a minute), extends its lease by `hands.leaseSeconds`.
+every turn of the conversation. The hand keeps its files and running processes
+across turns for as long as it is used: checkout and cells that use it (at
+most once a minute) extend its lease by `hands.leaseSeconds` (default 72h).
 api-rs deletes a hand whose lease expired without use; it is never reused.
 
 api-rs sends a hands token as `hands_token` next to `tool_token` when hands are
@@ -145,41 +147,26 @@ enabled. It names the thread and its principal, no requester, and has the
 tenancy proxy cannot authorize a lease. The brain verifies it with the same
 public key, like the Code Mode token: one that does not verify, or was minted
 for another thread, is logged and dropped, and the turn runs without hands. The
-token is kept in the turn's own metadata, and every lease call
-uses it; a turn without one has no hand access.
+token is kept in the turn's own metadata, and every lease call uses it; a turn
+without one has no hand access.
 
 Checkout calls `POST /api/hands/leases`. api-rs answers with the thread's live
-hand when it has one (and extends it), or leases a fresh one. That is also how
-a restarted brain finds the thread's hand again: the model checks out, and gets
-the same machine with its files. The brain connects to the hand through the
-runtime's runner pool, as nanocode attaches any hand, selects it for the
-session's cells, and writes the lease's `env` to `~/.centaur/env.sh` on the
-hand. A checkout that finds the hand already connected returns it without
-reconnecting.
+hand when it has one (and extends it), or leases a fresh one. The brain then
+calls `GET /tools` directly on the hand with the hand token to verify it
+answers, caches the lease in memory on the thread, and returns a short summary
+with the hand's tool names. After a brain restart the cache is empty: cells run
+without a hand until the model calls `centaur_hand_checkout` again, which
+returns the same live hand from api-rs.
 
-Before the brain drives a turn, it checks that the turn carries a live hands
-token for the principal the hand is bound to. If it does not, or the hand's
-connection dropped, the brain lets the hand go locally before the turn runs,
-so nothing of that turn reaches it (the lease stays, and expires unless a
-later checkout picks it up). A permitted turn counts as use and extends the
-lease with `POST /api/hands/leases/{id}/touch`, at most once a minute, beside
-the turn; when the lease is gone (`404`) the hand is let go too. Every local
-detach is tied to one attachment, so a stale decision never detaches a later
-reattachment of the same lease.
-
-Hands need nanocode's own code mode, so with hands on a thread is exposed
-`DirectAndCodeMode` (`exec` and `wait` in addition to the direct tools) instead
-of `DirectOnly`. `centaur_hand_checkout` is registered `DirectOnly`, so a Code
-Mode cell cannot call it. A hand's tools are called from inside a cell, for
-example `return await tools.exec_command({ cmd: "pwd" })`, and `tools.hands()`
-lists the attached hand with its tools.
-
-nanocode refuses a plaintext attachment target whose host is not literal
-loopback, while a lease names the hand by its pod IP. The brain therefore opens
-a loopback relay per hand and connects through that; the relay forwards bytes
-unchanged, and the hand token still authenticates the WebSocket handshake.
-nanocode dials a hand once and never redials it, so a relay serves exactly one
-connection and ends with it.
+When `centaur_execute` runs a cell, the brain attaches `hand: {url, token}` to
+the executor's `ExecRequest` only if the thread has a cached lease and the
+running turn carries a live hands token for the same principal; otherwise the
+cell receives no hand. Whenever a hand is attached, the brain extends its lease
+with `POST /api/hands/leases/{id}/touch` at most once a minute in the
+background without delaying the cell; a `404` clears the cached lease. Inside
+the cell, hand tools are called as `tools.hand.exec_command(...)`,
+`tools.hand.write_stdin(...)`, and `tools.hand.apply_patch(...)`, alongside any
+connector calls in the same cell.
 
 `centaur_hand_checkout` is an external effect: its call is committed to the
 session log before it runs, and a turn resumed after a crash mid-call records
@@ -211,8 +198,9 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   verifies turn tokens, including the `centaur-hands` token.
 - `CENTAUR_CODEMODE_EXECUTOR_URL` — required base URL of the Code Mode
   executor.
-- `CENTAUR_HANDS_URL` — api-rs base URL. When set, every thread gets the
-  checkout tool and nanocode's code mode to run its tools in.
+- `CENTAUR_HANDS_URL` — api-rs base URL. When set, every thread gets
+  `centaur_hand_checkout` and attaches cached hand leases to `centaur_execute`
+  cells.
 - `BRAIN_DEFAULT_MODEL` — default model for turns that name none; defaults to
   `luna`.
 - `BRAIN_DEFAULT_THINKING` — default reasoning effort; defaults to `low`.

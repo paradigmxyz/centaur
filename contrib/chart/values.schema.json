@@ -474,6 +474,10 @@
             "proxy": { "type": "object" }
           }
         },
+        "extraEnv": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "leaseSeconds": { "type": "integer", "minimum": 1 },
         "maxHands": { "type": "integer", "minimum": 0 }
       }

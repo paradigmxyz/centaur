@@ -392,6 +392,10 @@ spec:
             - name: CENTAUR_HANDS_RESOURCES_PROXY
               value: {{ toJson .Values.hands.resources.proxy | quote }}
 {{- end }}
+{{- if .Values.hands.extraEnv }}
+            - name: CENTAUR_HANDS_EXTRA_ENV
+              value: {{ toJson .Values.hands.extraEnv | quote }}
+{{- end }}
             - name: CENTAUR_HANDS_LEASE_SECONDS
               value: {{ .Values.hands.leaseSeconds | quote }}
             - name: CENTAUR_HANDS_MAX_HANDS

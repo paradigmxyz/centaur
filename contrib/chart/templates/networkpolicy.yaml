@@ -457,7 +457,7 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.apiRs.port }}
-    # The hand protocol on a leased pod.
+    # Hands: checkout verifies GET /tools on a leased pod.
     - to:
         - podSelector:
             matchLabels:
@@ -690,11 +690,12 @@ spec:
 {{- $handEgressExcept = append $handEgressExcept . }}
 {{- end }}
 {{- end }}
-# Hand pods are the brain's single-use Linux boxes. Ingress is the hand
-# protocol from brain pods, the iron-proxy management API from api-rs (the
-# lease principal barrier), and the readiness probe ports. Egress is the public
-# internet only (private, CGNAT, and link-local ranges denied, plus the IPv4
-# entries of ironProxy.upstreamDenyCidrs), and DNS and proxy-sync.
+# Hand pods are single-use Linux boxes driven from Code Mode cells. Ingress is
+# the tool HTTP server on :7070 from the brain (checkout GET /tools) and the
+# Code Mode executor (tools.hand.* calls), the iron-proxy management API from
+# api-rs (the lease principal barrier), and the readiness probe ports. Egress
+# is the public internet only (private, CGNAT, and link-local ranges denied,
+# plus the IPv4 entries of ironProxy.upstreamDenyCidrs), and DNS and proxy-sync.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -713,6 +714,9 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 14 }}
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
       ports:
         - protocol: TCP
           port: 7070

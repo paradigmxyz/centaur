@@ -349,11 +349,13 @@ hands:
       limits:
         cpu: "1"
         memory: 512Mi
-  # How long a thread's hand lives without use. A hand belongs to its thread
-  # and keeps its files across turns; every checkout and turn that uses it
-  # extends the lease to now + leaseSeconds, and the sweeper deletes a hand
-  # whose lease expired.
-  leaseSeconds: 3600
+  # Extra environment variables rendered onto the hand container.
+  extraEnv: {}
+  # How long a thread's hand lives without use (default 72h, matching sandboxes).
+  # A hand belongs to its thread and keeps its files and running processes across
+  # turns; checkout and cells that use it extend the lease to now + leaseSeconds,
+  # and the sweeper deletes a hand whose lease expired.
+  leaseSeconds: 259200
   # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
   maxHands: 20
   # Hand egress is the public internet only: the chart denies private

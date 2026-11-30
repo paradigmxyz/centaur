@@ -262,7 +262,8 @@ spec:
                       path: ca-key.pem
 ---
 # The executor runs untrusted cells: reachable only from the brain, and it may
-# reach only the tenancy iron-proxy (DNS is allowed namespace-wide).
+# reach only the tenancy iron-proxy (and leased hand pods on :7070 when hands
+# are enabled; DNS is allowed namespace-wide).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -290,6 +291,16 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+{{- if .Values.hands.enabled }}
+    # Cells with an attached hand invoke tools directly on the hand pod.
+    - to:
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
+      ports:
+        - protocol: TCP
+          port: 7070
+{{- end }}
 ---
 # The tenancy iron-proxy injects principals' credentials: reachable from the
 # executor only. It fetches tenant configuration from proxy-sync, forwards

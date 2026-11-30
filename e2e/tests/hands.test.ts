@@ -1,9 +1,9 @@
 // A nanocode conversation can check out a hand, a Linux box from api-rs's warm
-// pool bound to the thread's channel principal, and keep it across turns. A
-// credential granted to the channel principal is injected by the hand's own
-// iron-proxy sidecar; the model sees checkout and command results as tool
-// outputs; a later turn's checkout returns the same hand with its files; and a
-// hand nobody uses expires, is deleted, and the pool refills.
+// pool bound to the thread's channel principal, and drive it from Code Mode
+// cells (`tools.hand.*`) across turns. A credential granted to the channel
+// principal is injected by the hand's own iron-proxy sidecar; a later turn in
+// the same thread reaches the same hand with no new checkout and sees its
+// files; and a hand nobody uses expires, is deleted, and the pool refills.
 import { afterAll, expect, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import {
@@ -36,7 +36,7 @@ async function removeSwappedSecrets(): Promise<void> {
 
 afterAll(removeSwappedSecrets)
 
-test('a thread keeps its hand across turns, and an unused hand expires', async () => {
+test('a thread keeps its hand across turns via Code Mode cells, and an unused hand expires', async () => {
   await removeSwappedSecrets()
   // A first turn creates the conversation's session and channel principal, so
   // the credential below can be granted before the hand is checked out.
@@ -63,22 +63,18 @@ test('a thread keeps its hand across turns, and an unused hand expires', async (
     data: { principal_id: principalId, static_secret_id: secret.id }
   })
 
-  // Turn one: check out, write a file, and make exactly one credentialed
-  // request through the hand's sidecar. The request does not retry: a hand is
-  // usable as soon as checkout returns it.
+  // Turn one: check out, then run a centaur_execute cell that calls
+  // tools.hand.exec_command to write a file and make one credentialed request
+  // through the hand's sidecar.
+  const turnOneCmd = `printf '%s' '${marker}' > kept.txt && curl -fsS https://${ECHO_HOST}/_e2e/echo/${echo}`
   const first = model.sequence(
     [
       { tool: 'centaur_hand_checkout' },
-      {
-        run: [
-          `printf '%s' '${marker}' > kept.txt`,
-          `curl -fsS https://${ECHO_HOST}/_e2e/echo/${echo}`
-        ].join('\n')
-      }
+      { cell: `return await tools.hand.exec_command({ cmd: ${JSON.stringify(turnOneCmd)} });` }
     ],
     'Turn one done.'
   )
-  await thread.mention('Check out a hand and run a command on it.', first)
+  await thread.mention('Check out a hand and run a cell on it.', first)
   const turnOne = await thread.nextBrainTurn()
   expect(turnOne.reply).toBe('Turn one done.')
   expect(turnOne.execution.status).toBe('completed')
@@ -96,7 +92,7 @@ test('a thread keeps its hand across turns, and an unused hand expires', async (
   expect(leasedPod?.labels['centaur.ai/hand-id']).toBe(lease!.id)
 
   const firstOutputs = await model.toolOutputs(first)
-  expect(firstOutputs.some(output => output.includes(`Hand \`${lease!.id}\` is checked out`))).toBe(true)
+  expect(firstOutputs.some(output => output.includes(`Hand \`${lease!.id}\` is ready`))).toBe(true)
 
   // The one request went out through the hand's sidecar proxy, which
   // substituted the channel principal's credential.
@@ -106,17 +102,18 @@ test('a thread keeps its hand across turns, and an unused hand expires', async (
   })
   expect(echoes).toEqual([credential])
 
-  // Turn two: checking out again returns the same hand, files included.
-  const second = model.sequence([{ tool: 'centaur_hand_checkout' }, { run: 'cat kept.txt' }], 'Turn two done.')
-  await thread.mention('Use the hand again.', second)
+  // Turn two: NO checkout — a centaur_execute cell reaches the same hand and
+  // reads back the file written in turn one.
+  const second = model.runsCell(
+    `return await tools.hand.exec_command({ cmd: 'cat kept.txt' });`,
+    'Turn two done.'
+  )
+  await thread.mention('Read the file back from the hand.', second)
   const turnTwo = await thread.nextBrainTurn()
   expect(turnTwo.reply).toBe('Turn two done.')
   expect(turnTwo.execution.status).toBe('completed')
   const secondOutputs = await model.toolOutputs(second)
-  // Only turn two's checkout says "already": turn one's outputs are in the
-  // conversation history too.
-  expect(secondOutputs.some(output => output.includes(`Hand \`${lease!.id}\` is already checked out`))).toBe(true)
-  expect(secondOutputs.some(output => output.includes(marker))).toBe(true)
+  expect(secondOutputs.at(-1)).toContain(marker)
   const stillLeased = await hands.lease(thread)
   expect(stillLeased?.id).toBe(lease!.id)
   expect(stillLeased?.lease_id).toBe(lease!.lease_id)

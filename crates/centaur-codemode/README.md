@@ -75,7 +75,7 @@ principal:
 centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron-proxy-tenancy:8080
 ```
 
-- Every request (`POST /v1/exec {code, cell_id}`, `/v1/search`, `/v1/load`)
+- Every request (`POST /v1/exec {code, cell_id, hand?}`, `/v1/search`, `/v1/load`)
   needs `Authorization: Bearer <turn token>`, an Ed25519 JWT api-rs mints per
   turn, verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Nothing runs
   without one. The token's tool filter decides what a cell, search and load
@@ -86,6 +86,12 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
   the turn token as the tunnel's `Proxy-Authorization`, over clients built
   per token; iron-proxy applies that principal's credentials. `--ca-file`
   trusts iron-proxy's MITM CA.
+- When `ExecRequest.hand` (`{url, token}`) is present, the cell gets a built-in
+  `tools.hand.<name>(args)` namespace implemented in the Rust host. Each call
+  POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
+  (bypassing the egress iron-proxy, because each hand pod has its own sidecar)
+  and returns the hand's `{success, output}`. Without `hand`, `tools.hand` does
+  not exist.
 
 ## Packaging
 
@@ -107,11 +113,12 @@ A cell is the body of an async function; its return value is the result.
 | Global | Meaning |
 |---|---|
 | `tools.<connector>.<fn>(args)` | Call a connector function; the runtime passes `ctx`. |
+| `tools.hand.<name>(args)` | When a leased hand is attached to the cell, call a tool on that hand (`exec_command`, `write_stdin`, `apply_patch`, etc.) and receive `{success, output}`. Absent when no hand is attached. |
 | `context` | The calling context (sandbox context file, or Console permissions in Code Mode), as connectors see it in `ctx.context`; `null` when there is none. |
 | `console.log`, `setTimeout`, `sleep`, `TextEncoder`/`TextDecoder`, `atob`/`btoa` | As usual; logs are returned. |
 
 Cells get no `fetch` and no module loader: the network is reachable only
-through connectors.
+through connectors (and, when attached, `tools.hand.*`).
 
 ## Security invariants
 
@@ -131,12 +138,18 @@ through connectors.
 5. `invoke` checks every tool against the principal's allowlist; refusals are
    recorded.
 6. Time, memory, call count and call concurrency are bounded per cell,
-   including work done inside connectors.
+   including work done inside connectors and hand calls.
+7. Hand targets (`ExecRequest.hand`) are accepted only on the authenticated
+   executor route, never on unauthenticated sandbox `/exec`. The hand token
+   lives only for that cell, is never logged or exposed to JS, and tool names
+   are validated as safe path segments in Rust before posting. Dropping or
+   timing out a cell drops in-flight hand requests so the hand cancels them.
 
 Deployment invariant: the runner's environment holds no real credentials, only
 configuration (API base URLs, database proxy endpoints) and placeholders that
 iron-proxy swaps on the wire. Connectors read it as `ctx.env`; cells cannot.
-Egress is limited to the principal's iron-proxy.
+Egress is limited to the principal's iron-proxy (and, in `serve-executor` when
+hands are enabled, leased hand pods on `:7070`).
 
 ## Connectors
 
@@ -296,7 +309,8 @@ environment variable.
 
 ## Limits (hard-coded)
 
-Cell 120 s (busy loops are interrupted), tool call 60 s, 64 MiB heap and 1 MiB
+Cell 10 min (busy loops are interrupted), tool call 5 min (including
+`tools.hand.*`), 64 MiB heap and 1 MiB
 stack per realm (the cell and each running call), 1000 calls and 8 concurrent
 calls per cell, 10 MiB result, 10 MiB per HTTP response, 100 MiB per file
 (read, written, downloaded or sent as a request body). A request may ask for
