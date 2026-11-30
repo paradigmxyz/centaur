@@ -22,7 +22,7 @@ pub const BOT_SLUG_PATTERN: &str = r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
 pub const BOT_SYSTEM_PROMPT_MAX_BYTES: usize = 32 * 1024;
 
 const BOT_COLUMNS: &str = "id, slug, name, description, principal_id, system_prompt, \
-    access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, \
+    access_mode, slack_bot_token, slack_signing_secret, \
     enabled, created_by_id, created_at, updated_at";
 
 #[derive(Debug)]
@@ -75,8 +75,6 @@ pub struct BotRow {
     pub principal_id: i64,
     pub system_prompt: Option<String>,
     pub access_mode: String,
-    pub slack_app_id: Option<String>,
-    pub slack_bot_user_id: Option<String>,
     pub slack_bot_token: Option<String>,
     pub slack_signing_secret: Option<String>,
     pub enabled: bool,
@@ -104,8 +102,6 @@ pub struct BotPayload {
     pub system_prompt: Option<String>,
     pub access_mode: String,
     pub allowed_roles: Vec<BotRoleRef>,
-    pub slack_app_id: Option<String>,
-    pub slack_bot_user_id: Option<String>,
     pub slack_configured: bool,
     pub enabled: bool,
     #[serde(with = "crate::timestamp::primitive")]
@@ -122,8 +118,6 @@ pub struct BotSlackRuntime {
     pub name: String,
     pub bot_token: String,
     pub signing_secret: String,
-    pub bot_user_id: Option<String>,
-    pub app_id: Option<String>,
     pub principal_id: String,
     pub principal_foreign_id: String,
 }
@@ -173,8 +167,6 @@ pub struct CreateBotInput {
     pub system_prompt: Option<String>,
     pub access_mode: String,
     pub allowed_role_ids: Vec<i64>,
-    pub slack_app_id: Option<String>,
-    pub slack_bot_user_id: Option<String>,
     pub slack_bot_token: Option<String>,
     pub slack_signing_secret: Option<String>,
     pub enabled: bool,
@@ -187,8 +179,6 @@ pub struct UpdateBotInput {
     pub system_prompt: Option<Option<String>>,
     pub access_mode: Option<String>,
     pub allowed_role_ids: Option<Vec<i64>>,
-    pub slack_app_id: Option<Option<String>>,
-    pub slack_bot_user_id: Option<Option<String>>,
     pub slack_bot_token: Option<Option<String>>,
     pub slack_signing_secret: Option<Option<String>>,
     pub enabled: Option<bool>,
@@ -312,8 +302,6 @@ pub async fn create_bot(
     let description = clean_optional(input.description);
     let system_prompt = clean_optional(input.system_prompt);
     let access_mode = input.access_mode.trim().to_owned();
-    let slack_app_id = clean_optional(input.slack_app_id);
-    let slack_bot_user_id = clean_optional(input.slack_bot_user_id);
 
     let mut errors = FieldErrors::new();
     validate_slug(&slug, &mut errors);
@@ -368,9 +356,9 @@ pub async fn create_bot(
         let row = sqlx::query_as::<_, BotRow>(&format!(
             "INSERT INTO public.bots (
                 slug, name, description, principal_id, system_prompt, access_mode,
-                slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
+                slack_bot_token, slack_signing_secret,
                 enabled, created_by_id, created_at, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
              RETURNING {BOT_COLUMNS}"
         ))
         .bind(&slug)
@@ -379,8 +367,6 @@ pub async fn create_bot(
         .bind(principal_id)
         .bind(&system_prompt)
         .bind(&access_mode)
-        .bind(&slack_app_id)
-        .bind(&slack_bot_user_id)
         .bind(&encrypted_token)
         .bind(&encrypted_secret)
         .bind(input.enabled)
@@ -444,14 +430,6 @@ pub async fn update_bot(
         }
         None => existing.access_mode.clone(),
     };
-    let slack_app_id = match input.slack_app_id {
-        Some(value) => clean_optional(value),
-        None => existing.slack_app_id.clone(),
-    };
-    let slack_bot_user_id = match input.slack_bot_user_id {
-        Some(value) => clean_optional(value),
-        None => existing.slack_bot_user_id.clone(),
-    };
     let enabled = input.enabled.unwrap_or(existing.enabled);
 
     let replace_roles = match &input.allowed_role_ids {
@@ -480,20 +458,16 @@ pub async fn update_bot(
              description = $2,
              system_prompt = $3,
              access_mode = $4,
-             slack_app_id = $5,
-             slack_bot_user_id = $6,
-             slack_bot_token = $7,
-             slack_signing_secret = $8,
-             enabled = $9,
-             updated_at = $10
-         WHERE id = $11",
+             slack_bot_token = $5,
+             slack_signing_secret = $6,
+             enabled = $7,
+             updated_at = $8
+         WHERE id = $9",
     )
     .bind(&name)
     .bind(&description)
     .bind(&system_prompt)
     .bind(&access_mode)
-    .bind(&slack_app_id)
-    .bind(&slack_bot_user_id)
     .bind(&slack_bot_token)
     .bind(&slack_signing_secret)
     .bind(enabled)
@@ -501,15 +475,6 @@ pub async fn update_bot(
     .bind(existing.id)
     .execute(&mut *tx)
     .await?;
-
-    if name != existing.name {
-        sqlx::query("UPDATE public.principals SET name = $1, updated_at = $2 WHERE id = $3")
-            .bind(format!("Bot {name}"))
-            .bind(now)
-            .bind(existing.principal_id)
-            .execute(&mut *tx)
-            .await?;
-    }
 
     if let Some(role_ids) = replace_roles {
         replace_allowed_roles(&mut tx, existing.id, &role_ids, now).await?;
@@ -577,8 +542,6 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
             name: row.name,
             bot_token,
             signing_secret,
-            bot_user_id: row.slack_bot_user_id,
-            app_id: row.slack_app_id,
             principal_id: PrincipalModel::oid(row.principal_id),
             principal_foreign_id,
         });
@@ -788,8 +751,6 @@ async fn hydrate_payloads(pool: &PgPool, rows: Vec<BotRow>) -> Result<Vec<BotPay
                 system_prompt: row.system_prompt,
                 access_mode: row.access_mode,
                 allowed_roles: roles_by_bot.remove(&row.id).unwrap_or_default(),
-                slack_app_id: row.slack_app_id,
-                slack_bot_user_id: row.slack_bot_user_id,
                 slack_configured,
                 enabled: row.enabled,
                 created_at: row.created_at,

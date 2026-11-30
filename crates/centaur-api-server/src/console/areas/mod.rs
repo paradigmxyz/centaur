@@ -25,7 +25,6 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
 
 pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = principals::bearer(routes);
-    let routes = bots::bearer(routes);
     let routes = secrets::bearer(routes);
     let routes = oauth::bearer(routes);
     let routes = admin::bearer(routes);

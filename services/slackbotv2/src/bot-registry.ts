@@ -10,8 +10,6 @@ export type ActiveSlackBotConfig = {
   name: string
   bot_token: string
   signing_secret: string
-  bot_user_id?: string | null
-  app_id?: string | null
   principal_id: string
   principal_foreign_id: string
 }
@@ -42,15 +40,7 @@ const UNKNOWN_SLUG_REFRESH_COOLDOWN_MS = 5_000
 
 function botFingerprint(bot: ActiveSlackBotConfig): string {
   return createHash('sha256')
-    .update(
-      JSON.stringify([
-        bot.slug,
-        bot.name,
-        bot.bot_token,
-        bot.signing_secret,
-        bot.bot_user_id ?? ''
-      ])
-    )
+    .update(JSON.stringify([bot.slug, bot.name, bot.bot_token, bot.signing_secret]))
     .digest('hex')
 }
 
@@ -104,7 +94,6 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
       try {
         const botUserId = await resolveBotUserIdFn({
           botToken: bot.bot_token,
-          configuredBotUserId: bot.bot_user_id ?? undefined,
           slackApiUrl: baseOptions.slackApiUrl,
           timeoutMs: baseOptions.slackApiTimeoutMs,
           fetchFn: baseOptions.fetch

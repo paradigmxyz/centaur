@@ -46,7 +46,6 @@ describe('createBotRegistry', () => {
         name: 'EA',
         bot_token: 'xoxb-ea',
         signing_secret: 'sec-ea',
-        bot_user_id: 'UEABOT',
         principal_id: 'prn_1',
         principal_foreign_id: 'bot-ea'
       }
@@ -54,7 +53,7 @@ describe('createBotRegistry', () => {
     const created: SlackbotV2Options[] = []
     const registry = createBotRegistry({
       baseOptions: stubBaseOptions(() => activeBots),
-      resolveBotUserId: async ({ configuredBotUserId }) => configuredBotUserId ?? 'URESOLVED',
+      resolveBotUserId: async () => 'UEABOT',
       createBot: opts => {
         created.push(opts)
         const app = new Hono()

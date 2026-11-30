@@ -21,7 +21,7 @@ use serde_json::json;
 use crate::{
     AppState,
     console::{
-        guard::{BearerUser, GuardedRoutes},
+        guard::GuardedRoutes,
         http::{ConsoleError, json_data, no_content},
         request::ConsoleData,
     },
@@ -31,17 +31,6 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     routes
         .console_admin("/bots", get(list_handler).post(create_console_handler))
         .console_admin(
-            "/bots/{id}",
-            get(show_handler)
-                .patch(update_handler)
-                .delete(delete_handler),
-        )
-}
-
-pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
-    routes
-        .operator("/bots", get(list_handler).post(create_bearer_handler))
-        .operator(
             "/bots/{id}",
             get(show_handler)
                 .patch(update_handler)
@@ -61,10 +50,6 @@ struct CreateBotBody {
     access_mode: String,
     #[serde(default)]
     allowed_role_ids: Vec<String>,
-    #[serde(default)]
-    slack_app_id: Option<String>,
-    #[serde(default)]
-    slack_bot_user_id: Option<String>,
     #[serde(default)]
     slack_bot_token: Option<String>,
     #[serde(default)]
@@ -93,10 +78,6 @@ struct UpdateBotBody {
     access_mode: Option<String>,
     #[serde(default)]
     allowed_role_ids: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    slack_app_id: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_nullable")]
-    slack_bot_user_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     slack_bot_token: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
@@ -274,22 +255,6 @@ async fn create_console_handler(
     user: ConsoleUser,
     ConsoleData(body): ConsoleData<CreateBotBody>,
 ) -> Result<Response, ConsoleError> {
-    create_with_actor(&state, user.id, body).await
-}
-
-async fn create_bearer_handler(
-    State(state): State<AppState>,
-    BearerUser(user): BearerUser,
-    ConsoleData(body): ConsoleData<CreateBotBody>,
-) -> Result<Response, ConsoleError> {
-    create_with_actor(&state, user.id, body).await
-}
-
-async fn create_with_actor(
-    state: &AppState,
-    actor_id: i64,
-    body: CreateBotBody,
-) -> Result<Response, ConsoleError> {
     let pool = state.console_session_db().map_err(ConsoleError::internal)?;
     let allowed_role_ids = resolve_role_refs(&pool, &body.allowed_role_ids).await?;
     let bot = create_bot(
@@ -301,13 +266,11 @@ async fn create_with_actor(
             system_prompt: body.system_prompt,
             access_mode: body.access_mode,
             allowed_role_ids,
-            slack_app_id: body.slack_app_id,
-            slack_bot_user_id: body.slack_bot_user_id,
             slack_bot_token: body.slack_bot_token,
             slack_signing_secret: body.slack_signing_secret,
             enabled: body.enabled,
         },
-        actor_id,
+        user.id,
     )
     .await
     .map_err(map_bot_error)?;
@@ -338,8 +301,6 @@ async fn update_handler(
             system_prompt: body.system_prompt,
             access_mode: body.access_mode,
             allowed_role_ids,
-            slack_app_id: body.slack_app_id,
-            slack_bot_user_id: body.slack_bot_user_id,
             slack_bot_token: body.slack_bot_token,
             slack_signing_secret: body.slack_signing_secret,
             enabled: body.enabled,

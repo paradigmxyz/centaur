@@ -9,8 +9,6 @@ CREATE TABLE public.bots (
     principal_id bigint NOT NULL UNIQUE REFERENCES public.principals(id) ON DELETE RESTRICT,
     system_prompt text,
     access_mode text NOT NULL DEFAULT 'roles',
-    slack_app_id text,
-    slack_bot_user_id text,
     slack_bot_token text,
     slack_signing_secret text,
     enabled boolean NOT NULL DEFAULT true,
