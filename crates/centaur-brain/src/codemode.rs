@@ -356,7 +356,6 @@ pub struct TurnToken {
 pub struct HandsToken {
     pub token: String,
     pub expires_at: i64,
-    #[serde(default)]
     pub principal: String,
 }
 

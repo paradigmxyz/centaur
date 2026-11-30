@@ -13,7 +13,7 @@ use axum::{
     },
     routing::{get, post},
 };
-use centaur_codemode_protocol::token::{TurnTokenVerifier, bearer};
+use centaur_codemode_protocol::token::{TurnClaims, TurnTokenVerifier, bearer};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -153,11 +153,7 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
-    let hands_token =
-        match verified_hands_token(&state, &thread_key, request.hands_token.as_deref()) {
-            Ok(token) => token,
-            Err(message) => return error(StatusCode::BAD_REQUEST, &message),
-        };
+    let hands_token = verified_hands_token(&state, &thread_key, request.hands_token.as_deref());
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -194,67 +190,55 @@ async fn submit(
     }
 }
 
-/// The submitted token and its expiry, once verified for this thread.
+/// A submitted token's claims, once verified for this thread.
 ///
-/// A token that does not verify is dropped, not fatal: the turn still runs,
-/// only without Code Mode tools, so a key mismatch or rotation never takes
-/// every `nanocode` turn down. Nothing is stored for it.
-fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<TurnToken> {
+/// A token that does not verify, or was minted for another thread, is
+/// dropped, not fatal: the turn still runs, only without what the token would
+/// have granted, so a key mismatch or rotation never takes every `nanocode`
+/// turn down. Nothing is stored for it.
+fn verified(
+    verifier: &TurnTokenVerifier,
+    kind: &str,
+    thread_key: &str,
+    token: Option<&str>,
+) -> Option<(String, TurnClaims)> {
     let token = token.map(str::trim).filter(|token| !token.is_empty())?;
-    let claims = match state.verifier.verify(token) {
+    let claims = match verifier.verify(token) {
         Ok(claims) => claims,
         Err(failure) => {
-            warn!(thread_key, %failure, "ignoring a Code Mode token that does not verify");
+            warn!(thread_key, %failure, "ignoring a {kind} token that does not verify");
             return None;
         }
     };
     if claims.thread_key != thread_key {
         warn!(
             thread_key,
-            "ignoring a Code Mode token minted for another thread"
+            "ignoring a {kind} token minted for another thread"
         );
         return None;
     }
+    Some((token.to_owned(), claims))
+}
+
+fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Option<TurnToken> {
+    let (token, claims) = verified(&state.verifier, "Code Mode", thread_key, token)?;
     Some(TurnToken {
-        token: token.to_owned(),
+        token,
         expires_at: claims.exp,
     })
 }
 
-/// The submitted hands token and the identity it was minted for, once verified
-/// for this thread.
-///
-/// Unlike a Code Mode token, a hands token for another thread is a bad request:
-/// it could otherwise make this thread act for another principal's hand. A
-/// token that does not verify is dropped so the turn still runs without hands.
 fn verified_hands_token(
     state: &AppState,
     thread_key: &str,
     token: Option<&str>,
-) -> Result<Option<HandsToken>, String> {
-    let token = token.map(str::trim).filter(|token| !token.is_empty());
-    let Some(token) = token else {
-        return Ok(None);
-    };
-    let claims = match state.hands_verifier.verify(token) {
-        Ok(claims) => claims,
-        Err(failure) => {
-            warn!(thread_key, %failure, "ignoring a hands token that does not verify");
-            return Ok(None);
-        }
-    };
-    if claims.thread_key != thread_key {
-        warn!(
-            thread_key,
-            "refusing a hands token minted for another thread"
-        );
-        return Err("the hands token was minted for another thread".to_owned());
-    }
-    Ok(Some(HandsToken {
-        token: token.to_owned(),
+) -> Option<HandsToken> {
+    let (token, claims) = verified(&state.hands_verifier, "hands", thread_key, token)?;
+    Some(HandsToken {
+        token,
         expires_at: claims.exp,
         principal: claims.principal().to_owned(),
-    }))
+    })
 }
 
 async fn status(State(state): State<AppState>, Path(thread_key): Path<String>) -> Response {
@@ -528,27 +512,6 @@ mod tests {
             (token, claims.exp)
         }
 
-        fn hands_token(
-            &self,
-            thread_key: &str,
-            principal: &str,
-            requester: Option<&str>,
-            issued_at: i64,
-        ) -> (String, i64) {
-            let grant = TurnGrant {
-                principal: principal.into(),
-                requester: requester.map(str::to_owned),
-                thread_key: thread_key.into(),
-                execution_id: "exe_1".into(),
-                tools: ToolPolicy::default(),
-            };
-            let (token, claims) = self
-                .signer
-                .sign_for(&grant, issued_at, HANDS_AUDIENCE)
-                .unwrap();
-            (token, claims.exp)
-        }
-
         async fn submit(
             &self,
             thread_key: &str,
@@ -632,42 +595,15 @@ mod tests {
             hands_verifier: TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
                 .unwrap(),
         };
-        let verified = verified_hands_token(&state, "slack:T:C:1", Some(&token))
-            .unwrap()
-            .unwrap();
+        let verified = verified_hands_token(&state, "slack:T:C:1", Some(&token)).unwrap();
         assert_eq!(verified.token, token);
         assert_eq!(verified.expires_at, claims.exp);
         assert_eq!(verified.principal, "prn_channel");
+        assert!(verified_hands_token(&state, "slack:T:C:1", Some("junk")).is_none());
+        assert!(verified_hands_token(&state, "slack:T:C:1", Some("  ")).is_none());
         assert!(
-            verified_hands_token(&state, "slack:T:C:1", Some("junk"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            verified_hands_token(&state, "slack:T:C:1", Some("  "))
-                .unwrap()
-                .is_none()
-        );
-        let other = verified_hands_token(&state, "slack:T:C:2", Some(&token));
-        assert!(other.is_err(), "a token for another thread is refused");
-    }
-
-    /// A hands token minted for another thread cannot be used to make this
-    /// thread act, so the submit is a bad request before any turn is created.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_hands_token_for_another_thread_is_a_bad_request() {
-        let (brain, _, _) = brain_with_cells(None).await;
-        let (tool, _) = brain.token("slack:T:C:1", now());
-        let (hands, _) = brain.hands_token("slack:T:C:2", "prn_channel", None, now());
-        let (status, body) = brain
-            .submit_hands("slack:T:C:1", "exe_1", Some(&tool), Some(&hands))
-            .await;
-        assert_eq!(status, 400, "{body}");
-        assert!(
-            body["error"]
-                .as_str()
-                .is_some_and(|error| error.contains("another thread")),
-            "{body}"
+            verified_hands_token(&state, "slack:T:C:2", Some(&token)).is_none(),
+            "a token for another thread is dropped"
         );
     }
 

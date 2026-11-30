@@ -143,9 +143,9 @@ api-rs sends a hands token as `hands_token` next to `tool_token` when hands are
 enabled. It names the thread and its principal, no requester, and has the
 `centaur-hands` audience, so the Code Mode token that goes to the executor and
 tenancy proxy cannot authorize a lease. The brain verifies it with the same
-public key and requires its `thread_key` to be this thread's; a token for
-another thread is a `400`, while a token that does not verify is logged and
-dropped. The token is kept in the turn's own metadata, and every lease call
+public key, like the Code Mode token: one that does not verify, or was minted
+for another thread, is logged and dropped, and the turn runs without hands. The
+token is kept in the turn's own metadata, and every lease call
 uses it; a turn without one has no hand access.
 
 Checkout calls `POST /api/hands/leases`. api-rs answers with the thread's live
