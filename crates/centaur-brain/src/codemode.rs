@@ -37,7 +37,7 @@ use crate::http::{self, Reply};
 
 /// Search and load answer from the executor's catalog.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
-/// A cell runs for at most 120 s, but may queue behind others for a slot.
+/// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
 const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
 const SERVICE: http::Service = http::Service {
@@ -264,6 +264,7 @@ impl CodeMode {
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
+                    hand: None,
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
                 match self.post(&url, token, &body, EXEC_TIMEOUT).await {

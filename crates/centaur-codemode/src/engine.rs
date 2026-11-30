@@ -21,14 +21,18 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use centaur_codemode_protocol::wire::HandTarget;
 use eyre::{Result, WrapErr};
 use rquickjs::{
     ArrayBuffer, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, Function,
@@ -50,9 +54,9 @@ const COMMON_PRELUDE: &str = include_str!("js/common.js");
 const CELL_PRELUDE: &str = include_str!("js/cell.js");
 const CONNECTOR_PRELUDE: &str = include_str!("js/connector.js");
 
-/// Hard-coded limits for the spike.
-pub const CELL_TIMEOUT: Duration = Duration::from_secs(120);
-pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard-coded limits for a cell and each tool call inside it.
+pub const CELL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const TOOL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// The longest a connector may let one request run (`timeout_ms`), for large
 /// downloads and uploads. A request that needs longer than its call or cell
 /// has left pushes both deadlines back.
@@ -112,6 +116,10 @@ pub struct ExecRequest {
     /// engine's context file or Console snapshot.
     #[serde(skip)]
     pub context: Option<String>,
+    /// Optional leased hand exposed as `tools.hand.*` inside this cell.
+    /// Set only by the authenticated executor, never from an unauthenticated body.
+    #[serde(skip)]
+    pub hand: Option<HandTarget>,
 }
 
 /// The HTTP clients a cell's connectors use: one for requests, one
@@ -214,6 +222,9 @@ pub struct Engine {
     http: reqwest::Client,
     /// HTTP/1-only, for websocket upgrades; same proxy and trust roots.
     ws_http: reqwest::Client,
+    /// Direct in-cluster client for hand tool calls; never routed through the
+    /// egress iron-proxy because each hand pod has its own sidecar.
+    hand_http: reqwest::Client,
     context_file: Option<PathBuf>,
     /// Console permissions, used only when the context file is absent (`serve`
     /// in a Code Mode sandbox).
@@ -253,11 +264,16 @@ impl Engine {
                 roots.push(certificate);
             }
         }
+        let hand_http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
         Ok(Self {
             roots,
             catalog: Arc::new(RwLock::new(catalog)),
             http: builder.build()?,
             ws_http: ws_builder.build()?,
+            hand_http,
             context_file,
             console: None,
             files: files_dir.map(Files::new).transpose()?,
@@ -358,6 +374,8 @@ impl Engine {
             context,
             http: egress.http,
             ws_http: egress.ws_http,
+            hand_http: self.hand_http.clone(),
+            hand: request.hand.clone(),
             files: self.files.clone(),
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -413,10 +431,16 @@ impl Engine {
         let realm = Realm {
             host: HostKind::Cell,
             prelude: cell_prelude(),
-            globals: vec![(
-                "__connectors",
-                serde_json::to_string(&connectors).expect("connector list serializes"),
-            )],
+            globals: vec![
+                (
+                    "__connectors",
+                    serde_json::to_string(&connectors).expect("connector list serializes"),
+                ),
+                (
+                    "__has_hand",
+                    if cell.hand.is_some() { "true" } else { "false" }.to_owned(),
+                ),
+            ],
             entry: Entry::Script(&code),
             deadline: cell.deadline.clone(),
             libs: None,
@@ -726,11 +750,31 @@ struct Cell {
     context: String,
     http: reqwest::Client,
     ws_http: reqwest::Client,
+    hand_http: reqwest::Client,
+    hand: Option<HandTarget>,
     files: Option<Files>,
     logs: Mutex<Vec<String>>,
     calls: Mutex<Vec<Call>>,
     deadline: Deadline,
     permits: Arc<Semaphore>,
+}
+
+/// Aborts a spawned tokio task if the awaiting future is dropped (for example
+/// when a cell times out or its HTTP caller disconnects).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 struct Call {
@@ -901,8 +945,10 @@ impl Cell {
             calls.len() - 1
         };
         // Each call runs on its own task, so connector work from parallel
-        // calls runs on separate threads instead of the cell's.
-        let result = tokio::spawn(self.clone().call(tool.clone(), args, id))
+        // calls runs on separate threads instead of the cell's. AbortOnDrop
+        // cancels in-flight work (including hand HTTP calls) if the cell is
+        // cancelled or times out.
+        let result = AbortOnDrop(tokio::spawn(self.clone().call(tool.clone(), args, id)))
             .await
             .unwrap_or_else(|error| Err(ExecError::new(format!("{tool} failed: {error}"))));
         if let Some(call) = self.calls.lock().expect("calls lock").get_mut(id) {
@@ -912,7 +958,8 @@ impl Cell {
         result
     }
 
-    /// Run one connector function in its own realm.
+    /// Run one connector function in its own realm, or forward a `tools.hand.*`
+    /// call directly to the cell's leased hand.
     async fn call(
         self: Arc<Self>,
         tool: String,
@@ -922,6 +969,9 @@ impl Cell {
         let (name, function) = tool
             .split_once('.')
             .ok_or_else(|| ExecError::new(format!("unknown tool {tool:?}")))?;
+        if name == "hand" {
+            return self.call_hand(function, args, id).await;
+        }
         let connector = self
             .allowed
             .iter()
@@ -966,6 +1016,117 @@ impl Cell {
         // However the call ended, its sockets end with it.
         sockets.close_all().await;
         result
+    }
+
+    /// Forward `tools.hand.<name>(args)` directly to the leased hand's HTTP
+    /// tool server, bypassing the egress iron-proxy.
+    async fn call_hand(
+        &self,
+        function: &str,
+        args: String,
+        id: usize,
+    ) -> Result<String, ExecError> {
+        let tool_label = format!("hand.{function}");
+        let Some(hand) = &self.hand else {
+            return Err(ExecError::new(format!(
+                "unknown or unavailable tool {tool_label:?}"
+            )));
+        };
+        if function.is_empty()
+            || !function
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(ExecError::new(format!("unknown hand tool {function:?}")));
+        }
+        let base = hand.url.trim_end_matches('/');
+        if !base.starts_with("http://") && !base.starts_with("https://") {
+            return Err(ExecError::new("hand target URL must use http or https"));
+        }
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecError::new("cell is shutting down"))?;
+        let started = Instant::now();
+        let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
+        let url = format!("{base}/tools/{function}");
+
+        let fut = async {
+            let mut response = self
+                .hand_http
+                .post(&url)
+                .bearer_auth(&hand.token)
+                .header("content-type", "application/json")
+                .body(args)
+                .send()
+                .await
+                .map_err(|error| {
+                    let message = transport(error);
+                    self.record_request(id, "POST", &url, started, Err(&message));
+                    ExecError::new(format!("{tool_label}: {message}"))
+                })?;
+            let status = response.status();
+            self.record_request(id, "POST", &url, started, Ok(status.as_u16()));
+            if response
+                .content_length()
+                .is_some_and(|length| length > MAX_RESULT_BYTES as u64)
+            {
+                return Err(ExecError::new(format!(
+                    "{tool_label} response exceeds {MAX_RESULT_BYTES} bytes"
+                )));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|error| ExecError::new(format!("{tool_label}: {}", transport(error))))?
+            {
+                if bytes.len() + chunk.len() > MAX_RESULT_BYTES {
+                    return Err(ExecError::new(format!(
+                        "{tool_label} response exceeds {MAX_RESULT_BYTES} bytes"
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(ExecError::new(format!("unknown hand tool `{function}`")));
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(ExecError::new("hand authentication failed"));
+            }
+            if !status.is_success() {
+                let detail = serde_json::from_slice::<Json>(&bytes)
+                    .ok()
+                    .and_then(|value| value.get("error").and_then(Json::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+                let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
+                return Err(ExecError::new(if detail.is_empty() {
+                    format!("{tool_label}: HTTP {status}")
+                } else {
+                    format!("{tool_label}: {detail}")
+                }));
+            }
+            let text = String::from_utf8(bytes).map_err(|error| {
+                ExecError::new(format!("{tool_label}: invalid UTF-8 response: {error}"))
+            })?;
+            let _: Json = serde_json::from_str(&text).map_err(|error| {
+                ExecError::new(format!("{tool_label}: invalid JSON response: {error}"))
+            })?;
+            Ok(text)
+        };
+
+        tokio::select! {
+            result = fut => result,
+            () = tokio::time::sleep_until(deadline.into()) => {
+                let message = format!("{tool_label} timed out after {}s", started.elapsed().as_secs());
+                self.record_request(id, "POST", &url, started, Err(&message));
+                Err(ExecError::new(message))
+            }
+        }
     }
 
     /// Give a request of up to `timeout_ms` (bounded by `MAX_REQUEST_TIMEOUT`)
@@ -2031,6 +2192,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 trace: None,
                 egress: None,
                 context: None,
+                hand: None,
             })
             .await
     }
@@ -2400,6 +2562,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 trace: TraceParent::parse(traceparent),
                 egress: None,
                 context: None,
+                hand: None,
             })
             .await;
         assert!(response.ok, "{:?}", response.error);
@@ -2628,6 +2791,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             context: "null".to_owned(),
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
+            hand_http: engine.hand_http.clone(),
+            hand: None,
             files: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -2769,6 +2934,8 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             context: "null".to_owned(),
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
+            hand_http: engine.hand_http.clone(),
+            hand: None,
             files: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -2860,6 +3027,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             trace: None,
             egress: None,
             context: None,
+            hand: None,
         };
         let response = engine
             .exec(request(
@@ -2879,5 +3047,195 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             ))
             .await;
         assert_eq!(response.result.unwrap(), serde_json::json!([]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hand_tools_work_with_target_and_are_absent_without_one() {
+        use axum::{
+            Json as AxumJson, Router,
+            extract::Path as AxumPath,
+            http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+            routing::post,
+        };
+
+        let (_dir, engine) = engine();
+
+        // Without a hand, `tools.hand` is absent and calling it fails.
+        let absent = exec(&engine, "return typeof tools.hand;", None).await;
+        assert!(absent.ok, "{absent:?}");
+        assert_eq!(absent.result.unwrap(), serde_json::json!("undefined"));
+
+        let missing_call = exec(
+            &engine,
+            "return await tools.hand.exec_command({ cmd: 'pwd' });",
+            None,
+        )
+        .await;
+        assert!(!missing_call.ok);
+
+        // Fake hand HTTP server checking bearer auth and echoing input.
+        let expected_token = "hand-secret-bearer";
+        let app = Router::new().route(
+            "/tools/{name}",
+            post(
+                move |AxumPath(name): AxumPath<String>,
+                      headers: HeaderMap,
+                      AxumJson(body): AxumJson<Json>| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != format!("Bearer {expected_token}") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            AxumJson(serde_json::json!({"error": "unauthorized"})),
+                        );
+                    }
+                    if name == "exec_command" {
+                        (
+                            StatusCode::OK,
+                            AxumJson(serde_json::json!({
+                                "success": true,
+                                "output": format!("ran: {}", body["cmd"].as_str().unwrap_or("")),
+                            })),
+                        )
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            AxumJson(serde_json::json!({"error": format!("unknown tool {name}")})),
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hand = HandTarget {
+            url: format!("http://{addr}"),
+            token: expected_token.to_owned(),
+        };
+        // Even with a broken egress proxy configured on the cell, hand calls
+        // go directly to the hand pod.
+        let broken_proxy = engine
+            .egress_via(
+                "http://127.0.0.1:1",
+                reqwest::header::HeaderValue::from_static("Bearer nope"),
+            )
+            .unwrap();
+        let response = engine
+            .exec(ExecRequest {
+                code: r#"
+                    const res = await tools.hand.exec_command({ cmd: "echo hi" });
+                    let unknownErr = null;
+                    try { await tools.hand.no_such_tool({}); } catch (e) { unknownErr = e.message; }
+                    let badNameErr = null;
+                    try { await tools.hand["../evil"]({}); } catch (e) { badNameErr = e.message; }
+                    return { res, unknownErr, badNameErr, hasTokenInGlobal: JSON.stringify(globalThis).includes("hand-secret-bearer") };
+                "#
+                .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: Some(broken_proxy),
+                context: None,
+                hand: Some(hand),
+            })
+            .await;
+        assert!(response.ok, "{response:?}");
+        let result = response.result.unwrap();
+        assert_eq!(
+            result["res"],
+            serde_json::json!({"success": true, "output": "ran: echo hi"})
+        );
+        assert!(
+            result["unknownErr"]
+                .as_str()
+                .unwrap()
+                .contains("unknown hand tool"),
+            "{result}"
+        );
+        assert!(
+            result["badNameErr"]
+                .as_str()
+                .unwrap()
+                .contains("unknown hand tool"),
+            "{result}"
+        );
+        assert_eq!(result["hasTokenInGlobal"], false);
+        assert_eq!(response.calls.len(), 3);
+        assert!(response.calls[0].ok && response.calls[0].tool == "hand.exec_command");
+        assert!(!response.calls[1].ok && response.calls[1].tool == "hand.no_such_tool");
+        assert!(!response.calls[2].ok);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_cell_drops_inflight_hand_call() {
+        use axum::{Router, routing::post};
+
+        let (_dir, engine) = engine();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(tokio::sync::Notify::new());
+
+        struct DropNotify(Arc<tokio::sync::Notify>);
+        impl Drop for DropNotify {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        let started_srv = Arc::clone(&started);
+        let dropped_srv = Arc::clone(&dropped);
+        let app = Router::new().route(
+            "/tools/{name}",
+            post(move || {
+                let started = Arc::clone(&started_srv);
+                let dropped = Arc::clone(&dropped_srv);
+                async move {
+                    let _guard = DropNotify(dropped);
+                    started.notify_one();
+                    std::future::pending::<()>().await;
+                    ""
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hand = HandTarget {
+            url: format!("http://{addr}"),
+            token: "tok".to_owned(),
+        };
+        let exec_task = tokio::spawn(async move {
+            engine
+                .exec(ExecRequest {
+                    code: "return await tools.hand.exec_command({ cmd: 'sleep 30' });".to_owned(),
+                    tools: None,
+                    policy: None,
+                    trace: None,
+                    egress: None,
+                    context: None,
+                    hand: Some(hand),
+                })
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("hand call started");
+        exec_task.abort();
+        let _ = exec_task.await;
+
+        tokio::time::timeout(Duration::from_secs(5), dropped.notified())
+            .await
+            .expect("hand server handler dropped on cell cancellation");
+        server.abort();
     }
 }

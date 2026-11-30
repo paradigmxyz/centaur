@@ -13,11 +13,33 @@
 //! `401` means a missing, invalid or expired turn token; `503 {"error":
 //! "busy", "retryable": true}` means the executor is at capacity.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 pub const EXEC_PATH: &str = "/v1/exec";
 pub const SEARCH_PATH: &str = "/v1/search";
 pub const LOAD_PATH: &str = "/v1/load";
+
+/// A leased hand attached to one cell.
+///
+/// The bearer token is redacted from [`fmt::Debug`] and lives only for the
+/// duration of the cell.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandTarget {
+    pub url: String,
+    pub token: String,
+}
+
+impl fmt::Debug for HandTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HandTarget")
+            .field("url", &self.url)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
 
 /// Run one cell.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +48,9 @@ pub struct ExecRequest {
     pub code: String,
     /// Identifies the cell in logs; the brain uses the model's tool call id.
     pub cell_id: String,
+    /// Optional leased hand exposed as `tools.hand.*` inside the cell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<HandTarget>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,4 +63,37 @@ pub struct SearchRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadRequest {
     pub tool: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_target_debug_redacts_token_and_exec_request_skips_none() {
+        let target = HandTarget {
+            url: "http://10.0.0.5:7070".to_owned(),
+            token: "secret-hand-token".to_owned(),
+        };
+        let debug = format!("{target:?}");
+        assert!(debug.contains("http://10.0.0.5:7070"));
+        assert!(!debug.contains("secret-hand-token"));
+
+        let without = ExecRequest {
+            code: "return 1".to_owned(),
+            cell_id: "c1".to_owned(),
+            hand: None,
+        };
+        let json = serde_json::to_string(&without).unwrap();
+        assert!(!json.contains("hand"), "{json}");
+
+        let with = ExecRequest {
+            code: "return 1".to_owned(),
+            cell_id: "c1".to_owned(),
+            hand: Some(target.clone()),
+        };
+        let encoded = serde_json::to_string(&with).unwrap();
+        let decoded: ExecRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with);
+    }
 }

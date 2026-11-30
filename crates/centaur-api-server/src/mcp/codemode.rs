@@ -23,8 +23,7 @@ use super::{McpToolCallOutcome, mcp_text_result};
 
 /// `/search` and `/load` only touch the catalog, so they are fast.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
-/// A cell is capped at 120 s, but one connector request may extend it to
-/// 10 min; keep enough headroom for a whole cell.
+/// A cell is capped at 10 min; keep enough headroom for a whole cell.
 const CELL_TIMEOUT: Duration = Duration::from_secs(12 * 60);
 /// Largest response body read from a sandbox. A cell result is capped at
 /// 10 MiB and logs at 1 MiB by the runtime; this bounds what a misbehaving or
