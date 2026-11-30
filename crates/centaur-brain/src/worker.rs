@@ -219,7 +219,7 @@ struct Thread {
     hands: Option<Arc<hands::ThreadHands>>,
     /// Kept alive for the inbox's lifetime, and for the runner pool the hand
     /// tools attach hands to.
-    _runtime: Nanocode,
+    runtime: Nanocode,
 }
 
 impl Brain {
@@ -487,7 +487,7 @@ impl Brain {
             wake,
             driving: AtomicBool::new(false),
             hands,
-            _runtime: runtime,
+            runtime,
         }))
     }
 }
@@ -646,32 +646,50 @@ impl Thread {
         });
     }
 
-    /// The turn the next drive runs: the running one, else the first queued.
-    /// The thread's hand is checked against it before it runs, so a turn
-    /// without access to the hand never reaches it; the lease touch runs
-    /// beside the turn.
+    /// The turn the next drive runs, chosen as the inbox chooses it: a turn
+    /// the runtime left pending first, then the running turn, then the first
+    /// queued one. The thread's hand is checked against that turn before it
+    /// runs, so a turn without access to the hand never reaches it; a resumed
+    /// turn whose record has ended has no live caller and is not let near it.
+    /// The lease touch runs beside the turn. `None` means nothing is pending:
+    /// the caller must not drive, since a turn submitted since would run
+    /// unchecked.
     async fn next_turn(&self) -> Result<Option<String>, String> {
-        let pending = self
-            .inbox
-            .log()
-            .pending()
+        let log = self.inbox.log();
+        let (id, turn) = if let Some(first) = self
+            .runtime
+            .pending_turns(&self.session_id)
             .await
-            .map_err(|error| error.to_string())?;
-        let next = pending
-            .iter()
-            .position(|record| record.state == TurnState::Running)
-            .or((!pending.is_empty()).then_some(0))
-            .map(|index| codemode::Running::from(pending[index].clone()));
-        let Some(next) = next else {
-            return Ok(None);
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next()
+        {
+            let record = log.turn(&first).await.map_err(|error| error.to_string())?;
+            let turn = record
+                .filter(|record| !record.state.is_terminal())
+                .map(codemode::Running::from);
+            (first, turn)
+        } else {
+            let pending = log.pending().await.map_err(|error| error.to_string())?;
+            let index = pending
+                .iter()
+                .position(|record| record.state == TurnState::Running)
+                .or((!pending.is_empty()).then_some(0));
+            let Some(index) = index else {
+                return Ok(None);
+            };
+            let turn = codemode::Running::from(pending[index].clone());
+            (turn.request_id.clone(), Some(turn))
         };
         if let Some(hands) = &self.hands
-            && let Some(token) = hands.turn_starting(next.hands_token).await
+            && let Some(token) = hands
+                .turn_starting(turn.and_then(|turn| turn.hands_token))
+                .await
         {
             let hands = Arc::clone(hands);
             nanocode_executor::spawn(async move { hands.keep_alive(&token).await });
         }
-        Ok(Some(next.request_id))
+        Ok(Some(id))
     }
 
     /// Run queued turns until the inbox is idle. One driver per thread.
@@ -683,14 +701,16 @@ impl Thread {
         nanocode_executor::spawn(async move {
             loop {
                 let next = match thread.next_turn().await {
-                    Ok(next) => next,
+                    Ok(Some(next)) => next,
+                    // Idle; a turn submitted since is picked up below.
+                    Ok(None) => break,
                     Err(error) => {
                         warn!(session_id = %thread.session_id, %error, "drive failed");
                         nanocode_executor::sleep(DRIVE_POLL).await;
                         continue;
                     }
                 };
-                match thread.inbox.drive(next.as_deref()).await {
+                match thread.inbox.drive(Some(&next)).await {
                     Ok(Driven::Idle) => {
                         let pending = thread.inbox.log().pending().await;
                         if pending.is_ok_and(|pending| pending.is_empty()) {
