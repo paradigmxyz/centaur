@@ -756,28 +756,7 @@ async fn append_messages(
     Json(request): Json<AppendMessagesRequest>,
 ) -> Result<Json<AppendMessagesResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let target = SessionTarget::from_thread_key(&thread_key);
-    if matches!(target, SessionTarget::SlackBot { .. }) {
-        // Only check human user messages in the batch; thread-history backfills
-        // can contain prior messages from other Slack bots.
-        let human_metadata = request
-            .messages
-            .iter()
-            .rev()
-            .find(|m| {
-                m.role == centaur_session_core::MessageRole::User
-                    && m.metadata.pointer("/author/isBot").and_then(Value::as_bool) != Some(true)
-                    && m.metadata.get("is_bot").and_then(Value::as_bool) != Some(true)
-            })
-            .map(|m| &m.metadata);
-        if let Some(meta) = human_metadata {
-            target
-                .admit(&state, &caller, &thread_key, Some(meta))
-                .await?;
-        } else {
-            target.admit_ingress_only(&caller)?;
-        }
-    }
+    SessionTarget::from_thread_key(&thread_key).admit_ingress_only(&caller)?;
     let outcome = state
         .runtime()?
         .append_messages_with_steering(&thread_key, &request.messages)
