@@ -185,8 +185,8 @@ pub fn pod_name_for_hand(id: &str) -> String {
     format!("hand-{}", id.replace('_', "-"))
 }
 
-/// The per-hand Secret name. Owned by the pod after creation so a pod delete
-/// also removes the token and proxy material.
+/// The per-hand Secret name. It holds the hand token and the sidecar's proxy
+/// material, and is deleted with the hand.
 #[must_use]
 pub fn secret_name_for_hand(id: &str) -> String {
     format!("{}-secret", pod_name_for_hand(id))

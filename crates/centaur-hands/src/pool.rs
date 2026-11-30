@@ -267,7 +267,7 @@ impl HandPool {
 
         for hand in self.store.list_ready().await? {
             if matches!(
-                self.infra.observe_hand(&hand.id, &hand.pod_name).await,
+                self.infra.observe_hand(&hand.id).await,
                 HandObservation::Gone
             ) {
                 warn!(hand_id = %hand.id, "ready hand pod disappeared");
@@ -304,7 +304,7 @@ impl HandPool {
                 continue;
             }
             if matches!(
-                self.infra.observe_hand(&hand.id, &hand.pod_name).await,
+                self.infra.observe_hand(&hand.id).await,
                 HandObservation::Gone
             ) {
                 warn!(hand_id = %hand.id, lease_id, "leased hand pod disappeared");
@@ -336,7 +336,7 @@ impl HandPool {
     /// since before then is retired too; an `Unknown` observation never is.
     async fn reconcile_warming(&self, stuck_before: Option<OffsetDateTime>) -> HandsResult<()> {
         for hand in self.store.list_warming().await? {
-            match self.infra.observe_hand(&hand.id, &hand.pod_name).await {
+            match self.infra.observe_hand(&hand.id).await {
                 HandObservation::Ready { pod_ip } => {
                     if let Some(ready) = self.store.mark_ready(&hand.id, &pod_ip).await? {
                         info!(hand_id = %ready.id, size = %ready.size, "hand became ready");
@@ -400,7 +400,7 @@ impl HandPool {
             }
             return Ok(ThreadHand::Wait);
         }
-        match self.infra.observe_hand(&hand.id, &hand.pod_name).await {
+        match self.infra.observe_hand(&hand.id).await {
             HandObservation::Ready { .. } => {
                 // The thread's own live hand: reuse it, and count the checkout
                 // as use. Losing the extension means the lease expired by the
@@ -499,7 +499,7 @@ impl HandPool {
     async fn wait_until_ready(&self, hand: &HandBox) -> HandsResult<Readiness> {
         let deadline = Instant::now() + self.config.cold_create_timeout;
         loop {
-            match self.infra.observe_hand(&hand.id, &hand.pod_name).await {
+            match self.infra.observe_hand(&hand.id).await {
                 HandObservation::Ready { pod_ip } => {
                     return match self.store.mark_ready(&hand.id, &pod_ip).await? {
                         Some(ready) => Ok(Readiness::Ready(Box::new(ready))),
@@ -1122,7 +1122,7 @@ mod tests {
             Ok(Some("10.0.0.50".to_owned()))
         }
 
-        async fn observe_hand(&self, id: &str, _pod_name: &str) -> HandObservation {
+        async fn observe_hand(&self, id: &str) -> HandObservation {
             self.state()
                 .observation
                 .get(id)

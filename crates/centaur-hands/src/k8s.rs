@@ -37,7 +37,6 @@ const HAND_ID_LABEL: &str = "centaur.ai/hand-id";
 const HAND_SIZE_LABEL: &str = "centaur.ai/hand-size";
 const MANAGED_BY_LABEL: &str = "centaur.ai/managed-by";
 const MANAGED_BY_VALUE: &str = "api-rs";
-const PROXY_ID_ANNOTATION: &str = "centaur.ai/iron-control-proxy-id";
 
 const HAND_PORT: u16 = 7070;
 const HAND_HEALTH_PORT: u16 = 7071;
@@ -94,7 +93,7 @@ pub trait HandInfra: Send + Sync {
         size: HandSize,
         proxy: &HandProxy,
     ) -> HandsResult<Option<String>>;
-    async fn observe_hand(&self, id: &str, pod_name: &str) -> HandObservation;
+    async fn observe_hand(&self, id: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
     /// the proxy reports that principal's configuration applied. No requester
     /// is ever bound: a hand serves its thread's principal for its whole life.
@@ -259,7 +258,7 @@ impl HandInfra for KubernetesHandInfra {
             return Err(backend("create hand Secret", error));
         }
 
-        let pod = self.build_pod(size, &pod_name, &secret_name, &labels, &proxy.id);
+        let pod = self.build_pod(size, &pod_name, &secret_name, &labels);
         let created = match self.pods().create(&PostParams::default(), &pod).await {
             Ok(pod) => pod,
             Err(error) => {
@@ -275,8 +274,8 @@ impl HandInfra for KubernetesHandInfra {
         Ok(created.status.and_then(|status| status.pod_ip))
     }
 
-    async fn observe_hand(&self, _id: &str, pod_name: &str) -> HandObservation {
-        let pod = match self.pods().get(pod_name).await {
+    async fn observe_hand(&self, id: &str) -> HandObservation {
+        let pod = match self.pods().get(&pod_name_for_hand(id)).await {
             Ok(pod) => pod,
             Err(error) if is_not_found(&error) => return HandObservation::Gone,
             Err(error) => return HandObservation::Unknown(format!("get hand pod: {error}")),
@@ -348,38 +347,26 @@ impl HandInfra for KubernetesHandInfra {
 
     async fn delete_hand(&self, id: &str, proxy_id: Option<&str>) -> HandsResult<()> {
         let mut failures = Vec::new();
-        if let Some(proxy_id) = proxy_id {
-            match self.iron_control.delete_proxy(proxy_id).await {
-                Ok(()) => {}
-                Err(error) if error.is_not_found() => {}
-                Err(error) => failures.push(format!(
-                    "proxy {proxy_id}: {}",
-                    HandsError::Backend(format!("delete hand proxy: {error}"))
-                )),
-            }
-        } else {
-            // A crash between proxy registration and recording its id leaves a
-            // row that does not know its proxy. Find it by the hand label so
-            // the row is only deleted after every resource is gone.
-            let labels = BTreeMap::from([(HAND_ID_LABEL.to_owned(), id.to_owned())]);
-            match self.iron_control.list_proxies_by_labels(&labels).await {
-                Ok(proxies) => {
-                    for proxy in proxies {
-                        match self.iron_control.delete_proxy(&proxy.id).await {
-                            Ok(()) => {}
-                            Err(error) if error.is_not_found() => {}
-                            Err(error) => failures.push(format!(
-                                "proxy {}: {}",
-                                proxy.id,
-                                HandsError::Backend(format!("delete hand proxy: {error}"))
-                            )),
-                        }
+        // A crash between registering the proxy and recording its id leaves a
+        // row that does not know it; find it by the hand's label instead.
+        let proxy_ids = match proxy_id {
+            Some(proxy_id) => vec![proxy_id.to_owned()],
+            None => {
+                let labels = BTreeMap::from([(HAND_ID_LABEL.to_owned(), id.to_owned())]);
+                match self.iron_control.list_proxies_by_labels(&labels).await {
+                    Ok(proxies) => proxies.into_iter().map(|proxy| proxy.id).collect(),
+                    Err(error) => {
+                        failures.push(format!("list hand proxies: {error}"));
+                        Vec::new()
                     }
                 }
-                Err(error) => failures.push(format!(
-                    "list proxies: {}",
-                    HandsError::Backend(format!("list hand proxies: {error}"))
-                )),
+            }
+        };
+        for proxy_id in proxy_ids {
+            match self.iron_control.delete_proxy(&proxy_id).await {
+                Ok(()) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => failures.push(format!("delete proxy {proxy_id}: {error}")),
             }
         }
         let pod_name = pod_name_for_hand(id);
@@ -390,10 +377,7 @@ impl HandInfra for KubernetesHandInfra {
         {
             Ok(_) => {}
             Err(error) if is_not_found(&error) => {}
-            Err(error) => failures.push(format!(
-                "pod {pod_name}: {}",
-                backend("delete hand pod", error)
-            )),
+            Err(error) => failures.push(format!("delete pod {pod_name}: {error}")),
         }
         let secret_name = secret_name_for_hand(id);
         match self
@@ -403,10 +387,7 @@ impl HandInfra for KubernetesHandInfra {
         {
             Ok(_) => {}
             Err(error) if is_not_found(&error) => {}
-            Err(error) => failures.push(format!(
-                "secret {secret_name}: {}",
-                backend("delete hand Secret", error)
-            )),
+            Err(error) => failures.push(format!("delete Secret {secret_name}: {error}")),
         }
         if failures.is_empty() {
             Ok(())
@@ -415,128 +396,84 @@ impl HandInfra for KubernetesHandInfra {
         }
     }
 
+    /// Delete hand pods, Secrets, and proxies that no row owns once they are
+    /// older than `grace`. Each kind is swept on its own, by its own labels;
+    /// objects already being deleted are left alone.
     async fn sweep_orphans(&self, live: &BTreeSet<String>, grace: Duration) -> HandsResult<u32> {
         let now = SystemTime::now();
-        let selector = format!("{HAND_LABEL}={HAND_LABEL_VALUE}");
+        let orphan = |metadata: &ObjectMeta| -> Option<(String, String)> {
+            let id = metadata.labels.as_ref()?.get(HAND_ID_LABEL)?.clone();
+            let name = metadata.name.clone()?;
+            (metadata.deletion_timestamp.is_none()
+                && !live.contains(&id)
+                && old_enough(metadata, now, grace))
+            .then_some((id, name))
+        };
+        let selector = ListParams::default().labels(&format!("{HAND_LABEL}={HAND_LABEL_VALUE}"));
+
+        let mut deleted = 0u32;
         let pods = self
             .pods()
-            .list(&ListParams::default().labels(&selector))
+            .list(&selector)
             .await
             .map_err(|error| backend("list hand pods", error))?;
-        let mut deleted = 0u32;
-        for pod in pods.items {
-            let Some(id) = pod
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(HAND_ID_LABEL))
-                .cloned()
-            else {
-                continue;
-            };
-            if live.contains(&id) || !old_enough(&pod.metadata, now, grace) {
-                continue;
-            }
-            let Some(pod_name) = pod.metadata.name.clone() else {
-                continue;
-            };
-            let proxy_id = pod
-                .metadata
-                .annotations
-                .as_ref()
-                .and_then(|annotations| annotations.get(PROXY_ID_ANNOTATION))
-                .cloned();
-            if let Some(proxy_id) = proxy_id
-                && let Err(error) = self.iron_control.delete_proxy(&proxy_id).await
-            {
-                warn!(%proxy_id, %error, "failed to delete orphaned hand proxy");
-            }
-            match self
-                .pods()
-                .delete(&pod_name, &DeleteParams::default())
-                .await
-            {
+        for (id, name) in pods.items.iter().filter_map(|pod| orphan(&pod.metadata)) {
+            match self.pods().delete(&name, &DeleteParams::default()).await {
                 Ok(_) => {
                     deleted += 1;
-                    info!(%id, %pod_name, "deleted orphaned hand pod");
+                    info!(%id, %name, "deleted orphaned hand pod");
                 }
                 Err(error) if is_not_found(&error) => {}
-                Err(error) => warn!(%pod_name, error = %backend("delete orphaned hand pod", error)),
-            }
-            let secret_name = secret_name_for_hand(&id);
-            match self
-                .secrets()
-                .delete(&secret_name, &DeleteParams::default())
-                .await
-            {
-                Ok(_) => {}
-                Err(error) if is_not_found(&error) => {}
-                Err(error) => {
-                    warn!(%secret_name, error = %backend("delete orphaned hand Secret", error))
-                }
+                Err(error) => warn!(%name, %error, "failed to delete orphaned hand pod"),
             }
         }
 
         let secrets = self
             .secrets()
-            .list(&ListParams::default().labels(&selector))
+            .list(&selector)
             .await
             .map_err(|error| backend("list hand Secrets", error))?;
-        for secret in secrets.items {
-            let Some(id) = secret
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(HAND_ID_LABEL))
-                .cloned()
-            else {
-                continue;
-            };
-            if live.contains(&id) || !old_enough(&secret.metadata, now, grace) {
-                continue;
-            }
-            let Some(name) = secret.metadata.name.clone() else {
-                continue;
-            };
+        for (id, name) in secrets
+            .items
+            .iter()
+            .filter_map(|secret| orphan(&secret.metadata))
+        {
             match self.secrets().delete(&name, &DeleteParams::default()).await {
                 Ok(_) => info!(%id, %name, "deleted orphaned hand Secret"),
                 Err(error) if is_not_found(&error) => {}
-                Err(error) => warn!(%name, error = %backend("delete orphaned hand Secret", error)),
+                Err(error) => warn!(%name, %error, "failed to delete orphaned hand Secret"),
             }
         }
 
-        // A crash between registering a hand's proxy and recording it on the
-        // row, or a failed proxy deletion, leaves a proxy no row knows about.
-        // Sweep hand proxies by their labels, not by rows.
         let proxy_labels = BTreeMap::from([(HAND_LABEL.to_owned(), HAND_LABEL_VALUE.to_owned())]);
-        match self
+        let proxies = match self
             .iron_control
             .list_proxies_by_labels(&proxy_labels)
             .await
         {
-            Ok(proxies) => {
-                for proxy in proxies {
-                    let Some(id) = proxy.labels.get(HAND_ID_LABEL) else {
-                        continue;
-                    };
-                    if live.contains(id) {
-                        continue;
-                    }
-                    let old_enough = proxy
-                        .created_at
-                        .is_some_and(|created| older_than(created.assume_utc(), now, grace));
-                    if !old_enough {
-                        continue;
-                    }
-                    match self.iron_control.delete_proxy(&proxy.id).await {
-                        Ok(()) => info!(%id, proxy_id = %proxy.id, "deleted orphaned hand proxy"),
-                        Err(error) => {
-                            warn!(%id, proxy_id = %proxy.id, %error, "failed to delete orphaned hand proxy")
-                        }
-                    }
+            Ok(proxies) => proxies,
+            Err(error) => {
+                warn!(%error, "failed to list hand proxies for orphan sweep");
+                return Ok(deleted);
+            }
+        };
+        for proxy in proxies {
+            let Some(id) = proxy.labels.get(HAND_ID_LABEL) else {
+                continue;
+            };
+            let old_enough = proxy
+                .created_at
+                .is_some_and(|created| older_than(created.assume_utc(), now, grace));
+            if live.contains(id) || !old_enough {
+                continue;
+            }
+            match self.iron_control.delete_proxy(&proxy.id).await {
+                Ok(()) => info!(%id, proxy_id = %proxy.id, "deleted orphaned hand proxy"),
+                Err(error) if error.is_not_found() => {}
+                Err(error) => {
+                    warn!(%id, proxy_id = %proxy.id, %error, "failed to delete orphaned hand proxy")
                 }
             }
-            Err(error) => warn!(%error, "failed to list hand proxies for orphan sweep"),
         }
         Ok(deleted)
     }
@@ -549,15 +486,13 @@ impl KubernetesHandInfra {
         pod_name: &str,
         secret_name: &str,
         labels: &BTreeMap<String, String>,
-        proxy_id: &str,
     ) -> Pod {
-        let mut annotations = self.config.pod_annotations.clone();
-        annotations.insert(PROXY_ID_ANNOTATION.to_owned(), proxy_id.to_owned());
+        let annotations = self.config.pod_annotations.clone();
         Pod {
             metadata: ObjectMeta {
                 name: Some(pod_name.to_owned()),
                 labels: Some(labels.clone()),
-                annotations: Some(annotations),
+                annotations: (!annotations.is_empty()).then_some(annotations),
                 ..Default::default()
             },
             spec: Some(PodSpec {
