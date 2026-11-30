@@ -1,4 +1,3 @@
-{{- if .Values.networkPolicy.enabled }}
 {{- $ingressSourceNamespaces := default .Values.networkPolicy.ingressControllerNamespaces .Values.networkPolicy.ingressSourceNamespaces }}
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
 {{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
@@ -702,5 +701,4 @@ spec:
           port: {{ . }}
 {{- end }}
 ---
-{{- end }}
 {{- end }}

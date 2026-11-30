@@ -255,10 +255,10 @@ Resolve the blocker and re-run the upgrade.
 ### `Forbidden` or connection errors talking to the Kubernetes API
 
 The hook runs with its own ServiceAccount and egress NetworkPolicy, both
-created as hooks before the Job. With `networkPolicy.enabled`, the policy
-allows TCP 443 and `networkPolicy.apiServerPort` (default 6443). If your API
-server's endpoint uses a different port, set `networkPolicy.apiServerPort` to
-it; api-rs needs the same value.
+created as hooks before the Job. The policy allows TCP 443 and
+`networkPolicy.apiServerPort` (default 6443). If your API server's endpoint
+uses a different port, set `networkPolicy.apiServerPort` to it; api-rs needs
+the same value.
 
 ### api-rs crash-loops with a 404
 
