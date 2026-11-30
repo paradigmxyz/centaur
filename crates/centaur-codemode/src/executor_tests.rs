@@ -313,72 +313,22 @@ async fn the_turn_token_decides_policy_and_context() {
     assert!(load["brief"].as_str().unwrap().contains("get(args"));
 }
 
+/// The request's hand reaches the cell; the engine tests cover the calls.
 #[tokio::test]
-async fn exec_forwards_hand_calls_directly_without_the_egress_proxy() {
-    use axum::{
-        Json as AxumJson, Router,
-        extract::Path as AxumPath,
-        http::{HeaderMap, StatusCode, header::AUTHORIZATION},
-        routing::post,
-    };
-
+async fn exec_gives_the_cell_the_requests_hand() {
     let fx = executor().await;
     let token = fx.token("prn_hand", ToolPolicy::default());
-
-    let app = Router::new().route(
-        "/tools/{name}",
-        post(
-            |AxumPath(name): AxumPath<String>,
-             headers: HeaderMap,
-             AxumJson(body): AxumJson<Value>| async move {
-                let auth = headers
-                    .get(AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default();
-                if auth != "Bearer hand-tok-1" {
-                    return (
-                        StatusCode::UNAUTHORIZED,
-                        AxumJson(json!({"error": "unauthorized"})),
-                    );
-                }
-                (
-                    StatusCode::OK,
-                    AxumJson(json!({
-                        "success": true,
-                        "output": format!("{name}:{}", body["cmd"].as_str().unwrap_or("")),
-                    })),
-                )
-            },
+    let code = "return typeof tools.hand;";
+    let hand = json!({ "url": "http://127.0.0.1:1", "token": "hand-tok-1" });
+    for (body, expected) in [
+        (json!({ "code": code, "cell_id": "c1" }), "undefined"),
+        (
+            json!({ "code": code, "cell_id": "c2", "hand": hand }),
+            "object",
         ),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let (status, body) = fx
-        .post(
-            "/v1/exec",
-            Some(&token),
-            json!({
-                "code": "return await tools.hand.exec_command({ cmd: 'uname' });",
-                "cell_id": "cell_hand",
-                "hand": { "url": format!("http://{addr}"), "token": "hand-tok-1" },
-            }),
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["ok"], true, "{body}");
-    assert_eq!(
-        body["result"],
-        json!({ "success": true, "output": "exec_command:uname" })
-    );
-    // Hand requests must not traverse the tenancy egress proxy.
-    assert!(
-        !fx.seen().iter().any(|(_, uri, _)| uri.contains("/tools/")),
-        "hand traffic went through egress proxy: {:?}",
-        fx.seen()
-    );
-    server.abort();
+    ] {
+        let (status, response) = fx.post("/v1/exec", Some(&token), body).await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["result"], expected, "{response}");
+    }
 }

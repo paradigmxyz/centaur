@@ -1018,30 +1018,27 @@ impl Cell {
         result
     }
 
-    /// Forward `tools.hand.<name>(args)` directly to the leased hand's HTTP
-    /// tool server, bypassing the egress iron-proxy.
+    /// Forward `tools.hand.<name>(args)` to the cell's hand, directly: the
+    /// hand has its own credential sidecar, so this skips the egress proxy.
+    /// The answer is the hand's `{success, output}`.
     async fn call_hand(
         &self,
         function: &str,
         args: String,
         id: usize,
     ) -> Result<String, ExecError> {
-        let tool_label = format!("hand.{function}");
+        let label = format!("hand.{function}");
         let Some(hand) = &self.hand else {
             return Err(ExecError::new(format!(
-                "unknown or unavailable tool {tool_label:?}"
+                "unknown or unavailable tool {label:?}"
             )));
         };
-        if function.is_empty()
-            || !function
+        let valid_name = !function.is_empty()
+            && function
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if !valid_name {
             return Err(ExecError::new(format!("unknown hand tool {function:?}")));
-        }
-        let base = hand.url.trim_end_matches('/');
-        if !base.starts_with("http://") && !base.starts_with("https://") {
-            return Err(ExecError::new("hand target URL must use http or https"));
         }
         let _permit = self
             .permits
@@ -1051,9 +1048,8 @@ impl Cell {
             .map_err(|_| ExecError::new("cell is shutting down"))?;
         let started = Instant::now();
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
-        let url = format!("{base}/tools/{function}");
-
-        let fut = async {
+        let url = format!("{}/tools/{function}", hand.url.trim_end_matches('/'));
+        let call = async {
             let mut response = self
                 .hand_http
                 .post(&url)
@@ -1065,64 +1061,43 @@ impl Cell {
                 .map_err(|error| {
                     let message = transport(error);
                     self.record_request(id, "POST", &url, started, Err(&message));
-                    ExecError::new(format!("{tool_label}: {message}"))
+                    ExecError::new(format!("{label}: {message}"))
                 })?;
             let status = response.status();
             self.record_request(id, "POST", &url, started, Ok(status.as_u16()));
-            if response
-                .content_length()
-                .is_some_and(|length| length > MAX_RESULT_BYTES as u64)
-            {
-                return Err(ExecError::new(format!(
-                    "{tool_label} response exceeds {MAX_RESULT_BYTES} bytes"
-                )));
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
+            let body = body_within(&mut response, MAX_RESULT_BYTES)
                 .await
-                .map_err(|error| ExecError::new(format!("{tool_label}: {}", transport(error))))?
-            {
-                if bytes.len() + chunk.len() > MAX_RESULT_BYTES {
-                    return Err(ExecError::new(format!(
-                        "{tool_label} response exceeds {MAX_RESULT_BYTES} bytes"
-                    )));
+                .map_err(|error| ExecError::new(format!("{label}: {error}")))?
+                .ok_or_else(|| {
+                    ExecError::new(format!("{label} response exceeds {MAX_RESULT_BYTES} bytes"))
+                })?;
+            match status {
+                reqwest::StatusCode::NOT_FOUND => {
+                    return Err(ExecError::new(format!("unknown hand tool `{function}`")));
                 }
-                bytes.extend_from_slice(&chunk);
+                reqwest::StatusCode::UNAUTHORIZED => {
+                    return Err(ExecError::new("hand authentication failed"));
+                }
+                status if !status.is_success() => {
+                    let detail = serde_json::from_slice::<Json>(&body)
+                        .ok()
+                        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+                    let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
+                    return Err(ExecError::new(format!("{label}: HTTP {status}: {detail}")));
+                }
+                _ => {}
             }
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(ExecError::new(format!("unknown hand tool `{function}`")));
-            }
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(ExecError::new("hand authentication failed"));
-            }
-            if !status.is_success() {
-                let detail = serde_json::from_slice::<Json>(&bytes)
-                    .ok()
-                    .and_then(|value| value.get("error").and_then(Json::as_str).map(str::to_owned))
-                    .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
-                let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
-                return Err(ExecError::new(if detail.is_empty() {
-                    format!("{tool_label}: HTTP {status}")
-                } else {
-                    format!("{tool_label}: {detail}")
-                }));
-            }
-            let text = String::from_utf8(bytes).map_err(|error| {
-                ExecError::new(format!("{tool_label}: invalid UTF-8 response: {error}"))
-            })?;
-            let _: Json = serde_json::from_str(&text).map_err(|error| {
-                ExecError::new(format!("{tool_label}: invalid JSON response: {error}"))
-            })?;
+            let text = String::from_utf8(body)
+                .ok()
+                .filter(|text| serde_json::from_str::<Json>(text).is_ok())
+                .ok_or_else(|| ExecError::new(format!("{label}: the hand's answer is not JSON")))?;
             Ok(text)
         };
-
         tokio::select! {
-            result = fut => result,
+            result = call => result,
             () = tokio::time::sleep_until(deadline.into()) => {
-                let message = format!("{tool_label} timed out after {}s", started.elapsed().as_secs());
+                let message = format!("{label} timed out after {}s", started.elapsed().as_secs());
                 self.record_request(id, "POST", &url, started, Err(&message));
                 Err(ExecError::new(message))
             }
@@ -1949,18 +1924,29 @@ fn response_headers(response: &reqwest::Response) -> String {
     serde_json::to_string(&out).unwrap_or_else(|_| "{}".to_owned())
 }
 
-async fn collect(mut response: reqwest::Response) -> std::result::Result<FetchOut, String> {
-    let status = response.status().as_u16();
-    let headers = response_headers(&response);
+/// The whole body, or `None` once it grows past `max` bytes.
+async fn body_within(
+    response: &mut reqwest::Response,
+    max: usize,
+) -> std::result::Result<Option<Vec<u8>>, String> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(transport)? {
-        if body.len() + chunk.len() > MAX_FETCH_BYTES {
-            return Err(format!(
-                "response body is over the {MAX_FETCH_BYTES}-byte limit; use ctx.files.download for large files"
-            ));
+        if body.len() + chunk.len() > max {
+            return Ok(None);
         }
         body.extend_from_slice(&chunk);
     }
+    Ok(Some(body))
+}
+
+async fn collect(mut response: reqwest::Response) -> std::result::Result<FetchOut, String> {
+    let status = response.status().as_u16();
+    let headers = response_headers(&response);
+    let body = body_within(&mut response, MAX_FETCH_BYTES).await?.ok_or_else(|| {
+        format!(
+            "response body is over the {MAX_FETCH_BYTES}-byte limit; use ctx.files.download for large files"
+        )
+    })?;
     Ok(FetchOut {
         status,
         headers,

@@ -413,68 +413,34 @@ mod tests {
         );
     }
 
+    /// Code Mode and hands tokens share a key but not an audience: each
+    /// verifier, derived or loaded from the public key, accepts only its own.
     #[test]
-    fn derives_a_verifier_from_the_signing_key() {
-        let (private, _) = testing::pair();
-        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
-        let (token, claims) = signer.sign(&grant(), now()).expect("sign");
-        assert_eq!(
-            signer
-                .verifier_for(AUDIENCE)
-                .verify(&token)
-                .expect("verify"),
-            claims
-        );
-    }
-
-    #[test]
-    fn hands_tokens_have_a_distinct_audience_and_cannot_use_the_codemode_verifier() {
-        let (private, _) = testing::pair();
-        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
-        let (hands, claims) = signer
-            .sign_for(&grant(), now(), HANDS_AUDIENCE)
-            .expect("sign hands token");
-        assert_eq!(claims.aud, HANDS_AUDIENCE);
-        assert_eq!(claims.exp - claims.iat, TTL_SECS);
-        assert!(
-            signer.verifier_for(AUDIENCE).verify(&hands).is_err(),
-            "the Code Mode verifier rejects a hands token"
-        );
-        assert_eq!(
-            signer
-                .verifier_for(HANDS_AUDIENCE)
-                .verify(&hands)
-                .expect("hands verifier accepts its token"),
-            claims
-        );
+    fn hands_and_code_mode_tokens_need_their_own_verifier() {
         let (private, public) = testing::pair();
         let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
-        let (hands, claims) = signer
+        let (codemode, codemode_claims) = signer.sign(&grant(), now()).expect("sign");
+        let (hands, hands_claims) = signer
             .sign_for(&grant(), now(), HANDS_AUDIENCE)
             .expect("sign hands token");
-        assert_eq!(
-            TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
-                .expect("hands verifier")
-                .verify(&hands)
-                .expect("from_pem_for accepts the hands token"),
-            claims
-        );
-        assert!(
-            TurnTokenVerifier::from_pem(public.as_bytes())
-                .expect("codemode verifier")
-                .verify(&hands)
-                .is_err(),
-            "from_pem keeps the Code Mode audience"
-        );
-
-        let (codemode, _) = signer.sign(&grant(), now()).expect("sign turn token");
-        assert!(
-            signer
-                .verifier_for(HANDS_AUDIENCE)
-                .verify(&codemode)
-                .is_err(),
-            "the hands verifier rejects a Code Mode turn token"
-        );
+        assert_eq!(hands_claims.aud, HANDS_AUDIENCE);
+        assert_eq!(hands_claims.exp - hands_claims.iat, TTL_SECS);
+        let codemode_verifiers = [
+            signer.verifier_for(AUDIENCE),
+            TurnTokenVerifier::from_pem(public.as_bytes()).expect("verifier"),
+        ];
+        let hands_verifiers = [
+            signer.verifier_for(HANDS_AUDIENCE),
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE).expect("verifier"),
+        ];
+        for verifier in &codemode_verifiers {
+            assert_eq!(verifier.verify(&codemode).expect("verify"), codemode_claims);
+            assert!(verifier.verify(&hands).is_err());
+        }
+        for verifier in &hands_verifiers {
+            assert_eq!(verifier.verify(&hands).expect("verify"), hands_claims);
+            assert!(verifier.verify(&codemode).is_err());
+        }
     }
 
     #[test]
