@@ -72,7 +72,10 @@ export function isSessionPrincipalAdmissionDenied(error: unknown): boolean {
   if (!(error instanceof SessionApiError) || error.status !== 403) return false
   try {
     const body: unknown = JSON.parse(error.body)
-    return isJsonObject(body) && body.code === 'session_principal_not_preapproved'
+    return (
+      isJsonObject(body) &&
+      (body.code === 'session_principal_not_preapproved' || body.code === 'bot_access_denied')
+    )
   } catch {
     return false
   }

@@ -613,12 +613,17 @@ async fn create_or_get_session(
             .await?
         {
             Some(admitted) => {
+                if harness_type != centaur_session_core::HarnessType::Nanocode {
+                    return Err(ApiError::BadRequest(
+                        "named Slack bots only support the nanocode harness".to_owned(),
+                    ));
+                }
                 let metadata = merge_bot_metadata(request.metadata, &admitted.bot);
                 runtime
                     .create_or_get_session_with_principal(
                         &thread_key,
                         &harness_type,
-                        request.persona_id.as_deref(),
+                        None,
                         Some(metadata),
                         on_harness_conflict,
                         Some(admitted.principal_foreign_id()),
@@ -655,9 +660,7 @@ async fn get_session_context(
     let runtime = state.runtime()?;
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
-    SessionTarget::from_thread_key(&thread_key)
-        .admit_read(&state, &caller)
-        .await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let destination = thread_key.chat_destination();
     let platform = destination
         .as_ref()
@@ -912,26 +915,14 @@ impl<'a> SessionTarget<'a> {
         let (bot, caller_roles) = admit_slack_bot(state, slug, metadata).await?;
         Ok(Some(AdmittedBotCaller { bot, caller_roles }))
     }
-    async fn admit_read(
-        &self,
-        state: &AppState,
-        caller: &AuthenticatedCaller,
-    ) -> Result<(), ApiError> {
-        let Self::SlackBot { slug } = *self else {
+    fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
+        let Self::SlackBot { .. } = *self else {
             return Ok(());
         };
         if matches!(caller.class(), CallerClass::ApiClient) {
             return Err(ApiError::Forbidden(
                 "named Slack bot sessions are not accessible to API clients".to_owned(),
             ));
-        }
-        let pool = state.console_db()?;
-        let bot = centaur_console_db::areas::bots::find_bot_runtime_by_slug(&pool, slug)
-            .await
-            .map_err(|error| ApiError::Internal(format!("failed to load bot {slug:?}: {error}")))?
-            .ok_or_else(|| ApiError::NotFound(format!("bot {slug:?} not found")))?;
-        if !bot.enabled {
-            return Err(ApiError::Forbidden(format!("bot {slug:?} is disabled")));
         }
         Ok(())
     }
@@ -959,7 +950,9 @@ async fn admit_slack_bot(
         .map_err(|error| ApiError::Internal(format!("failed to load bot {bot_slug:?}: {error}")))?
         .ok_or_else(|| ApiError::NotFound(format!("bot {bot_slug:?} not found")))?;
     if !bot.enabled {
-        return Err(ApiError::Forbidden(format!("bot {bot_slug:?} is disabled")));
+        return Err(ApiError::BotAccessDenied(format!(
+            "bot {bot_slug:?} is disabled"
+        )));
     }
     let slack_team_id = metadata_str(metadata, &["slack_team_id", "team_id"]);
     let slack_user_id = metadata_str(metadata, &["actor_user_id", "slack_user_id", "user_id"]);
@@ -976,7 +969,7 @@ async fn admit_slack_bot(
     .await
     .map_err(|error| ApiError::Internal(format!("failed to resolve caller roles: {error}")))?;
     if !caller_roles.is_allowed(&bot.access_mode, &bot.allowed_role_ids) {
-        return Err(ApiError::Forbidden(format!(
+        return Err(ApiError::BotAccessDenied(format!(
             "caller does not have a role permitted to invoke bot {bot_slug:?}"
         )));
     }
@@ -1171,9 +1164,7 @@ async fn stream_events(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
     authorize_principal_session_read(&runtime, &caller, &thread_key).await?;
-    SessionTarget::from_thread_key(&thread_key)
-        .admit_read(&state, &caller)
-        .await?;
+    SessionTarget::from_thread_key(&thread_key).admit_read(&caller)?;
     let after_event_id = query.after_event_id.unwrap_or(0);
     // `nanocode` turns are streamed by the brain. Proxy its SSE body byte for
     // byte: the framing is already the api-rs framing.

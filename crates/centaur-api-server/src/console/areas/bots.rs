@@ -129,10 +129,9 @@ struct BotDetailResponse {
 fn slack_setup_for_bot(bot: &BotPayload) -> BotSlackSetup {
     let base_url = std::env::var("CENTAUR_SLACKBOT_PUBLIC_URL")
         .ok()
-        .or_else(|| std::env::var("CENTAUR_CONSOLE_PUBLIC_URL").ok())
         .map(|u| u.trim().trim_end_matches('/').to_owned())
         .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| "https://your-centaur-host".to_owned());
+        .unwrap_or_else(|| "https://your-slackbot-host".to_owned());
     let webhook_url = format!("{base_url}/api/webhooks/slack/bots/{}", bot.slug);
     let description = bot
         .description
@@ -178,6 +177,8 @@ fn slack_setup_for_bot(bot: &BotPayload) -> BotSlackSetup {
                     "reactions:read",
                     "reactions:write",
                     "users:read",
+                    "users:read.email",
+                    "users.profile:read",
                 ],
             },
         },

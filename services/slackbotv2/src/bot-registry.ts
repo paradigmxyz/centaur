@@ -121,11 +121,16 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           userName: slug,
           defaultHarnessType: 'nanocode',
           enabledHarnesses: ['nanocode'],
+          channelDefaults: undefined,
           autoJoinCreatedChannels: false,
           proactivity: undefined,
+          state: undefined,
           stateKeyPrefix: prefix
         })
         bots.set(slug, { fingerprint, instance })
+        if (existing) {
+          void existing.instance.drain(5_000)
+        }
         logger?.info('slackbotv2_bot_registered', {
           bot_slug: slug,
           bot_name: bot.name,

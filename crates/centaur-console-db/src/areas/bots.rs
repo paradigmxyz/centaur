@@ -239,8 +239,8 @@ fn validate_slug(slug: &str, errors: &mut FieldErrors) {
 fn validate_name(name: &str, errors: &mut FieldErrors) {
     if name.trim().is_empty() {
         errors.add("name", "can't be blank");
-    } else if name.len() > 100 {
-        errors.add("name", "is too long (maximum is 100 characters)");
+    } else if name.chars().count() > 35 {
+        errors.add("name", "is too long (maximum is 35 characters)");
     }
 }
 
@@ -570,8 +570,12 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
         let Some(enc_secret) = row.slack_signing_secret.as_deref() else {
             continue;
         };
-        let bot_token = encryption::decrypt(enc_token)?;
-        let signing_secret = encryption::decrypt(enc_secret)?;
+        let Ok(bot_token) = encryption::decrypt(enc_token) else {
+            continue;
+        };
+        let Ok(signing_secret) = encryption::decrypt(enc_secret) else {
+            continue;
+        };
         let principal = principals.get(&row.principal_id);
         let principal_foreign_id = principal
             .and_then(|p| p.foreign_id.clone())

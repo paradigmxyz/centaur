@@ -21,10 +21,11 @@ import { errorMessage } from "@/lib/api";
 import { deleteBot, updateBot, useBot } from "../api";
 
 export default function BotDetailPage() {
+  const { id = "" } = useParams();
   return (
     <RequireAccess allowed={(me) => me.acting_admin}>
       <Suspense fallback={<div className="text-sm text-muted-foreground">Loading bot...</div>}>
-        <BotDetail />
+        <BotDetail key={id} />
       </Suspense>
     </RequireAccess>
   );

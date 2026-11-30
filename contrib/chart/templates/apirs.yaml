@@ -219,6 +219,10 @@ spec:
             - name: CENTAUR_MCP_PUBLIC_URL
               value: {{ $mcpPublicUrl | quote }}
 {{- end }}
+{{- if .Values.ingress.host }}
+            - name: CENTAUR_SLACKBOT_PUBLIC_URL
+              value: {{ printf "https://%s" .Values.ingress.host | quote }}
+{{- end }}
             # The Console is served by api-rs: the Console host (SPA, sign-in and
             # other server-rendered pages, MCP OAuth endpoints), `/api/v1/console/*`,
             # the bearer API `/api/v1/*`, and the sandbox API `/api/v1/sandbox/*`

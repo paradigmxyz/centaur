@@ -95,12 +95,13 @@ export async function updateBot(
 ): Promise<BotDetailResponse> {
   const res = await api.patch<BotDetailResponse>(`${base}/${id}`, { data });
   qc.setQueryData(botKeys.detail(id), res);
-  await qc.invalidateQueries({ queryKey: botKeys.all });
+  await qc.invalidateQueries({ queryKey: botKeys.lists() });
   return res;
 }
 
 export async function deleteBot(qc: QueryClient, id: string): Promise<void> {
   await api.delete(`${base}/${id}`);
-  await qc.invalidateQueries({ queryKey: botKeys.all });
+  qc.removeQueries({ queryKey: botKeys.detail(id) });
+  await qc.invalidateQueries({ queryKey: botKeys.lists() });
   await qc.invalidateQueries({ queryKey: ["principals"] });
 }
