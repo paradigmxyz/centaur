@@ -58,12 +58,10 @@ export type HandBox = {
   id: string
   size: string
   state: string
-  pod_name: string
   pod_ip: string | null
   lease_id: string | null
   thread_key: string | null
   principal: string | null
-  leased_at: Date | null
   lease_expires_at: Date | null
 }
 
@@ -368,18 +366,19 @@ export const hands = {
   /** A thread's live lease: its durable `hand_boxes` row while it is leased. */
   async lease(thread: Thread): Promise<HandBox | undefined> {
     const [row]: HandBox[] = await db`
-      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal,
-        leased_at, lease_expires_at
+      select id, size, state, pod_ip, lease_id, thread_key, principal, lease_expires_at
       from hand_boxes
-      where thread_key = ${thread.key} and state = 'leased'
-      order by leased_at desc limit 1`
+      where thread_key = ${thread.key} and state = 'leased'`
     return row
+  },
+  /** A hand's pod name, as api-rs derives it from the hand id. */
+  podName(id: string): string {
+    return `hand-${id.replaceAll('_', '-')}`
   },
   /** One hand's durable row, whatever state it is in, or undefined once deleted. */
   async box(id: string): Promise<HandBox | undefined> {
     const [row]: HandBox[] = await db`
-      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal,
-        leased_at, lease_expires_at
+      select id, size, state, pod_ip, lease_id, thread_key, principal, lease_expires_at
       from hand_boxes
       where id = ${id}`
     return row
@@ -387,8 +386,7 @@ export const hands = {
   /** Hands of one size in a state: `ready` is the warm pool. */
   async boxes(state: string, size = 'default'): Promise<HandBox[]> {
     return db`
-      select id, size, state, pod_name, pod_ip, lease_id, thread_key, principal,
-        leased_at, lease_expires_at
+      select id, size, state, pod_ip, lease_id, thread_key, principal, lease_expires_at
       from hand_boxes
       where state = ${state} and size = ${size}
       order by created_at`

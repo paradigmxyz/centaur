@@ -8,13 +8,11 @@ create table if not exists hand_boxes (
     id text primary key,
     size text not null,
     state text not null,
-    pod_name text not null,
     pod_ip text,
     iron_proxy_id text,
     lease_id text,
     thread_key text,
     principal text,
-    leased_at timestamptz,
     lease_expires_at timestamptz,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
@@ -35,8 +33,5 @@ create unique index if not exists hand_boxes_lease_id_idx
     where lease_id is not null;
 
 create index if not exists hand_boxes_claim_idx
-    on hand_boxes (size, state, created_at)
+    on hand_boxes (size, created_at)
     where state = 'ready';
-
-create index if not exists hand_boxes_state_idx
-    on hand_boxes (state, updated_at);

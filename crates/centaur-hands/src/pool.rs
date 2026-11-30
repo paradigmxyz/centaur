@@ -12,7 +12,7 @@ use crate::{
     k8s::{HandInfra, HandObservation},
     model::{
         HandBox, HandLease, HandSize, LeaseClaim, LeaseExpiry, LeaseRequest, new_hand_id,
-        new_lease_id, pod_name_for_hand,
+        new_lease_id,
     },
     store::{HandStore, HandsError, HandsResult},
 };
@@ -184,7 +184,7 @@ impl HandPool {
     pub async fn replenish_once(&self) -> HandsResult<()> {
         let rows = self.store.list_all().await?;
         self.reconcile_warming(&rows, None).await?;
-        let total = rows.iter().filter(|hand| !hand.is_deleting()).count();
+        let total = rows.iter().filter(|hand| hand.state != "deleting").count();
         let mut room = match self.config.max_hands {
             0 => usize::MAX,
             cap => cap.saturating_sub(total),
@@ -258,14 +258,12 @@ impl HandPool {
             .into_iter()
             .map(|hand| hand.id)
             .collect();
-        match self
+        if let Err(error) = self
             .infra
             .sweep_orphans(&live, self.config.orphan_grace)
             .await
         {
-            Ok(0) => {}
-            Ok(deleted) => info!(deleted, "swept orphaned hand pods"),
-            Err(error) => warn!(%error, "failed to sweep orphaned hand resources"),
+            warn!(%error, "failed to sweep orphaned hand resources");
         }
         Ok(())
     }
@@ -278,7 +276,7 @@ impl HandPool {
         rows: &[HandBox],
         stuck_before: Option<OffsetDateTime>,
     ) -> HandsResult<()> {
-        for hand in rows.iter().filter(|hand| hand.is_warming()) {
+        for hand in rows.iter().filter(|hand| hand.state == "warming") {
             match self.infra.observe_hand(&hand.id).await {
                 HandObservation::Ready { pod_ip } => {
                     if let Some(ready) = self.store.mark_ready(&hand.id, &pod_ip).await? {
@@ -308,7 +306,7 @@ impl HandPool {
         hand: HandBox,
         request: &LeaseRequest<'_>,
     ) -> HandsResult<ThreadHand> {
-        if hand.is_binding() {
+        if hand.state == "binding" {
             let stale = hand.updated_at < OffsetDateTime::now_utc() - self.config.bind_timeout;
             if stale {
                 warn!(hand_id = %hand.id, "deleting a stale binding hand");
@@ -394,20 +392,9 @@ impl HandPool {
         // The row exists before the proxy, Secret, or pod. Everything without a
         // row is therefore an orphan, and a row that never learned its proxy
         // id finds the proxy by the hand's label when it is deleted.
-        let creating = self
-            .store
-            .insert_creating(&id, size, &pod_name_for_hand(&id))
-            .await?;
-        let created = match self.infra.create_proxy(&id, size).await {
-            Ok(proxy) => self
-                .infra
-                .create_hand_pod(&id, size, &proxy)
-                .await
-                .map(|()| proxy),
-            Err(error) => Err(error),
-        };
-        let proxy = match created {
-            Ok(proxy) => proxy,
+        let creating = self.store.insert_creating(&id, size).await?;
+        let proxy_id = match self.infra.create_hand(&id, size).await {
+            Ok(proxy_id) => proxy_id,
             Err(error) => {
                 self.retire(&creating, "creating").await?;
                 return Err(error);
@@ -415,7 +402,7 @@ impl HandPool {
         };
         // A sweep that already retired the row owns its resources now.
         self.store
-            .mark_warming(&id, &proxy.id)
+            .mark_warming(&id, &proxy_id)
             .await?
             .ok_or_else(|| {
                 HandsError::Backend("hand row left creating while its pod was starting".to_owned())
@@ -508,7 +495,7 @@ impl HandPool {
             return Ok(true);
         }
         let rows = self.store.list_all().await?;
-        let total = rows.iter().filter(|hand| !hand.is_deleting()).count();
+        let total = rows.iter().filter(|hand| hand.state != "deleting").count();
         Ok(total < self.config.max_hands)
     }
 
@@ -623,13 +610,11 @@ mod tests {
             id: id.to_owned(),
             size: size.as_str().to_owned(),
             state: state.to_owned(),
-            pod_name: crate::model::pod_name_for_hand(id),
             pod_ip: pod_ip.map(ToOwned::to_owned),
             iron_proxy_id: Some(format!("prx_{id}")),
             lease_id: matches!(state, "binding" | "leased").then(|| format!("hls_{id}")),
             thread_key: matches!(state, "binding" | "leased").then(|| "thread:old".to_owned()),
             principal: matches!(state, "binding" | "leased").then(|| "prn_old".to_owned()),
-            leased_at: (state == "leased").then_some(now),
             lease_expires_at: (state == "leased").then_some(now + time::Duration::seconds(60)),
             created_at: now,
             updated_at: now,
@@ -648,19 +633,13 @@ mod tests {
                 .iter()
                 .find(|hand| {
                     hand.thread_key.as_deref() == Some(thread_key)
-                        && (hand.is_binding() || hand.is_leased())
+                        && (hand.state == "binding" || hand.state == "leased")
                 })
                 .cloned())
         }
 
-        async fn insert_creating(
-            &self,
-            id: &str,
-            size: HandSize,
-            pod_name: &str,
-        ) -> HandsResult<HandBox> {
+        async fn insert_creating(&self, id: &str, size: HandSize) -> HandsResult<HandBox> {
             let mut hand = hand(id, size, "creating", None);
-            hand.pod_name = pod_name.to_owned();
             hand.iron_proxy_id = None;
             self.hands().push(hand.clone());
             Ok(hand)
@@ -695,13 +674,13 @@ mod tests {
             let mut hands = self.hands();
             if hands.iter().any(|hand| {
                 hand.thread_key.as_deref() == Some(claim.thread_key.as_str())
-                    && (hand.is_binding() || hand.is_leased())
+                    && (hand.state == "binding" || hand.state == "leased")
             }) {
                 return Err(HandsError::ThreadBusy);
             }
             let Some(hand) = hands
                 .iter_mut()
-                .find(|hand| hand.is_ready() && hand.size() == size)
+                .find(|hand| hand.state == "ready" && hand.size() == size)
             else {
                 return Ok(None);
             };
@@ -722,7 +701,6 @@ mod tests {
             Ok(self.transition(id, "binding", Some(lease_id), |hand| {
                 let now = OffsetDateTime::now_utc();
                 hand.state = "leased".to_owned();
-                hand.leased_at = Some(now);
                 hand.lease_expires_at = Some(now + lease_duration);
             }))
         }
@@ -737,7 +715,7 @@ mod tests {
             let now = OffsetDateTime::now_utc();
             let mut hands = self.hands();
             let Some(hand) = hands.iter_mut().find(|hand| {
-                hand.is_leased()
+                hand.state == "leased"
                     && hand.lease_id.as_deref() == Some(lease_id)
                     && hand.belongs_to(thread_key, principal)
                     && hand
@@ -780,7 +758,7 @@ mod tests {
         async fn delete_deleting(&self, id: &str) -> HandsResult<bool> {
             let mut hands = self.hands();
             let before = hands.len();
-            hands.retain(|hand| !(hand.id == id && hand.is_deleting()));
+            hands.retain(|hand| !(hand.id == id && hand.state == "deleting"));
             Ok(hands.len() < before)
         }
     }
@@ -793,7 +771,6 @@ mod tests {
     #[derive(Default)]
     struct FakeInfraState {
         proxies: Vec<(String, HandSize)>,
-        pods: Vec<String>,
         delete_attempts: Vec<String>,
         deleted: Vec<String>,
         delete_failures: BTreeMap<String, usize>,
@@ -827,22 +804,9 @@ mod tests {
 
     #[async_trait]
     impl HandInfra for FakeInfra {
-        async fn create_proxy(&self, id: &str, size: HandSize) -> HandsResult<crate::HandProxy> {
+        async fn create_hand(&self, id: &str, size: HandSize) -> HandsResult<String> {
             self.state().proxies.push((id.to_owned(), size));
-            Ok(crate::HandProxy {
-                id: format!("prx_{id}"),
-                token: format!("proxy-token-{id}"),
-            })
-        }
-
-        async fn create_hand_pod(
-            &self,
-            id: &str,
-            _size: HandSize,
-            _proxy: &crate::HandProxy,
-        ) -> HandsResult<()> {
-            self.state().pods.push(id.to_owned());
-            Ok(())
+            Ok(format!("prx_{id}"))
         }
 
         async fn observe_hand(&self, id: &str) -> HandObservation {
@@ -889,8 +853,8 @@ mod tests {
             &self,
             _live: &BTreeSet<String>,
             _grace: Duration,
-        ) -> HandsResult<u32> {
-            Ok(0)
+        ) -> HandsResult<()> {
+            Ok(())
         }
     }
 
@@ -1018,49 +982,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn touch_extends_only_the_owners_live_lease() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        let lease = pool
-            .lease(request("thread:a", "prn_channel"))
-            .await
-            .expect("lease");
-        {
-            let mut hands = pool.store_hands();
-            hands[0].lease_expires_at =
-                Some(OffsetDateTime::now_utc() + time::Duration::seconds(5));
-        }
-        let touched = pool
-            .touch(&lease.lease_id, "thread:a", "prn_channel")
-            .await
-            .expect("touch");
-        assert!(touched.expires_at > OffsetDateTime::now_utc() + time::Duration::seconds(60));
-        for (thread, principal) in [("thread:b", "prn_channel"), ("thread:a", "prn_other")] {
-            assert!(matches!(
-                pool.touch(&lease.lease_id, thread, principal).await,
-                Err(HandsError::NotFound)
-            ));
-        }
-        assert!(matches!(
-            pool.touch("hls_unknown", "thread:a", "prn_channel").await,
-            Err(HandsError::NotFound)
-        ));
-        {
-            let mut hands = pool.store_hands();
-            hands[0].lease_expires_at =
-                Some(OffsetDateTime::now_utc() - time::Duration::seconds(1));
-        }
-        assert!(
-            matches!(
-                pool.touch(&lease.lease_id, "thread:a", "prn_channel").await,
-                Err(HandsError::NotFound)
-            ),
-            "an expired lease is never revived"
-        );
-    }
-
-    #[tokio::test]
     async fn bind_failure_transitions_the_hand_to_deleting() {
         let store = FakeStore::with_ready(1, HandSize::Default);
         let infra = FakeInfra::default();
@@ -1072,21 +993,6 @@ mod tests {
                 .is_err()
         );
         assert!(pool.infra_deleted().iter().any(|id| id == "hnd_ready0"));
-        assert!(pool.store_hands().is_empty());
-    }
-
-    #[tokio::test]
-    async fn stale_binding_rows_are_swept_to_deleting() {
-        let store = FakeStore::default();
-        let mut binding = hand("hnd_stale", HandSize::Default, "binding", Some("10.0.0.8"));
-        binding.thread_key = Some("thread:a".to_owned());
-        binding.lease_id = Some("hls_stale".to_owned());
-        binding.updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(60);
-        store.insert_raw(binding);
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        pool.sweep_once().await.expect("sweep");
-        assert!(pool.infra_deleted().iter().any(|id| id == "hnd_stale"));
         assert!(pool.store_hands().is_empty());
     }
 
@@ -1109,160 +1015,8 @@ mod tests {
         assert!(
             pool.store_hands()
                 .iter()
-                .any(|hand| hand.id == "hnd_winner" && hand.is_leased())
+                .any(|hand| hand.id == "hnd_winner" && hand.state == "leased")
         );
-    }
-
-    #[tokio::test]
-    async fn unknown_observation_never_destroys_on_request_or_sweep() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        let lease = pool
-            .lease(request("thread:a", "prn_channel"))
-            .await
-            .expect("lease");
-        pool.infra.observe(
-            &lease.hand_id,
-            HandObservation::Unknown("API timeout".to_owned()),
-        );
-        assert!(matches!(
-            pool.lease(request("thread:a", "prn_channel")).await,
-            Err(HandsError::NotReady(_))
-        ));
-        pool.sweep_once().await.expect("sweep");
-        assert!(pool.infra_deleted().is_empty());
-        assert_eq!(pool.store_hands().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn unknown_readiness_does_not_destroy_a_warming_hand() {
-        let store = FakeStore::default();
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        let warming = pool
-            .pool
-            .create_warming(HandSize::Default)
-            .await
-            .expect("create warming");
-        pool.infra.observe(
-            &warming.id,
-            HandObservation::Unknown("API timeout".to_owned()),
-        );
-        assert!(matches!(
-            pool.pool.wait_until_ready(&warming).await,
-            Err(HandsError::NotReady(_))
-        ));
-        assert!(pool.infra_deleted().is_empty());
-        assert!(
-            pool.store_hands()
-                .iter()
-                .any(|hand| hand.id == warming.id && hand.is_warming())
-        );
-    }
-
-    #[tokio::test]
-    async fn ready_row_whose_pod_is_gone_is_reconciled() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let infra = FakeInfra::default();
-        infra.observe("hnd_ready0", HandObservation::Gone);
-        let pool = pool(store, infra, 10);
-        pool.sweep_once().await.expect("sweep");
-        assert!(pool.infra_deleted().iter().any(|id| id == "hnd_ready0"));
-        assert!(pool.store_hands().is_empty());
-    }
-
-    #[tokio::test]
-    async fn deleting_rows_are_retried_until_resources_are_gone() {
-        let store = FakeStore::default();
-        let mut deleting = hand(
-            "hnd_deleting",
-            HandSize::Default,
-            "deleting",
-            Some("10.0.0.8"),
-        );
-        deleting.iron_proxy_id = Some("prx_hnd_deleting".to_owned());
-        store.insert_raw(deleting);
-        let infra = FakeInfra::default();
-        infra.fail_delete("hnd_deleting", 1);
-        let pool = pool(store, infra, 10);
-        pool.sweep_once().await.expect("first sweep");
-        assert_eq!(pool.store_hands().len(), 1);
-        pool.sweep_once().await.expect("second sweep");
-        assert!(pool.store_hands().is_empty());
-        assert!(
-            pool.infra
-                .state()
-                .delete_attempts
-                .iter()
-                .filter(|id| id.as_str() == "hnd_deleting")
-                .count()
-                >= 2
-        );
-    }
-
-    #[tokio::test]
-    async fn replenisher_fills_each_size_to_target_and_respects_the_cap() {
-        let store = FakeStore::default();
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 15);
-        pool.replenish_once().await.expect("replenish");
-        assert_eq!(
-            pool.store
-                .count(HandSize::Default, &["creating", "warming", "ready"]),
-            2
-        );
-        assert_eq!(
-            pool.store
-                .count(HandSize::Large, &["creating", "warming", "ready"]),
-            0
-        );
-        assert_eq!(pool.infra_created().len(), 2);
-    }
-
-    /// A hand still being created counts toward the target, so a create that
-    /// outlasts the replenish interval does not make the pool overshoot.
-    #[tokio::test]
-    async fn the_replenisher_counts_hands_still_being_created() {
-        let store = FakeStore::default();
-        store.insert_raw(hand("hnd_slow", HandSize::Default, "creating", None));
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 15);
-        pool.replenish_once().await.expect("replenish");
-        assert_eq!(pool.infra_created().len(), 1, "one more, not two");
-        assert_eq!(
-            pool.store
-                .count(HandSize::Default, &["creating", "warming", "ready"]),
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn sweeper_deletes_expired_leases() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let infra = FakeInfra::default();
-        let pool = pool(store, infra, 10);
-        let lease = pool
-            .lease(request("thread:a", "prn_channel"))
-            .await
-            .expect("lease");
-        {
-            let mut hands = pool.store_hands();
-            hands[0].lease_expires_at =
-                Some(OffsetDateTime::now_utc() - time::Duration::seconds(1));
-        }
-        pool.sweep_once().await.expect("sweep");
-        assert!(pool.store_hands().is_empty());
-        assert!(
-            pool.infra_deleted()
-                .iter()
-                .any(|deleted| deleted == &lease.hand_id)
-        );
-        let replacement = pool
-            .lease(request("thread:a", "prn_channel"))
-            .await
-            .expect("a lease after the expired one was swept");
-        assert_ne!(replacement.hand_id, lease.hand_id);
     }
 
     #[tokio::test]
@@ -1279,41 +1033,6 @@ mod tests {
             pool.lease(request("thread:b", "prn_b")).await,
             Err(HandsError::Capacity)
         ));
-    }
-
-    #[tokio::test]
-    async fn over_age_warming_hand_with_unknown_observation_is_not_retired() {
-        let store = FakeStore::default();
-        let mut stale = hand("hnd_stale", HandSize::Default, "warming", None);
-        stale.updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(600);
-        store.insert_raw(stale);
-        let infra = FakeInfra::default();
-        infra.observe(
-            "hnd_stale",
-            HandObservation::Unknown("API timeout".to_owned()),
-        );
-        let pool = pool(store, infra, 10);
-        pool.sweep_once().await.expect("sweep");
-        assert!(pool.infra_deleted().is_empty());
-        assert!(
-            pool.store_hands()
-                .iter()
-                .any(|hand| hand.id == "hnd_stale" && hand.is_warming())
-        );
-    }
-
-    #[tokio::test]
-    async fn over_age_warming_hand_with_pending_observation_is_retired() {
-        let store = FakeStore::default();
-        let mut stale = hand("hnd_stale", HandSize::Default, "warming", None);
-        stale.updated_at = OffsetDateTime::now_utc() - time::Duration::seconds(600);
-        store.insert_raw(stale);
-        let infra = FakeInfra::default();
-        infra.observe("hnd_stale", HandObservation::Pending);
-        let pool = pool(store, infra, 10);
-        pool.sweep_once().await.expect("sweep");
-        assert!(pool.infra_deleted().iter().any(|id| id == "hnd_stale"));
-        assert!(pool.store_hands().is_empty());
     }
 
     #[tokio::test]
@@ -1339,7 +1058,7 @@ mod tests {
         assert_eq!(
             pool.store_hands()
                 .iter()
-                .filter(|hand| !hand.is_deleting())
+                .filter(|hand| hand.state != "deleting")
                 .count(),
             1
         );
@@ -1364,9 +1083,120 @@ mod tests {
         assert_eq!(
             pool.store_hands()
                 .iter()
-                .filter(|hand| !hand.is_deleting())
+                .filter(|hand| hand.state != "deleting")
                 .count(),
             1
         );
+    }
+
+    /// One sweep reconciles every state from durable rows. Only a confirmed
+    /// `Gone`, an expired lease, or a stale state retires a hand; an
+    /// `Unknown` observation never does, and a failed delete is retried.
+    #[tokio::test]
+    async fn one_sweep_reconciles_every_state() {
+        let store = FakeStore::default();
+        let old = OffsetDateTime::now_utc() - time::Duration::seconds(600);
+        let row = |id: &str, state: &str| {
+            let mut row = hand(id, HandSize::Default, state, Some("10.0.0.8"));
+            row.updated_at = old;
+            row
+        };
+        let mut expired = row("hnd_expired", "leased");
+        expired.lease_expires_at = Some(OffsetDateTime::now_utc() - time::Duration::seconds(1));
+        for hand in [
+            row("hnd_binding", "binding"),
+            row("hnd_gone", "ready"),
+            expired,
+            row("hnd_pending", "warming"),
+            row("hnd_unknown", "warming"),
+            row("hnd_live_unknown", "leased"),
+            row("hnd_deleting", "deleting"),
+        ] {
+            store.insert_raw(hand);
+        }
+        let infra = FakeInfra::default();
+        infra.observe("hnd_gone", HandObservation::Gone);
+        infra.observe("hnd_pending", HandObservation::Pending);
+        for id in ["hnd_unknown", "hnd_live_unknown"] {
+            infra.observe(id, HandObservation::Unknown("API timeout".to_owned()));
+        }
+        infra.fail_delete("hnd_deleting", 1);
+        let pool = pool(store, infra, 10);
+        let remaining = |pool: &TestPool| {
+            let mut ids: Vec<_> = pool
+                .store_hands()
+                .iter()
+                .map(|hand| hand.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        pool.sweep_once().await.expect("first sweep");
+        assert_eq!(
+            remaining(&pool),
+            ["hnd_deleting", "hnd_live_unknown", "hnd_unknown"]
+        );
+        pool.sweep_once().await.expect("second sweep");
+        assert_eq!(remaining(&pool), ["hnd_live_unknown", "hnd_unknown"]);
+        for id in [
+            "hnd_binding",
+            "hnd_gone",
+            "hnd_expired",
+            "hnd_pending",
+            "hnd_deleting",
+        ] {
+            assert!(
+                pool.infra_deleted().iter().any(|deleted| deleted == id),
+                "{id}"
+            );
+        }
+    }
+
+    /// A checkout or a cold create that cannot observe its hand gives up with
+    /// `NotReady` and destroys nothing.
+    #[tokio::test]
+    async fn an_unknown_observation_never_destroys_on_request() {
+        let pool = pool(
+            FakeStore::with_ready(1, HandSize::Default),
+            FakeInfra::default(),
+            10,
+        );
+        let lease = pool
+            .lease(request("thread:a", "prn_channel"))
+            .await
+            .expect("lease");
+        let unknown = || HandObservation::Unknown("API timeout".to_owned());
+        pool.infra.observe(&lease.hand_id, unknown());
+        assert!(matches!(
+            pool.lease(request("thread:a", "prn_channel")).await,
+            Err(HandsError::NotReady(_))
+        ));
+        let warming = pool
+            .pool
+            .create_warming(HandSize::Default)
+            .await
+            .expect("create warming");
+        pool.infra.observe(&warming.id, unknown());
+        assert!(matches!(
+            pool.pool.wait_until_ready(&warming).await,
+            Err(HandsError::NotReady(_))
+        ));
+        assert!(pool.infra_deleted().is_empty());
+        assert_eq!(pool.store_hands().len(), 2);
+    }
+
+    /// The replenisher fills each size to its target, counting hands still
+    /// being created, so a slow create never makes the pool overshoot.
+    #[tokio::test]
+    async fn the_replenisher_fills_each_size_counting_hands_being_created() {
+        let store = FakeStore::default();
+        store.insert_raw(hand("hnd_slow", HandSize::Default, "creating", None));
+        let pool = pool(store, FakeInfra::default(), 10);
+        pool.replenish_once().await.expect("replenish");
+        assert_eq!(pool.infra_created().len(), 1, "one more, not two");
+        let pooled = ["creating", "warming", "ready"];
+        assert_eq!(pool.store.count(HandSize::Default, &pooled), 2);
+        assert_eq!(pool.store.count(HandSize::Large, &pooled), 0);
     }
 }

@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -30,30 +30,17 @@ impl fmt::Display for HandSize {
     }
 }
 
-impl FromStr for HandSize {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|size| size.as_str() == value)
-            .ok_or_else(|| format!("unknown hand size {value:?}; expected default or large"))
-    }
-}
-
 /// One `hand_boxes` row.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct HandBox {
     pub id: String,
     pub size: String,
     pub state: String,
-    pub pod_name: String,
     pub pod_ip: Option<String>,
     pub iron_proxy_id: Option<String>,
     pub lease_id: Option<String>,
     pub thread_key: Option<String>,
     pub principal: Option<String>,
-    pub leased_at: Option<OffsetDateTime>,
     pub lease_expires_at: Option<OffsetDateTime>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
@@ -62,32 +49,11 @@ pub struct HandBox {
 impl HandBox {
     #[must_use]
     pub fn size(&self) -> HandSize {
-        self.size.parse().unwrap_or(HandSize::Default)
-    }
-
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        self.state == "ready"
-    }
-
-    #[must_use]
-    pub fn is_warming(&self) -> bool {
-        self.state == "warming"
-    }
-
-    #[must_use]
-    pub fn is_binding(&self) -> bool {
-        self.state == "binding"
-    }
-
-    #[must_use]
-    pub fn is_leased(&self) -> bool {
-        self.state == "leased"
-    }
-
-    #[must_use]
-    pub fn is_deleting(&self) -> bool {
-        self.state == "deleting"
+        if self.size == HandSize::Large.as_str() {
+            HandSize::Large
+        } else {
+            HandSize::Default
+        }
     }
 
     /// Whether this lease belongs to `thread_key` and was bound to

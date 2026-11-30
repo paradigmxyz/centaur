@@ -58,16 +58,12 @@ const PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT: &str = "120s";
 const PROXY_LOG_LEVEL: &str = "info";
 const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
 const HAND_TOKEN_FILE: &str = "/var/run/centaur-hand/token";
+/// The sidecar's management API, as for sandbox iron-proxies; the chart's
+/// NetworkPolicies open the same port.
+const PROXY_MANAGEMENT_PORT: u16 = 9092;
 
 const PROXY_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const PROXY_ACK_POLL_INTERVAL: Duration = Duration::from_millis(200);
-
-/// A registered iron-control proxy for a hand, before any pod exists.
-#[derive(Clone, Debug)]
-pub struct HandProxy {
-    pub id: String,
-    pub token: String,
-}
 
 /// What the pool can see of a hand's pod right now. Only `Gone` is proof that
 /// the hand is unusable; `Unknown` must never destroy anything.
@@ -83,11 +79,10 @@ pub enum HandObservation {
 /// implement this instead of talking to a cluster or the Console database.
 #[async_trait]
 pub trait HandInfra: Send + Sync {
-    /// Register the hand's proxy. The durable row already exists in `creating`.
-    async fn create_proxy(&self, id: &str, size: HandSize) -> HandsResult<HandProxy>;
-    /// Create the Secret and pod for an already-registered proxy.
-    async fn create_hand_pod(&self, id: &str, size: HandSize, proxy: &HandProxy)
-    -> HandsResult<()>;
+    /// Register the hand's proxy and create its Secret and pod; returns the
+    /// proxy id. The durable row already exists in `creating`, and a failed
+    /// create leaves resources [`Self::delete_hand`] finds by the hand's label.
+    async fn create_hand(&self, id: &str, size: HandSize) -> HandsResult<String>;
     async fn observe_hand(&self, id: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
     /// the proxy reports that principal's configuration applied. No requester
@@ -95,9 +90,9 @@ pub trait HandInfra: Send + Sync {
     async fn bind_principal(&self, hand: &HandBox, principal: &str) -> HandsResult<()>;
     async fn read_token(&self, id: &str) -> HandsResult<String>;
     async fn delete_hand(&self, id: &str, proxy_id: Option<&str>) -> HandsResult<()>;
-    /// Delete hand pods and Secrets that no row owns, once they are older than
-    /// `grace`. Returns how many pods were deleted.
-    async fn sweep_orphans(&self, live: &BTreeSet<String>, grace: Duration) -> HandsResult<u32>;
+    /// Delete hand pods, Secrets, and proxies that no row owns, once they are
+    /// older than `grace`.
+    async fn sweep_orphans(&self, live: &BTreeSet<String>, grace: Duration) -> HandsResult<()>;
 }
 
 /// Configuration for the Kubernetes hand driver.
@@ -119,9 +114,6 @@ pub struct HandK8sConfig {
     pub ca_key_secret_key: String,
     /// proxy-sync base URL the sidecar pulls its configuration from.
     pub control_url: String,
-    /// The iron-proxy management port. One value feeds the sidecar, the
-    /// acknowledgement client, and the NetworkPolicies.
-    pub management_port: u16,
     /// Principal new, unleased hands register their proxy under.
     pub bootstrap_principal: String,
     pub resources_default: Option<ResourceRequirements>,
@@ -194,31 +186,18 @@ impl KubernetesHandInfra {
 
 #[async_trait]
 impl HandInfra for KubernetesHandInfra {
-    async fn create_proxy(&self, id: &str, size: HandSize) -> HandsResult<HandProxy> {
+    async fn create_hand(&self, id: &str, size: HandSize) -> HandsResult<String> {
         let labels = Self::labels(id, size);
         let proxy = self
             .iron_control
-            .create_proxy(id, &self.config.bootstrap_principal, None, labels)
+            .create_proxy(id, &self.config.bootstrap_principal, None, labels.clone())
             .await
             .map_err(|error| HandsError::Backend(format!("register hand proxy: {error}")))?;
-        let token = proxy.token.clone().ok_or_else(|| {
+        let proxy_token = proxy.token.clone().ok_or_else(|| {
             HandsError::Backend("iron-control create proxy returned no token".to_owned())
         })?;
-        Ok(HandProxy {
-            id: proxy.id,
-            token,
-        })
-    }
-
-    async fn create_hand_pod(
-        &self,
-        id: &str,
-        size: HandSize,
-        proxy: &HandProxy,
-    ) -> HandsResult<()> {
         let pod_name = pod_name_for_hand(id);
         let secret_name = secret_name_for_hand(id);
-        let labels = Self::labels(id, size);
         let management_api_key = format!("mgmt-{}", uuid::Uuid::new_v4().simple());
         let hand_token = format!("hnd_{}", uuid::Uuid::new_v4().simple());
 
@@ -229,7 +208,7 @@ impl HandInfra for KubernetesHandInfra {
             ),
             (
                 "proxy-token".to_owned(),
-                ByteString(proxy.token.as_bytes().to_vec()),
+                ByteString(proxy_token.as_bytes().to_vec()),
             ),
             (
                 "management-api-key".to_owned(),
@@ -261,7 +240,7 @@ impl HandInfra for KubernetesHandInfra {
         }
         // The Secret is deleted with the hand, and the orphan sweep removes
         // one whose row is gone, so it needs no owner reference.
-        Ok(())
+        Ok(proxy.id)
     }
 
     async fn observe_hand(&self, id: &str) -> HandObservation {
@@ -373,7 +352,7 @@ impl HandInfra for KubernetesHandInfra {
     /// Delete hand pods, Secrets, and proxies that no row owns once they are
     /// older than `grace`. Each kind is swept on its own, by its own labels;
     /// objects already being deleted are left alone.
-    async fn sweep_orphans(&self, live: &BTreeSet<String>, grace: Duration) -> HandsResult<u32> {
+    async fn sweep_orphans(&self, live: &BTreeSet<String>, grace: Duration) -> HandsResult<()> {
         let now = SystemTime::now();
         let orphan = |metadata: &ObjectMeta| -> Option<(String, String)> {
             let id = metadata.labels.as_ref()?.get(HAND_ID_LABEL)?.clone();
@@ -385,7 +364,6 @@ impl HandInfra for KubernetesHandInfra {
         };
         let selector = ListParams::default().labels(&format!("{HAND_LABEL}={HAND_LABEL_VALUE}"));
 
-        let mut deleted = 0u32;
         let pods = self
             .pods()
             .list(&selector)
@@ -393,10 +371,7 @@ impl HandInfra for KubernetesHandInfra {
             .map_err(|error| backend("list hand pods", error))?;
         for (id, name) in pods.items.iter().filter_map(|pod| orphan(&pod.metadata)) {
             match self.pods().delete(&name, &DeleteParams::default()).await {
-                Ok(_) => {
-                    deleted += 1;
-                    info!(%id, %name, "deleted orphaned hand pod");
-                }
+                Ok(_) => info!(%id, %name, "deleted orphaned hand pod"),
                 Err(error) if is_not_found(&error) => {}
                 Err(error) => warn!(%name, %error, "failed to delete orphaned hand pod"),
             }
@@ -428,7 +403,7 @@ impl HandInfra for KubernetesHandInfra {
             Ok(proxies) => proxies,
             Err(error) => {
                 warn!(%error, "failed to list hand proxies for orphan sweep");
-                return Ok(deleted);
+                return Ok(());
             }
         };
         for proxy in proxies {
@@ -449,7 +424,7 @@ impl HandInfra for KubernetesHandInfra {
                 }
             }
         }
-        Ok(deleted)
+        Ok(())
     }
 }
 
@@ -622,7 +597,7 @@ impl KubernetesHandInfra {
             "IRON_MANAGEMENT_LISTEN".to_owned(),
             env(
                 "IRON_MANAGEMENT_LISTEN",
-                &format!(":{}", self.config.management_port),
+                &format!(":{}", PROXY_MANAGEMENT_PORT),
             ),
         );
         env_vars.insert(
@@ -687,7 +662,7 @@ impl KubernetesHandInfra {
                 .as_ref()
                 .and_then(container_resources),
             ports: Some(vec![
-                container_port("management", self.config.management_port),
+                container_port("management", PROXY_MANAGEMENT_PORT),
                 container_port("health", PROXY_HEALTH_PORT),
             ]),
             readiness_probe: Some(proxy_health_probe(Some(1), Some(150))),
@@ -731,7 +706,7 @@ impl KubernetesHandInfra {
         } else {
             pod_ip.to_owned()
         };
-        let base_url = format!("http://{host}:{}", self.config.management_port);
+        let base_url = format!("http://{host}:{}", PROXY_MANAGEMENT_PORT);
         let api_key = self.secret_value(&hand.id, "management-api-key").await?;
         let started = Instant::now();
         loop {

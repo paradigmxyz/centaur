@@ -449,8 +449,7 @@
           "type": "object",
           "properties": {
             "repository": { "type": "string" },
-            "tag": { "type": "string" },
-            "pullPolicy": { "type": "string" }
+            "tag": { "type": "string" }
           }
         },
         "pool": {

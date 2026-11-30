@@ -118,14 +118,8 @@ rules:
     verbs: ["get"]
   - apiGroups: [""]
     resources: ["secrets"]
-    # Hands also list hand Secrets to sweep orphans. Without hands, api-rs
-    # only creates, reads, and deletes its own Secrets.
-    verbs: ["create", "delete", "get"]
-{{- if .Values.hands.enabled }}
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["list"]
-{{- end }}
+    # Hands also list hand Secrets to sweep orphans.
+    verbs: ["create", "delete", "get"{{ if .Values.hands.enabled }}, "list"{{ end }}]
   - apiGroups: [""]
     resources: ["configmaps"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
@@ -374,34 +368,22 @@ spec:
               value: "true"
             - name: CENTAUR_HANDS_IMAGE
               value: {{ printf "%s:%s" .Values.hands.image.repository .Values.hands.image.tag | quote }}
-            - name: CENTAUR_HANDS_IMAGE_PULL_POLICY
-              value: {{ .Values.hands.image.pullPolicy | quote }}
             - name: CENTAUR_HANDS_POOL_DEFAULT_SIZE
               value: {{ .Values.hands.pool.default.size | quote }}
             - name: CENTAUR_HANDS_POOL_LARGE_SIZE
               value: {{ .Values.hands.pool.large.size | quote }}
-{{- if .Values.hands.resources.default }}
             - name: CENTAUR_HANDS_RESOURCES_DEFAULT
-              value: {{ toJson .Values.hands.resources.default | quote }}
-{{- end }}
-{{- if .Values.hands.resources.large }}
+              value: {{ toJson (.Values.hands.resources.default | default dict) | quote }}
             - name: CENTAUR_HANDS_RESOURCES_LARGE
-              value: {{ toJson .Values.hands.resources.large | quote }}
-{{- end }}
-{{- if .Values.hands.resources.proxy }}
+              value: {{ toJson (.Values.hands.resources.large | default dict) | quote }}
             - name: CENTAUR_HANDS_RESOURCES_PROXY
-              value: {{ toJson .Values.hands.resources.proxy | quote }}
-{{- end }}
-{{- if .Values.hands.extraEnv }}
+              value: {{ toJson (.Values.hands.resources.proxy | default dict) | quote }}
             - name: CENTAUR_HANDS_EXTRA_ENV
-              value: {{ toJson .Values.hands.extraEnv | quote }}
-{{- end }}
+              value: {{ toJson (.Values.hands.extraEnv | default dict) | quote }}
             - name: CENTAUR_HANDS_LEASE_SECONDS
               value: {{ .Values.hands.leaseSeconds | quote }}
             - name: CENTAUR_HANDS_MAX_HANDS
               value: {{ .Values.hands.maxHands | quote }}
-            - name: CENTAUR_HANDS_MANAGEMENT_PORT
-              value: {{ .Values.ironProxy.service.managementPort | quote }}
 {{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_WORKFLOW_DIRS") }}
             - name: KUBERNETES_WORKFLOW_DIRS

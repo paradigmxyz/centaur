@@ -36,12 +36,7 @@ pub trait HandStore: Send + Sync {
     /// The thread's `binding` or `leased` row; at most one by construction.
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     /// Insert the authoritative row before any proxy, Secret, or pod exists.
-    async fn insert_creating(
-        &self,
-        id: &str,
-        size: HandSize,
-        pod_name: &str,
-    ) -> HandsResult<HandBox>;
+    async fn insert_creating(&self, id: &str, size: HandSize) -> HandsResult<HandBox>;
     /// `creating -> warming` once the proxy and pod exist, recording the proxy.
     async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
     /// `warming -> ready` with the pod's IP.
@@ -93,11 +88,6 @@ impl PgHandStore {
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
     }
-
-    #[must_use]
-    pub fn pool(&self) -> &PgPool {
-        &self.pool
-    }
 }
 
 fn is_unique_violation(error: &sqlx::Error) -> bool {
@@ -126,22 +116,16 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn insert_creating(
-        &self,
-        id: &str,
-        size: HandSize,
-        pod_name: &str,
-    ) -> HandsResult<HandBox> {
+    async fn insert_creating(&self, id: &str, size: HandSize) -> HandsResult<HandBox> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
-            insert into hand_boxes (id, size, state, pod_name)
-            values ($1, $2, 'creating', $3)
+            insert into hand_boxes (id, size, state)
+            values ($1, $2, 'creating')
             returning *
             "#,
         )
         .bind(id)
         .bind(size.as_str())
-        .bind(pod_name)
         .fetch_one(&self.pool)
         .await?)
     }
@@ -224,7 +208,6 @@ impl HandStore for PgHandStore {
             r#"
             update hand_boxes
             set state = 'leased',
-                leased_at = now(),
                 lease_expires_at = now() + $3,
                 updated_at = now()
             where id = $1 and state = 'binding' and lease_id = $2
@@ -367,7 +350,7 @@ mod tests {
 
     async fn ready_hand(store: &PgHandStore, id: &str) -> HandBox {
         store
-            .insert_creating(id, HandSize::Default, "hand-test")
+            .insert_creating(id, HandSize::Default)
             .await
             .expect("insert creating");
         store
@@ -406,7 +389,7 @@ mod tests {
         };
         let claim = claim("test:hands:lifecycle");
         store
-            .insert_creating("hnd_life", HandSize::Default, "hand-test")
+            .insert_creating("hnd_life", HandSize::Default)
             .await
             .expect("insert");
         assert!(
@@ -471,7 +454,7 @@ mod tests {
             .await
             .unwrap()
             .expect("binding row");
-        let ttl = leased.lease_expires_at.unwrap() - leased.leased_at.unwrap();
+        let ttl = leased.lease_expires_at.unwrap() - leased.updated_at;
         assert!(ttl >= time::Duration::seconds(59) && ttl <= time::Duration::seconds(61));
         assert!(
             !store.delete_deleting("hnd_life").await.unwrap(),
@@ -601,7 +584,7 @@ mod tests {
             "a live lease does not expire"
         );
         sqlx::query("update hand_boxes set lease_expires_at = now() - interval '1 second'")
-            .execute(store.pool())
+            .execute(&store.pool)
             .await
             .unwrap();
         assert!(

@@ -74,7 +74,6 @@ hands:
   image:
     repository: centaur-hand
     tag: latest
-    pullPolicy: IfNotPresent
   pool:
     default:
       size: 1

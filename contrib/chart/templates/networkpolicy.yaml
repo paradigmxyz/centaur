@@ -365,7 +365,7 @@ spec:
               centaur.ai/workload: hand
       ports:
         - protocol: TCP
-          port: {{ .Values.ironProxy.service.managementPort }}
+          port: 9092
 {{- end }}
     # Code Mode sandboxes (centaur.ai/workload=codemode, created by api-rs) serve
     # the connector HTTP API on a fixed port. api-rs calls them directly: their
@@ -717,7 +717,7 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
       ports:
         - protocol: TCP
-          port: {{ .Values.ironProxy.service.managementPort }}
+          port: 9092
     # Kubelet probes originate from the node, not a pod, so the probe ports
     # are open: the hand's /healthz and the iron-proxy sidecar's health port.
     - ports:

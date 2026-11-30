@@ -316,7 +316,6 @@ hands:
   image:
     repository: centaur-hand
     tag: latest
-    pullPolicy: Always
   # Ready hands kept per size. A cold checkout creates one and waits for it.
   pool:
     default:

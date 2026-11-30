@@ -87,7 +87,7 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
   expect(lease!.size).toBe('default')
   expect(lease!.lease_id).toStartWith('hls_')
   expect(lease!.principal).toBe(principalId)
-  const leasedPod = await cluster.pod(lease!.pod_name)
+  const leasedPod = await cluster.pod(hands.podName(lease!.id))
   expect(leasedPod?.labels['centaur.ai/workload']).toBe('hand')
   expect(leasedPod?.labels['centaur.ai/hand-id']).toBe(lease!.id)
 
@@ -125,8 +125,8 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
   await eventually(`hand ${lease!.id} to expire and be deleted`, EXPIRY_TIMEOUT_MS, async () =>
     (await hands.box(lease!.id)) === undefined ? true : undefined
   )
-  await eventually(`hand pod ${lease!.pod_name} to be deleted`, turnTimeoutMs, async () =>
-    (await cluster.pod(lease!.pod_name)) === undefined ? true : undefined
+  await eventually(`hand pod ${hands.podName(lease!.id)} to be deleted`, turnTimeoutMs, async () =>
+    (await cluster.pod(hands.podName(lease!.id))) === undefined ? true : undefined
   )
   const ready = await eventually('the default hand pool to refill', turnTimeoutMs, async () => {
     const boxes = await hands.boxes('ready')

@@ -197,8 +197,7 @@ impl Args {
                 namespace: self.sandbox.k8s_namespace.clone(),
                 image: clean_optional_value(self.hands.image.as_deref())
                     .unwrap_or_else(|| "centaur-hand:latest".to_owned()),
-                image_pull_policy: clean_optional_value(self.hands.image_pull_policy.as_deref())
-                    .or_else(|| self.sandbox.agent_image_pull_policy.clone()),
+                image_pull_policy: self.sandbox.agent_image_pull_policy.clone(),
                 image_pull_secrets: self
                     .sandbox
                     .image_pull_secrets
@@ -223,7 +222,6 @@ impl Args {
                 ca_key_secret_name: proxy.ca_key_secret_name.clone(),
                 ca_key_secret_key: proxy.ca_key_secret_key.clone(),
                 control_url,
-                management_port: self.hands.management_port,
                 bootstrap_principal: bootstrap_principal.to_owned(),
                 resources_default: resource_requirements(
                     self.hands.resources_default_json.as_deref(),
@@ -1085,12 +1083,6 @@ struct HandsArgs {
     /// Hand image. Users extend the base image and select it here.
     #[arg(id = "hands_image", long = "hands-image", env = "CENTAUR_HANDS_IMAGE")]
     image: Option<String>,
-    #[arg(
-        id = "hands_image_pull_policy",
-        long = "hands-image-pull-policy",
-        env = "CENTAUR_HANDS_IMAGE_PULL_POLICY"
-    )]
-    image_pull_policy: Option<String>,
     /// Ready default-size hands the replenisher keeps.
     #[arg(
         id = "hands_pool_default_size",
@@ -1153,15 +1145,6 @@ struct HandsArgs {
         default_value_t = 20
     )]
     max_hands: usize,
-    /// iron-proxy management port used by hand sidecars and the ack client.
-    #[arg(
-        id = "hands_management_port",
-        long = "hands-management-port",
-        env = "CENTAUR_HANDS_MANAGEMENT_PORT",
-        default_value_t = 9092,
-        value_parser = clap::value_parser!(u16).range(1..)
-    )]
-    management_port: u16,
 }
 
 impl HandsArgs {
