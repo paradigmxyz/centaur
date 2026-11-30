@@ -2507,6 +2507,12 @@ impl SessionRuntime {
                 }
             };
             let steer_request_id = brain::new_request_id();
+            // A steer that lands after its turn ended runs as a turn of its
+            // own, and still needs hand access. The hands token names only the
+            // conversation's principal, never a requester, so unlike the Code
+            // Mode token it cannot carry one user's credentials into another's
+            // turn.
+            let hands_token = self.brain_hands_token(thread_key, session, &steer_request_id);
             match brain
                 .submit_turn(
                     thread_key,
@@ -2514,7 +2520,7 @@ impl SessionRuntime {
                     input_line,
                     true,
                     None,
-                    None,
+                    hands_token.as_deref(),
                     None,
                 )
                 .await
@@ -8179,6 +8185,53 @@ mod tests {
             .await;
         assert_eq!(outcome.status, SteeringStatus::Delivered);
         assert_eq!(outcome.execution_id.as_deref(), Some("exe_new_turn"));
+    }
+
+    /// A steer can run as a turn of its own, so with hands on it carries a
+    /// hands token for the conversation's principal, never a requester, and
+    /// still no Code Mode token.
+    #[tokio::test]
+    async fn nanocode_steers_carry_a_principal_only_hands_token() {
+        use centaur_codemode_protocol::token::{HANDS_AUDIENCE, TurnTokenVerifier, testing};
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        fake_brain.set_thread_status(json!({"running": "exe_running", "queued": []}));
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, public) = testing::pair();
+        let runtime = nanocode_test_runtime(&brain)
+            .with_codemode_token_signer(Some(Arc::new(
+                TurnTokenSigner::from_pem(private.as_bytes()).unwrap(),
+            )))
+            .with_hands_tokens(true);
+
+        runtime
+            .submit_brain_steer(
+                &brain,
+                &thread_key,
+                &session,
+                vec![nanocode_steer_line(&thread_key)],
+            )
+            .await;
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(turns[0].body["steer"], true);
+        assert!(turns[0].body.get("tool_token").is_none());
+        let token = turns[0].body["hands_token"]
+            .as_str()
+            .expect("the steer carries a hands token");
+        let claims = TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE)
+            .unwrap()
+            .verify(token)
+            .expect("the hands token verifies");
+        assert_eq!(claims.sub, "prn_test");
+        assert_eq!(claims.requester, None);
+        assert_eq!(claims.thread_key, thread_key.as_str());
+        assert_eq!(
+            Some(claims.execution_id.as_str()),
+            turns[0].body["request_id"].as_str(),
+            "the token names the steer's own request"
+        );
     }
 
     fn nanocode_test_signer() -> Arc<centaur_codemode_protocol::token::TurnTokenSigner> {
