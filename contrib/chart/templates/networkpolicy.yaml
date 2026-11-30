@@ -396,9 +396,10 @@ spec:
           port: 8790
 ---{{- end }}
 {{- if .Values.brain.enabled }}
-# The brain is reachable only from api-rs: it exposes the unauthenticated
-# logical-sandbox API that drives nanocode turns. DNS is allowed namespace-wide;
-# egress covers Postgres and direct model HTTPS.
+# The brain is reachable only from api-rs (which also authenticates every
+# `/v1/threads/*` request with a short-lived Ed25519 bearer token). DNS is
+# allowed namespace-wide; egress covers Postgres, Code Mode, and direct model
+# HTTPS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

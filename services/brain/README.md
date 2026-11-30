@@ -17,7 +17,12 @@ The service listens on `0.0.0.0:8790`:
 centaur-brain serve --listen 0.0.0.0:8790
 ```
 
-Thread keys are percent-encoded path segments.
+Thread keys are percent-encoded path segments. Every `/v1/threads/*` route
+requires `Authorization: Bearer <token>`, a short-lived Ed25519 JWT minted by
+api-rs (`iss = "centaur-api"`, `aud = "centaur-brain"`, bound to `thread_key`)
+and verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Its audience is distinct
+from Code Mode turn tokens (`aud = "centaur-codemode"`), so neither kind of
+token can be accepted as the other. `/healthz` is unauthenticated for probes.
 
 | Route | Purpose |
 |-------|---------|

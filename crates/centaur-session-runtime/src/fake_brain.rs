@@ -13,11 +13,14 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{Path, Query, Request, State},
+    http::{StatusCode, header::AUTHORIZATION},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use centaur_codemode_protocol::token::{TurnTokenSigner, TurnTokenVerifier, bearer, testing::pair};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -52,17 +55,26 @@ type SharedState = Arc<Mutex<FakeBrainState>>;
 pub(crate) struct FakeBrain {
     addr: SocketAddr,
     state: SharedState,
+    signer: Arc<TurnTokenSigner>,
 }
 
 impl FakeBrain {
     pub(crate) async fn start() -> Self {
+        let (private, public) = pair();
+        let signer =
+            Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).expect("fake brain signer"));
+        let verifier =
+            Arc::new(TurnTokenVerifier::from_pem(public.as_bytes()).expect("fake brain verifier"));
         let state: SharedState = Arc::new(Mutex::new(FakeBrainState::default()));
-        let app = Router::new()
-            .route("/healthz", get(|| async { "ok" }))
+        let threads = Router::new()
             .route("/v1/threads/{thread_key}", get(thread_status))
             .route("/v1/threads/{thread_key}/turns", post(submit_turn))
             .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
             .route("/v1/threads/{thread_key}/events", get(events))
+            .route_layer(middleware::from_fn_with_state(verifier, require_auth));
+        let app = Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .merge(threads)
             .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -71,11 +83,19 @@ impl FakeBrain {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        Self { addr, state }
+        Self {
+            addr,
+            state,
+            signer,
+        }
     }
 
     pub(crate) fn url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    pub(crate) fn signer(&self) -> Arc<TurnTokenSigner> {
+        Arc::clone(&self.signer)
     }
 
     pub(crate) fn recorded_turns(&self) -> Vec<RecordedRequest> {
@@ -113,6 +133,39 @@ impl FakeBrain {
     pub(crate) fn set_interrupt_response(&self, response: Value) {
         self.state.lock().unwrap().interrupt_response = Some(response);
     }
+}
+
+#[derive(Deserialize)]
+struct ThreadPath {
+    thread_key: String,
+}
+
+async fn require_auth(
+    State(verifier): State<Arc<TurnTokenVerifier>>,
+    Path(ThreadPath { thread_key }): Path<ThreadPath>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer)
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "missing bearer token"})),
+        )
+            .into_response();
+    };
+    if verifier.verify_brain_request(token, &thread_key).is_err() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "invalid or expired bearer token"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 async fn thread_status(

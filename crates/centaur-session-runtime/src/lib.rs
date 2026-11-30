@@ -7656,7 +7656,7 @@ mod tests {
     #[tokio::test]
     async fn nanocode_execute_submits_one_turn_with_a_stable_request_id() {
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7732,7 +7732,7 @@ mod tests {
         use centaur_codemode_protocol::token::{TurnTokenVerifier, testing};
 
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
 
@@ -7795,7 +7795,7 @@ mod tests {
         }
 
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
         let sources: [Option<Result<Option<String>, String>>; 4] = [
@@ -7842,7 +7842,7 @@ mod tests {
         }
 
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let thread_key = ThreadKey::try_from("slack:bot:ea:C123:1700.1".to_owned()).unwrap();
         let session = nanocode_test_session(&thread_key);
         nanocode_test_runtime(&brain)
@@ -7877,7 +7877,7 @@ mod tests {
     #[tokio::test]
     async fn nanocode_execute_rejects_input_that_is_not_one_line() {
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7910,7 +7910,7 @@ mod tests {
     #[tokio::test]
     async fn nanocode_interrupt_maps_the_brain_response() {
         let fake_brain = crate::fake_brain::FakeBrain::start().await;
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
 
@@ -7946,7 +7946,7 @@ mod tests {
             "running": "exe_running",
             "queued": ["exe_queued"],
         }));
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -7996,7 +7996,7 @@ mod tests {
         ] {
             let fake_brain = crate::fake_brain::FakeBrain::start().await;
             fake_brain.set_thread_status(thread_status);
-            let brain = BrainClient::new(fake_brain.url()).unwrap();
+            let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
             let runtime = nanocode_test_runtime(&brain);
             let thread_key = nanocode_test_thread_key();
             let session = nanocode_test_session(&thread_key);
@@ -8030,7 +8030,7 @@ mod tests {
             "created": true,
             "steered": false,
         }));
-        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -8047,9 +8047,17 @@ mod tests {
         assert_eq!(outcome.execution_id.as_deref(), Some("exe_new_turn"));
     }
 
+    fn nanocode_test_signer() -> Arc<centaur_codemode_protocol::token::TurnTokenSigner> {
+        let (private, _) = centaur_codemode_protocol::token::testing::pair();
+        Arc::new(
+            centaur_codemode_protocol::token::TurnTokenSigner::from_pem(private.as_bytes())
+                .unwrap(),
+        )
+    }
+
     #[tokio::test]
     async fn nanocode_steer_reports_not_delivered_when_thread_status_fails() {
-        let brain = BrainClient::new("http://127.0.0.1:1").unwrap();
+        let brain = BrainClient::new("http://127.0.0.1:1", nanocode_test_signer()).unwrap();
         let runtime = nanocode_test_runtime(&brain);
         let thread_key = nanocode_test_thread_key();
         let session = nanocode_test_session(&thread_key);
@@ -8075,7 +8083,7 @@ mod tests {
             SessionRuntimeError::BadRequest(ref message)
                 if message == "harness nanocode is not enabled"
         ));
-        let brain = BrainClient::new("http://127.0.0.1:1").unwrap();
+        let brain = BrainClient::new("http://127.0.0.1:1", nanocode_test_signer()).unwrap();
         harness_admission(&HarnessType::Nanocode, Some(&brain)).unwrap();
         // Every other harness is unaffected by brain configuration.
         for harness in [

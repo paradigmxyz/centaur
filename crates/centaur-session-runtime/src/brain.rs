@@ -15,9 +15,10 @@
 //! The event framing is exactly the api-rs `/events` framing, so ingresses and
 //! workflows keep their existing contract.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_session_core::{SessionEvent, ThreadKey};
 use eventsource_stream::{Event as SseFrame, Eventsource};
 use futures_util::{StreamExt, TryStreamExt, future::ready, stream::BoxStream};
@@ -55,14 +56,18 @@ pub enum BrainError {
     Stream(String),
     #[error("brain URL is invalid: {0}")]
     InvalidUrl(String),
+    #[error("failed to sign brain request token: {0}")]
+    Auth(String),
 }
 
 impl BrainError {
-    /// Whether the brain definitively rejected the request. A transport or
-    /// server fault may still have landed, so callers treat only client errors
-    /// as "the brain never saw it".
+    /// Whether the brain definitively rejected the request (or signing failed
+    /// before anything was sent). A transport or server fault may still have
+    /// landed, so callers treat only client/pre-flight errors as "the brain
+    /// never saw it".
     pub fn is_rejected(&self) -> bool {
-        matches!(self, Self::Status { status, .. } if status.is_client_error())
+        matches!(self, Self::Auth(_))
+            || matches!(self, Self::Status { status, .. } if status.is_client_error())
     }
 }
 
@@ -93,10 +98,14 @@ pub struct BrainClient {
     /// Event streams: no overall timeout, because a tail is unbounded.
     event_streams: reqwest::Client,
     base_url: String,
+    signer: Arc<TurnTokenSigner>,
 }
 
 impl BrainClient {
-    pub fn new(base_url: impl AsRef<str>) -> Result<Self, BrainError> {
+    pub fn new(
+        base_url: impl AsRef<str>,
+        signer: Arc<TurnTokenSigner>,
+    ) -> Result<Self, BrainError> {
         let base_url = base_url.as_ref().trim().trim_end_matches('/');
         if base_url.is_empty() {
             return Err(BrainError::InvalidUrl(
@@ -116,11 +125,21 @@ impl BrainClient {
             control,
             event_streams,
             base_url: base_url.to_owned(),
+            signer,
         })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    fn auth_header(&self, thread_key: &ThreadKey) -> Result<String, BrainError> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let (token, _) = self
+            .signer
+            .sign_brain_request(thread_key.as_str(), now)
+            .map_err(|error| BrainError::Auth(error.to_string()))?;
+        Ok(format!("Bearer {token}"))
     }
 
     /// Submit one turn (or a steer) for a thread. Idempotent by `request_id`.
@@ -141,6 +160,10 @@ impl BrainClient {
         let response = self
             .control
             .post(self.thread_url(thread_key, "turns"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.auth_header(thread_key)?,
+            )
             .json(&SubmitTurn {
                 request_id,
                 input_line,
@@ -159,6 +182,10 @@ impl BrainClient {
         let response = self
             .control
             .get(self.thread_root_url(thread_key))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.auth_header(thread_key)?,
+            )
             .send()
             .await?;
         let response = ensure_success(response, "thread status").await?;
@@ -174,6 +201,10 @@ impl BrainClient {
         let response = self
             .control
             .post(self.thread_url(thread_key, "interrupt"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.auth_header(thread_key)?,
+            )
             .json(&InterruptTurn { reason })
             .send()
             .await?;
@@ -235,6 +266,10 @@ impl BrainClient {
             .event_streams
             .get(url)
             .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                self.auth_header(thread_key)?,
+            )
             .send()
             .await?;
         ensure_success(response, "open event stream").await
@@ -434,6 +469,11 @@ mod tests {
         ThreadKey::try_from("slack:C123:1712345678.000100".to_owned()).unwrap()
     }
 
+    fn test_signer() -> Arc<TurnTokenSigner> {
+        let (private, _) = centaur_codemode_protocol::token::testing::pair();
+        Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap())
+    }
+
     #[test]
     fn request_ids_are_stable_for_an_idempotency_key() {
         let thread_key = thread_key();
@@ -459,7 +499,7 @@ mod tests {
 
     #[test]
     fn thread_urls_percent_encode_the_thread_key() {
-        let client = BrainClient::new("http://brain.example:8790/").unwrap();
+        let client = BrainClient::new("http://brain.example:8790/", test_signer()).unwrap();
         assert_eq!(client.base_url(), "http://brain.example:8790");
         assert_eq!(
             client.thread_url(&thread_key(), "turns"),
@@ -478,7 +518,7 @@ mod tests {
             "running": "exe_running",
             "queued": ["exe_queued_a", "exe_queued_b"],
         }));
-        let client = BrainClient::new(brain.url()).unwrap();
+        let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
         let status = client.thread_status(&thread_key()).await.unwrap();
         assert_eq!(
@@ -501,12 +541,13 @@ mod tests {
 
     #[test]
     fn invalid_brain_urls_are_rejected() {
+        let signer = test_signer();
         assert!(matches!(
-            BrainClient::new("  "),
+            BrainClient::new("  ", Arc::clone(&signer)),
             Err(BrainError::InvalidUrl(_))
         ));
         assert!(matches!(
-            BrainClient::new("centaur-brain:8790"),
+            BrainClient::new("centaur-brain:8790", signer),
             Err(BrainError::InvalidUrl(_))
         ));
     }
@@ -514,7 +555,7 @@ mod tests {
     #[tokio::test]
     async fn submit_turn_posts_one_blocks_line() {
         let brain = FakeBrain::start().await;
-        let client = BrainClient::new(brain.url()).unwrap();
+        let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
         let line = json!({
             "type": "user",
             "thread_key": thread_key().as_str(),
@@ -571,7 +612,7 @@ mod tests {
     async fn submit_turn_reports_brain_rejections() {
         let brain = FakeBrain::start().await;
         brain.reject_turns(409, "request id already used");
-        let client = BrainClient::new(brain.url()).unwrap();
+        let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
         let error = client
             .submit_turn(
@@ -595,7 +636,7 @@ mod tests {
             "interrupted": true,
             "request_id": "exe_running",
         }));
-        let client = BrainClient::new(brain.url()).unwrap();
+        let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
         let interrupted = client.interrupt(&thread_key(), "stop").await.unwrap();
         assert_eq!(
@@ -643,7 +684,7 @@ mod tests {
                 }),
             ),
         ]);
-        let client = BrainClient::new(brain.url()).unwrap();
+        let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
         // Execution-scoped: ends after the terminal event.
         let events = client
@@ -698,7 +739,7 @@ mod tests {
         brain.set_event_frames(vec![format!(
             "event: {STREAM_ERROR_EVENT}\ndata: {{\"error\":\"upstream died\"}}\n\n"
         )]);
-        let client = BrainClient::new(brain.url()).unwrap();
+        let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
         let events = client
             .events(&thread_key(), 0, None)
@@ -732,7 +773,7 @@ mod tests {
             ),
         ];
         brain.set_event_frames(frames.clone());
-        let client = BrainClient::new(brain.url()).unwrap();
+        let client = BrainClient::new(brain.url(), brain.signer()).unwrap();
 
         let bytes = client
             .events_bytes(&thread_key(), 7, Some("exe_a"))
@@ -747,5 +788,20 @@ mod tests {
                 all
             });
         assert_eq!(String::from_utf8(bytes).unwrap(), frames.concat());
+    }
+
+    #[tokio::test]
+    async fn wrong_signer_is_rejected_with_unauthorized() {
+        let brain = FakeBrain::start().await;
+        let client = BrainClient::new(brain.url(), test_signer()).unwrap();
+
+        let err = client.thread_status(&thread_key()).await.unwrap_err();
+        assert!(matches!(
+            err,
+            BrainError::Status {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
     }
 }
