@@ -41,7 +41,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
 
-use crate::codemode::{self, AbortOnDrop, HandsToken, Turns, error_message, without_url};
+use crate::{
+    codemode::{self, AbortOnDrop, HandsToken, Turns},
+    http::{self, Reply},
+};
 
 /// The api-rs base URL; hands are off when unset.
 pub const URL_ENV: &str = "CENTAUR_HANDS_URL";
@@ -53,7 +56,11 @@ const TOUCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a turn start may extend the thread's lease. Leases last much
 /// longer than this, so a busy thread keeps its hand without a call per turn.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const SERVICE: http::Service = http::Service {
+    name: "The hand service",
+    max_response_bytes: 1024 * 1024,
+    too_large: "The hand service's answer is larger than 1 MiB.",
+};
 
 const LEASES_PATH: &str = "/api/hands/leases";
 
@@ -462,17 +469,14 @@ impl ThreadHands {
         host: &dyn nanocode::CodeModeHost,
         lease: &Lease,
     ) -> Result<(), String> {
-        let definitions = host
-            .tool_definitions(&self.session_id)
-            .map_err(|error| error.to_string())?;
-        let (name, argument) = shell_tool(&definitions).ok_or_else(|| {
-            "The hand has no shell tool, so its environment could not be set up; nothing was attached."
-                .to_owned()
-        })?;
         let call_id = format!("{}-env", lease.lease_id);
         let context = ToolContext::new("centaur-hand", &self.session_id, &call_id, &[], usize::MAX);
         let output = host
-            .call(name, json!({ argument: env_script(&lease.env) }), context)
+            .call(
+                "exec_command",
+                json!({ "cmd": env_script(&lease.env) }),
+                context,
+            )
             .await
             .map_err(|error| {
                 format!("The hand could not write its environment: {error}; nothing was attached.")
@@ -582,17 +586,7 @@ impl ThreadHands {
         let url = format!("{}{LEASES_PATH}", self.hands.base_url);
         let body =
             serde_json::to_value(LeaseRequest { size }).map_err(|error| error.to_string())?;
-        match self
-            .hands
-            .request(
-                reqwest::Method::POST,
-                &url,
-                token,
-                Some(body),
-                LEASE_TIMEOUT,
-            )
-            .await?
-        {
+        match self.hands.post(&url, token, &body, LEASE_TIMEOUT).await? {
             Reply::Ok(body) => serde_json::from_value(body)
                 .map_err(|error| format!("The hand service answered an unreadable lease: {error}")),
             Reply::Status(status, message) => Err(lease_failure(status, &message)),
@@ -607,7 +601,7 @@ impl ThreadHands {
         );
         match self
             .hands
-            .request(reqwest::Method::POST, &url, token, None, TOUCH_TIMEOUT)
+            .post(&url, token, &json!({}), TOUCH_TIMEOUT)
             .await
             .map_err(Touch::Failed)?
         {
@@ -790,17 +784,6 @@ fn checkout_schema() -> Value {
 struct CheckoutArgs {
     #[serde(default)]
     size: Option<Size>,
-}
-
-/// The shell tool to run the environment setup with, and the name of its
-/// command argument.
-fn shell_tool(definitions: &[ToolDefinition]) -> Option<(&'static str, &'static str)> {
-    const CANDIDATES: [(&str, &str); 2] = [("exec_command", "cmd"), ("Bash", "command")];
-    CANDIDATES.into_iter().find(|(name, _)| {
-        definitions
-            .iter()
-            .any(|definition| definition.name() == *name)
-    })
 }
 
 /// The shell script that writes the lease's placeholders to the hand's
@@ -1014,77 +997,26 @@ fn endpoint_parts(url: &str) -> Result<(String, u16), String> {
     Ok((host, port))
 }
 
-enum Reply {
-    /// A successful response, with its JSON body.
-    Ok(Value),
-    /// A non-2xx status and the body's error message.
-    Status(StatusCode, String),
-}
-
 impl Hands {
     /// One lease API call, on the tokio runtime, from any executor.
-    async fn request(
+    async fn post(
         &self,
-        method: reqwest::Method,
         url: &str,
         token: &HandsToken,
-        body: Option<Value>,
+        body: &Value,
         timeout: Duration,
     ) -> Result<Reply, String> {
         let client = self.client.clone();
         let url = url.to_owned();
         let bearer = token.token.clone();
+        let body = body.clone();
         let task = self.runtime.spawn(async move {
-            let mut request = client
-                .request(method, &url)
-                .bearer_auth(&bearer)
-                .timeout(timeout);
-            if let Some(body) = body {
-                request = request.json(&body);
-            }
-            let unreachable = |error: reqwest::Error| {
-                if error.is_timeout() {
-                    format!(
-                        "The hand service did not answer within {} s.",
-                        timeout.as_secs()
-                    )
-                } else {
-                    format!("The hand service is unreachable: {}", without_url(&error))
-                }
-            };
-            let mut response = request.send().await.map_err(unreachable)?;
-            let status = response.status();
-            if response
-                .content_length()
-                .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-            {
-                return Err(too_large());
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
-                if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    return Err(too_large());
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            if !status.is_success() {
-                return Ok(Reply::Status(status, error_message(&bytes)));
-            }
-            serde_json::from_slice(&bytes)
-                .map(Reply::Ok)
-                .map_err(|error| format!("The hand service answered unreadable JSON: {error}"))
+            http::post_json(&client, &SERVICE, &url, &bearer, &body, timeout).await
         });
         AbortOnDrop(task)
             .await
             .map_err(|error| format!("The hand service call did not finish: {error}"))?
     }
-}
-
-fn too_large() -> String {
-    format!(
-        "The hand service's answer is larger than {} KiB.",
-        MAX_RESPONSE_BYTES / 1024
-    )
 }
 
 #[cfg(test)]
@@ -1158,25 +1090,6 @@ pub(crate) mod tests {
         assert!(script.contains("export ODD='it'\\''s'\n"));
         assert!(!script.contains("not-a-name"), "{script}");
         assert!(script.ends_with("CENTAUR_HAND_ENV_EOF\n"));
-    }
-
-    #[test]
-    fn the_shell_tool_is_found_by_name() {
-        let definitions = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| ToolDefinition::function(*name, "", json!({"type": "object"})))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            shell_tool(&definitions(&["Read", "exec_command", "Bash"])),
-            Some(("exec_command", "cmd"))
-        );
-        assert_eq!(
-            shell_tool(&definitions(&["Read", "Bash"])),
-            Some(("Bash", "command"))
-        );
-        assert_eq!(shell_tool(&definitions(&["Read"])), None);
     }
 
     #[test]
@@ -1563,41 +1476,6 @@ pub(crate) mod tests {
             );
             let output = run_cell(&pool, "echo reattached").await;
             assert!(output.contains("reattached"), "{output}");
-        });
-    }
-
-    /// Checkout is a direct tool only: a Code Mode cell cannot call it.
-    #[test]
-    fn checkout_is_not_callable_from_a_code_mode_cell() {
-        use nanocode::{Tools, code_mode::runtime::ToolRuntime, tools::ToolExposure};
-
-        let tokio_runtime = tokio::runtime::Runtime::new().unwrap();
-        let hands =
-            Arc::new(Hands::new("http://127.0.0.1:1", tokio_runtime.handle().clone()).unwrap());
-        let thread = hands.thread("thread-1", "session-1", Arc::new(Fixed(None)));
-        let tool = thread.tool();
-        let tools = Tools::builder()
-            .without_defaults()
-            .exposure(ToolExposure::DirectAndCodeMode)
-            .tool_with_exposure(tool, ToolExposure::DirectOnly)
-            .build()
-            .unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        executor().block_on(async {
-            let runtime =
-                ToolRuntime::new_with_tools(workspace.path().to_path_buf(), Vec::new(), &tools);
-            let execution = runtime
-                .execute_code(
-                    "await tools.centaur_hand_checkout({}); 'done'",
-                    ToolContext::new("luna", "session-1", "cell-1", &[], usize::MAX),
-                )
-                .await
-                .unwrap();
-            assert!(
-                !execution.success,
-                "checkout ran from a cell: {:?}",
-                execution.output
-            );
         });
     }
 

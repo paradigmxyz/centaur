@@ -33,11 +33,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
+use crate::http::{self, Reply};
+
 /// Search and load answer from the executor's catalog.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
 /// A cell runs for at most 120 s, but may queue behind others for a slot.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
 const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+const SERVICE: http::Service = http::Service {
+    name: "Code Mode",
+    max_response_bytes: MAX_RESPONSE_BYTES,
+    too_large: "Code Mode's answer is larger than 24 MiB; return less data from the cell.",
+};
 
 pub const UNAVAILABLE: &str = "Code Mode is not available for this conversation.";
 pub const EXPIRED: &str = "This turn's Code Mode access expired, so the tool was not run. \
@@ -271,7 +278,6 @@ impl CodeMode {
             }
         }
     }
-
     async fn post(
         &self,
         url: &str,
@@ -279,49 +285,8 @@ impl CodeMode {
         body: &impl Serialize,
         timeout: Duration,
     ) -> Result<Reply, String> {
-        let unreachable = |error: reqwest::Error| {
-            if error.is_timeout() {
-                format!("Code Mode did not answer within {} s.", timeout.as_secs())
-            } else {
-                format!("Code Mode is unreachable: {}", without_url(&error))
-            }
-        };
-        let mut response = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .json(body)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(unreachable)?;
-        let status = response.status();
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(too_large());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if status != StatusCode::OK {
-            return Ok(Reply::Status(status, error_message(&bytes)));
-        }
-        serde_json::from_slice(&bytes)
-            .map(Reply::Ok)
-            .map_err(|error| format!("Code Mode answered unreadable JSON: {error}"))
+        http::post_json(&self.client, &SERVICE, url, token, body, timeout).await
     }
-}
-
-enum Reply {
-    Ok(Value),
-    /// A non-200 status and the body's error message.
-    Status(StatusCode, String),
 }
 
 impl Reply {
@@ -341,45 +306,6 @@ impl Reply {
                 status.as_u16()
             ),
         })
-    }
-}
-
-fn too_large() -> String {
-    format!(
-        "Code Mode's answer is larger than {} MiB; return less data from the cell.",
-        MAX_RESPONSE_BYTES / (1024 * 1024)
-    )
-}
-
-/// The `error` of a JSON error body, or its text, shortened.
-pub(crate) fn error_message(bytes: &[u8]) -> String {
-    let text = serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
-    let text = text.trim();
-    match text.char_indices().nth(500) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
-/// A transport error without its URL, which names in-cluster hosts.
-pub(crate) fn without_url(error: &reqwest::Error) -> String {
-    use std::error::Error as _;
-    let mut message = String::new();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        if !message.is_empty() {
-            message.push_str(": ");
-        }
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    if message.is_empty() {
-        "request failed".to_owned()
-    } else {
-        message
     }
 }
 

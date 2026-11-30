@@ -3,6 +3,7 @@
 mod blocks;
 mod codemode;
 mod hands;
+mod http;
 mod migrate;
 mod projector;
 mod prompt;
