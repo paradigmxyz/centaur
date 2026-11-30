@@ -684,11 +684,9 @@ async fn render_token_response(
     };
     let mut header = Header::new(Algorithm::HS256);
     header.typ = Some("JWT".to_owned());
-    let access_token = match encode(
-        &header,
-        &payload,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    ) {
+    let access_token = match EncodingKey::from_secret(secret.as_bytes())
+        .and_then(|key| encode(&header, &payload, &key))
+    {
         Ok(token) => token,
         Err(error) => return ConsoleError::internal(error).into_response(),
     };

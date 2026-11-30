@@ -954,7 +954,7 @@ fn decode_sandbox_token(secret: &Value) -> Value {
     validation.set_issuer(&[crate::tokens::SANDBOX_TOKEN_ISSUER]);
     jsonwebtoken::decode::<Value>(
         secret["source"]["value"].as_str().unwrap(),
-        &jsonwebtoken::DecodingKey::from_secret(JWT_SECRET.as_bytes()),
+        &jsonwebtoken::DecodingKey::from_secret(JWT_SECRET.as_bytes()).unwrap(),
         &validation,
     )
     .unwrap()

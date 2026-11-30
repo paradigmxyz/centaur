@@ -100,7 +100,7 @@ mod tests {
                     "history_channels": []
                 }
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap()
     }
@@ -584,7 +584,7 @@ mod tests {
                 "iat": 1_700_000_000i64,
                 "exp": 4_102_444_800i64,
             }),
-            &EncodingKey::from_secret(b"wrong-secret"),
+            &EncodingKey::from_secret(b"wrong-secret").unwrap(),
         )
         .unwrap();
         let principal = principal_token("prn_sandbox");
@@ -641,7 +641,7 @@ mod tests {
                     "history_channels": ["C111111111"]
                 }
             }),
-            &EncodingKey::from_secret(b"test-secret"),
+            &EncodingKey::from_secret(b"test-secret").unwrap(),
         )
         .unwrap();
 
