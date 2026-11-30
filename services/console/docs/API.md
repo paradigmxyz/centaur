@@ -1581,7 +1581,7 @@ Responses include the task's optional cron expression, fixed timezone, human-rea
 
 Skills are mutable `SKILL.md` documents authored by signed-in users in Console. There is no revision or draft resource: updating a public skill changes the document returned to agents immediately. Skill IDs use the `skl_` prefix.
 
-Console stores and validates `name`, `description`, and Markdown `instructions` as separate fields, then generates `SKILL.md`. `listed_in_prompt` (default `false`) controls whether agents see the skill's name and description in their system prompt; unlisted skills stay readable and searchable. Owners and editors set it through the Console skill endpoints. A write by an agent (any sandbox endpoint, or a Console endpoint called with a delegated sandbox token) never lists a skill, and editing or sharing one unlists it. Descriptions are limited to 1024 characters. Active skill names are globally unique, use lowercase letters, numbers, and hyphens, and are limited to 64 characters. The name `search` is reserved for the catalog search route. Because names cannot contain underscores, they cannot conflict with `skl_` OIDs. Archived names may be reused. Generated documents are limited to 64 KiB.
+Console stores and validates `name`, `description`, and Markdown `instructions` as separate fields, then generates `SKILL.md`. `listed_in_prompt` (default `false`) controls whether agents see the skill's name and description in their system prompt; unlisted skills stay readable and searchable. Owners and editors set it with any create or update. Descriptions are limited to 1024 characters. Active skill names are globally unique, use lowercase letters, numbers, and hyphens, and are limited to 64 characters. The name `search` is reserved for the catalog search route. Because names cannot contain underscores, they cannot conflict with `skl_` OIDs. Archived names may be reused. Generated documents are limited to 64 KiB.
 
 ### Sandbox Operations
 
@@ -1592,8 +1592,8 @@ These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy
 | `GET` | `/api/v1/sandbox/skills` | List visible skills. Optional `scope=private|shared` and `limit` up to 20. |
 | `GET` | `/api/v1/sandbox/skills/search?q=...` | Full-text search visible skills. |
 | `GET` | `/api/v1/sandbox/skills/:id` | Read a visible skill by its exact name or `skl_...` OID. |
-| `POST` | `/api/v1/sandbox/skills` | Create a skill from `data.name`, `data.description`, and `data.instructions`. Optional `data.visibility` (`private` or `shared`) defaults to `shared`. |
-| `PUT`/`PATCH` | `/api/v1/sandbox/skills/:id` | Update an owned or editable skill using name, description, and instructions (not visibility); optional `data.lock_version` detects concurrent edits. |
+| `POST` | `/api/v1/sandbox/skills` | Create a skill from `data.name`, `data.description`, and `data.instructions`. Optional `data.visibility` (`private` or `shared`) defaults to `shared`; optional `data.listed_in_prompt` defaults to `false`. |
+| `PUT`/`PATCH` | `/api/v1/sandbox/skills/:id` | Update an owned or editable skill using name, description, instructions, and `listed_in_prompt` (not visibility); optional `data.lock_version` detects concurrent edits. |
 | `DELETE` | `/api/v1/sandbox/skills/:id` | Archive an owned skill. |
 | `POST` | `/api/v1/sandbox/skills/:id/share` | Make an owned skill public. |
 | `POST` | `/api/v1/sandbox/skills/:id/unshare` | Make an owned skill private. |

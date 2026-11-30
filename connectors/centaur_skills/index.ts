@@ -21,6 +21,8 @@ export interface Skill {
   description: string;
   /** `private`: only the author and editors see it. `shared`: every Console user sees it. */
   visibility: "private" | "shared";
+  /** Whether agents see the name and description in their system prompt; unlisted skills are found by search. */
+  listed_in_prompt: boolean;
   /** Display name or email of the author. */
   author: string;
   updated_at: string | null;
@@ -138,7 +140,8 @@ export async function read(args: { identifier: string }, ctx: Ctx): Promise<{ sk
 /**
  * Create a Console skill owned by the caller. `name` must be a unique lowercase skill name,
  * `description` says when to use it, and `instructions` is the Markdown body of SKILL.md.
- * `visibility` defaults to `shared`. Returns the skill with its document and `lock_version`.
+ * `visibility` defaults to `shared`. `listed_in_prompt` (default false) lists the name and
+ * description in agents' system prompts. Returns the skill with its document and `lock_version`.
  */
 export async function create(
   args: {
@@ -146,22 +149,25 @@ export async function create(
     description: string;
     instructions: string;
     visibility?: "private" | "shared";
+    listed_in_prompt?: boolean;
   },
   ctx: Ctx,
 ): Promise<{ skill: Skill }> {
-  const data = {
+  const data: Record<string, unknown> = {
     name: args.name,
     description: args.description,
     instructions: args.instructions,
     visibility: args.visibility === undefined ? "shared" : args.visibility,
   };
+  if (args.listed_in_prompt !== undefined) data.listed_in_prompt = args.listed_in_prompt;
   return { skill: dataObject(await request(ctx, SKILLS_PATH, { method: "POST", data: { data } })) };
 }
 
 /**
  * Edit fields of a skill the caller owns or may edit, by OID (`skl_...`); omitted fields are kept.
  * Pass `lock_version` to fail instead of overwriting a skill that changed since it was read.
- * Visibility is not editable here: use `share` or `unshare`.
+ * `listed_in_prompt` lists or unlists the skill in agents' system prompts. Visibility is not
+ * editable here: use `share` or `unshare`.
  */
 export async function edit(
   args: {
@@ -169,12 +175,13 @@ export async function edit(
     name?: string;
     description?: string;
     instructions?: string;
+    listed_in_prompt?: boolean;
     lock_version?: number;
   },
   ctx: Ctx,
 ): Promise<{ skill: Skill }> {
   const data: Record<string, unknown> = {};
-  for (const key of ["name", "description", "instructions"] as const) {
+  for (const key of ["name", "description", "instructions", "listed_in_prompt"] as const) {
     const value = args[key];
     if (value !== undefined) data[key] = value;
   }

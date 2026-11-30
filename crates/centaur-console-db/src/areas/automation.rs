@@ -2548,32 +2548,27 @@ async fn replace_skill_editors(
 }
 
 /// Share the skill, preserving `shared_at`.
-/// Make the skill public; with `unlist`, also take it out of agents'
-/// prompts.
-pub async fn share_skill(pool: &PgPool, skill_id: i64, unlist: bool) -> Result<()> {
-    set_public(pool, skill_id, true, unlist).await
+pub async fn share_skill(pool: &PgPool, skill_id: i64) -> Result<()> {
+    set_public(pool, skill_id, true).await
 }
 
 /// Make the skill private again.
 pub async fn unshare_skill(pool: &PgPool, skill_id: i64) -> Result<()> {
-    set_public(pool, skill_id, false, false).await
+    set_public(pool, skill_id, false).await
 }
 
 /// The one visibility write behind both; the optimistic lock is bumped only
 /// when an attribute actually changes.
-async fn set_public(pool: &PgPool, skill_id: i64, shared: bool, unlist: bool) -> Result<()> {
+async fn set_public(pool: &PgPool, skill_id: i64, shared: bool) -> Result<()> {
     sqlx::query(
         "UPDATE skills SET visibility = $2, \
              shared_at = CASE WHEN $2 = 'shared' THEN coalesce(shared_at, now()) ELSE NULL END, \
-             listed_in_prompt = listed_in_prompt AND NOT $4, \
              updated_at = now(), lock_version = lock_version + 1 \
-         WHERE id = $1 AND (visibility <> $2 OR (shared_at IS NULL) = $3 \
-             OR (listed_in_prompt AND $4))",
+         WHERE id = $1 AND (visibility <> $2 OR (shared_at IS NULL) = $3)",
     )
     .bind(skill_id)
     .bind(if shared { "shared" } else { "private" })
     .bind(shared)
-    .bind(unlist)
     .execute(pool)
     .await?;
     Ok(())

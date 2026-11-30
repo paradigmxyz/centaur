@@ -6,7 +6,7 @@
 
 use centaur_console_db::areas::automation::{
     SKILL_MAX_DESCRIPTION_CHARS, Skill, SkillDraft, SkillWriteError, add_skill_editor,
-    archive_skill, create_skill, prompt_skills, share_skill, skill_by_id, update_skill,
+    archive_skill, create_skill, prompt_skills, update_skill,
 };
 use sqlx::PgPool;
 
@@ -135,25 +135,6 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
     .unwrap();
     assert!(kept.listed_in_prompt);
     assert_eq!(listed(unlinked).await, [name("default"), name("shared")]);
-
-    // Sharing as an agent unlists the skill; sharing as a person keeps it.
-    let private = skill(&pool, owner, &name("private"), "private", true).await;
-    share_skill(&pool, private.id, false).await.unwrap();
-    assert!(
-        skill_by_id(&pool, private.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .listed_in_prompt
-    );
-    share_skill(&pool, private.id, true).await.unwrap();
-    assert!(
-        !skill_by_id(&pool, private.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .listed_in_prompt
-    );
 }
 
 #[tokio::test]
