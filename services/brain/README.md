@@ -27,7 +27,7 @@ token can be accepted as the other. `/healthz` is unauthenticated for probes.
 | Route | Purpose |
 |-------|---------|
 | `GET /healthz` | Readiness and liveness. |
-| `POST /v1/threads/{thread_key}/turns` | Submit a turn: `{"request_id", "input_line", "steer", "tool_token", "system_prompt"}`. Idempotent by `request_id`; a different input under the same id is a 409. `steer: true` folds the turn into the running one when there is one. `tool_token` is optional; see [Code Mode](#code-mode). `system_prompt` is optional; see [System prompt](#system-prompt). |
+| `POST /v1/threads/{thread_key}/turns` | Submit a turn: `{"request_id", "input_line", "steer", "tool_token", "system_prompt", "skills"}`. Idempotent by `request_id`; a different input under the same id is a 409. `steer: true` folds the turn into the running one when there is one. `tool_token` is optional; see [Code Mode](#code-mode). `system_prompt` and `skills` are optional; see [System prompt](#system-prompt). |
 | `GET /v1/threads/{thread_key}` | The thread's unfinished turns: `{"running", "queued"}`. |
 | `POST /v1/threads/{thread_key}/interrupt` | Cancel the running turn. |
 | `GET /v1/threads/{thread_key}/events?after_event_id=N[&execution_id=R]` | The thread's session event stream, in the same SSE format as api-rs `/api/session/{key}/events`. |
@@ -63,13 +63,23 @@ instructions are, separated by horizontal rules:
 
 1. the base prompt, `crates/centaur-brain/src/prompts/base.md`;
 2. the Code Mode tool instructions;
-3. the deployment's custom system prompt, when it is not empty.
+3. the listed Console skills, when there are any;
+4. the deployment's custom system prompt, when it is not empty.
 
 The custom prompt is edited on the Console's System Settings page. api-rs reads
 it for every `nanocode` turn and sends it as `system_prompt`, absent when none
 is set or it cannot be read (the turn then runs without it).
 
-A thread's first turn pins the prompt it brings, empty for none, in
+`skills` is the name and description of each Console skill marked
+`listed_in_prompt` that the turn's principal may read, the same catalog the
+`centaur_skills` connector serves it. api-rs sends them only when the turn has
+Code Mode and its tool policy allows `centaur_skills`; they are absent when
+there are none or they cannot be read. The brain lists at most 100, with
+descriptions cut to 300 characters, and tells the model to read a matching
+skill before acting.
+
+A thread's first turn pins the prompt it brings (its skills and custom
+prompt), empty for none, in
 `nanocode.thread_sessions.system_prompt`, and the thread keeps that prompt for
 life: nanocode fixes a session's instructions when it opens the session, so a
 Console edit applies to new threads. A restart reopens a thread with its pinned

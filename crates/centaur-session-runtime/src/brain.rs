@@ -146,7 +146,7 @@ impl BrainClient {
     ///
     /// `tool_token` is the turn's Code Mode token: the brain forwards it with
     /// every Code Mode call, and without one the turn has no Code Mode tools.
-    /// `system_prompt` is the deployment's custom system prompt, if any. The
+    /// `prompt` is what the turn adds to the brain's system prompt. The
     /// thread's first turn pins it for the thread's life.
     pub async fn submit_turn(
         &self,
@@ -155,7 +155,7 @@ impl BrainClient {
         input_line: Value,
         steer: bool,
         tool_token: Option<&str>,
-        system_prompt: Option<&str>,
+        prompt: &TurnPrompt,
     ) -> Result<TurnSubmitted, BrainError> {
         let response = self
             .control
@@ -169,7 +169,8 @@ impl BrainClient {
                 input_line,
                 steer,
                 tool_token,
-                system_prompt,
+                system_prompt: prompt.system_prompt.as_deref(),
+                skills: &prompt.skills,
             })
             .send()
             .await?;
@@ -288,7 +289,7 @@ impl BrainClient {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct SubmitTurn<'a> {
     request_id: &'a str,
     input_line: Value,
@@ -301,6 +302,27 @@ struct SubmitTurn<'a> {
     /// brain applies the one the thread's first turn brought.
     #[serde(skip_serializing_if = "Option::is_none")]
     system_prompt: Option<&'a str>,
+    /// The Console skills the brain lists in the system prompt; absent when
+    /// there are none.
+    #[serde(skip_serializing_if = "<[PromptSkill]>::is_empty")]
+    skills: &'a [PromptSkill],
+}
+
+/// What one turn adds to the brain's system prompt. The thread's first turn
+/// pins it for the thread's life.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnPrompt {
+    /// The deployment's custom system prompt, then any bot prompt.
+    pub system_prompt: Option<String>,
+    /// The Console skills listed in the prompt that the turn may read.
+    pub skills: Vec<PromptSkill>,
+}
+
+/// A Console skill listed in a `nanocode` thread's system prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PromptSkill {
+    pub name: String,
+    pub description: String,
 }
 
 /// Where `nanocode` turns get the deployment's custom system prompt (and any
@@ -313,6 +335,12 @@ pub trait SystemPromptSource: Send + Sync {
     /// Optional bot-specific prompt, composed after the deployment prompt.
     async fn bot_system_prompt(&self, _bot_slug: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    /// The Console skills listed in the system prompt that `principal_id`'s
+    /// agents may read.
+    async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -563,7 +591,14 @@ mod tests {
         });
 
         let submitted = client
-            .submit_turn(&thread_key(), "exe_abc", line.clone(), false, None, None)
+            .submit_turn(
+                &thread_key(),
+                "exe_abc",
+                line.clone(),
+                false,
+                None,
+                &TurnPrompt::default(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -584,7 +619,13 @@ mod tests {
                 line,
                 false,
                 Some("token"),
-                Some("Answer in French."),
+                &TurnPrompt {
+                    system_prompt: Some("Answer in French.".to_owned()),
+                    skills: vec![PromptSkill {
+                        name: "incident-triage".to_owned(),
+                        description: "Triage an incident.".to_owned(),
+                    }],
+                },
             )
             .await
             .unwrap();
@@ -601,6 +642,12 @@ mod tests {
         // No system prompt is no field.
         assert!(turns[0].body.get("system_prompt").is_none());
         assert_eq!(turns[1].body["system_prompt"], "Answer in French.");
+        // No skills is no field.
+        assert!(turns[0].body.get("skills").is_none());
+        assert_eq!(
+            turns[1].body["skills"],
+            json!([{ "name": "incident-triage", "description": "Triage an incident." }])
+        );
         assert_eq!(turns[0].body["input_line"]["type"], "user");
         assert_eq!(
             turns[0].body["input_line"]["message"]["content"][0]["text"],
@@ -621,7 +668,7 @@ mod tests {
                 json!({"type": "user"}),
                 false,
                 None,
-                None,
+                &TurnPrompt::default(),
             )
             .await
             .unwrap_err();

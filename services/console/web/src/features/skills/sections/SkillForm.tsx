@@ -5,7 +5,7 @@ import { Link } from "react-router";
 import { z } from "zod";
 
 import { ErrorAlert } from "@/components/alerts";
-import { FieldShell, fieldId, TextField } from "@/components/form/fields";
+import { CheckboxField, FieldShell, fieldId, TextField } from "@/components/form/fields";
 import { applyApiErrors } from "@/components/form/form-errors";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -19,6 +19,7 @@ const schema = z.object({
   name: z.string().trim().min(1, "can't be blank").max(64, "is too long (maximum is 64 characters)"),
   description: z.string().trim().min(1, "can't be blank"),
   instructions: z.string().trim().min(1, "can't be blank"),
+  listed_in_prompt: z.boolean(),
   editor_ids: z.array(z.string()),
 });
 
@@ -32,6 +33,7 @@ function skillFormValues(skill: Skill): SkillFormValues {
     name: skill.name,
     description: skill.description,
     instructions: skill.instructions,
+    listed_in_prompt: skill.listed_in_prompt,
     editor_ids: skill.editors.map((editor) => editor.id),
   };
 }
@@ -51,7 +53,7 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
     resolver: zodResolver(schema),
     defaultValues: skill
       ? skillFormValues(skill)
-      : { name: "", description: "", instructions: NEW_SKILL_INSTRUCTIONS, editor_ids: [] },
+      : { name: "", description: "", instructions: NEW_SKILL_INSTRUCTIONS, listed_in_prompt: true, editor_ids: [] },
   });
   const errors = form.formState.errors;
   const serverError = errors.root?.server?.message;
@@ -61,6 +63,7 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
       name: values.name,
       description: values.description,
       instructions: values.instructions,
+      listed_in_prompt: values.listed_in_prompt,
     };
     if (skill) input.lock_version = skill.lock_version;
     if (canManageEditors) input.editor_ids = values.editor_ids;
@@ -103,6 +106,13 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
           hint="Agents use this description to decide when the skill applies."
         />
       </div>
+
+      <CheckboxField
+        control={form.control}
+        name="listed_in_prompt"
+        label="List in agent prompts"
+        hint="Agents see this skill's name and description up front. Unlisted skills can still be found by search; unlist ones that are rarely needed."
+      />
 
       {canManageEditors ? (
         <Controller

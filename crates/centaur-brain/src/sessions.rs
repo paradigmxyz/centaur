@@ -1,10 +1,9 @@
-//! Which nanocode session holds each Centaur thread, and the custom system
-//! prompt the thread runs with.
+//! Which nanocode session holds each Centaur thread, and the prompt the
+//! thread runs with: its listed Console skills and custom system prompt.
 //!
 //! A thread gets a fresh UUIDv7 session id the first time it appears. Its
-//! first turn pins the custom system prompt it was submitted with (empty for
-//! none), and the thread keeps that prompt for life: a Console edit applies to
-//! new threads. With a database both live in `nanocode.thread_sessions`, so
+//! first turn pins the prompt it was submitted with (empty for none), and the
+//! thread keeps that prompt for life: a Console edit applies to new threads. With a database both live in `nanocode.thread_sessions`, so
 //! every brain process and restart resolves a thread to the same session and
 //! prompt; without one they live in memory. Neither changes once set, so
 //! lookups are cached.

@@ -58,8 +58,8 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
 pub use brain::{
-    BrainByteStream, BrainClient, BrainError, BrainEventStream, SystemPromptSource, ThreadStatus,
-    TurnInterrupt, TurnSubmitted,
+    BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill, SystemPromptSource,
+    ThreadStatus, TurnInterrupt, TurnPrompt, TurnSubmitted,
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
@@ -87,6 +87,9 @@ const EXECUTION_HANDOFF_DB_TIMEOUT: Duration = Duration::from_secs(5);
 /// it observes in that window.
 const PRE_SANDBOX_ORPHAN_GRACE: Duration = Duration::from_secs(120);
 const COMPONENT_SESSION_RUNTIME: &str = "session_runtime";
+/// The Code Mode connector that reads the Console skills a `nanocode` turn
+/// lists in its system prompt.
+const SKILLS_CONNECTOR: &str = "centaur_skills";
 const SANDBOX_REPOS_MOUNT_PATH: &str = "/home/agent/github";
 const PUBLIC_REPO_CACHE_SUBPATH: &str = "public";
 const CENTAUR_SKILL_DIRS_ENV: &str = "CENTAUR_SKILL_DIRS";
@@ -2231,18 +2234,24 @@ impl SessionRuntime {
             &lines[0],
         );
         let input_line = brain_input_line(&line)?;
-        let tool_token = self
+        let grant = self
             .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
             .await;
-        let system_prompt = self.brain_system_prompt(thread_key).await?;
+        let prompt = TurnPrompt {
+            system_prompt: self.brain_system_prompt(thread_key).await?,
+            skills: match &grant {
+                Some((_, grant)) => self.brain_prompt_skills(thread_key, grant).await,
+                None => Vec::new(),
+            },
+        };
         let submitted = brain
             .submit_turn(
                 thread_key,
                 &request_id,
                 input_line,
                 false,
-                tool_token.as_deref(),
-                system_prompt.as_deref(),
+                grant.as_ref().map(|(token, _)| token.as_str()),
+                &prompt,
             )
             .await?;
         info!(
@@ -2306,10 +2315,41 @@ impl SessionRuntime {
         })
     }
 
-    /// The Code Mode turn token for one `nanocode` turn, or `None` when the
-    /// turn gets no Code Mode tools: no signer is configured, the session has
-    /// no principal, or resolving its policy failed (the turn then still runs,
-    /// only without tools).
+    /// The Console skills listed in a `nanocode` turn's system prompt: the
+    /// listed skills the turn's principal may read, when the turn may call
+    /// the `centaur_skills` connector that reads them. Failing to load them
+    /// runs the turn without the list; the connector can still search.
+    async fn brain_prompt_skills(
+        &self,
+        thread_key: &ThreadKey,
+        grant: &TurnGrant,
+    ) -> Vec<PromptSkill> {
+        let Some(source) = self.system_prompts.as_ref() else {
+            return Vec::new();
+        };
+        if !grant.tools.allows(SKILLS_CONNECTOR) {
+            return Vec::new();
+        }
+        match source.prompt_skills(&grant.principal).await {
+            Ok(skills) => skills,
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_brain_prompt_skills_failed",
+                    thread_key = %thread_key,
+                    principal_id = %grant.principal,
+                    %error,
+                    "reading the prompt's Console skills failed; the turn runs without them"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// The Code Mode turn token for one `nanocode` turn and the grant it
+    /// carries, or `None` when the turn gets no Code Mode tools: no signer is
+    /// configured, the session has no principal, or resolving its policy
+    /// failed (the turn then still runs, only without tools).
     ///
     /// The token names the session's principal, the requesting user's
     /// principal (whose always-available OAuth credentials iron-proxy layers
@@ -2322,7 +2362,7 @@ impl SessionRuntime {
         session: &Session,
         execution_id: &str,
         metadata: Option<&Value>,
-    ) -> Option<String> {
+    ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
             .iron_control_principal
@@ -2352,7 +2392,7 @@ impl SessionRuntime {
             tools: codemode_tool_policy(policy.tool_filter()),
         };
         match signer.sign(&grant, unix_now_secs()) {
-            Ok((token, _)) => Some(token),
+            Ok((token, _)) => Some((token, grant)),
             Err(error) => {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -2450,7 +2490,14 @@ impl SessionRuntime {
             };
             let steer_request_id = brain::new_request_id();
             match brain
-                .submit_turn(thread_key, &steer_request_id, input_line, true, None, None)
+                .submit_turn(
+                    thread_key,
+                    &steer_request_id,
+                    input_line,
+                    true,
+                    None,
+                    &TurnPrompt::default(),
+                )
                 .await
             {
                 Ok(submitted) if submitted.steered => {}
@@ -7823,6 +7870,63 @@ mod tests {
         assert_eq!(
             prompts,
             [None, Some(json!("Answer in French.")), None, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_turns_with_code_mode_list_the_principals_prompt_skills() {
+        use centaur_codemode_protocol::token::testing;
+
+        struct Skills(Result<Vec<PromptSkill>, String>);
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for Skills {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+                assert_eq!(principal_id, "prn_test");
+                self.0.clone()
+            }
+        }
+
+        let skill = PromptSkill {
+            name: "incident-triage".to_owned(),
+            description: "Triage an incident.".to_owned(),
+        };
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = nanocode_test_thread_key();
+        let session = nanocode_test_session(&thread_key);
+        let (private, _) = testing::pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
+        let runs = [
+            (Some(Arc::clone(&signer)), Ok(vec![skill.clone()])),
+            // A turn without Code Mode cannot read them, so none are listed.
+            (None, Ok(vec![skill.clone()])),
+            (Some(signer), Err("the console database is down".to_owned())),
+        ];
+        for (signer, skills) in runs {
+            nanocode_test_runtime(&brain)
+                .with_codemode_token_signer(signer)
+                .with_system_prompt_source(Some(Arc::new(Skills(skills))))
+                .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+                .await
+                .expect("submit turn");
+        }
+        let skills = fake_brain
+            .recorded_turns()
+            .into_iter()
+            .map(|turn| turn.body.get("skills").cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            skills,
+            [
+                Some(json!([{ "name": "incident-triage", "description": "Triage an incident." }])),
+                None,
+                None,
+            ]
         );
     }
 

@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/lib/api";
 
 import { useSkillList, type SkillSummary, type SkillTab } from "../api";
-import { SkillTabs, VisibilityBadge } from "./SkillParts";
+import { SkillTabs, UnlistedBadge, VisibilityBadge } from "./SkillParts";
 
 const COPY = {
   directory: {
@@ -73,7 +73,12 @@ function SkillsIndex({ tab }: { tab: SkillTab }) {
           id: "visibility",
           header: "Visibility",
           className: "w-[15%] overflow-hidden",
-          cell: (skill) => <VisibilityBadge visibility={skill.visibility} />,
+          cell: (skill) => (
+            <span className="flex items-center gap-1">
+              <VisibilityBadge visibility={skill.visibility} />
+              <UnlistedBadge listed={skill.listed_in_prompt} />
+            </span>
+          ),
         }
       : {
           id: "author",
