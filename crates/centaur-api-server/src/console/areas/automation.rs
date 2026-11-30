@@ -10,7 +10,7 @@
 
 use active_record_encryption::ActiveRecordEncryption;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -40,7 +40,7 @@ use serde_json::{Value, json};
 use crate::{
     ApiError, AppState,
     console::{
-        guard::GuardedRoutes,
+        guard::{GuardedRoutes, SandboxDelegated},
         http::{ConsoleError, DataPayload, json_data},
         request::{ConsoleData, ConsoleQuery, nullable_field},
         sandbox::SandboxContext,
@@ -1820,8 +1820,7 @@ struct SkillData {
 
 /// A skill write's `data` attributes. Only the sandbox's create action permits
 /// `visibility`; every other action leaves it alone. `listed_in_prompt` is
-/// left to the console actions, which add it: a person decides what agents'
-/// prompts list, not an agent.
+/// added by the callers through [`listing`].
 fn skill_draft(data: &SkillData, lock_version: bool, visibility: bool) -> db::SkillDraft {
     let mut draft = db::SkillDraft {
         name: data.name.clone(),
@@ -1835,6 +1834,18 @@ fn skill_draft(data: &SkillData, lock_version: bool, visibility: bool) -> db::Sk
         draft.lock_version_supplied = true;
     }
     draft
+}
+
+/// The `listed_in_prompt` a skill write stores. Only a person lists a skill in
+/// agents' prompts: an agent's write, through the sandbox routes or a
+/// delegated Console session, unlists it, so an agent never puts text into
+/// other threads' prompts.
+fn listing(data: &SkillData, by_agent: bool) -> Option<bool> {
+    if by_agent {
+        Some(false)
+    } else {
+        data.listed_in_prompt
+    }
 }
 
 /// Content errors reported as `instructions`.
@@ -1931,11 +1942,12 @@ async fn skills_show(
 async fn skills_create(
     State(state): State<AppState>,
     user: ConsoleUser,
+    delegated: Option<Extension<SandboxDelegated>>,
     ConsoleData(data): ConsoleData<SkillData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
     let draft = db::SkillDraft {
-        listed_in_prompt: data.listed_in_prompt,
+        listed_in_prompt: listing(&data, delegated.is_some()),
         ..skill_draft(&data, false, false)
     };
     let editor_oids = data.editor_ids.clone().unwrap_or_default();
@@ -1948,6 +1960,7 @@ async fn skills_create(
 async fn skills_update(
     State(state): State<AppState>,
     user: ConsoleUser,
+    delegated: Option<Extension<SandboxDelegated>>,
     Path(id): Path<String>,
     ConsoleData(data): ConsoleData<SkillData>,
 ) -> Result<Response, ApiError> {
@@ -1959,7 +1972,7 @@ async fn skills_update(
         return Ok(record_not_found(SkillModel::not_found()));
     };
     let draft = db::SkillDraft {
-        listed_in_prompt: data.listed_in_prompt,
+        listed_in_prompt: listing(&data, delegated.is_some()),
         ..skill_draft(&data, true, false)
     };
     // Only the owner manages editors; an editor's write keeps them.
@@ -1992,13 +2005,16 @@ async fn skills_destroy(
 
 /// The four share and unshare routes: change the visibility, then reload the
 /// skill the write touched.
+/// Share or unshare a skill. An agent sharing a skill also unlists it (see
+/// [`listing`]).
 async fn set_shared(
     pool: &sqlx::PgPool,
     skill: &db::Skill,
     shared: bool,
+    by_agent: bool,
 ) -> Result<Option<db::Skill>, ApiError> {
     if shared {
-        db::share_skill(pool, skill.id).await
+        db::share_skill(pool, skill.id, by_agent).await
     } else {
         db::unshare_skill(pool, skill.id).await
     }
@@ -2012,8 +2028,9 @@ async fn console_shared(
     skill: &db::Skill,
     user: &ConsoleUser,
     shared: bool,
+    by_agent: bool,
 ) -> Result<Response, ApiError> {
-    let Some(skill) = set_shared(pool, skill, shared).await? else {
+    let Some(skill) = set_shared(pool, skill, shared, by_agent).await? else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
     skill_detail_response(pool, &skill, user, StatusCode::OK).await
@@ -2022,6 +2039,7 @@ async fn console_shared(
 async fn skills_share(
     State(state): State<AppState>,
     user: ConsoleUser,
+    delegated: Option<Extension<SandboxDelegated>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
@@ -2031,7 +2049,7 @@ async fn skills_share(
     let Some(skill) = skill else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
-    console_shared(&pool, &skill, &user, true).await
+    console_shared(&pool, &skill, &user, true, delegated.is_some()).await
 }
 
 async fn skills_unshare(
@@ -2053,7 +2071,7 @@ async fn skills_unshare(
     let Some(skill) = skill else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
-    console_shared(&pool, &skill, &user, false).await
+    console_shared(&pool, &skill, &user, false, false).await
 }
 
 async fn skill_editor_candidates(
@@ -2143,7 +2161,7 @@ async fn sandbox_shared(
     skill: &db::Skill,
     shared: bool,
 ) -> Result<Response, ApiError> {
-    let Some(skill) = set_shared(pool, skill, shared).await? else {
+    let Some(skill) = set_shared(pool, skill, shared, true).await? else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
     Ok(json_data(sandbox_author_payload(&skill)))
@@ -2364,7 +2382,10 @@ async fn sandbox_skills_update(
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
-    let draft = skill_draft(&data, true, false);
+    let draft = db::SkillDraft {
+        listed_in_prompt: listing(&data, true),
+        ..skill_draft(&data, true, false)
+    };
     match db::update_skill(&pool, &skill, draft, None).await {
         Ok(skill) => Ok(Json(DataPayload {
             data: sandbox_author_payload(&skill),
@@ -2874,12 +2895,15 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_skill_drafts_never_list_a_skill() {
+    fn only_a_persons_skill_write_lists_it() {
         let data: SkillData =
             serde_json::from_value(json!({ "listed_in_prompt": true })).expect("typed data");
         assert_eq!(data.listed_in_prompt, Some(true));
-        // Only the console actions add it; the shared draft leaves it out.
+        // The shared draft leaves it out; a person's write keeps it, and an
+        // agent's unlists the skill.
         assert_eq!(skill_draft(&data, true, true).listed_in_prompt, None);
+        assert_eq!(listing(&data, false), Some(true));
+        assert_eq!(listing(&data, true), Some(false));
     }
 
     fn skill() -> db::Skill {

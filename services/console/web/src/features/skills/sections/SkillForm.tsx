@@ -17,7 +17,7 @@ import { validationMessages } from "./helpers";
 
 const schema = z.object({
   name: z.string().trim().min(1, "can't be blank").max(64, "is too long (maximum is 64 characters)"),
-  description: z.string().trim().min(1, "can't be blank"),
+  description: z.string().trim().min(1, "can't be blank").max(1024, "is too long (maximum is 1024 characters)"),
   instructions: z.string().trim().min(1, "can't be blank"),
   listed_in_prompt: z.boolean(),
   editor_ids: z.array(z.string()),

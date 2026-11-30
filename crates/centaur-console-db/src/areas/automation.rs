@@ -1789,6 +1789,8 @@ fn workflow_scope(status: Option<&str>, queue: Option<&str>) -> String {
 
 /// The largest skill document, in bytes.
 pub const SKILL_MAX_DOCUMENT_BYTES: usize = 64 * 1024;
+/// The longest skill description, in characters.
+pub const SKILL_MAX_DESCRIPTION_CHARS: usize = 1024;
 /// Names a skill may not take.
 pub const SKILL_RESERVED_NAMES: [&str; 1] = ["search"];
 /// The message for a skill write based on stale content.
@@ -1949,22 +1951,16 @@ pub struct PromptSkill {
 /// principal, which refuses a principal that does not exist, so that lists
 /// nothing.
 pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
-    let viewer: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT users.id FROM principals \
-         LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
-         WHERE principals.id = $1",
-    )
-    .bind(principal_id)
-    .fetch_optional(pool)
-    .await?;
-    let Some(viewer_id) = viewer else {
-        return Ok(Vec::new());
-    };
+    // Without an active linked user, `users.id` is NULL and the catalog scope
+    // keeps only the shared skills.
     Ok(sqlx::query_as(&format!(
-        "SELECT skills.name, skills.description FROM skills \
-         WHERE {} AND skills.listed_in_prompt ORDER BY skills.name ASC",
-        catalog_scope_for(viewer_id)
+        "SELECT skills.name, skills.description FROM principals \
+         LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
+         JOIN skills ON {} AND skills.listed_in_prompt \
+         WHERE principals.id = $1 ORDER BY skills.name ASC",
+        catalog_scope("users.id")
     ))
+    .bind(principal_id)
     .fetch_all(pool)
     .await?)
 }
@@ -2263,8 +2259,9 @@ pub struct SkillAttributes<'a> {
         custom(skill_rules::name_not_reserved)
     )]
     pub name: &'a str,
-    // A present description.
-    #[garde(length(chars, min = 1))]
+    // A present description of at most 1024 characters: agents' prompts list
+    // it.
+    #[garde(length(chars, min = 1, max = SKILL_MAX_DESCRIPTION_CHARS))]
     pub description: &'a str,
     // The visibility, which only the sandbox's create action writes.
     #[garde(custom(skill_rules::visibility_included))]
@@ -2551,27 +2548,32 @@ async fn replace_skill_editors(
 }
 
 /// Share the skill, preserving `shared_at`.
-pub async fn share_skill(pool: &PgPool, skill_id: i64) -> Result<()> {
-    set_public(pool, skill_id, true).await
+/// Make the skill public; with `unlist`, also take it out of agents'
+/// prompts.
+pub async fn share_skill(pool: &PgPool, skill_id: i64, unlist: bool) -> Result<()> {
+    set_public(pool, skill_id, true, unlist).await
 }
 
 /// Make the skill private again.
 pub async fn unshare_skill(pool: &PgPool, skill_id: i64) -> Result<()> {
-    set_public(pool, skill_id, false).await
+    set_public(pool, skill_id, false, false).await
 }
 
 /// The one visibility write behind both; the optimistic lock is bumped only
 /// when an attribute actually changes.
-async fn set_public(pool: &PgPool, skill_id: i64, shared: bool) -> Result<()> {
+async fn set_public(pool: &PgPool, skill_id: i64, shared: bool, unlist: bool) -> Result<()> {
     sqlx::query(
         "UPDATE skills SET visibility = $2, \
              shared_at = CASE WHEN $2 = 'shared' THEN coalesce(shared_at, now()) ELSE NULL END, \
+             listed_in_prompt = listed_in_prompt AND NOT $4, \
              updated_at = now(), lock_version = lock_version + 1 \
-         WHERE id = $1 AND (visibility <> $2 OR (shared_at IS NULL) = $3)",
+         WHERE id = $1 AND (visibility <> $2 OR (shared_at IS NULL) = $3 \
+             OR (listed_in_prompt AND $4))",
     )
     .bind(skill_id)
     .bind(if shared { "shared" } else { "private" })
     .bind(shared)
+    .bind(unlist)
     .execute(pool)
     .await?;
     Ok(())

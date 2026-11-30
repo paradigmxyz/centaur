@@ -5,7 +5,8 @@
 //! share one database and run in parallel.
 
 use centaur_console_db::areas::automation::{
-    Skill, SkillDraft, add_skill_editor, archive_skill, create_skill, prompt_skills, update_skill,
+    SKILL_MAX_DESCRIPTION_CHARS, Skill, SkillDraft, SkillWriteError, add_skill_editor,
+    archive_skill, create_skill, prompt_skills, share_skill, skill_by_id, update_skill,
 };
 use sqlx::PgPool;
 
@@ -134,4 +135,45 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
     .unwrap();
     assert!(kept.listed_in_prompt);
     assert_eq!(listed(unlinked).await, [name("default"), name("shared")]);
+
+    // Sharing as an agent unlists the skill; sharing as a person keeps it.
+    let private = skill(&pool, owner, &name("private"), "private", true).await;
+    share_skill(&pool, private.id, false).await.unwrap();
+    assert!(
+        skill_by_id(&pool, private.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .listed_in_prompt
+    );
+    share_skill(&pool, private.id, true).await.unwrap();
+    assert!(
+        !skill_by_id(&pool, private.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .listed_in_prompt
+    );
+}
+
+#[tokio::test]
+async fn skill_descriptions_are_bounded() {
+    let Some(pool) = database().await else {
+        return;
+    };
+    let unique = format!("{:016x}", rand::random::<u64>());
+    let owner = user(&pool, &format!("long-{unique}@example.com"), "active").await;
+    let draft = |chars: usize| SkillDraft {
+        name: Some(format!("long-{chars}-{unique}")),
+        description: Some("x".repeat(chars)),
+        content: Some("# Instructions".to_owned()),
+        ..SkillDraft::default()
+    };
+    create_skill(&pool, owner, draft(SKILL_MAX_DESCRIPTION_CHARS), &[])
+        .await
+        .unwrap();
+    let error = create_skill(&pool, owner, draft(SKILL_MAX_DESCRIPTION_CHARS + 1), &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SkillWriteError::Invalid(_)), "{error:?}");
 }

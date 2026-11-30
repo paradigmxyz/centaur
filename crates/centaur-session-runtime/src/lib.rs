@@ -7371,8 +7371,6 @@ fn is_legacy_mcp_tool_host_execution(execution: &SessionExecution) -> bool {
         == Some(true)
 }
 
-/// The deployment tool filter as a Code Mode policy: comma-separated lists,
-/// where unset or empty means no restriction.
 /// The system prompt section listing Console skills, one line each; `None`
 /// when there are none.
 fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
@@ -7391,6 +7389,8 @@ fn prompt_skills_section(skills: &[PromptSkill]) -> Option<String> {
     Some(section)
 }
 
+/// The deployment tool filter as a Code Mode policy: comma-separated lists,
+/// where unset or empty means no restriction.
 fn codemode_tool_policy(filter: &ToolHostToolFilter) -> ToolPolicy {
     fn split(raw: Option<&str>) -> Option<Vec<String>> {
         let entries = raw?
@@ -7911,22 +7911,34 @@ mod tests {
         let session = nanocode_test_session(&thread_key);
         let (private, _) = testing::pair();
         let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
-        let blocked = SandboxSpec::new("test").env("TOOL_BLOCKLIST", SKILLS_CONNECTOR);
+        let spec = |env: Option<(&str, &str)>| match env {
+            Some((name, value)) => SandboxSpec::new("test").env(name, value),
+            None => SandboxSpec::new("test"),
+        };
+        let down = Err("the console database is down".to_owned());
         let runs = [
+            (Some(Arc::clone(&signer)), spec(None), listed.clone()),
             (
                 Some(Arc::clone(&signer)),
-                SandboxSpec::new("test"),
+                spec(Some(("TOOL_ALLOWLIST", "slack,centaur_skills"))),
                 listed.clone(),
             ),
-            // Without Code Mode, or with the connector blocked, the turn
-            // cannot read them, so none are listed.
-            (None, SandboxSpec::new("test"), listed.clone()),
-            (Some(Arc::clone(&signer)), blocked, listed),
+            // Without Code Mode, or with the connector blocked or not allowed,
+            // the turn cannot read them, so none are listed. Neither a failed
+            // read nor an empty list adds a section.
+            (None, spec(None), listed.clone()),
             (
-                Some(signer),
-                SandboxSpec::new("test"),
-                Err("the console database is down".to_owned()),
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_BLOCKLIST", SKILLS_CONNECTOR))),
+                listed.clone(),
             ),
+            (
+                Some(Arc::clone(&signer)),
+                spec(Some(("TOOL_ALLOWLIST", "slack"))),
+                listed,
+            ),
+            (Some(Arc::clone(&signer)), spec(None), down),
+            (Some(signer), spec(None), Ok(Vec::new())),
         ];
         for (signer, spec, skills) in runs {
             let pool =
@@ -7963,7 +7975,12 @@ mod tests {
             "{section}"
         );
         assert_eq!(rest, "Org rules.");
-        assert_eq!(prompts[1..], ["Org rules.", "Org rules.", "Org rules."]);
+        assert_eq!(prompts[1], prompts[0]);
+        assert!(
+            prompts[2..].iter().all(|prompt| prompt == "Org rules."),
+            "{prompts:?}"
+        );
+        assert_eq!(prompts.len(), 7);
     }
 
     #[tokio::test]
