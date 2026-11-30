@@ -120,7 +120,9 @@ async fn main() -> Result<()> {
         text_search: config.text_search,
         credentials: credentials.clone(),
         embeddings: embeddings.clone(),
-        jwt: Arc::new(query::JwtVerifier::new(&config)),
+        jwt: Arc::new(
+            query::JwtVerifier::new(&config).context("build company context JWT verifier")?,
+        ),
         custom_projection: config.custom_enabled.then(|| absurd.clone()),
     };
     let slack = SlackClient::new(&config)?;

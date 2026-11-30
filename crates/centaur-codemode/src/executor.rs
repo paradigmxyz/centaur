@@ -153,10 +153,7 @@ fn busy() -> Response {
 }
 
 fn policy(claims: &TurnClaims) -> Policy {
-    Policy {
-        allowlist: claims.tools.allowlist.clone(),
-        blocklist: claims.tools.blocklist.clone(),
-    }
+    claims.tools.clone()
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {

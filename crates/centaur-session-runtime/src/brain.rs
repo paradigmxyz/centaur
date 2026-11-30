@@ -323,6 +323,19 @@ pub trait SystemPromptSource: Send + Sync {
     async fn bot_system_prompt(&self, _bot_slug: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
+
+    /// The Console skills listed in agents' system prompts that
+    /// `principal_id` may read, composed before the deployment prompt.
+    async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// A Console skill listed in a `nanocode` thread's system prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptSkill {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

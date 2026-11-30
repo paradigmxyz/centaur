@@ -20,6 +20,8 @@ export interface SkillSummary {
   name: string;
   description: string;
   visibility: SkillVisibility;
+  /** Whether agents see the name and description in their system prompt. */
+  listed_in_prompt: boolean;
   author: string;
   owner: SkillUser;
   updated_at: string | null;
@@ -40,6 +42,7 @@ export interface SkillInput {
   name: string;
   description: string;
   instructions: string;
+  listed_in_prompt: boolean;
   lock_version?: number;
   /** Omit to keep the current editors (only owners may send it). */
   editor_ids?: string[];

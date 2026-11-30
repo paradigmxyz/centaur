@@ -1789,6 +1789,8 @@ fn workflow_scope(status: Option<&str>, queue: Option<&str>) -> String {
 
 /// The largest skill document, in bytes.
 pub const SKILL_MAX_DOCUMENT_BYTES: usize = 64 * 1024;
+/// The longest skill description, in characters.
+pub const SKILL_MAX_DESCRIPTION_CHARS: usize = 1024;
 /// Names a skill may not take.
 pub const SKILL_RESERVED_NAMES: [&str; 1] = ["search"];
 /// The message for a skill write based on stale content.
@@ -1806,6 +1808,8 @@ pub struct Skill {
     pub description: String,
     pub content: String,
     pub visibility: String,
+    /// Whether agents see the name and description in their system prompt.
+    pub listed_in_prompt: bool,
     pub lock_version: i32,
     pub created_at: String,
     pub updated_at: String,
@@ -1863,7 +1867,8 @@ const SKILL_SEARCH_QUERY: &str =
     "replace(plainto_tsquery('english', ?)::text, ' & ', ' | ')::tsquery";
 
 const SKILL_COLUMNS: &str = "skills.id, skills.user_id, skills.name, skills.description, \
-     skills.content, skills.visibility, skills.lock_version, users.name AS author_name, \
+     skills.content, skills.visibility, skills.listed_in_prompt, skills.lock_version, \
+     users.name AS author_name, \
      users.email AS author_email, \
      to_char(skills.created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as created_at, \
      to_char(skills.updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at";
@@ -1931,6 +1936,33 @@ pub async fn list_skills(
         .fetch_all(pool)
         .await?),
     }
+}
+
+/// A skill an agent's system prompt lists.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct PromptSkill {
+    pub name: String,
+    pub description: String,
+}
+
+/// The listed skills a principal's agents may read, by name: the catalog of
+/// the principal's active linked Console user, or only the shared skills when
+/// it has none. This is the catalog the sandbox skill API serves the same
+/// principal, which refuses a principal that does not exist, so that lists
+/// nothing.
+pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
+    // Without an active linked user, `users.id` is NULL and the catalog scope
+    // keeps only the shared skills.
+    Ok(sqlx::query_as(&format!(
+        "SELECT skills.name, skills.description FROM principals \
+         LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
+         JOIN skills ON {} AND skills.listed_in_prompt \
+         WHERE principals.id = $1 ORDER BY skills.name ASC",
+        catalog_scope("users.id")
+    ))
+    .bind(principal_id)
+    .fetch_all(pool)
+    .await?)
 }
 
 /// The skill a caller may read: by OID, or by name for the sandbox API.
@@ -2133,6 +2165,8 @@ pub struct SkillDraft {
     pub description: Option<String>,
     pub content: Option<String>,
     pub visibility: Option<String>,
+    /// `None` keeps the stored value (unlisted, for a new skill).
+    pub listed_in_prompt: Option<bool>,
     pub lock_version: Option<i32>,
     /// Whether the body named `lock_version` (an explicit stale check).
     pub lock_version_supplied: bool,
@@ -2225,8 +2259,9 @@ pub struct SkillAttributes<'a> {
         custom(skill_rules::name_not_reserved)
     )]
     pub name: &'a str,
-    // A present description.
-    #[garde(length(chars, min = 1))]
+    // A present description of at most 1024 characters: agents' prompts list
+    // it.
+    #[garde(length(chars, min = 1, max = SKILL_MAX_DESCRIPTION_CHARS))]
     pub description: &'a str,
     // The visibility, which only the sandbox's create action writes.
     #[garde(custom(skill_rules::visibility_included))]
@@ -2354,9 +2389,9 @@ pub async fn create_skill(
         .to_owned();
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO skills (user_id, name, description, content, visibility, shared_at, \
-             lock_version, created_at, updated_at) \
+             listed_in_prompt, lock_version, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, \
-             CASE WHEN $5 = 'shared' THEN now() ELSE NULL END, 0, now(), now()) \
+             CASE WHEN $5 = 'shared' THEN now() ELSE NULL END, $6, 0, now(), now()) \
          RETURNING id",
     )
     .bind(owner_id)
@@ -2364,6 +2399,7 @@ pub async fn create_skill(
     .bind(&description)
     .bind(&content)
     .bind(&visibility)
+    .bind(draft.listed_in_prompt.unwrap_or(false))
     .fetch_one(&mut *tx)
     .await?;
     let sql = format!(
@@ -2463,7 +2499,7 @@ pub async fn update_skill(
     let updated = sqlx::query(
         "UPDATE skills SET name = $2, description = $3, content = $4, visibility = $5, \
              shared_at = CASE WHEN $5 = 'shared' THEN coalesce(shared_at, now()) ELSE NULL END, \
-             lock_version = lock_version + 1, updated_at = now() \
+             listed_in_prompt = $7, lock_version = lock_version + 1, updated_at = now() \
          WHERE id = $1 AND lock_version = $6",
     )
     .bind(skill.id)
@@ -2472,6 +2508,7 @@ pub async fn update_skill(
     .bind(&content)
     .bind(visibility)
     .bind(expected)
+    .bind(draft.listed_in_prompt.unwrap_or(skill.listed_in_prompt))
     .execute(&mut *tx)
     .await?;
     if updated.rows_affected() == 0 {

@@ -225,12 +225,9 @@ fn host_rules(hosts: &[String]) -> Vec<Value> {
 fn jwt<T: Serialize>(claims: &T, secret: &str) -> Result<String, ApiError> {
     let mut header = Header::new(Algorithm::HS256);
     header.typ = Some("JWT".to_owned());
-    encode(
-        &header,
-        claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|_| ApiError::internal("JWT encoding failed"))
+    EncodingKey::from_secret(secret.as_bytes())
+        .and_then(|key| encode(&header, claims, &key))
+        .map_err(|_| ApiError::internal("JWT encoding failed"))
 }
 
 fn window_start(subject: &str, timestamp: i64, window: i64) -> i64 {
