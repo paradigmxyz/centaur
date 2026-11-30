@@ -6,9 +6,9 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(about = "Serve a Centaur hand that a nanocode brain drives")]
+#[command(about = "Serve a Centaur hand's workspace tools over HTTP")]
 struct Cli {
-    /// Address for the hand protocol.
+    /// Address for the tool HTTP server.
     #[arg(
         long,
         env = "CENTAUR_HAND_LISTEN",
@@ -32,7 +32,7 @@ struct Cli {
         value_name = "PATH"
     )]
     token_file: PathBuf,
-    /// Directory the brain's tools run in.
+    /// Directory the workspace tools run in.
     #[arg(
         long,
         env = "CENTAUR_HAND_WORKSPACE",
@@ -40,9 +40,6 @@ struct Cli {
         value_name = "PATH"
     )]
     workspace: PathBuf,
-    /// Name the brain sees. Defaults to the hostname.
-    #[arg(long, env = "CENTAUR_HAND_NAME", value_name = "NAME")]
-    name: Option<String>,
 }
 
 #[tokio::main]
@@ -58,7 +55,6 @@ async fn main() -> anyhow::Result<()> {
         health_listen: cli.health_listen,
         token_file: cli.token_file,
         workspace: cli.workspace,
-        name: cli.name,
     };
     let mut hand = centaur_hand::start(config).await?;
     tokio::select! {

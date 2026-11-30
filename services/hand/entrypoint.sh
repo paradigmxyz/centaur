@@ -3,15 +3,7 @@ set -euo pipefail
 
 home="${HOME:-/home/agent}"
 state="$home/.centaur"
-env_file="$state/env.sh"
 mkdir -p "$state" "$home/workspace"
-
-# The brain writes the lease's placeholder environment here. Keep an existing
-# file: a derived image or a previous lease may already have populated it.
-if [ ! -e "$env_file" ]; then
-    (umask 077 && : > "$env_file")
-fi
-export BASH_ENV="$env_file"
 
 # A hand runs as uid 1001, so it cannot update the system trust store. Compose a
 # writable bundle from the image's roots plus the certificate-only mount and

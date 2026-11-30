@@ -56,28 +56,20 @@ RUN groupadd --gid 1001 agent \
     && install --directory --owner=agent --group=agent \
         /home/agent/workspace /home/agent/.centaur /etc/centaur-hand
 
-# Every shell sees the lease's placeholder environment, and Git and gh present
-# those placeholders; the sidecar proxy replaces them on the wire. Git is forced
-# to HTTPS so a clone never tries a key the hand does not have.
+# Git is forced to HTTPS so a clone never tries an SSH key the hand does not
+# have, and gh delegates GitHub credentials to the sidecar proxy.
 RUN printf '%s\n' \
     '[url "https://github.com/"]' \
     '    insteadOf = git@github.com:' \
     '    insteadOf = ssh://git@github.com/' \
     '[credential "https://github.com"]' \
     '    helper = !gh auth git-credential' \
-    > /etc/gitconfig \
-    && printf '%s\n' \
-    '# Source the hand lease environment for login shells.' \
-    'if [ -n "${HOME:-}" ] && [ -r "$HOME/.centaur/env.sh" ]; then' \
-    '    . "$HOME/.centaur/env.sh"' \
-    'fi' \
-    > /etc/profile.d/centaur-env.sh
+    > /etc/gitconfig
 
 COPY --from=builder /usr/local/bin/centaur-hand /usr/local/bin/centaur-hand
 COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
 
-ENV HOME=/home/agent \
-    BASH_ENV=/home/agent/.centaur/env.sh
+ENV HOME=/home/agent
 WORKDIR /home/agent/workspace
 USER agent
 EXPOSE 7070 7071

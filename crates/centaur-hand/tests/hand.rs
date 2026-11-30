@@ -1,234 +1,345 @@
-//! The hand daemon served to a real nanocode brain-side attachment.
-
-use std::{future::Future, net::SocketAddr, path::PathBuf, pin::Pin, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use centaur_hand::{Config, RunningHand};
-use nanocode::{
-    AttachmentError, CodeModeHost, Runner, RunnerPool, RunnerStatus, tool_contract::ToolContext,
-};
-use serde_json::json;
+use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-const TOKEN: &str = "test-hand-token";
 
 struct Fixture {
     _dir: TempDir,
-    hand: RunningHand,
-    token: String,
     workspace: PathBuf,
+    token: String,
+    hand: RunningHand,
+    client: reqwest::Client,
 }
 
-async fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let token_file = dir.path().join("token");
-    std::fs::write(&token_file, TOKEN).expect("token file");
-    let workspace = dir.path().join("workspace");
-    let hand = centaur_hand::start(Config {
-        listen: SocketAddr::from(([127, 0, 0, 1], 0)),
-        health_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
-        token_file,
-        workspace: workspace.clone(),
-        name: Some("test-hand".into()),
-    })
-    .await
-    .expect("hand starts");
-    Fixture {
-        _dir: dir,
-        hand,
-        token: TOKEN.into(),
-        workspace,
-    }
-}
+impl Fixture {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let token_file = dir.path().join("token");
+        let token = "test-hand-token-secret".to_owned();
+        std::fs::write(&token_file, format!("{token}\n")).unwrap();
 
-fn hand_url(hand: &RunningHand) -> String {
-    format!("ws://{}", hand.listen())
-}
+        let hand = centaur_hand::start(Config {
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            health_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            token_file,
+            workspace: workspace.clone(),
+        })
+        .await
+        .expect("start hand daemon");
 
-/// Run a brain-side closure on nanocode's executor, which is not tokio.
-async fn on_nanocode<T, F>(work: F) -> T
-where
-    T: Send + 'static,
-    F: FnOnce() -> Pin<Box<dyn Future<Output = T> + Send>> + Send + 'static,
-{
-    tokio::task::spawn_blocking(move || {
-        let runtime = nanocode_executor::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("nanocode executor");
-        runtime.block_on(work())
-    })
-    .await
-    .expect("brain thread")
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn health_is_ready_and_a_shell_call_runs_in_the_workspace() {
-    let fixture = fixture().await;
-    assert_eq!(health_status(fixture.hand.health()).await, 200);
-
-    let url = hand_url(&fixture.hand);
-    let token = fixture.token.clone();
-    let workspace = fixture.workspace.clone();
-    let attached =
-        on_nanocode(move || Box::pin(async move { attach_and_run(url, token).await })).await;
-
-    match attached {
-        Ok(names) => {
-            assert!(names.iter().any(|name| name == "exec_command"), "{names:?}");
-            assert!(names.iter().any(|name| name == "Bash"), "{names:?}");
-            assert!(names.iter().any(|name| name == "Read"), "{names:?}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        Self {
+            _dir: dir,
+            workspace,
+            token,
+            hand,
+            client,
         }
-        Err(error) => panic!("brain attachment failed: {error}"),
     }
 
-    let file = workspace.join("f");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while !file.exists() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the hand never wrote {}",
-            file.display()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "hi");
-}
-
-async fn attach_and_run(url: String, token: String) -> Result<Vec<String>, String> {
-    let pool = RunnerPool::new();
-    let runner = Runner::connect(url.clone())
-        .token(token.clone())
-        .name("test-hand");
-    let handle = pool
-        .connect(runner)
-        .await
-        .map_err(|error| format!("pool attach: {error}"))?;
-    let info = handle.info();
-    if info.status != RunnerStatus::Ready {
-        return Err(format!("hand was not ready: {:?}", info.status));
-    }
-    if info.tool_count == 0 {
-        return Err("the hand advertised no tools".into());
-    }
-    handle
-        .disconnect()
-        .await
-        .map_err(|error| format!("pool disconnect: {error}"))?;
-
-    // A fresh attach proves the listener keeps serving after a disconnect.
-    let handle = pool
-        .connect(
-            Runner::connect(url.clone())
-                .token(token.clone())
-                .name("test-hand"),
-        )
-        .await
-        .map_err(|error| format!("pool reconnect: {error}"))?;
-
-    let executors = pool.code_mode_executors();
-    let host = executors
-        .connected("test-hand")
-        .map_err(|error| format!("hand host: {error}"))?;
-    let names = host
-        .tool_definitions("test-session")
-        .map_err(|error| format!("tool definitions: {error}"))?
-        .into_iter()
-        .map(|definition| definition.name().to_owned())
-        .collect::<Vec<_>>();
-    let context = ToolContext::new("test-model", "test-session", "test-call", &[], 4096);
-    let output = executors
-        .call_on(
-            "test-hand",
-            "Bash",
-            json!({"command": "printf hi > f"}),
-            context,
-        )
-        .await;
-    if !output.success {
-        return Err(format!("Bash failed: {:?}", output.output));
+    fn base_url(&self) -> String {
+        format!("http://{}", self.hand.listen())
     }
 
-    handle
-        .disconnect()
-        .await
-        .map_err(|error| format!("final disconnect: {error}"))?;
-    Ok(names)
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wrong_token_is_rejected() {
-    let fixture = fixture().await;
-    let url = hand_url(&fixture.hand);
-    let error = on_nanocode(move || {
-        Box::pin(async move {
-            let pool = RunnerPool::new();
-            pool.connect(
-                Runner::connect(url)
-                    .token("not-the-token")
-                    .name("wrong-token"),
-            )
+    async fn call_tool(&self, name: &str, body: Value) -> (u16, Value) {
+        let resp = self
+            .client
+            .post(format!("{}/tools/{name}", self.base_url()))
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
             .await
-            .map(drop)
-        })
-    })
-    .await
-    .expect_err("the hand accepted a wrong bearer");
-    assert!(
-        matches!(error, AttachmentError::Authentication(_)),
-        "unexpected attachment error: {error}"
-    );
+            .unwrap();
+        let status = resp.status().as_u16();
+        let json: Value = resp.json().await.unwrap();
+        (status, json)
+    }
+}
 
-    // The rejected connection did not take the hand down.
-    assert_eq!(health_status(fixture.hand.health()).await, 200);
-    let url = hand_url(&fixture.hand);
-    let token = fixture.token.clone();
-    let ok = on_nanocode(move || {
-        Box::pin(async move {
-            let pool = RunnerPool::new();
-            pool.connect(Runner::connect(url).token(token).name("after-reject"))
-                .await
-                .map(drop)
-        })
-    })
-    .await;
-    assert!(ok.is_ok(), "the hand rejected the right token: {ok:?}");
+fn extract_session_id(text: &str) -> Option<i64> {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Process running with session ID ") {
+            return rest.trim().parse().ok();
+        }
+    }
+    None
 }
 
 #[test]
-fn missing_or_empty_token_is_refused() {
-    let dir = tempfile::tempdir().expect("tempdir");
+fn read_token_validates_file() {
+    let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
     assert!(centaur_hand::read_token(&missing).is_err());
 
     let empty = dir.path().join("empty");
-    std::fs::write(&empty, "  \n").expect("empty token");
+    std::fs::write(&empty, "   \n").unwrap();
     assert!(centaur_hand::read_token(&empty).is_err());
 
     let token = dir.path().join("token");
-    std::fs::write(&token, "  token-value\n").expect("token");
+    std::fs::write(&token, "  token-value \n").unwrap();
     assert_eq!(centaur_hand::read_token(&token).unwrap(), "token-value");
 }
 
-async fn health_status(address: SocketAddr) -> u16 {
-    let mut stream = tokio::net::TcpStream::connect(address)
+#[tokio::test]
+async fn health_auth_and_tool_listing() {
+    let fixture = Fixture::start().await;
+
+    // Health endpoint requires no auth.
+    let health = fixture
+        .client
+        .get(format!("http://{}/healthz", fixture.hand.health()))
+        .send()
         .await
-        .expect("connect health");
-    stream
-        .write_all(
-            format!("GET /healthz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
+        .unwrap();
+    assert_eq!(health.status(), 200);
+    assert_eq!(health.text().await.unwrap(), "ok");
+
+    // Missing and wrong bearer tokens are rejected.
+    let unauth = fixture
+        .client
+        .get(format!("{}/tools", fixture.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let wrong = fixture
+        .client
+        .get(format!("{}/tools", fixture.base_url()))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), 401);
+
+    let wrong_post = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .bearer_auth("wrong-token")
+        .json(&json!({"cmd": "echo hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_post.status(), 401);
+
+    // Valid token returns tool descriptors.
+    let resp = fixture
+        .client
+        .get(format!("{}/tools", fixture.base_url()))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let tools: Vec<Value> = resp.json().await.unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"exec_command"), "{names:?}");
+    assert!(names.contains(&"write_stdin"), "{names:?}");
+    assert!(names.contains(&"apply_patch"), "{names:?}");
+    for tool in &tools {
+        assert!(tool["description"].is_string());
+        assert!(tool["input_schema"].is_object());
+    }
+}
+
+#[tokio::test]
+async fn unknown_tool_bad_json_and_body_cap() {
+    let fixture = Fixture::start().await;
+
+    let (status, _) = fixture.call_tool("does_not_exist", json!({})).await;
+    assert_eq!(status, 404);
+
+    let bad = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .bearer_auth(&fixture.token)
+        .header("content-type", "application/json")
+        .body("{not valid json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+
+    let oversized = "x".repeat(5 * 1024 * 1024);
+    let too_big = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .bearer_auth(&fixture.token)
+        .body(oversized)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), 413);
+}
+
+#[tokio::test]
+async fn exec_command_write_stdin_and_apply_patch_work() {
+    let fixture = Fixture::start().await;
+
+    // Simple command in workspace.
+    let (status, out) = fixture
+        .call_tool("exec_command", json!({"cmd": "pwd && echo hello_hand"}))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(out["success"], true);
+    let text = out["output"].as_str().unwrap();
+    assert!(text.contains("hello_hand"), "{text}");
+    assert!(
+        text.contains(&fixture.workspace.display().to_string()),
+        "{text}"
+    );
+
+    // Long command yields a session id; write_stdin polls it to completion.
+    let (status, out) = fixture
+        .call_tool(
+            "exec_command",
+            json!({"cmd": "sleep 1.0; echo polled_done", "yield_time_ms": 250}),
         )
-        .await
-        .expect("write health request");
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .await
-        .expect("read health response");
-    response
-        .split_whitespace()
-        .nth(1)
-        .and_then(|status| status.parse().ok())
-        .unwrap_or_else(|| panic!("unparsable health response: {response:?}"))
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(out["success"], true);
+    let session_id = extract_session_id(out["output"].as_str().unwrap())
+        .expect("expected session ID in yielded output");
+
+    let mut completed = false;
+    for _ in 0..10 {
+        let (status, poll) = fixture
+            .call_tool(
+                "write_stdin",
+                json!({"session_id": session_id, "chars": "", "yield_time_ms": 1000}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        assert_eq!(poll["success"], true);
+        let poll_text = poll["output"].as_str().unwrap();
+        if poll_text.contains("polled_done") && poll_text.contains("Process exited with code 0") {
+            completed = true;
+            break;
+        }
+    }
+    assert!(completed, "write_stdin did not see command completion");
+
+    // apply_patch edits files on disk.
+    let (status, patch) = fixture
+        .call_tool(
+            "apply_patch",
+            json!({
+                "input": "*** Begin Patch\n*** Add File: hello.txt\n+from patch\n*** End Patch\n"
+            }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(patch["success"], true, "{patch}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("hello.txt")).unwrap(),
+        "from patch\n"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_calls_run_concurrently() {
+    let fixture = Fixture::start().await;
+    let started = Instant::now();
+    let (a, b) = tokio::join!(
+        fixture.call_tool("exec_command", json!({"cmd": "sleep 0.4; echo one"})),
+        fixture.call_tool("exec_command", json!({"cmd": "sleep 0.4; echo two"})),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(a.0, 200);
+    assert_eq!(b.0, 200);
+    assert!(a.1["output"].as_str().unwrap().contains("one"));
+    assert!(b.1["output"].as_str().unwrap().contains("two"));
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "expected concurrent execution, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn client_disconnect_kills_only_that_calls_process() {
+    let fixture = Fixture::start().await;
+
+    // 1. Start a background session that should survive another call's cancellation.
+    let (status, bg) = fixture
+        .call_tool(
+            "exec_command",
+            json!({"cmd": "sleep 2.0; echo bg_survived", "yield_time_ms": 250}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    let bg_session_id =
+        extract_session_id(bg["output"].as_str().unwrap()).expect("expected background session id");
+
+    // 2. Start a foreground command over a dedicated HTTP client and abort the
+    //    request once the child writes its PID.
+    let pidfile = fixture.workspace.join("cancel.pid");
+    let cancel_cmd = format!("echo $$ > {}; exec sleep 30", pidfile.display());
+    let url = format!("{}/tools/exec_command", fixture.base_url());
+    let token = fixture.token.clone();
+    let cancel_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let req_task = tokio::spawn(async move {
+        let _ = cancel_client
+            .post(url)
+            .bearer_auth(token)
+            .json(&json!({"cmd": cancel_cmd, "yield_time_ms": 30000}))
+            .send()
+            .await;
+    });
+
+    let mut pid = None;
+    for _ in 0..80 {
+        if let Ok(contents) = std::fs::read_to_string(&pidfile)
+            && let Ok(parsed) = contents.trim().parse::<i32>()
+        {
+            pid = Some(parsed);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pid = pid.expect("foreground command never wrote pidfile");
+
+    // Disconnect the HTTP client by aborting the request task.
+    req_task.abort();
+    let _ = req_task.await;
+
+    // The foreground child process must exit promptly.
+    let mut exited = false;
+    for _ in 0..60 {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            exited = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        exited,
+        "child process {pid} was not terminated after client disconnect"
+    );
+
+    // 3. The unrelated background session must still complete cleanly.
+    let mut survived = false;
+    for _ in 0..10 {
+        let (status, poll) = fixture
+            .call_tool(
+                "write_stdin",
+                json!({"session_id": bg_session_id, "chars": "", "yield_time_ms": 1500}),
+            )
+            .await;
+        assert_eq!(status, 200);
+        let text = poll["output"].as_str().unwrap();
+        if text.contains("bg_survived") && text.contains("Process exited with code 0") {
+            survived = true;
+            break;
+        }
+    }
+    assert!(survived, "unrelated background session did not survive");
 }
