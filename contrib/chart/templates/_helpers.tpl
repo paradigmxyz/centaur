@@ -56,7 +56,7 @@ the database endpoint can resolve to.
 {{- else -}}
 {{- $external := $root.Values.externalDatabase -}}
 {{- if and (not $external.cidrs) (not $external.podSelector) -}}
-{{- fail "externalDatabase.cidrs or externalDatabase.podSelector must select the external database when postgres.enabled=false and networkPolicy.enabled=true" -}}
+{{- fail "externalDatabase.cidrs or externalDatabase.podSelector must select the external database when postgres.enabled=false" -}}
 {{- end -}}
 - to:
 {{- range $external.cidrs }}

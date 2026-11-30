@@ -1,7 +1,7 @@
 {{- /*
 Workflow discovery: imports workflow modules for api-rs so their code never runs
 there. api-rs sends the workflow env with each request. No secrets, read-only
-sources, and (under networkPolicy) reachable only from api-rs with no egress.
+sources, and reachable only from api-rs with no egress.
 It runs workflow code, so it is placed and isolated like a sandbox pod: it
 follows the sandbox.* values (not apiRs.extraEnv SESSION_SANDBOX_* overrides),
 minus the sandbox service account, which exists to grant credentials.
@@ -128,7 +128,6 @@ spec:
     - name: http
       port: 8090
       targetPort: http
-{{- if .Values.networkPolicy.enabled }}
 ---
 # The service is unauthenticated; this policy is its trust boundary.
 apiVersion: networking.k8s.io/v1
@@ -151,5 +150,4 @@ spec:
         - protocol: TCP
           port: 8090
   egress: []
-{{- end }}
 {{- end }}

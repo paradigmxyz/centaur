@@ -41,8 +41,7 @@ plus the enablement policy so disabled modules are not imported during
 discovery. (Run sandboxes import every module, as before.) The
 `workflow-discovery` Deployment, running the agent
 image, imports the workflow files afresh in a forked process for each request,
-with no credentials, no database, and, under `networkPolicy.enabled`, no
-outbound network. A pass that takes longer than 120 seconds is stopped and
+with no credentials, no database, and no outbound network. A pass that takes longer than 120 seconds is stopped and
 reported as failed.
 
 Module-level code that reads deployment config, such as a `SCHEDULE` whose

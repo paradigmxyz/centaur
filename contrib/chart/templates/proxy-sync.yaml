@@ -133,7 +133,6 @@ spec:
 {{ toYaml .Values.proxySync.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
-{{- if .Values.networkPolicy.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -167,4 +166,3 @@ spec:
           port: {{ .Values.proxySync.port }}
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
-{{- end }}

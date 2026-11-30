@@ -590,7 +590,7 @@ externalDatabase:
   textSearch: postgres
 ```
 
-`externalDatabase.cidrs` is required when `networkPolicy.enabled` is true,
+`externalDatabase.cidrs` (or `externalDatabase.podSelector`) is required
 because NetworkPolicy cannot match hostnames. Use the RDS DB subnet group's
 CIDRs, since the endpoint address moves on failover, or the Cloud SQL private IP
 as a `/32`. Control-plane pods and per-sandbox iron-proxies may reach only these

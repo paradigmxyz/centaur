@@ -260,7 +260,6 @@ spec:
                   items:
                     - key: {{ .Values.firewall.existingCaKeySecretKey | default "ca-key.pem" | quote }}
                       path: ca-key.pem
-{{- if .Values.networkPolicy.enabled }}
 ---
 # The executor runs untrusted cells: reachable only from the brain, and it may
 # reach only the tenancy iron-proxy (DNS is allowed namespace-wide).
@@ -371,5 +370,4 @@ spec:
       ports:
         - protocol: TCP
           port: 443
-{{- end }}
 {{- end }}

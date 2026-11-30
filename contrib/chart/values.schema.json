@@ -646,7 +646,6 @@
     "networkPolicy": {
       "type": "object",
       "properties": {
-        "enabled": { "type": "boolean" },
         "ingressSourceNamespaces": {
           "type": "array",
           "items": { "type": "string" }

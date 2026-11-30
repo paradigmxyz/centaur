@@ -85,7 +85,6 @@ roleRef:
   kind: ClusterRole
   name: {{ $clusterName }}
 ---
-{{- if .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -110,7 +109,6 @@ spec:
         - protocol: TCP
           port: {{ .Values.networkPolicy.apiServerPort }}
 ---
-{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
