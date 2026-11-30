@@ -1,6 +1,5 @@
 import { createHash } from 'node:crypto'
 import { createSlackbotV2 } from './index'
-import { resolveSlackBotUserId } from './slack-user'
 import type { SlackbotV2, SlackbotV2Options } from './types'
 import { errorMessage } from './utils'
 
@@ -10,6 +9,8 @@ export type ActiveSlackBotConfig = {
   name: string
   bot_token: string
   signing_secret: string
+  bot_user_id: string
+  app_id: string
   principal_id: string
   principal_foreign_id: string
 }
@@ -23,7 +24,6 @@ export type BotRegistryOptions = {
   baseOptions: SlackbotV2Options
   pollIntervalMs?: number
   createBot?: (options: SlackbotV2Options) => SlackbotV2
-  resolveBotUserId?: typeof resolveSlackBotUserId
 }
 
 export type BotRegistry = {
@@ -40,7 +40,16 @@ const UNKNOWN_SLUG_REFRESH_COOLDOWN_MS = 5_000
 
 function botFingerprint(bot: ActiveSlackBotConfig): string {
   return createHash('sha256')
-    .update(JSON.stringify([bot.slug, bot.name, bot.bot_token, bot.signing_secret]))
+    .update(
+      JSON.stringify([
+        bot.slug,
+        bot.name,
+        bot.bot_token,
+        bot.signing_secret,
+        bot.bot_user_id,
+        bot.app_id
+      ])
+    )
     .digest('hex')
 }
 
@@ -48,7 +57,6 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
   const { baseOptions } = options
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const createBot = options.createBot ?? createSlackbotV2
-  const resolveBotUserIdFn = options.resolveBotUserId ?? resolveSlackBotUserId
   const fetchFn = baseOptions.fetch ?? fetch
   const logger = baseOptions.logger
 
@@ -84,7 +92,7 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
     const seen = new Set<string>()
     for (const bot of active) {
       const slug = bot.slug.trim().toLowerCase()
-      if (!slug || !bot.bot_token || !bot.signing_secret) continue
+      if (!slug || !bot.bot_token || !bot.signing_secret || !bot.bot_user_id || !bot.app_id) continue
       seen.add(slug)
 
       const fingerprint = botFingerprint(bot)
@@ -92,12 +100,6 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
       if (existing?.fingerprint === fingerprint) continue
 
       try {
-        const botUserId = await resolveBotUserIdFn({
-          botToken: bot.bot_token,
-          slackApiUrl: baseOptions.slackApiUrl,
-          timeoutMs: baseOptions.slackApiTimeoutMs,
-          fetchFn: baseOptions.fetch
-        })
         const prefix = baseOptions.stateKeyPrefix
           ? `${baseOptions.stateKeyPrefix}:bot:${slug}`
           : `slackbotv2:bot:${slug}`
@@ -106,7 +108,7 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           botSlug: slug,
           botToken: bot.bot_token,
           signingSecret: bot.signing_secret,
-          botUserId,
+          botUserId: bot.bot_user_id,
           userName: slug,
           defaultHarnessType: 'nanocode',
           enabledHarnesses: ['nanocode'],
@@ -123,7 +125,8 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
         logger?.info('slackbotv2_bot_registered', {
           bot_slug: slug,
           bot_name: bot.name,
-          bot_user_id: botUserId
+          bot_user_id: bot.bot_user_id,
+          app_id: bot.app_id
         })
       } catch (error) {
         logger?.warn('slackbotv2_bot_register_failed', {

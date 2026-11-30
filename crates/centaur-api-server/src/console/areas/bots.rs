@@ -51,6 +51,10 @@ struct CreateBotBody {
     #[serde(default)]
     allowed_role_ids: Vec<String>,
     #[serde(default)]
+    slack_app_id: Option<String>,
+    #[serde(default)]
+    slack_bot_user_id: Option<String>,
+    #[serde(default)]
     slack_bot_token: Option<String>,
     #[serde(default)]
     slack_signing_secret: Option<String>,
@@ -78,6 +82,10 @@ struct UpdateBotBody {
     access_mode: Option<String>,
     #[serde(default)]
     allowed_role_ids: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    slack_app_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    slack_bot_user_id: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     slack_bot_token: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
@@ -266,6 +274,8 @@ async fn create_console_handler(
             system_prompt: body.system_prompt,
             access_mode: body.access_mode,
             allowed_role_ids,
+            slack_app_id: body.slack_app_id,
+            slack_bot_user_id: body.slack_bot_user_id,
             slack_bot_token: body.slack_bot_token,
             slack_signing_secret: body.slack_signing_secret,
             enabled: body.enabled,
@@ -301,6 +311,8 @@ async fn update_handler(
             system_prompt: body.system_prompt,
             access_mode: body.access_mode,
             allowed_role_ids,
+            slack_app_id: body.slack_app_id,
+            slack_bot_user_id: body.slack_bot_user_id,
             slack_bot_token: body.slack_bot_token,
             slack_signing_secret: body.slack_signing_secret,
             enabled: body.enabled,

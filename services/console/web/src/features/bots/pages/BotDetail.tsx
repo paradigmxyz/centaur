@@ -48,6 +48,8 @@ function BotDetail() {
     bot.allowed_roles.map((r) => r.id),
   );
   const [enabled, setEnabled] = useState(bot.enabled);
+  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id ?? "");
+  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id ?? "");
   const [slackBotToken, setSlackBotToken] = useState("");
   const [slackSigningSecret, setSlackSigningSecret] = useState("");
   const [saving, setSaving] = useState(false);
@@ -89,10 +91,12 @@ function BotDetail() {
     const secret = slackSigningSecret.trim();
     try {
       await updateBot(qc, bot.id, {
+        slack_app_id: slackAppId.trim() || null,
+        slack_bot_user_id: slackBotUserId.trim() || null,
         ...(token ? { slack_bot_token: token } : {}),
         ...(secret ? { slack_signing_secret: secret } : {}),
       });
-      toast.success("Slack credentials updated. slackbotv2 will pick up this bot automatically.");
+      toast.success("Slack settings updated. slackbotv2 will pick up changes automatically.");
     } catch (err) {
       setError(errorMessage(err));
     } finally {
@@ -176,6 +180,28 @@ function BotDetail() {
           <form onSubmit={onSaveSlack} className="space-y-3 border-t pt-4">
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
+                <Label htmlFor="slack-app-id">Slack App ID</Label>
+                <Input
+                  id="slack-app-id"
+                  required
+                  className="font-mono"
+                  placeholder="A0123456789"
+                  value={slackAppId}
+                  onChange={(e) => setSlackAppId(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="slack-bot-user-id">Slack Bot User ID</Label>
+                <Input
+                  id="slack-bot-user-id"
+                  required
+                  className="font-mono"
+                  placeholder="U0123456789"
+                  value={slackBotUserId}
+                  onChange={(e) => setSlackBotUserId(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
                 <Label htmlFor="slack-bot-token">Bot User OAuth Token</Label>
                 <Input
                   id="slack-bot-token"
@@ -196,12 +222,21 @@ function BotDetail() {
                 />
               </div>
             </div>
-            <div className="flex justify-end">
-              <Button
-                type="submit"
-                disabled={savingSlack || (!slackBotToken.trim() && !slackSigningSecret.trim())}
-              >
-                {savingSlack ? "Saving..." : "Save Slack credentials"}
+            <div className="flex items-center justify-between gap-2">
+              {bot.slack_app_id ? (
+                <a
+                  href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs text-primary hover:underline"
+                >
+                  Open in Slack App Dashboard ↗
+                </a>
+              ) : (
+                <span />
+              )}
+              <Button type="submit" disabled={savingSlack}>
+                {savingSlack ? "Saving..." : "Save Slack settings"}
               </Button>
             </div>
           </form>

@@ -22,6 +22,8 @@ export interface Bot {
   system_prompt: string | null;
   access_mode: "everyone" | "roles";
   allowed_roles: BotRoleRef[];
+  slack_app_id: string | null;
+  slack_bot_user_id: string | null;
   slack_configured: boolean;
   enabled: boolean;
   created_at: string;
@@ -57,6 +59,8 @@ export interface UpdateBotPayload {
   system_prompt?: string | null;
   access_mode?: "everyone" | "roles";
   allowed_role_ids?: string[];
+  slack_app_id?: string | null;
+  slack_bot_user_id?: string | null;
   slack_bot_token?: string | null;
   slack_signing_secret?: string | null;
   enabled?: boolean;
