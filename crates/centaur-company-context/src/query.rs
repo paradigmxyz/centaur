@@ -1184,17 +1184,17 @@ struct Claims {
 }
 
 impl JwtVerifier {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config) -> jsonwebtoken::errors::Result<Self> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.leeway = JWT_LEEWAY_SECONDS;
         validation.validate_nbf = true;
         validation.set_audience(&["centaur-sandbox", "centaur-api"]);
         validation.set_issuer(&["centaur-console"]);
         validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
-        Self {
-            key: DecodingKey::from_secret(config.jwt_signing_secret.as_bytes()),
+        Ok(Self {
+            key: DecodingKey::from_secret(config.jwt_signing_secret.as_bytes())?,
             validation,
-        }
+        })
     }
 
     /// The Console principal ID a valid token was issued for.
@@ -1348,7 +1348,7 @@ mod tests {
     }
 
     fn verifier() -> JwtVerifier {
-        JwtVerifier::new(&config(&[]))
+        JwtVerifier::new(&config(&[])).unwrap()
     }
 
     async fn fake_embeddings(Json(body): Json<Value>) -> Json<Value> {
@@ -1364,7 +1364,7 @@ mod tests {
         jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap()
     }

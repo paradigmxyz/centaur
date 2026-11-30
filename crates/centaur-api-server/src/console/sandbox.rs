@@ -332,13 +332,10 @@ pub(crate) fn verify_sandbox_token(
     validation.set_audience(&[&config.audience]);
     validation.set_issuer(&[&config.issuer]);
     validation.set_required_spec_claims(&["iss", "aud", "exp"]);
-    let claims = decode::<SandboxClaims>(
-        token,
-        &DecodingKey::from_secret(config.secret.as_bytes()),
-        &validation,
-    )
-    .ok()?
-    .claims;
+    let key = DecodingKey::from_secret(config.secret.as_bytes()).ok()?;
+    let claims = decode::<SandboxClaims>(token, &key, &validation)
+        .ok()?
+        .claims;
     // `iat` is verified when present (jsonwebtoken 11 does not).
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -451,7 +448,7 @@ mod tests {
             encode(
                 &Header::new(Algorithm::HS256),
                 &claims,
-                &EncodingKey::from_secret(config.secret.as_bytes()),
+                &EncodingKey::from_secret(config.secret.as_bytes()).unwrap(),
             )
             .unwrap()
         };

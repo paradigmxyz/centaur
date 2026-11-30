@@ -554,12 +554,17 @@ impl ApiAuthConfig {
             "secret_fingerprint": secret_fingerprint,
             "scope": scopes.join(" "),
         });
-        jsonwebtoken::encode(
-            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
-            &claims,
-            &jsonwebtoken::EncodingKey::from_secret(self.jwt_secret.as_bytes()),
-        )
-        .map_err(|error| ApiError::Internal(format!("failed to sign API client token: {error}")))
+        jsonwebtoken::EncodingKey::from_secret(self.jwt_secret.as_bytes())
+            .and_then(|key| {
+                jsonwebtoken::encode(
+                    &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+                    &claims,
+                    &key,
+                )
+            })
+            .map_err(|error| {
+                ApiError::Internal(format!("failed to sign API client token: {error}"))
+            })
     }
 
     /// Verifies an API client access token. The caller's capabilities are its
@@ -827,7 +832,7 @@ mod tests {
             encode(
                 &Header::new(Algorithm::HS256),
                 &claims,
-                &EncodingKey::from_secret(b"jwt-secret"),
+                &EncodingKey::from_secret(b"jwt-secret").unwrap(),
             )
             .unwrap()
         };
@@ -955,7 +960,7 @@ mod tests {
                 "iat": 1_600_000_000i64,
                 "exp": 1_600_000_100i64,
             }),
-            &EncodingKey::from_secret(b"jwt-secret"),
+            &EncodingKey::from_secret(b"jwt-secret").unwrap(),
         )
         .unwrap();
         let mut headers = HeaderMap::new();
