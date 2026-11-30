@@ -235,6 +235,19 @@ impl ThreadHands {
             Ok(lease) => lease,
             Err(message) => return ToolOutput::error(message),
         };
+        if lease.principal != token.principal {
+            warn!(
+                thread_key = %self.thread_key,
+                hand_id = %lease.hand_id,
+                lease_id = %lease.lease_id,
+                lease_principal = %lease.principal,
+                token_principal = %token.principal,
+                "refusing hand lease bound to another principal"
+            );
+            return ToolOutput::error(
+                "The hand service returned a lease for another principal; refusing to use it.",
+            );
+        }
         let base_url = lease.url.trim_end_matches('/').to_owned();
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
             return ToolOutput::error("The hand lease returned an unsupported hand URL.");
@@ -331,7 +344,11 @@ impl ThreadHands {
     }
 
     async fn touch(&self, lease_id: &str, bearer: &str) {
-        let url = format!("{}{LEASES_PATH}/{lease_id}/touch", self.hands.base_url);
+        let url = format!(
+            "{}{LEASES_PATH}/{}/touch",
+            self.hands.base_url,
+            urlencoding::encode(lease_id)
+        );
         let reply = http::post_json(
             &self.hands.client,
             &LEASE_SERVICE,
@@ -835,5 +852,80 @@ pub(crate) mod tests {
         let out = thread.checkout(None, &token).await;
         assert!(!out.success);
         assert!(thread.target_for(Some(&token)).is_none());
+    }
+
+    #[tokio::test]
+    async fn checkout_refuses_lease_for_another_principal_without_caching() {
+        let hand_addr = fake_hand("hand-secret", StatusCode::OK, json!([])).await;
+        let seen = Seen::default();
+        let api_addr = fake_api(
+            Some(json!({
+                "lease_id": "hls_wrong_prn",
+                "hand_id": "hnd_wrong_prn",
+                "size": "default",
+                "principal": "prn_other",
+                "url": format!("http://{hand_addr}"),
+                "token": "hand-secret",
+                "expires_at": "2099-01-01T00:00:00Z"
+            })),
+            200,
+            seen,
+        )
+        .await;
+
+        let hands = Arc::new(
+            Hands::new(
+                &format!("http://{api_addr}"),
+                tokio::runtime::Handle::current(),
+            )
+            .unwrap(),
+        );
+        let token = hands_token("prn_a", now_secs() + 600);
+        let other_token = hands_token("prn_other", now_secs() + 600);
+        let thread = hands.thread("slack:T:C:4", Arc::new(FixedTurns(None)));
+
+        let out = thread.checkout(None, &token).await;
+        assert!(!out.success);
+        assert!(thread.target_for(Some(&token)).is_none());
+        assert!(
+            thread.target_for(Some(&other_token)).is_none(),
+            "refused lease must not be cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn touch_url_encodes_lease_id_in_path() {
+        use axum::http::Uri;
+
+        let raw_paths: Arc<Mutex<Vec<String>>> = Arc::default();
+        let recorded = Arc::clone(&raw_paths);
+        let app = Router::new().route(
+            "/api/hands/leases/{id}/touch",
+            post(move |uri: Uri| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    recorded.lock().unwrap().push(uri.path().to_owned());
+                    (
+                        StatusCode::OK,
+                        Json(json!({"expires_at": "2099-01-01T00:00:00Z"})),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hands = Arc::new(
+            Hands::new(&format!("http://{addr}"), tokio::runtime::Handle::current()).unwrap(),
+        );
+        let thread = hands.thread("slack:T:C:5", Arc::new(FixedTurns(None)));
+        thread.touch("hls_a/b?c#d", "tok").await;
+        assert_eq!(
+            raw_paths.lock().unwrap().as_slice(),
+            &["/api/hands/leases/hls_a%2Fb%3Fc%23d/touch"]
+        );
     }
 }
