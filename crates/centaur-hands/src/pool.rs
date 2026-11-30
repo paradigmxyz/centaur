@@ -18,7 +18,9 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// cannot spin forever.
 const MAX_ACQUIRE_ATTEMPTS: usize = 4;
 
-/// Pool targets, lifetimes, and sweep cadence.
+/// Pool targets, lifetimes, and sweep cadence. Deployments set the sizes, the
+/// lease, and the cap ([`HandPoolConfig::new`]); the timings are fixed, and
+/// only tests change them.
 #[derive(Clone, Debug)]
 pub struct HandPoolConfig {
     pub pool_sizes: BTreeMap<HandSize, usize>,
@@ -39,6 +41,27 @@ pub struct HandPoolConfig {
     /// concurrent checkouts can briefly overshoot it. Kubernetes remains the
     /// hard boundary.
     pub max_hands: usize,
+}
+
+impl HandPoolConfig {
+    #[must_use]
+    pub fn new(
+        pool_sizes: BTreeMap<HandSize, usize>,
+        lease_duration: Duration,
+        max_hands: usize,
+    ) -> Self {
+        Self {
+            pool_sizes,
+            replenish_interval: Duration::from_secs(5),
+            sweep_interval: Duration::from_secs(15),
+            lease_duration,
+            cold_create_timeout: Duration::from_secs(60),
+            bind_timeout: Duration::from_secs(60),
+            warming_timeout: Duration::from_secs(300),
+            orphan_grace: Duration::from_secs(120),
+            max_hands,
+        }
+    }
 }
 
 /// Warm-pool replenishment, lease transitions, and orphan cleanup.

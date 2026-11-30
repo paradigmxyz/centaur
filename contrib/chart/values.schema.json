@@ -475,12 +475,7 @@
           }
         },
         "leaseSeconds": { "type": "integer", "minimum": 1 },
-        "maxHands": { "type": "integer", "minimum": 0 },
-        "replenishIntervalSeconds": { "type": "integer", "minimum": 1 },
-        "sweepIntervalSeconds": { "type": "integer", "minimum": 1 },
-        "coldCreateTimeoutSeconds": { "type": "integer", "minimum": 1 },
-        "warmingTimeoutSeconds": { "type": "integer", "minimum": 1 },
-        "orphanGraceSeconds": { "type": "integer", "minimum": 1 }
+        "maxHands": { "type": "integer", "minimum": 0 }
       }
     },
     "brain": {

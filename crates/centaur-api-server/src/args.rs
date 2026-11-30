@@ -237,20 +237,14 @@ impl Args {
                 pod_annotations: self.sandbox.pod_annotations()?,
             },
         );
-        let config = HandPoolConfig {
-            pool_sizes: BTreeMap::from([
+        let config = HandPoolConfig::new(
+            BTreeMap::from([
                 (HandSize::Default, self.hands.pool_default_size),
                 (HandSize::Large, self.hands.pool_large_size),
             ]),
-            replenish_interval: Duration::from_secs(self.hands.replenish_interval_secs),
-            sweep_interval: Duration::from_secs(self.hands.sweep_interval_secs),
-            lease_duration: Duration::from_secs(self.hands.lease_seconds),
-            cold_create_timeout: Duration::from_secs(self.hands.cold_create_timeout_secs),
-            bind_timeout: Duration::from_secs(self.hands.cold_create_timeout_secs),
-            warming_timeout: Duration::from_secs(self.hands.warming_timeout_secs),
-            orphan_grace: Duration::from_secs(self.hands.orphan_grace_secs),
-            max_hands: self.hands.max_hands,
-        };
+            Duration::from_secs(self.hands.lease_seconds),
+            self.hands.max_hands,
+        );
         info!(
             pool_default = self.hands.pool_default_size,
             pool_large = self.hands.pool_large_size,
@@ -1152,46 +1146,6 @@ struct HandsArgs {
         value_parser = clap::value_parser!(u16).range(1..)
     )]
     management_port: u16,
-    #[arg(
-        id = "hands_replenish_interval_seconds",
-        long = "hands-replenish-interval-seconds",
-        env = "CENTAUR_HANDS_REPLENISH_INTERVAL_SECONDS",
-        default_value_t = 5,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    replenish_interval_secs: u64,
-    #[arg(
-        id = "hands_sweep_interval_seconds",
-        long = "hands-sweep-interval-seconds",
-        env = "CENTAUR_HANDS_SWEEP_INTERVAL_SECONDS",
-        default_value_t = 30,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    sweep_interval_secs: u64,
-    #[arg(
-        id = "hands_cold_create_timeout_seconds",
-        long = "hands-cold-create-timeout-seconds",
-        env = "CENTAUR_HANDS_COLD_CREATE_TIMEOUT_SECONDS",
-        default_value_t = 60,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    cold_create_timeout_secs: u64,
-    #[arg(
-        id = "hands_warming_timeout_seconds",
-        long = "hands-warming-timeout-seconds",
-        env = "CENTAUR_HANDS_WARMING_TIMEOUT_SECONDS",
-        default_value_t = 300,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    warming_timeout_secs: u64,
-    #[arg(
-        id = "hands_orphan_grace_seconds",
-        long = "hands-orphan-grace-seconds",
-        env = "CENTAUR_HANDS_ORPHAN_GRACE_SECONDS",
-        default_value_t = 120,
-        value_parser = clap::value_parser!(u64).range(1..)
-    )]
-    orphan_grace_secs: u64,
 }
 
 #[derive(Debug, ClapArgs)]

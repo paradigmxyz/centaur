@@ -26,7 +26,7 @@ const consoleApi = ironControl.api
 const ECHO_HOST = 'api.openai.com'
 // Marks the secrets this file creates, so they can be found and removed.
 const LABELS = { e2e: 'hands' }
-// e2e/infra/values.yaml sets hands.leaseSeconds to 90 and sweeps every 5 s.
+// e2e/infra/values.yaml sets hands.leaseSeconds to 90; the pool sweeps every 15 s.
 const EXPIRY_TIMEOUT_MS = 4 * 60_000
 
 async function removeSwappedSecrets(): Promise<void> {

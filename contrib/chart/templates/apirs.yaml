@@ -398,16 +398,6 @@ spec:
               value: {{ .Values.hands.maxHands | quote }}
             - name: CENTAUR_HANDS_MANAGEMENT_PORT
               value: {{ .Values.ironProxy.service.managementPort | quote }}
-            - name: CENTAUR_HANDS_REPLENISH_INTERVAL_SECONDS
-              value: {{ .Values.hands.replenishIntervalSeconds | quote }}
-            - name: CENTAUR_HANDS_SWEEP_INTERVAL_SECONDS
-              value: {{ .Values.hands.sweepIntervalSeconds | quote }}
-            - name: CENTAUR_HANDS_COLD_CREATE_TIMEOUT_SECONDS
-              value: {{ .Values.hands.coldCreateTimeoutSeconds | quote }}
-            - name: CENTAUR_HANDS_WARMING_TIMEOUT_SECONDS
-              value: {{ .Values.hands.warmingTimeoutSeconds | quote }}
-            - name: CENTAUR_HANDS_ORPHAN_GRACE_SECONDS
-              value: {{ .Values.hands.orphanGraceSeconds | quote }}
 {{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "KUBERNETES_WORKFLOW_DIRS") }}
             - name: KUBERNETES_WORKFLOW_DIRS

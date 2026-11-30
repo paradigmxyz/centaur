@@ -359,11 +359,6 @@ hands:
   # Hand egress is the public internet only: the chart denies private
   # (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), and link-local
   # (169.254/16) ranges, plus the IPv4 entries of ironProxy.upstreamDenyCidrs.
-  replenishIntervalSeconds: 5
-  sweepIntervalSeconds: 30
-  coldCreateTimeoutSeconds: 60
-  warmingTimeoutSeconds: 300
-  orphanGraceSeconds: 120
 
 sandbox:
   image:
