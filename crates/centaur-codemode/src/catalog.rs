@@ -780,33 +780,7 @@ fn render(
 /// the connector's name exactly, so `google-docs` does not match `google_docs`.
 /// No policy, or neither list set, means every connector. Nothing here
 /// authorizes a credential: iron-proxy only injects what a principal holds.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub struct Policy {
-    #[serde(default)]
-    pub allowlist: Option<Vec<String>>,
-    #[serde(default)]
-    pub blocklist: Option<Vec<String>>,
-}
-
-impl Policy {
-    /// An allowlist only, from the CLI's `--tools` or the request's `tools`.
-    pub fn from_allowlist(names: Vec<String>) -> Self {
-        Self {
-            allowlist: Some(names),
-            blocklist: None,
-        }
-    }
-
-    /// Not blocklisted, and allowlisted when there is an allowlist.
-    pub fn allows(&self, name: &str) -> bool {
-        let listed = |entries: &Option<Vec<String>>| {
-            entries
-                .as_deref()
-                .is_some_and(|entries| entries.iter().any(|entry| entry == name))
-        };
-        !listed(&self.blocklist) && (self.allowlist.is_none() || listed(&self.allowlist))
-    }
-}
+pub use centaur_codemode_protocol::token::ToolPolicy as Policy;
 
 #[cfg(test)]
 mod tests {

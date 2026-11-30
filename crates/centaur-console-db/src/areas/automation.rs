@@ -1946,17 +1946,19 @@ pub struct PromptSkill {
 /// The listed skills a principal's agents may read, by name: the catalog of
 /// the principal's active linked Console user, or only the shared skills when
 /// it has none. This is the catalog the sandbox skill API serves the same
-/// principal.
-pub async fn prompt_skills(pool: &PgPool, principal_id: Option<i64>) -> Result<Vec<PromptSkill>> {
-    let viewer_id: Option<i64> = match principal_id {
-        Some(principal_id) => sqlx::query_scalar(
-            "SELECT users.id FROM principals JOIN users ON users.id = principals.console_user_id \
-             WHERE principals.id = $1 AND users.status = 'active'",
-        )
-        .bind(principal_id)
-        .fetch_optional(pool)
-        .await?,
-        None => None,
+/// principal, which refuses a principal that does not exist, so that lists
+/// nothing.
+pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
+    let viewer: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT users.id FROM principals \
+         LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
+         WHERE principals.id = $1",
+    )
+    .bind(principal_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(viewer_id) = viewer else {
+        return Ok(Vec::new());
     };
     Ok(sqlx::query_as(&format!(
         "SELECT skills.name, skills.description FROM skills \
@@ -2167,7 +2169,7 @@ pub struct SkillDraft {
     pub description: Option<String>,
     pub content: Option<String>,
     pub visibility: Option<String>,
-    /// `None` keeps the stored value (listed, for a new skill).
+    /// `None` keeps the stored value (unlisted, for a new skill).
     pub listed_in_prompt: Option<bool>,
     pub lock_version: Option<i32>,
     /// Whether the body named `lock_version` (an explicit stale check).
@@ -2400,7 +2402,7 @@ pub async fn create_skill(
     .bind(&description)
     .bind(&content)
     .bind(&visibility)
-    .bind(draft.listed_in_prompt.unwrap_or(true))
+    .bind(draft.listed_in_prompt.unwrap_or(false))
     .fetch_one(&mut *tx)
     .await?;
     let sql = format!(

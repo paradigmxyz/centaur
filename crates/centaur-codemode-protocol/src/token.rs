@@ -41,6 +41,14 @@ pub struct ToolPolicy {
 }
 
 impl ToolPolicy {
+    /// An allowlist only, from the CLI's `--tools` or the request's `tools`.
+    pub fn from_allowlist(names: Vec<String>) -> Self {
+        Self {
+            allowlist: Some(names),
+            blocklist: None,
+        }
+    }
+
     /// Not blocklisted, and allowlisted when there is an allowlist.
     pub fn allows(&self, name: &str) -> bool {
         let listed = |entries: &Option<Vec<String>>| {
@@ -298,21 +306,6 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tool_policies_allow_unblocked_listed_connectors() {
-        let policy = |allowlist: Option<&[&str]>, blocklist: Option<&[&str]>| ToolPolicy {
-            allowlist: allowlist.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
-            blocklist: blocklist.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
-        };
-        assert!(policy(None, None).allows("centaur_skills"));
-        assert!(policy(Some(&["centaur_skills"]), None).allows("centaur_skills"));
-        assert!(!policy(Some(&["slack"]), None).allows("centaur_skills"));
-        assert!(!policy(None, Some(&["centaur_skills"])).allows("centaur_skills"));
-        assert!(
-            !policy(Some(&["centaur_skills"]), Some(&["centaur_skills"])).allows("centaur_skills")
-        );
-    }
 
     fn grant() -> TurnGrant {
         TurnGrant {

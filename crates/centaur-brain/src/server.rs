@@ -124,10 +124,6 @@ struct SubmitRequest {
     /// blank when it has none. The thread's first turn pins it for life.
     #[serde(default)]
     system_prompt: Option<String>,
-    /// The Console skills the turn's principal may read that the system
-    /// prompt lists. The thread's first turn pins them with the custom prompt.
-    #[serde(default)]
-    skills: Vec<crate::prompt::Skill>,
 }
 
 async fn submit(
@@ -150,11 +146,8 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
-    // The thread's first turn pins its prompt for life.
-    let system_prompt = crate::prompt::thread(
-        &request.skills,
-        crate::prompt::custom(request.system_prompt.as_deref()).as_deref(),
-    );
+    // The thread's first turn pins its custom system prompt for life.
+    let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
         .thread(thread_key, Some(system_prompt.as_deref()))
         .await
@@ -1000,47 +993,6 @@ mod tests {
                 followed.contains(&format!("\"execution_id\":\"{execution}\"")),
                 "{execution}: {followed}"
             );
-        }
-    }
-
-    /// The first turn's listed skills are pinned with its custom prompt, after
-    /// the Code Mode instructions; a later turn's list does not replace them.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_first_turn_pins_its_listed_skills() {
-        let (brain, _, bodies) = brain_with_cells(None).await;
-        let thread = "slack:T:C:skills";
-        for (request_id, skill) in [("exe_1", "incident-triage"), ("exe_2", "weekly-report")] {
-            let (token, _) = brain.token(thread, now());
-            let (status, body) = brain
-                .submit_body(
-                    thread,
-                    json!({
-                        "request_id": request_id,
-                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "hi"}]}},
-                        "tool_token": token,
-                        "system_prompt": "Answer like a pirate.",
-                        "skills": [{ "name": skill, "description": "Use it." }],
-                    }),
-                )
-                .await;
-            assert_eq!(status, 200, "{body}");
-            events(&brain, thread, request_id).await;
-            let bodies = bodies.lock().unwrap();
-            let instructions = developer_texts(bodies.last().unwrap())
-                .into_iter()
-                .find(|text| text.contains(crate::prompt::BASE.trim()))
-                .expect("the instructions reach the model");
-            let tools = instructions
-                .find(centaur_codemode_protocol::tools::INSTRUCTIONS)
-                .unwrap();
-            let listed = instructions
-                .find("---\n\n[Console skills]\n")
-                .expect(&instructions);
-            let custom = instructions
-                .find("\n- incident-triage: Use it.\n\n---\n\nAnswer like a pirate.")
-                .expect(&instructions);
-            assert!(tools < listed && listed < custom, "{instructions}");
-            assert!(!instructions.contains("weekly-report"), "{instructions}");
         }
     }
 

@@ -5,7 +5,7 @@
 //! share one database and run in parallel.
 
 use centaur_console_db::areas::automation::{
-    PromptSkill, Skill, SkillDraft, create_skill, prompt_skills, update_skill,
+    Skill, SkillDraft, add_skill_editor, archive_skill, create_skill, prompt_skills, update_skill,
 };
 use sqlx::PgPool;
 
@@ -13,43 +13,39 @@ mod common;
 
 use common::database;
 
-async fn user(pool: &PgPool, email: &str) -> i64 {
+async fn user(pool: &PgPool, email: &str, status: &str) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO users (email, status, created_at, updated_at) \
-         VALUES ($1, 'active', now(), now()) RETURNING id",
+         VALUES ($1, $2, now(), now()) RETURNING id",
     )
     .bind(email)
+    .bind(status)
     .fetch_one(pool)
     .await
     .unwrap()
 }
 
-async fn principal(pool: &PgPool, foreign_id: &str, console_user_id: i64) -> i64 {
+async fn principal(pool: &PgPool, foreign_id: &str, console_user_id: Option<i64>, by: i64) -> i64 {
     sqlx::query_scalar(
         "INSERT INTO principals (foreign_id, name, kind, console_user_id, labels, created_by_id, \
              created_at, updated_at) \
-         VALUES ($1, 'Author', 'console_user', $2, '{}', $2, now(), now()) RETURNING id",
+         VALUES ($1, 'Principal', 'console_user', $2, '{}', $3, now(), now()) RETURNING id",
     )
     .bind(foreign_id)
     .bind(console_user_id)
+    .bind(by)
     .fetch_one(pool)
     .await
     .unwrap()
 }
 
-async fn skill(
-    pool: &PgPool,
-    owner: i64,
-    name: &str,
-    visibility: &str,
-    listed: Option<bool>,
-) -> Skill {
+async fn skill(pool: &PgPool, owner: i64, name: &str, visibility: &str, listed: bool) -> Skill {
     let draft = SkillDraft {
         name: Some(name.to_owned()),
         description: Some(format!("Use {name}.")),
         content: Some("# Instructions".to_owned()),
         visibility: Some(visibility.to_owned()),
-        listed_in_prompt: listed,
+        listed_in_prompt: Some(listed),
         ..SkillDraft::default()
     };
     create_skill(pool, owner, draft, &[])
@@ -63,45 +59,59 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
         return;
     };
     let unique = format!("{:016x}", rand::random::<u64>());
-    let owner = user(&pool, &format!("owner-{unique}@example.com")).await;
-    let other = user(&pool, &format!("other-{unique}@example.com")).await;
-    let principal = principal(&pool, &format!("console_user:{unique}"), owner).await;
+    let name = |label: &str| format!("{label}-{unique}");
+    let owner = user(&pool, &format!("owner-{unique}@example.com"), "active").await;
+    let other = user(&pool, &format!("other-{unique}@example.com"), "active").await;
+    let disabled = user(&pool, &format!("disabled-{unique}@example.com"), "disabled").await;
+    let linked = principal(&pool, &name("linked"), Some(owner), owner).await;
+    let unlinked = principal(&pool, &name("unlinked"), None, owner).await;
+    let inactive = principal(&pool, &name("inactive"), Some(disabled), owner).await;
 
-    let shared = skill(&pool, owner, &format!("shared-{unique}"), "shared", None).await;
-    assert!(shared.listed_in_prompt, "a new skill is listed by default");
-    let unlisted = skill(
+    let default = create_skill(
         &pool,
         owner,
-        &format!("unlisted-{unique}"),
-        "shared",
-        Some(false),
+        SkillDraft {
+            name: Some(name("default")),
+            description: Some("Use it.".to_owned()),
+            content: Some("# Instructions".to_owned()),
+            ..SkillDraft::default()
+        },
+        &[],
     )
-    .await;
-    assert!(!unlisted.listed_in_prompt);
-    skill(&pool, owner, &format!("mine-{unique}"), "private", None).await;
-    skill(&pool, other, &format!("theirs-{unique}"), "private", None).await;
+    .await
+    .unwrap();
+    assert!(!default.listed_in_prompt, "a new skill is unlisted");
+    skill(&pool, owner, &name("shared"), "shared", true).await;
+    skill(&pool, owner, &name("mine"), "private", true).await;
+    let edited = skill(&pool, other, &name("edited"), "private", true).await;
+    add_skill_editor(&pool, edited.id, owner).await.unwrap();
+    skill(&pool, other, &name("theirs"), "private", true).await;
+    let archived = skill(&pool, owner, &name("archived"), "shared", true).await;
+    archive_skill(&pool, archived.id).await.unwrap();
 
-    let listed = |skills: Vec<PromptSkill>| {
-        skills
+    let listed = async |principal: i64| {
+        prompt_skills(&pool, principal)
+            .await
+            .unwrap()
             .into_iter()
             .filter(|skill| skill.name.ends_with(&unique))
             .map(|skill| skill.name)
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        listed(prompt_skills(&pool, Some(principal)).await.unwrap()),
-        [format!("mine-{unique}"), format!("shared-{unique}")]
+        listed(linked).await,
+        [name("edited"), name("mine"), name("shared")]
     );
-    // Without a linked user, only shared skills.
-    assert_eq!(
-        listed(prompt_skills(&pool, None).await.unwrap()),
-        [format!("shared-{unique}")]
-    );
+    // Without an active linked user, only shared skills.
+    assert_eq!(listed(unlinked).await, [name("shared")]);
+    assert_eq!(listed(inactive).await, [name("shared")]);
+    // A principal that does not exist lists nothing.
+    assert_eq!(listed(-1).await, Vec::<String>::new());
 
     // Listing is an ordinary skill edit; leaving it out keeps it.
     let relisted = update_skill(
         &pool,
-        &unlisted,
+        &default,
         SkillDraft {
             listed_in_prompt: Some(true),
             ..SkillDraft::default()
@@ -123,8 +133,5 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
     .await
     .unwrap();
     assert!(kept.listed_in_prompt);
-    assert_eq!(
-        listed(prompt_skills(&pool, None).await.unwrap()),
-        [format!("shared-{unique}"), format!("unlisted-{unique}")]
-    );
+    assert_eq!(listed(unlinked).await, [name("default"), name("shared")]);
 }

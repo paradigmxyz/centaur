@@ -1794,8 +1794,9 @@ fn skill_detail<'a>(
 }
 
 /// The writable skill fields (`name`, `description`, `instructions`,
-/// `listed_in_prompt`, `lock_version`) plus the sandbox create action's `visibility` and the
-/// owner's `editor_ids`. Each handler reads only the fields it permits.
+/// `lock_version`) plus the console's `listed_in_prompt`, the sandbox create
+/// action's `visibility`, and the owner's `editor_ids`. Each handler reads
+/// only the fields it permits.
 #[derive(Debug, Default, serde::Deserialize)]
 struct SkillData {
     #[serde(default)]
@@ -1804,7 +1805,7 @@ struct SkillData {
     description: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
-    /// Absent keeps the current setting (listed, for a new skill).
+    /// Absent keeps the current setting (unlisted, for a new skill).
     #[serde(default)]
     listed_in_prompt: Option<bool>,
     /// Absent keeps the current optimistic lock check.
@@ -1818,13 +1819,14 @@ struct SkillData {
 }
 
 /// A skill write's `data` attributes. Only the sandbox's create action permits
-/// `visibility`; every other action leaves it alone.
+/// `visibility`; every other action leaves it alone. `listed_in_prompt` is
+/// left to the console actions, which add it: a person decides what agents'
+/// prompts list, not an agent.
 fn skill_draft(data: &SkillData, lock_version: bool, visibility: bool) -> db::SkillDraft {
     let mut draft = db::SkillDraft {
         name: data.name.clone(),
         description: data.description.clone(),
         content: data.instructions.clone(),
-        listed_in_prompt: data.listed_in_prompt,
         visibility: visibility.then(|| data.visibility.clone()).flatten(),
         ..db::SkillDraft::default()
     };
@@ -1932,7 +1934,10 @@ async fn skills_create(
     ConsoleData(data): ConsoleData<SkillData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let draft = skill_draft(&data, false, false);
+    let draft = db::SkillDraft {
+        listed_in_prompt: data.listed_in_prompt,
+        ..skill_draft(&data, false, false)
+    };
     let editor_oids = data.editor_ids.clone().unwrap_or_default();
     match db::create_skill(&pool, user.id, draft, &editor_oids).await {
         Ok(skill) => skill_detail_response(&pool, &skill, &user, StatusCode::CREATED).await,
@@ -1953,7 +1958,10 @@ async fn skills_update(
     let Some(skill) = skill else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
-    let draft = skill_draft(&data, true, false);
+    let draft = db::SkillDraft {
+        listed_in_prompt: data.listed_in_prompt,
+        ..skill_draft(&data, true, false)
+    };
     // Only the owner manages editors; an editor's write keeps them.
     let editor_oids = if skill.user_id == user.id {
         data.editor_ids.clone()
@@ -2147,7 +2155,6 @@ struct CatalogPayload<'a> {
     name: &'a str,
     description: &'a str,
     visibility: &'a str,
-    listed_in_prompt: bool,
     author: String,
     updated_at: &'a str,
     checksum: String,
@@ -2163,7 +2170,6 @@ impl<'a> CatalogPayload<'a> {
             name: skill.name.as_str(),
             description: skill.description.as_str(),
             visibility: skill.visibility.as_str(),
-            listed_in_prompt: skill.listed_in_prompt,
             author: skill.author_label(),
             updated_at: skill.updated_at.as_str(),
             checksum: db::skill_checksum(&skill.name, &skill.description, &skill.content),
@@ -2867,6 +2873,15 @@ mod tests {
         assert!(serde_json::from_value::<SkillData>(json!({ "lock_version": "1" })).is_err());
     }
 
+    #[test]
+    fn sandbox_skill_drafts_never_list_a_skill() {
+        let data: SkillData =
+            serde_json::from_value(json!({ "listed_in_prompt": true })).expect("typed data");
+        assert_eq!(data.listed_in_prompt, Some(true));
+        // Only the console actions add it; the shared draft leaves it out.
+        assert_eq!(skill_draft(&data, true, true).listed_in_prompt, None);
+    }
+
     fn skill() -> db::Skill {
         db::Skill {
             id: 7,
@@ -2959,7 +2974,6 @@ mod tests {
                 "name": "demo",
                 "description": "a skill",
                 "visibility": "shared",
-                "listed_in_prompt": true,
                 "author": "Ada",
                 "updated_at": "2026-01-10T12:01:00Z",
                 "checksum": db::skill_checksum(

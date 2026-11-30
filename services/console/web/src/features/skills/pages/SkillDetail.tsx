@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 
 import { archiveSkill, setSkillShared, userLabel, useSkill, type Skill } from "../api";
 import { skillsTabPath, toSentence, validationMessages } from "../sections/helpers";
-import { SkillMarkdown, UnlistedBadge, VisibilityBadge } from "../sections/SkillParts";
+import { SkillMarkdown, VisibilityBadge } from "../sections/SkillParts";
 
 export default function SkillDetailPage() {
   return (
@@ -39,7 +39,6 @@ function SkillDetail() {
           <div className="flex items-center gap-2">
             <h1 className="text-2xl font-semibold tracking-tight">{skill.name}</h1>
             <VisibilityBadge visibility={skill.visibility} />
-            <UnlistedBadge listed={skill.listed_in_prompt} />
           </div>
           <SkillActions skill={skill} />
         </div>

@@ -53,7 +53,7 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
     resolver: zodResolver(schema),
     defaultValues: skill
       ? skillFormValues(skill)
-      : { name: "", description: "", instructions: NEW_SKILL_INSTRUCTIONS, listed_in_prompt: true, editor_ids: [] },
+      : { name: "", description: "", instructions: NEW_SKILL_INSTRUCTIONS, listed_in_prompt: false, editor_ids: [] },
   });
   const errors = form.formState.errors;
   const serverError = errors.root?.server?.message;
@@ -111,7 +111,7 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
         control={form.control}
         name="listed_in_prompt"
         label="List in agent prompts"
-        hint="Agents see this skill's name and description up front. Unlisted skills can still be found by search; unlist ones that are rarely needed."
+        hint="Agents see the name and description of listed skills up front. Unlisted skills can still be found by search."
       />
 
       {canManageEditors ? (

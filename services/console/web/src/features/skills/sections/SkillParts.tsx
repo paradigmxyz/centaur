@@ -12,11 +12,6 @@ export function VisibilityBadge({ visibility }: { visibility: SkillVisibility })
   return visibility === "shared" ? <ResourceBadge>PUBLIC</ResourceBadge> : <RolePill>PRIVATE</RolePill>;
 }
 
-/** Marks a skill agents do not see in their system prompt. */
-export function UnlistedBadge({ listed }: { listed: boolean }) {
-  return listed ? null : <RolePill title="Not listed in agent prompts; agents find it by search">UNLISTED</RolePill>;
-}
-
 export function SkillTabs({ tab, q }: { tab: SkillTab; q: string }) {
   const { pathname } = useLocation();
   const tabs: { id: SkillTab; label: string }[] = [

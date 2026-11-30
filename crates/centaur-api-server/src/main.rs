@@ -177,7 +177,10 @@ impl SystemPromptSource for ConsoleSystemPrompt {
     }
 
     async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
-        let principal_id = centaur_console_db::decode_oid("prn", principal_id);
+        // The sandbox skill API refuses a principal it cannot decode.
+        let Some(principal_id) = centaur_console_db::decode_oid("prn", principal_id) else {
+            return Ok(Vec::new());
+        };
         centaur_console_db::areas::automation::prompt_skills(&self.0, principal_id)
             .await
             .map(|skills| {

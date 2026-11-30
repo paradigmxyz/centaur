@@ -66,9 +66,8 @@ pub struct Config {
 pub struct ThreadRef {
     pub key: String,
     pub session_id: String,
-    /// The prompt pinned by the thread's first turn (its listed skills and
-    /// custom system prompt), empty for none. `None` until then: such a
-    /// thread has never had a turn.
+    /// The custom system prompt pinned by the thread's first turn, empty for
+    /// none. `None` until then: such a thread has never had a turn.
     pub system_prompt: Option<String>,
 }
 
@@ -327,8 +326,8 @@ impl Brain {
         if let Some(open) = self.open_thread(&session_id) {
             return Ok(Some(open));
         }
-        let pinned = prompt::custom(Some(system_prompt));
-        let Some(thread) = self.open(&session_id, &thread.key, open, pinned).await? else {
+        let custom = prompt::custom(Some(system_prompt));
+        let Some(thread) = self.open(&session_id, &thread.key, open, custom).await? else {
             return Ok(None);
         };
         let thread = Arc::new(thread);
@@ -349,14 +348,14 @@ impl Brain {
             .cloned()
     }
 
-    /// Open a thread's session with its pinned prompt, or
+    /// Open a thread's session with its pinned custom system prompt, or
     /// `None` for [`Open::Existing`] when the session does not exist.
     async fn open(
         &self,
         session_id: &str,
         thread_key: &str,
         open: Open,
-        pinned: Option<String>,
+        custom: Option<String>,
     ) -> Result<Option<Thread>, Error> {
         let policy = Policy {
             restarts: TURN_RESTARTS,
@@ -388,7 +387,7 @@ impl Brain {
             tools = tools.tool(tool);
         }
         let tools = tools.build()?;
-        let instructions: Arc<str> = prompt::compose(pinned.as_deref()).into();
+        let instructions: Arc<str> = prompt::compose(custom.as_deref()).into();
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode tools.
         let runtime = Nanocode::builder()
@@ -430,7 +429,7 @@ impl Brain {
         nanocode_executor::spawn(pump);
         info!(
             session_id,
-            thread_prompt = pinned.is_some(),
+            custom_system_prompt = custom.is_some(),
             "opened session"
         );
         Ok(Some(Thread {
