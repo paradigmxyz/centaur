@@ -202,13 +202,12 @@ impl Args {
                     .collect(),
                 iron_proxy_image: proxy.image.clone(),
                 iron_proxy_image_pull_policy: proxy.image_pull_policy.clone(),
-                // Hand code drives its own sidecar, so the sidecar gets the
-                // hands' own bound rather than the shared iron-proxy default.
+                // Hand code drives its own sidecar, so the sidecar has the
+                // hands' own bound, independent of other iron-proxies.
                 iron_proxy_resources: resource_requirements(
                     self.hands.resources_proxy_json.as_deref(),
                     "CENTAUR_HANDS_RESOURCES_PROXY",
-                )?
-                .or_else(|| proxy.resources.clone()),
+                )?,
                 iron_proxy_env_from_secret_names: proxy.env_from_secret_names.clone(),
                 iron_proxy_extra_env: proxy.extra_env.clone(),
                 iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
@@ -1121,8 +1120,7 @@ struct HandsArgs {
         env = "CENTAUR_HANDS_RESOURCES_LARGE"
     )]
     resources_large_json: Option<String>,
-    /// Hand iron-proxy sidecar resources as JSON. Unset, the sidecar uses the
-    /// deployment's iron-proxy resources.
+    /// Hand iron-proxy sidecar resources as JSON.
     #[arg(
         id = "hands_resources_proxy",
         long = "hands-resources-proxy",
