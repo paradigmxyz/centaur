@@ -43,7 +43,10 @@ The token file is the lease credential. It is read once at startup and never
 logged. Do not pass it as an argument or bake it into an image.
 
 The hand's runtime environment comes from the pod spec (`hands.extraEnv`);
-there is no per-lease `env.sh`.
+there is no per-lease `env.sh`. `api-rs` rejects `hands.extraEnv` entries that
+attempt to override reserved daemon or proxy variables (`CENTAUR_HAND_*`,
+`HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `NO_PROXY`,
+`no_proxy`, `HOME`).
 
 `/entrypoint.sh` prepares the runtime before starting `centaur-hand`:
 
@@ -54,10 +57,14 @@ there is no per-lease `env.sh`.
   trust store.
 
 The image also configures Git in `/etc/gitconfig` to rewrite GitHub SSH URLs to
-HTTPS and to use `gh auth git-credential`. The credential helper sends whatever
-placeholder is in the environment; the pod's iron-proxy sidecar replaces it
-with the real credential on the wire. The image itself never contains a real
-secret.
+HTTPS and to use `gh auth git-credential`. For private GitHub clones/pushes or
+authenticated `gh` commands to work through the hand's `iron-proxy` sidecar,
+set `GITHUB_TOKEN` in `hands.extraEnv` to the principal's `iron-proxy` replace
+secret placeholder (`replace_config.proxy_value`, by convention the literal
+string `"GITHUB_TOKEN"` — never a real token). `gh` and `gh auth git-credential`
+send that placeholder in the `Authorization` header, and the pod's `iron-proxy`
+sidecar swaps it on the wire with the leased principal's real GitHub
+credential. The image itself never contains a real secret.
 
 ## Extending the image
 

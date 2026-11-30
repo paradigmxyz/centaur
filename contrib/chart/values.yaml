@@ -350,6 +350,14 @@ hands:
         cpu: "1"
         memory: 512Mi
   # Extra environment variables rendered onto the hand container.
+  # Reserved daemon and proxy variables (CENTAUR_HAND_*, HTTP(S)_PROXY /
+  # http(s)_proxy, NO_PROXY / no_proxy, HOME) are rejected at api-rs startup.
+  # For private GitHub HTTPS clones/pushes and `gh` CLI calls, set the
+  # principal's iron-proxy replace placeholder here (never a real secret); the
+  # hand's iron-proxy sidecar swaps the placeholder on the wire. By convention
+  # Centaur's GitHub replace secret uses `proxy_value: "GITHUB_TOKEN"`:
+  # extraEnv:
+  #   GITHUB_TOKEN: "GITHUB_TOKEN"
   extraEnv: {}
   # How long a thread's hand lives without use (default 72h, matching sandboxes).
   # A hand belongs to its thread and keeps its files and running processes across
