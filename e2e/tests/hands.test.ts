@@ -127,7 +127,7 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
   await eventually(`hand pod ${hands.podName(lease!.id)} to be deleted`, turnTimeoutMs, async () =>
     (await cluster.pod(hands.podName(lease!.id))) === undefined ? true : undefined
   )
-  const ready = await eventually('the default hand pool to refill', turnTimeoutMs, async () => {
+  const ready = await eventually('the hand pool to refill', turnTimeoutMs, async () => {
     const boxes = await hands.boxes('ready')
     return boxes.length === 1 ? boxes : undefined
   })
