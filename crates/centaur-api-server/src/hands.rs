@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     Json,
+    body::Body,
     extract::{Path, State},
     http::{HeaderMap, header},
 };
@@ -52,6 +53,9 @@ impl HandsRuntime {
     }
 }
 
+/// A lease request body is a size at most; anything larger is refused.
+const MAX_LEASE_BODY_BYTES: usize = 4096;
+
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct CreateHandLeaseRequest {
     #[serde(default)]
@@ -61,11 +65,13 @@ pub(crate) struct CreateHandLeaseRequest {
 pub(crate) async fn create_hand_lease(
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Option<Json<CreateHandLeaseRequest>>,
+    body: Body,
 ) -> Result<Json<HandLease>, ApiError> {
+    // Readiness and the token first: the body is read and parsed only for an
+    // authenticated caller, and then with a small bound.
     let hands = hands(&state)?;
     let claims = hands.claims(&headers)?;
-    let request = body.map(|Json(body)| body).unwrap_or_default();
+    let request = lease_request(body).await?;
     let lease = hands
         .pool
         .lease(LeaseRequest {
@@ -75,6 +81,17 @@ pub(crate) async fn create_hand_lease(
         })
         .await?;
     Ok(Json(lease))
+}
+
+async fn lease_request(body: Body) -> Result<CreateHandLeaseRequest, ApiError> {
+    let bytes = axum::body::to_bytes(body, MAX_LEASE_BODY_BYTES)
+        .await
+        .map_err(|_| ApiError::BadRequest("the lease request body is too large".to_owned()))?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(CreateHandLeaseRequest::default());
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| ApiError::BadRequest(format!("invalid lease request: {error}")))
 }
 
 /// Count a lease as used: push its expiry out. An expired or unknown lease is
@@ -100,4 +117,35 @@ fn hands(state: &AppState) -> Result<HandsRuntime, ApiError> {
     state
         .hands()
         .ok_or_else(|| ApiError::ServiceUnavailable("api-rs is still starting".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_lease_request_body_is_optional_small_and_strict() {
+        assert_eq!(
+            lease_request(Body::empty()).await.unwrap().size,
+            None,
+            "no body is the default size"
+        );
+        assert_eq!(lease_request(Body::from("  \n")).await.unwrap().size, None);
+        assert_eq!(
+            lease_request(Body::from(r#"{"size":"large"}"#))
+                .await
+                .unwrap()
+                .size,
+            Some(HandSize::Large)
+        );
+        assert!(matches!(
+            lease_request(Body::from("{not json")).await,
+            Err(ApiError::BadRequest(_))
+        ));
+        let oversized = format!(r#"{{"size":"default","pad":"{}"}}"#, "x".repeat(8192));
+        assert!(matches!(
+            lease_request(Body::from(oversized)).await,
+            Err(ApiError::BadRequest(_))
+        ));
+    }
 }

@@ -388,6 +388,10 @@ spec:
             - name: CENTAUR_HANDS_RESOURCES_LARGE
               value: {{ toJson .Values.hands.resources.large | quote }}
 {{- end }}
+{{- if .Values.hands.resources.proxy }}
+            - name: CENTAUR_HANDS_RESOURCES_PROXY
+              value: {{ toJson .Values.hands.resources.proxy | quote }}
+{{- end }}
             - name: CENTAUR_HANDS_LEASE_SECONDS
               value: {{ .Values.hands.leaseSeconds | quote }}
             - name: CENTAUR_HANDS_MAX_HANDS

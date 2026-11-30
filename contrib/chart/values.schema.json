@@ -470,7 +470,8 @@
           "type": "object",
           "properties": {
             "default": { "type": "object" },
-            "large": { "type": "object" }
+            "large": { "type": "object" },
+            "proxy": { "type": "object" }
           }
         },
         "leaseSeconds": { "type": "integer", "minimum": 1 },

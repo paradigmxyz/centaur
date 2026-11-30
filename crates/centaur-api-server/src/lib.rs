@@ -235,12 +235,15 @@ mod tests {
             let app = build_router_with_app_state(
                 AppState::unready(test_auth()).with_hands_enabled(true),
             );
+            // A malformed JSON body is never read before readiness and the
+            // token are checked.
             let response = app
                 .oneshot(
                     Request::builder()
                         .method(method)
                         .uri(uri)
-                        .body(Body::empty())
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{not json"))
                         .unwrap(),
                 )
                 .await

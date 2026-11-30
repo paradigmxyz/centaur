@@ -323,10 +323,10 @@ hands:
       size: 2
     large:
       size: 0
-  # Hand container resources per size (Kubernetes ResourceRequirements).
-  # Finite limits keep one agent-controlled shell from starving its node. The
-  # sidecar uses ironProxy.resources. Per-pod process limits are a kubelet
-  # setting (podPidsLimit).
+  # Hand container resources per size, and the hand's iron-proxy sidecar
+  # (Kubernetes ResourceRequirements). Finite limits keep one agent-controlled
+  # shell, and the proxy work it drives, from starving its node. Per-pod
+  # process limits are a kubelet setting (podPidsLimit).
   resources:
     default:
       requests:
@@ -342,6 +342,13 @@ hands:
       limits:
         cpu: "4"
         memory: 16Gi
+    proxy:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi
   # How long a thread's hand lives without use. A hand belongs to its thread
   # and keeps its files across turns; every checkout and turn that uses it
   # extends the lease to now + leaseSeconds, and the sweeper deletes a hand
