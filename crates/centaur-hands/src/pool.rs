@@ -484,7 +484,6 @@ impl HandPool {
         let expires_at = hand.lease_expires_at.ok_or(HandsError::NotFound)?;
         let principal = hand.principal.as_deref().ok_or(HandsError::NotFound)?;
         let token = self.infra.read_token(&hand.id).await?;
-        let env = self.infra.placeholders(principal).await?;
         let host = if pod_ip.contains(':') {
             format!("[{pod_ip}]")
         } else {
@@ -495,9 +494,8 @@ impl HandPool {
             hand_id: hand.id.clone(),
             size: hand.size(),
             principal: principal.to_owned(),
-            url: format!("ws://{host}:7070"),
+            url: format!("http://{host}:7070"),
             token,
-            env,
             expires_at,
         })
     }
@@ -865,13 +863,6 @@ mod tests {
                 .bound
                 .push((hand.id.clone(), principal.to_owned()));
             Ok(())
-        }
-
-        async fn placeholders(&self, principal: &str) -> HandsResult<BTreeMap<String, String>> {
-            Ok(BTreeMap::from([(
-                "GITHUB_TOKEN".to_owned(),
-                format!("placeholder-{principal}"),
-            )]))
         }
 
         async fn read_token(&self, id: &str) -> HandsResult<String> {

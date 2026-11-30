@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -127,15 +127,13 @@ pub struct HandLease {
     pub principal: String,
     pub url: String,
     pub token: String,
-    pub env: BTreeMap<String, String>,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
 }
 
 impl fmt::Debug for HandLease {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The token is the lease credential and env values are credentials'
-        // placeholders. Log only names, never either value.
+        // The token is the lease credential; never log it.
         formatter
             .debug_struct("HandLease")
             .field("lease_id", &self.lease_id)
@@ -143,7 +141,6 @@ impl fmt::Debug for HandLease {
             .field("size", &self.size)
             .field("principal", &self.principal)
             .field("url", &self.url)
-            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
             .finish()
     }
@@ -188,24 +185,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lease_debug_omits_the_token_and_env_values() {
+    fn lease_debug_omits_the_token() {
         let lease = HandLease {
             lease_id: "hls_test".to_owned(),
             hand_id: "hnd_test".to_owned(),
             size: HandSize::Default,
             principal: "prn_test".to_owned(),
-            url: "ws://127.0.0.1:7070".to_owned(),
+            url: "http://127.0.0.1:7070".to_owned(),
             token: "hand-secret-token".to_owned(),
-            env: BTreeMap::from([(
-                "GITHUB_TOKEN".to_owned(),
-                "placeholder-secret-value".to_owned(),
-            )]),
             expires_at: OffsetDateTime::now_utc(),
         };
         let debug = format!("{lease:?}");
         assert!(debug.contains("hls_test"));
-        assert!(debug.contains("GITHUB_TOKEN"));
         assert!(!debug.contains("hand-secret-token"));
-        assert!(!debug.contains("placeholder-secret-value"));
     }
 }

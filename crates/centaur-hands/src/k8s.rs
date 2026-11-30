@@ -93,9 +93,6 @@ pub trait HandInfra: Send + Sync {
     /// the proxy reports that principal's configuration applied. No requester
     /// is ever bound: a hand serves its thread's principal for its whole life.
     async fn bind_principal(&self, hand: &HandBox, principal: &str) -> HandsResult<()>;
-    /// The replace-secret placeholders the principal's tools send; never a
-    /// real secret.
-    async fn placeholders(&self, principal: &str) -> HandsResult<BTreeMap<String, String>>;
     async fn read_token(&self, id: &str) -> HandsResult<String>;
     async fn delete_hand(&self, id: &str, proxy_id: Option<&str>) -> HandsResult<()>;
     /// Delete hand pods and Secrets that no row owns, once they are older than
@@ -129,6 +126,7 @@ pub struct HandK8sConfig {
     pub bootstrap_principal: String,
     pub resources_default: Option<ResourceRequirements>,
     pub resources_large: Option<ResourceRequirements>,
+    pub extra_env: BTreeMap<String, String>,
     pub node_selector: BTreeMap<String, String>,
     pub tolerations: Vec<Toleration>,
     pub runtime_class_name: Option<String>,
@@ -317,22 +315,6 @@ impl HandInfra for KubernetesHandInfra {
         self.wait_for_proxy_principal_applied(hand, principal).await
     }
 
-    async fn placeholders(&self, principal: &str) -> HandsResult<BTreeMap<String, String>> {
-        let effective = self
-            .iron_control
-            .effective_config(principal)
-            .await
-            .map_err(|error| HandsError::Backend(format!("read principal config: {error}")))?;
-        Ok(effective
-            .secrets
-            .iter()
-            .filter_map(|secret| secret.replace.as_ref())
-            .map(|replace| replace.proxy_value.trim().to_owned())
-            .filter(|value| !value.is_empty() && !value.contains('='))
-            .map(|value| (value.clone(), value))
-            .collect())
-    }
-
     async fn read_token(&self, id: &str) -> HandsResult<String> {
         self.secret_value(id, "token").await
     }
@@ -509,10 +491,7 @@ impl KubernetesHandInfra {
                     fs_group_change_policy: Some("OnRootMismatch".to_owned()),
                     ..Default::default()
                 }),
-                containers: vec![
-                    self.hand_container(size, pod_name),
-                    self.proxy_container(secret_name),
-                ],
+                containers: vec![self.hand_container(size), self.proxy_container(secret_name)],
                 volumes: Some(vec![
                     secret_volume(
                         "hand-token",
@@ -563,32 +542,38 @@ impl KubernetesHandInfra {
         }
     }
 
-    fn hand_container(&self, size: HandSize, pod_name: &str) -> Container {
+    fn hand_container(&self, size: HandSize) -> Container {
         let resources = match size {
             HandSize::Default => self.config.resources_default.as_ref(),
             HandSize::Large => self.config.resources_large.as_ref(),
         };
         let proxy_url = format!("http://127.0.0.1:{PROXY_TUNNEL_PORT}");
+        let mut env_vars = BTreeMap::new();
+        for (name, value) in [
+            ("CENTAUR_HAND_LISTEN", format!("0.0.0.0:{HAND_PORT}")),
+            (
+                "CENTAUR_HAND_HEALTH_LISTEN",
+                format!("0.0.0.0:{HAND_HEALTH_PORT}"),
+            ),
+            ("CENTAUR_HAND_TOKEN_FILE", HAND_TOKEN_FILE.to_owned()),
+            ("CENTAUR_HAND_WORKSPACE", "/home/agent/workspace".to_owned()),
+            ("HTTP_PROXY", proxy_url.clone()),
+            ("HTTPS_PROXY", proxy_url.clone()),
+            ("http_proxy", proxy_url.clone()),
+            ("https_proxy", proxy_url),
+            ("NO_PROXY", "localhost,127.0.0.1".to_owned()),
+            ("no_proxy", "localhost,127.0.0.1".to_owned()),
+        ] {
+            env_vars.insert(name.to_owned(), env(name, &value));
+        }
+        for (name, value) in &self.config.extra_env {
+            env_vars.insert(name.clone(), env(name, value));
+        }
         Container {
             name: "hand".to_owned(),
             image: Some(self.config.image.clone()),
             image_pull_policy: self.config.image_pull_policy.clone(),
-            env: Some(vec![
-                env("CENTAUR_HAND_LISTEN", &format!("0.0.0.0:{HAND_PORT}")),
-                env(
-                    "CENTAUR_HAND_HEALTH_LISTEN",
-                    &format!("0.0.0.0:{HAND_HEALTH_PORT}"),
-                ),
-                env("CENTAUR_HAND_TOKEN_FILE", HAND_TOKEN_FILE),
-                env("CENTAUR_HAND_WORKSPACE", "/home/agent/workspace"),
-                env("CENTAUR_HAND_NAME", pod_name),
-                env("HTTP_PROXY", &proxy_url),
-                env("HTTPS_PROXY", &proxy_url),
-                env("http_proxy", &proxy_url),
-                env("https_proxy", &proxy_url),
-                env("NO_PROXY", "localhost,127.0.0.1"),
-                env("no_proxy", "localhost,127.0.0.1"),
-            ]),
+            env: Some(env_vars.into_values().collect()),
             ports: Some(vec![
                 container_port("hand", HAND_PORT),
                 container_port("health", HAND_HEALTH_PORT),

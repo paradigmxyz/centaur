@@ -233,6 +233,7 @@ impl Args {
                     self.hands.resources_large_json.as_deref(),
                     "CENTAUR_HANDS_RESOURCES_LARGE",
                 )?,
+                extra_env: self.hands.extra_env()?,
                 node_selector: self.sandbox.node_selector()?,
                 tolerations: self.sandbox.tolerations()?,
                 runtime_class_name: clean_optional_value(
@@ -1128,11 +1129,19 @@ struct HandsArgs {
         env = "CENTAUR_HANDS_RESOURCES_PROXY"
     )]
     resources_proxy_json: Option<String>,
+    /// Extra environment variables rendered onto the hand container, as a JSON
+    /// object of string key/value pairs.
+    #[arg(
+        id = "hands_extra_env",
+        long = "hands-extra-env",
+        env = "CENTAUR_HANDS_EXTRA_ENV"
+    )]
+    extra_env_json: Option<String>,
     #[arg(
         id = "hands_lease_seconds",
         long = "hands-lease-seconds",
         env = "CENTAUR_HANDS_LEASE_SECONDS",
-        default_value_t = 3600,
+        default_value_t = 259_200,
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     lease_seconds: u64,
@@ -1153,6 +1162,24 @@ struct HandsArgs {
         value_parser = clap::value_parser!(u16).range(1..)
     )]
     management_port: u16,
+}
+
+impl HandsArgs {
+    fn extra_env(&self) -> Result<BTreeMap<String, String>, ServerError> {
+        let Some(raw) = self
+            .extra_env_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        else {
+            return Ok(BTreeMap::new());
+        };
+        serde_json::from_str::<BTreeMap<String, String>>(raw).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "CENTAUR_HANDS_EXTRA_ENV must be a JSON object of string key/value pairs: {error}"
+            ))
+        })
+    }
 }
 
 #[derive(Debug, ClapArgs)]
@@ -4844,6 +4871,27 @@ mod tests {
         assert_eq!(
             placeholders.get("NOUS_API_KEY").map(String::as_str),
             Some("NOUS_API_KEY")
+        );
+    }
+
+    #[test]
+    fn hands_defaults_to_72h_lease_and_parses_extra_env() {
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--hands-extra-env",
+            r#"{"FOO":"bar","GH_TOKEN":"placeholder"}"#,
+        ])
+        .unwrap();
+
+        assert_eq!(args.hands.lease_seconds, 259_200);
+        assert_eq!(
+            args.hands.extra_env().unwrap(),
+            BTreeMap::from([
+                ("FOO".to_owned(), "bar".to_owned()),
+                ("GH_TOKEN".to_owned(), "placeholder".to_owned()),
+            ])
         );
     }
 }

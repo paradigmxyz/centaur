@@ -5,7 +5,7 @@
 //! one to a thread, binding its proxy once to the thread's principal. The
 //! thread keeps the hand across turns while it is used; an unused lease
 //! expires and the hand is deleted, never reused. Credentials stay in the
-//! proxy: a lease carries only the principal's replace placeholders.
+//! proxy; the hand container gets its environment only from its pod spec.
 
 mod k8s;
 mod model;
