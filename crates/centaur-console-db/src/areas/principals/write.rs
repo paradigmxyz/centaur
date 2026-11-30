@@ -427,13 +427,21 @@ pub async fn create_principal(
     write: &PrincipalWrite,
     created_by: i64,
 ) -> Result<super::PrincipalView> {
-    let draft = PrincipalDraft::new(write.foreign_id.clone(), created_by);
     let mut tx = pool.begin().await?;
-    let row = persist_principal(&mut tx, draft, write, true).await?;
+    let row = create_principal_in_tx(&mut tx, write, created_by).await?;
     tx.commit().await?;
     load_principal_view(pool, row.id)
         .await?
         .ok_or_else(|| PrincipalError::Internal("principal vanished after create".to_owned()))
+}
+
+pub(crate) async fn create_principal_in_tx(
+    conn: &mut PgConnection,
+    write: &PrincipalWrite,
+    created_by: i64,
+) -> Result<PrincipalRow> {
+    let draft = PrincipalDraft::new(write.foreign_id.clone(), created_by);
+    persist_principal(conn, draft, write, true).await
 }
 
 pub async fn upsert_principal(
@@ -488,21 +496,25 @@ async fn upsert_principal_once(
 
 pub async fn delete_principal(pool: &PgPool, view: &super::PrincipalView) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let id = view.row.id;
+    delete_principal_in_tx(&mut tx, view.row.id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_principal_in_tx(conn: &mut PgConnection, id: i64) -> Result<()> {
     sqlx::query("DELETE FROM grants WHERE principal_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM principal_roles WHERE principal_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
     sqlx::query("DELETE FROM slack_channel_permissions WHERE principal_id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-    model::delete::<model::Principal, _>(&mut *tx, id).await?;
-    tx.commit().await?;
+    model::delete::<model::Principal, _>(conn, id).await?;
     Ok(())
 }
 

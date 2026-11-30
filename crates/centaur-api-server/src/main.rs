@@ -168,6 +168,13 @@ impl SystemPromptSource for ConsoleSystemPrompt {
             .await
             .map_err(|error| error.to_string())
     }
+
+    async fn bot_system_prompt(&self, bot_slug: &str) -> Result<Option<String>, String> {
+        centaur_console_db::areas::bots::find_bot_runtime_by_slug(&self.0, bot_slug)
+            .await
+            .map(|bot| bot.and_then(|b| b.system_prompt))
+            .map_err(|error| error.to_string())
+    }
 }
 
 async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), ServerError> {

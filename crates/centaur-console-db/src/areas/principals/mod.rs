@@ -38,6 +38,7 @@ pub use write::{
     replace_slack_channel_permissions, upsert_principal, upsert_role,
     upsert_slack_channel_permission,
 };
+pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx};
 
 use std::collections::BTreeMap;
 
@@ -121,6 +122,7 @@ pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
     "github_user",
     "teams_user",
     "teams_conversation",
+    "bot",
 ];
 
 /// The model's opaque-id prefixes, which a `foreign_id` must not shadow.

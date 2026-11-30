@@ -237,6 +237,8 @@ console_models! {
     Skill: "skills", "skl", "Skill", false, None;
     /// `SlackChannelPermission`
     SlackChannelPermission: "slack_channel_permissions", "scp", "SlackChannelPermission", false, None;
+    /// `Bot`
+    Bot: "bots", "bot", "Bot", false, None;
 }
 
 #[cfg(test)]

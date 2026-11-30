@@ -1,0 +1,132 @@
+import { Link } from "react-router";
+
+import { ErrorAlert } from "@/components/alerts";
+import { ControlTabs } from "@/components/control-tabs";
+import { DataTable, type Column } from "@/components/data-table";
+import { PageHeader } from "@/components/page-header";
+import { RequireAccess } from "@/components/require-access";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { errorMessage } from "@/lib/api";
+
+import { useBotList, type Bot } from "../api";
+
+const linkClass = "text-primary hover:underline";
+
+const columns: Column<Bot>[] = [
+  {
+    id: "name",
+    header: "Bot",
+    className: "whitespace-nowrap",
+    cell: (bot) => (
+      <div>
+        <Link to={`/console/bots/${bot.id}`} className={`font-medium ${linkClass}`}>
+          {bot.name}
+        </Link>
+        <div className="mt-0.5 font-mono text-xs text-muted-foreground">@{bot.slug}</div>
+      </div>
+    ),
+  },
+  {
+    id: "principal",
+    header: "Principal",
+    className: "font-mono text-[13px] whitespace-nowrap",
+    cell: (bot) => (
+      <Link to={`/console/principals/${bot.principal_id}`} className={linkClass}>
+        {bot.principal_foreign_id}
+      </Link>
+    ),
+  },
+  {
+    id: "access",
+    header: "Invokable by",
+    cell: (bot) =>
+      bot.access_mode === "everyone" ? (
+        <Badge variant="secondary">Everyone</Badge>
+      ) : bot.allowed_roles.length > 0 ? (
+        <div className="flex flex-wrap gap-1">
+          {bot.allowed_roles.map((role) => (
+            <Badge key={role.id} variant="outline">
+              {role.name || role.foreign_id || role.id}
+            </Badge>
+          ))}
+        </div>
+      ) : (
+        <span className="text-xs text-muted-foreground">No roles selected</span>
+      ),
+  },
+  {
+    id: "slack",
+    header: "Slack App",
+    className: "font-mono text-xs whitespace-nowrap",
+    cell: (bot) => (
+      <div>
+        <div>{bot.slack_app_id}</div>
+        <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
+      </div>
+    ),
+  },
+  {
+    id: "status",
+    header: "Status",
+    className: "whitespace-nowrap",
+    cell: (bot) =>
+      bot.enabled ? (
+        <Badge variant="outline">Enabled</Badge>
+      ) : (
+        <Badge variant="secondary">Disabled</Badge>
+      ),
+  },
+  {
+    id: "open",
+    header: <span className="sr-only">Open</span>,
+    className: "w-12 text-right",
+    cell: (bot) => (
+      <Link
+        to={`/console/bots/${bot.id}`}
+        aria-label={`Open ${bot.name}`}
+        className="text-muted-foreground hover:text-primary"
+      >
+        →
+      </Link>
+    ),
+  },
+];
+
+export default function BotsListPage() {
+  return (
+    <RequireAccess allowed={(me) => me.acting_admin}>
+      <BotsList />
+    </RequireAccess>
+  );
+}
+
+function BotsList() {
+  const list = useBotList();
+  const bots = list.data ?? [];
+
+  return (
+    <div className="space-y-6">
+      <ControlTabs />
+      <PageHeader
+        title="Bots"
+        subtitle="Named Slack identities routing to this Centaur instance, each with its own prompt, principal, and role-based access policy."
+        actions={
+          <Button asChild>
+            <Link to="/console/bots/new">New bot</Link>
+          </Button>
+        }
+      />
+
+      {list.isError && <ErrorAlert>{errorMessage(list.error)}</ErrorAlert>}
+
+      <DataTable
+        columns={columns}
+        rows={bots}
+        rowKey={(bot) => bot.id}
+        loading={list.isLoading}
+        empty="No bots configured yet. Create a bot to connect an additional Slack identity."
+      />
+    </div>
+  );
+}

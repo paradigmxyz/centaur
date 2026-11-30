@@ -2234,7 +2234,7 @@ impl SessionRuntime {
         let tool_token = self
             .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
             .await;
-        let system_prompt = self.brain_system_prompt(thread_key).await;
+        let system_prompt = self.brain_system_prompt(thread_key).await?;
         let submitted = brain
             .submit_turn(
                 thread_key,
@@ -2262,13 +2262,18 @@ impl SessionRuntime {
     }
 
     /// The custom system prompt for one `nanocode` turn, or `None` when there
-    /// is no source or none is set. A prompt that cannot be read is logged and
-    /// treated as none: the turn still runs, and a thread's first turn pins
-    /// what it brings.
-    async fn brain_system_prompt(&self, thread_key: &ThreadKey) -> Option<String> {
-        let source = self.system_prompts.as_ref()?;
-        match source.system_prompt().await {
-            Ok(prompt) => prompt,
+    /// is no source or none is set. For named bot sessions, the bot's prompt
+    /// is appended after the deployment-wide prompt, and failing to load a
+    /// bot's prompt fails the turn rather than running without its instructions.
+    async fn brain_system_prompt(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Option<String>, SessionRuntimeError> {
+        let Some(source) = self.system_prompts.as_ref() else {
+            return Ok(None);
+        };
+        let deployment_prompt = match source.system_prompt().await {
+            Ok(prompt) => prompt.filter(|p| !p.trim().is_empty()),
             Err(error) => {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -2279,7 +2284,26 @@ impl SessionRuntime {
                 );
                 None
             }
-        }
+        };
+        let bot_prompt = if let Some(slug) = thread_key.slack_bot_slug() {
+            source
+                .bot_system_prompt(slug)
+                .await
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load system prompt for bot {slug:?}: {error}"
+                    ))
+                })?
+                .filter(|p| !p.trim().is_empty())
+        } else {
+            None
+        };
+        Ok(match (deployment_prompt, bot_prompt) {
+            (Some(deployment), Some(bot)) => Some(format!("{deployment}\n\n---\n\n{bot}")),
+            (Some(deployment), None) => Some(deployment),
+            (None, Some(bot)) => Some(bot),
+            (None, None) => None,
+        })
     }
 
     /// The Code Mode turn token for one `nanocode` turn, or `None` when the
@@ -6279,6 +6303,7 @@ fn runtime_error_failure_class(error: &SessionRuntimeError) -> &'static str {
         SessionRuntimeError::IronControl(_) => "iron_control",
         SessionRuntimeError::Brain(_) => "brain",
         SessionRuntimeError::CapacityExceeded { .. } => "capacity",
+        SessionRuntimeError::SystemPrompt(_) => "system_prompt",
     }
 }
 
@@ -7524,6 +7549,8 @@ fn brain_execution_status(status: &str) -> ExecutionStatus {
 pub enum SessionRuntimeError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("{0}")]
+    SystemPrompt(String),
     #[error("control plane is shutting down")]
     ShuttingDown,
     #[error(transparent)]
@@ -7796,6 +7823,37 @@ mod tests {
         assert_eq!(
             prompts,
             [None, Some(json!("Answer in French.")), None, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn nanocode_bot_turns_compose_deployment_and_bot_system_prompts() {
+        struct BotPrompts;
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for BotPrompts {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(Some("Org rules.".to_owned()))
+            }
+
+            async fn bot_system_prompt(&self, bot_slug: &str) -> Result<Option<String>, String> {
+                Ok((bot_slug == "ea").then(|| "You are the EA bot.".to_owned()))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url()).unwrap();
+        let thread_key = ThreadKey::try_from("slack:bot:ea:C123:1700.1".to_owned()).unwrap();
+        let session = nanocode_test_session(&thread_key);
+        nanocode_test_runtime(&brain)
+            .with_system_prompt_source(Some(Arc::new(BotPrompts)))
+            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .await
+            .expect("submit bot turn");
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(
+            turns[0].body.get("system_prompt"),
+            Some(&json!("Org rules.\n\n---\n\nYou are the EA bot."))
         );
     }
 

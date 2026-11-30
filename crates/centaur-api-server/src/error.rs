@@ -19,6 +19,8 @@ pub enum ApiError {
     #[error("{0}")]
     Forbidden(String),
     #[error("{0}")]
+    BotAccessDenied(String),
+    #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
     MethodNotAllowed(String),
@@ -53,7 +55,7 @@ impl IntoResponse for ApiError {
         let status = match &self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::BotAccessDenied(_) => StatusCode::FORBIDDEN,
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed(_) => StatusCode::METHOD_NOT_ALLOWED,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
@@ -129,6 +131,9 @@ impl IntoResponse for ApiError {
             body["code"] = json!("principal_conflict");
             body["existing_principal"] = json!(existing);
             body["requested_principal"] = json!(requested);
+        }
+        if matches!(&self, Self::BotAccessDenied(_)) {
+            body["code"] = json!("bot_access_denied");
         }
         if let Self::Runtime(SessionRuntimeError::IronControl(
             centaur_iron_control::IronControlError::SessionPrincipalNotPreapproved { .. },
