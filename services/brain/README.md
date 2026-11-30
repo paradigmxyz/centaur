@@ -129,51 +129,27 @@ arguments and result text or error.
 
 ## Hands
 
-With `CENTAUR_HANDS_URL` set (api-rs's base URL), every thread gets one direct
-tool, `centaur_hand_checkout {size?}`, alongside the Code Mode tools
-(`ToolExposure::DirectOnly`). A hand is a Linux machine that api-rs leases from
-a warm pool: workspace tools (`exec_command`, `write_stdin`, `apply_patch`,
-etc.) served over HTTP on `:7070`, with a per-hand iron-proxy sidecar injecting
-credentials on egress.
+With `CENTAUR_HANDS_URL` (api-rs's base URL) set, every thread also gets the
+direct tool `centaur_hand_checkout {size?}`. It leases the thread's hand, a
+Linux machine from api-rs's warm pool bound once to the thread's principal
+(see `services/hand`), and Code Mode cells then call its tools as
+`tools.hand.<name>(...)`.
 
-A hand belongs to its thread and the thread's principal. api-rs binds the
-hand's proxy once, to that principal and never to a requesting user, so a hand
-never changes credentials while it lives and the same machine can safely serve
-every turn of the conversation. The hand keeps its files and running processes
-across turns for as long as it is used: checkout and cells that use it (at
-most once a minute) extend its lease by `hands.leaseSeconds` (default 72h).
-api-rs deletes a hand whose lease expired without use; it is never reused.
+api-rs sends a `hands_token` next to `tool_token` with each turn: a token for
+the `centaur-hands` audience that names the thread and its principal, so the
+Code Mode token cannot lease a hand. The brain verifies it like the Code Mode
+token, drops one that fails or names another thread, and keeps it in the
+turn's metadata. Steers get none; they use the running turn's.
 
-api-rs sends a hands token as `hands_token` next to `tool_token` when hands are
-enabled. It names the thread and its principal, no requester, and has the
-`centaur-hands` audience, so the Code Mode token that goes to the executor and
-tenancy proxy cannot authorize a lease. The brain verifies it with the same
-public key, like the Code Mode token: one that does not verify, or was minted
-for another thread, is logged and dropped, and the turn runs without hands. The
-token is kept in the turn's own metadata, and every lease call uses it; a turn
-without one has no hand access.
-
-Checkout calls `POST /api/hands/leases`. api-rs answers with the thread's live
-hand when it has one (and extends it), or leases a fresh one. The brain then
-calls `GET /tools` directly on the hand with the hand token to verify it
-answers, caches the lease in memory on the thread, and returns a short summary
-with the hand's tool names. After a brain restart the cache is empty: cells run
-without a hand until the model calls `centaur_hand_checkout` again, which
-returns the same live hand from api-rs.
-
-When `centaur_execute` runs a cell, the brain attaches `hand: {url, token}` to
-the executor's `ExecRequest` only if the thread has a cached lease and the
-running turn carries a live hands token for the same principal; otherwise the
-cell receives no hand. Whenever a hand is attached, the brain extends its lease
-with `POST /api/hands/leases/{id}/touch` at most once a minute in the
-background without delaying the cell; a `404` clears the cached lease. Inside
-the cell, hand tools are called as `tools.hand.exec_command(...)`,
-`tools.hand.write_stdin(...)`, and `tools.hand.apply_patch(...)`, alongside any
-connector calls in the same cell.
-
-`centaur_hand_checkout` is an external effect: its call is committed to the
-session log before it runs, and a turn resumed after a crash mid-call records
-the outcome as unknown. Checking out again is always safe.
+- Checkout calls `POST /api/hands/leases`, which returns the thread's live hand
+  or a fresh one, and keeps the lease in memory. After a restart the model
+  checks out again and gets the same hand.
+- `centaur_execute` sends `hand: {url, token}` to the executor only when the
+  thread has a lease and the running turn has a live hands token for its
+  principal. That use extends the lease (`POST /api/hands/leases/{id}/touch`)
+  at most once a minute; a `404` forgets it.
+- Checkout is an external effect, like a cell. Checking out again is always
+  safe.
 
 ## Migrations
 

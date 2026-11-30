@@ -307,10 +307,8 @@ codemode:
       tolerations: []
       resources: {}
 
-# Hands: single-use Linux boxes for nanocode conversations. Off by default.
-# api-rs keeps a warm pool of hand pods, leases one to a thread, and deletes it
-# when the lease ends. Each hand pod runs the hand image plus a per-hand
-# iron-proxy sidecar that holds the leased principal's credentials.
+# Hands: Linux boxes nanocode conversations check out and drive from Code Mode
+# cells. Off by default. See services/hand/README.md.
 hands:
   enabled: false
   image:
@@ -322,10 +320,8 @@ hands:
       size: 2
     large:
       size: 0
-  # Hand container resources per size, and the hand's iron-proxy sidecar
-  # (Kubernetes ResourceRequirements). Finite limits keep one agent-controlled
-  # shell, and the proxy work it drives, from starving its node. Per-pod
-  # process limits are a kubelet setting (podPidsLimit).
+  # Kubernetes ResourceRequirements for the hand container per size and for
+  # its iron-proxy sidecar.
   resources:
     default:
       requests:
@@ -348,26 +344,15 @@ hands:
       limits:
         cpu: "1"
         memory: 512Mi
-  # Extra environment variables rendered onto the hand container.
-  # Reserved daemon and proxy variables (CENTAUR_HAND_*, HTTP(S)_PROXY /
-  # http(s)_proxy, NO_PROXY / no_proxy, HOME) are rejected at api-rs startup.
-  # For private GitHub HTTPS clones/pushes and `gh` CLI calls, set the
-  # principal's iron-proxy replace placeholder here (never a real secret); the
-  # hand's iron-proxy sidecar swaps the placeholder on the wire. By convention
-  # Centaur's GitHub replace secret uses `proxy_value: "GITHUB_TOKEN"`:
-  # extraEnv:
+  # Environment for the hand container; the daemon's and proxy's own variables
+  # are refused. Placeholders only, never secrets: for GitHub, set
   #   GITHUB_TOKEN: "GITHUB_TOKEN"
+  # and the sidecar swaps it for the principal's credential on the wire.
   extraEnv: {}
-  # How long a thread's hand lives without use (default 72h, matching sandboxes).
-  # A hand belongs to its thread and keeps its files and running processes across
-  # turns; checkout and cells that use it extend the lease to now + leaseSeconds,
-  # and the sweeper deletes a hand whose lease expired.
+  # How long a thread's hand lives without use.
   leaseSeconds: 259200
   # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
   maxHands: 20
-  # Hand egress is the public internet only: the chart denies private
-  # (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), and link-local
-  # (169.254/16) ranges, plus the IPv4 entries of ironProxy.upstreamDenyCidrs.
 
 sandbox:
   image:
