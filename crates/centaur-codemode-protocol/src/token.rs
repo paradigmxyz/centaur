@@ -1,10 +1,15 @@
-//! Turn tokens: what a turn may do with Code Mode, signed by api-rs.
+//! EdDSA (Ed25519) tokens signed by api-rs:
 //!
-//! A turn token is an EdDSA (Ed25519) JWT. api-rs holds the private key and
-//! mints one for every turn it submits to the brain, after resolving the
-//! session's principal and tool policy. Everything else holds only
-//! the public key, so they can verify a token but never mint one: a confused
-//! or compromised agent loop cannot act for a principal it was not handed.
+//! - **Turn tokens** (`aud = "centaur-codemode"`): what a turn may do with Code
+//!   Mode, minted after resolving the session's principal and tool policy.
+//! - **Brain request tokens** (`aud = "centaur-brain"`): short-lived,
+//!   thread-scoped bearer tokens authenticating api-rs calls to
+//!   `centaur-brain`'s `/v1/threads/*` routes.
+//!
+//! Only api-rs holds the private key. Everything else holds only the public
+//! key, so they can verify tokens but never mint them.
+
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
@@ -12,9 +17,15 @@ use thiserror::Error;
 
 pub const ISSUER: &str = "centaur-api";
 pub const AUDIENCE: &str = "centaur-codemode";
+/// Audience for short-lived bearer tokens api-rs sends to `centaur-brain`'s
+/// thread routes. Distinct from [`AUDIENCE`] so neither kind of token can be
+/// accepted as the other.
+pub const BRAIN_AUDIENCE: &str = "centaur-brain";
 /// How long a turn token is valid: the longest a turn is expected to run.
 /// A steer re-mints it, so a turn that keeps being steered never runs out.
 pub const TTL_SECS: i64 = 60 * 60;
+/// How long a brain request token is valid. api-rs mints one per HTTP request.
+pub const BRAIN_TTL_SECS: i64 = 60;
 /// Clock skew tolerated between api-rs and the verifiers.
 const LEEWAY_SECS: u64 = 30;
 
@@ -66,13 +77,24 @@ impl TurnClaims {
     }
 }
 
+/// The claims of a brain request token: proves api-rs is calling
+/// `centaur-brain` for one thread.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrainRequestClaims {
+    pub iss: String,
+    pub aud: String,
+    pub thread_key: String,
+    pub iat: i64,
+    pub exp: i64,
+}
+
 #[derive(Debug, Error)]
 pub enum TokenError {
-    #[error("invalid turn token key: {0}")]
+    #[error("invalid token key: {0}")]
     Key(String),
-    #[error("turn token signing failed: {0}")]
+    #[error("token signing failed: {0}")]
     Sign(String),
-    #[error("invalid turn token: {0}")]
+    #[error("invalid token: {0}")]
     Invalid(String),
 }
 
@@ -113,6 +135,26 @@ impl TurnTokenSigner {
             .map_err(|error| TokenError::Sign(error.to_string()))?;
         Ok((token, claims))
     }
+
+    /// Mint a short-lived bearer token authenticating one api-rs request to
+    /// `centaur-brain` for `thread_key`, valid from `now` (unix seconds) for
+    /// [`BRAIN_TTL_SECS`].
+    pub fn sign_brain_request(
+        &self,
+        thread_key: &str,
+        now: i64,
+    ) -> Result<(String, BrainRequestClaims), TokenError> {
+        let claims = BrainRequestClaims {
+            iss: ISSUER.to_owned(),
+            aud: BRAIN_AUDIENCE.to_owned(),
+            thread_key: thread_key.to_owned(),
+            iat: now,
+            exp: now + BRAIN_TTL_SECS,
+        };
+        let token = jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.key)
+            .map_err(|error| TokenError::Sign(error.to_string()))?;
+        Ok((token, claims))
+    }
 }
 
 /// Verifies turn tokens: the brain, the executor and proxy-sync.
@@ -147,6 +189,37 @@ impl TurnTokenVerifier {
         if data.claims.sub.trim().is_empty() {
             return Err(TokenError::Invalid(
                 "the token names no principal".to_owned(),
+            ));
+        }
+        Ok(data.claims)
+    }
+
+    /// Verify a brain request token's signature, issuer, audience, issued-at
+    /// bound, and expiry, and check that it was minted for `thread_key`.
+    pub fn verify_brain_request(
+        &self,
+        token: &str,
+        thread_key: &str,
+    ) -> Result<BrainRequestClaims, TokenError> {
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_issuer(&[ISSUER]);
+        validation.set_audience(&[BRAIN_AUDIENCE]);
+        validation.set_required_spec_claims(&["iss", "aud", "exp"]);
+        validation.leeway = LEEWAY_SECS;
+        let data = jsonwebtoken::decode::<BrainRequestClaims>(token, &self.key, &validation)
+            .map_err(|error| TokenError::Invalid(error.to_string()))?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| TokenError::Invalid(format!("system clock before epoch: {error}")))?
+            .as_secs() as i64;
+        if data.claims.iat > now + LEEWAY_SECS as i64 {
+            return Err(TokenError::Invalid(
+                "the token was issued in the future".to_owned(),
+            ));
+        }
+        if data.claims.thread_key != thread_key {
+            return Err(TokenError::Invalid(
+                "the token was minted for another thread".to_owned(),
             ));
         }
         Ok(data.claims)
@@ -274,5 +347,45 @@ mod tests {
         assert_eq!(bearer("Bearer abc"), Some("abc"));
         assert_eq!(bearer("Bearer "), None);
         assert_eq!(bearer("Basic abc"), None);
+    }
+
+    #[test]
+    fn brain_request_tokens_round_trip_and_do_not_cross_audiences() {
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).expect("verifier");
+
+        let thread = "slack:T1:C1:1.2";
+        let (brain_token, claims) = signer.sign_brain_request(thread, now()).expect("sign");
+        assert_eq!(
+            verifier
+                .verify_brain_request(&brain_token, thread)
+                .expect("verify"),
+            claims
+        );
+        assert_eq!(claims.exp - claims.iat, BRAIN_TTL_SECS);
+
+        // Wrong thread is rejected.
+        assert!(
+            verifier
+                .verify_brain_request(&brain_token, "slack:T1:C1:other")
+                .is_err()
+        );
+        // Expired token is rejected.
+        let (expired, _) = signer
+            .sign_brain_request(thread, now() - BRAIN_TTL_SECS - 120)
+            .expect("sign");
+        assert!(verifier.verify_brain_request(&expired, thread).is_err());
+        // Future-dated iat beyond leeway is rejected.
+        let (future, _) = signer
+            .sign_brain_request(thread, now() + LEEWAY_SECS as i64 + 60)
+            .expect("sign");
+        assert!(verifier.verify_brain_request(&future, thread).is_err());
+
+        // Cross-audience isolation: a brain request token is never a Code Mode
+        // turn token, and a Code Mode turn token is never a brain request token.
+        assert!(verifier.verify(&brain_token).is_err());
+        let (turn_token, _) = signer.sign(&grant(), now()).expect("sign");
+        assert!(verifier.verify_brain_request(&turn_token, thread).is_err());
     }
 }

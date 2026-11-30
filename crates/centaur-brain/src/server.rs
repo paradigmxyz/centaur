@@ -4,15 +4,16 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
-    http::StatusCode,
+    extract::{Path, Query, Request, State},
+    http::{StatusCode, header::AUTHORIZATION},
+    middleware::{self, Next},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
 };
-use centaur_codemode_protocol::token::TurnTokenVerifier;
+use centaur_codemode_protocol::token::{TurnTokenVerifier, bearer};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -68,13 +69,44 @@ impl AppState {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+    let threads = Router::new()
         .route("/v1/threads/{thread_key}", get(status))
         .route("/v1/threads/{thread_key}/turns", post(submit))
         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
         .route("/v1/threads/{thread_key}/events", get(events))
+        // Before any body is read or stream task spawned: every thread route
+        // requires a valid api-rs bearer token scoped to this thread.
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(threads)
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct ThreadPath {
+    thread_key: String,
+}
+
+async fn require_auth(
+    State(state): State<AppState>,
+    Path(ThreadPath { thread_key }): Path<ThreadPath>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some(token) = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer)
+    else {
+        return error(StatusCode::UNAUTHORIZED, "missing bearer token");
+    };
+    if let Err(failure) = state.verifier.verify_brain_request(token, &thread_key) {
+        warn!(thread_key, %failure, "refused brain thread request");
+        return error(StatusCode::UNAUTHORIZED, "invalid or expired bearer token");
+    }
+    next.run(request).await
 }
 
 #[derive(Deserialize)]
@@ -455,10 +487,16 @@ mod tests {
             .await
         }
 
+        fn auth_header(&self, thread_key: &str) -> String {
+            let (token, _) = self.signer.sign_brain_request(thread_key, now()).unwrap();
+            format!("Bearer {token}")
+        }
+
         async fn submit_body(&self, thread_key: &str, body: Value) -> (u16, Value) {
             let response = self
                 .client
                 .post(format!("{}/v1/threads/{thread_key}/turns", self.url))
+                .header(AUTHORIZATION, self.auth_header(thread_key))
                 .json(&body)
                 .send()
                 .await
@@ -651,6 +689,7 @@ mod tests {
                     "{}/v1/threads/{thread}/events?execution_id={execution_id}",
                     brain.url
                 ))
+                .header(AUTHORIZATION, brain.auth_header(thread))
                 .send()
                 .await
                 .unwrap()
@@ -727,6 +766,7 @@ mod tests {
                     "{}/v1/threads/{thread}/events?execution_id=exe_1",
                     brain.url
                 ))
+                .header(AUTHORIZATION, brain.auth_header(thread))
                 .send()
                 .await
                 .unwrap()
@@ -874,6 +914,7 @@ mod tests {
         let status = brain
             .client
             .get(format!("{}/v1/threads/{thread}", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
             .send()
             .await
             .unwrap();
@@ -884,8 +925,14 @@ mod tests {
         let follower = tokio::spawn({
             let client = brain.client.clone();
             let url = format!("{}/v1/threads/{thread}/events", brain.url);
+            let auth = brain.auth_header(thread);
             async move {
-                let mut response = client.get(url).send().await.unwrap();
+                let mut response = client
+                    .get(url)
+                    .header(AUTHORIZATION, auth)
+                    .send()
+                    .await
+                    .unwrap();
                 let mut seen = String::new();
                 while seen.matches("session.execution_completed").count() < 3 {
                     match response.chunk().await.unwrap() {
@@ -982,6 +1029,7 @@ mod tests {
         let status = brain
             .client
             .get(format!("{}/v1/threads/{thread}", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
             .send()
             .await
             .unwrap();
@@ -992,6 +1040,7 @@ mod tests {
         let interrupt = brain
             .client
             .post(format!("{}/v1/threads/{thread}/interrupt", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
             .json(&json!({"reason": "test"}))
             .send()
             .await
@@ -1026,5 +1075,96 @@ mod tests {
             "the pinned prompt"
         );
         assert!(!instructions.contains("pirate"), "{instructions}");
+    }
+
+    /// Thread routes require a valid api-rs bearer token scoped to the route's
+    /// thread; `/healthz` remains open for probes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn thread_routes_require_a_valid_thread_scoped_bearer_token() {
+        let (brain, _, _) = brain_with_cells(None).await;
+        let health = brain
+            .client
+            .get(format!("{}/healthz", brain.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        let thread = "slack:T:C:auth";
+        let (wrong_thread, _) = brain
+            .signer
+            .sign_brain_request("slack:T:C:other", now())
+            .unwrap();
+        let (expired, _) = brain
+            .signer
+            .sign_brain_request(thread, now() - 600)
+            .unwrap();
+        let (turn_token, _) = brain.token(thread, now());
+        let (other_private, _) = keys::pair();
+        let (wrong_key, _) = TurnTokenSigner::from_pem(other_private.as_bytes())
+            .unwrap()
+            .sign_brain_request(thread, now())
+            .unwrap();
+
+        let bad_headers = [
+            None,
+            Some("Bearer junk".to_owned()),
+            Some(format!("Bearer {wrong_thread}")),
+            Some(format!("Bearer {expired}")),
+            Some(format!("Bearer {turn_token}")),
+            Some(format!("Bearer {wrong_key}")),
+        ];
+        for header in bad_headers {
+            let apply = |mut req: reqwest::RequestBuilder| {
+                if let Some(value) = &header {
+                    req = req.header(AUTHORIZATION, value);
+                }
+                req
+            };
+            let status = apply(
+                brain
+                    .client
+                    .get(format!("{}/v1/threads/{thread}", brain.url)),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(status.status(), StatusCode::UNAUTHORIZED, "{header:?}");
+
+            let submit = apply(
+                brain
+                    .client
+                    .post(format!("{}/v1/threads/{thread}/turns", brain.url))
+                    .json(&json!({
+                        "request_id": "exe_unauth",
+                        "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    })),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(submit.status(), StatusCode::UNAUTHORIZED, "{header:?}");
+
+            let interrupt = apply(
+                brain
+                    .client
+                    .post(format!("{}/v1/threads/{thread}/interrupt", brain.url))
+                    .json(&json!({"reason": "stop"})),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(interrupt.status(), StatusCode::UNAUTHORIZED, "{header:?}");
+
+            let events = apply(
+                brain
+                    .client
+                    .get(format!("{}/v1/threads/{thread}/events", brain.url)),
+            )
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(events.status(), StatusCode::UNAUTHORIZED, "{header:?}");
+        }
     }
 }

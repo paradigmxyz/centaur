@@ -109,11 +109,21 @@ impl Args {
 
     /// The `nanocode` brain client, when `CENTAUR_BRAIN_URL` is configured.
     /// `nanocode` sessions are rejected at admission without one.
-    pub(crate) fn brain_client(&self) -> Result<Option<Arc<BrainClient>>, ServerError> {
+    pub(crate) fn brain_client(
+        &self,
+        signer: Option<Arc<TurnTokenSigner>>,
+    ) -> Result<Option<Arc<BrainClient>>, ServerError> {
         let Some(url) = self.brain_url() else {
             return Ok(None);
         };
-        let client = BrainClient::new(&url).map_err(|error| {
+        let Some(signer) = signer else {
+            return Err(ServerError::UnsupportedConfig(
+                "CENTAUR_BRAIN_URL requires CENTAUR_CODEMODE_TOKEN_SIGNING_KEY: api-rs uses it \
+                 to authenticate to centaur-brain and mint Code Mode turn tokens"
+                    .to_owned(),
+            ));
+        };
+        let client = BrainClient::new(&url, signer).map_err(|error| {
             ServerError::UnsupportedConfig(format!("invalid CENTAUR_BRAIN_URL: {error}"))
         })?;
         info!(url = %client.base_url(), "nanocode sessions run in centaur-brain");
