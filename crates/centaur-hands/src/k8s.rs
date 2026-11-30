@@ -27,14 +27,13 @@ use tokio::time::{Instant, sleep};
 use tracing::{info, warn};
 
 use crate::{
-    model::{HandBox, HandSize, pod_name_for_hand, secret_name_for_hand},
+    model::{HandBox, pod_name_for_hand, secret_name_for_hand},
     store::{HandsError, HandsResult},
 };
 
 const HAND_LABEL: &str = "centaur.ai/workload";
 const HAND_LABEL_VALUE: &str = "hand";
 const HAND_ID_LABEL: &str = "centaur.ai/hand-id";
-const HAND_SIZE_LABEL: &str = "centaur.ai/hand-size";
 const MANAGED_BY_LABEL: &str = "centaur.ai/managed-by";
 const MANAGED_BY_VALUE: &str = "api-rs";
 
@@ -82,7 +81,7 @@ pub trait HandInfra: Send + Sync {
     /// Register the hand's proxy and create its Secret and pod; returns the
     /// proxy id. The durable row already exists in `creating`, and a failed
     /// create leaves resources [`Self::delete_hand`] finds by the hand's label.
-    async fn create_hand(&self, id: &str, size: HandSize) -> HandsResult<String>;
+    async fn create_hand(&self, id: &str) -> HandsResult<String>;
     async fn observe_hand(&self, id: &str) -> HandObservation;
     /// Assign the lease principal to the hand's proxy, once, and wait until
     /// the proxy reports that principal's configuration applied. No requester
@@ -116,8 +115,8 @@ pub struct HandK8sConfig {
     pub control_url: String,
     /// Principal new, unleased hands register their proxy under.
     pub bootstrap_principal: String,
-    pub resources_default: Option<ResourceRequirements>,
-    pub resources_large: Option<ResourceRequirements>,
+    /// The hand container's resources.
+    pub resources: Option<ResourceRequirements>,
     pub extra_env: BTreeMap<String, String>,
     pub node_selector: BTreeMap<String, String>,
     pub tolerations: Vec<Toleration>,
@@ -174,20 +173,19 @@ impl KubernetesHandInfra {
         Api::namespaced(self.client.clone(), &self.config.namespace)
     }
 
-    fn labels(id: &str, size: HandSize) -> BTreeMap<String, String> {
+    fn labels(id: &str) -> BTreeMap<String, String> {
         BTreeMap::from([
             (MANAGED_BY_LABEL.to_owned(), MANAGED_BY_VALUE.to_owned()),
             (HAND_LABEL.to_owned(), HAND_LABEL_VALUE.to_owned()),
             (HAND_ID_LABEL.to_owned(), id.to_owned()),
-            (HAND_SIZE_LABEL.to_owned(), size.as_str().to_owned()),
         ])
     }
 }
 
 #[async_trait]
 impl HandInfra for KubernetesHandInfra {
-    async fn create_hand(&self, id: &str, size: HandSize) -> HandsResult<String> {
-        let labels = Self::labels(id, size);
+    async fn create_hand(&self, id: &str) -> HandsResult<String> {
+        let labels = Self::labels(id);
         let proxy = self
             .iron_control
             .create_proxy(id, &self.config.bootstrap_principal, None, labels.clone())
@@ -230,7 +228,7 @@ impl HandInfra for KubernetesHandInfra {
             return Err(backend("create hand Secret", error));
         }
 
-        let pod = self.build_pod(size, &pod_name, &secret_name, &labels);
+        let pod = self.build_pod(&pod_name, &secret_name, &labels);
         if let Err(error) = self.pods().create(&PostParams::default(), &pod).await {
             let _ = self
                 .secrets()
@@ -284,7 +282,7 @@ impl HandInfra for KubernetesHandInfra {
             .iron_proxy_id
             .as_deref()
             .ok_or_else(|| HandsError::Backend("hand has no iron-proxy".to_owned()))?;
-        let labels = Self::labels(&hand.id, hand.size());
+        let labels = Self::labels(&hand.id);
         self.iron_control
             .assign_proxy_principal(proxy_id, principal, None, &labels)
             .await
@@ -431,7 +429,6 @@ impl HandInfra for KubernetesHandInfra {
 impl KubernetesHandInfra {
     fn build_pod(
         &self,
-        size: HandSize,
         pod_name: &str,
         secret_name: &str,
         labels: &BTreeMap<String, String>,
@@ -466,7 +463,7 @@ impl KubernetesHandInfra {
                     fs_group_change_policy: Some("OnRootMismatch".to_owned()),
                     ..Default::default()
                 }),
-                containers: vec![self.hand_container(size), self.proxy_container(secret_name)],
+                containers: vec![self.hand_container(), self.proxy_container(secret_name)],
                 volumes: Some(vec![
                     secret_volume(
                         "hand-token",
@@ -517,11 +514,7 @@ impl KubernetesHandInfra {
         }
     }
 
-    fn hand_container(&self, size: HandSize) -> Container {
-        let resources = match size {
-            HandSize::Default => self.config.resources_default.as_ref(),
-            HandSize::Large => self.config.resources_large.as_ref(),
-        };
+    fn hand_container(&self) -> Container {
         let proxy_url = format!("http://127.0.0.1:{PROXY_TUNNEL_PORT}");
         let mut env_vars = BTreeMap::new();
         for (name, value) in [
@@ -582,7 +575,7 @@ impl KubernetesHandInfra {
                 volume_mount("hand-token", "/var/run/centaur-hand", true),
                 volume_mount("hand-ca", "/etc/centaur-hand", true),
             ]),
-            resources: resources.and_then(container_resources),
+            resources: self.config.resources.as_ref().and_then(container_resources),
             ..Default::default()
         }
     }
@@ -963,8 +956,7 @@ mod tests {
     #[test]
     fn pod_name_keeps_spaces_out_of_label_values() {
         let id = new_hand_id();
-        let labels = KubernetesHandInfra::labels(&id, HandSize::Large);
+        let labels = KubernetesHandInfra::labels(&id);
         assert_eq!(labels.get(HAND_ID_LABEL), Some(&id));
-        assert_eq!(labels.get(HAND_SIZE_LABEL), Some(&"large".to_owned()));
     }
 }

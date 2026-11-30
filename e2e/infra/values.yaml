@@ -74,11 +74,7 @@ hands:
   image:
     repository: centaur-hand
     tag: latest
-  pool:
-    default:
-      size: 1
-    large:
-      size: 0
+  poolSize: 1
   maxHands: 4
   # Short enough that a scenario can watch an unused hand expire.
   leaseSeconds: 90

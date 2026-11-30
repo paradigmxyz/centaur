@@ -314,29 +314,18 @@ hands:
   image:
     repository: centaur-hand
     tag: latest
-  # Ready hands kept per size. A cold checkout creates one and waits for it.
-  pool:
-    default:
-      size: 2
-    large:
-      size: 0
-  # Kubernetes ResourceRequirements for the hand container per size and for
-  # its iron-proxy sidecar.
+  # Ready hands kept warm. A cold checkout creates one and waits for it.
+  poolSize: 2
+  # Kubernetes ResourceRequirements for the hand container and for its
+  # iron-proxy sidecar.
   resources:
-    default:
+    hand:
       requests:
         cpu: 500m
         memory: 1Gi
       limits:
         cpu: "2"
         memory: 4Gi
-    large:
-      requests:
-        cpu: "2"
-        memory: 4Gi
-      limits:
-        cpu: "4"
-        memory: 16Gi
     proxy:
       requests:
         cpu: 100m

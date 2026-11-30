@@ -13,6 +13,6 @@ mod pool;
 mod store;
 
 pub use k8s::{HandInfra, HandK8sConfig, KubernetesHandInfra};
-pub use model::{HandLease, HandSize, LeaseExpiry, LeaseRequest};
+pub use model::{HandLease, LeaseExpiry, LeaseRequest};
 pub use pool::{HandPool, HandPoolConfig};
 pub use store::{HandsError, PgHandStore};

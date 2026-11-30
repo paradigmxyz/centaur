@@ -130,7 +130,7 @@ arguments and result text or error.
 ## Hands
 
 With `CENTAUR_HANDS_URL` (api-rs's base URL) set, every thread also gets the
-direct tool `centaur_hand_checkout {size?}`. It leases the thread's hand, a
+direct tool `centaur_hand_checkout`. It leases the thread's hand, a
 Linux machine from api-rs's warm pool bound once to the thread's principal
 (see `services/hand`), and Code Mode cells then call its tools as
 `tools.hand.<name>(...)`.

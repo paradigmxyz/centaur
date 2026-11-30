@@ -26,7 +26,8 @@
   if (hasHand) {
     tools.hand = new Proxy(Object.create(null), {
       get(_target, prop) {
-        if (typeof prop !== "string" || prop === "then") return undefined;
+        // Not tools: `then` (await) and `toJSON` (logging, JSON.stringify).
+        if (typeof prop !== "string" || prop === "then" || prop === "toJSON") return undefined;
         return async (args = {}) => {
           const json = JSON.stringify(args);
           if (json === undefined) throw new TypeError(`hand.${prop} args must be JSON-serializable`);

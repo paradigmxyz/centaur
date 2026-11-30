@@ -18,7 +18,7 @@ use centaur_api_server::{
 };
 use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
 use centaur_hands::{
-    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, HandSize, KubernetesHandInfra, PgHandStore,
+    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, KubernetesHandInfra, PgHandStore,
 };
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
@@ -223,13 +223,9 @@ impl Args {
                 ca_key_secret_key: proxy.ca_key_secret_key.clone(),
                 control_url,
                 bootstrap_principal: bootstrap_principal.to_owned(),
-                resources_default: resource_requirements(
-                    self.hands.resources_default_json.as_deref(),
-                    "CENTAUR_HANDS_RESOURCES_DEFAULT",
-                )?,
-                resources_large: resource_requirements(
-                    self.hands.resources_large_json.as_deref(),
-                    "CENTAUR_HANDS_RESOURCES_LARGE",
+                resources: resource_requirements(
+                    self.hands.resources_json.as_deref(),
+                    "CENTAUR_HANDS_RESOURCES",
                 )?,
                 extra_env: self.hands.extra_env()?,
                 node_selector: self.sandbox.node_selector()?,
@@ -244,16 +240,12 @@ impl Args {
             },
         );
         let config = HandPoolConfig::new(
-            BTreeMap::from([
-                (HandSize::Default, self.hands.pool_default_size),
-                (HandSize::Large, self.hands.pool_large_size),
-            ]),
+            self.hands.pool_size,
             Duration::from_secs(self.hands.lease_seconds),
             self.hands.max_hands,
         );
         info!(
-            pool_default = self.hands.pool_default_size,
-            pool_large = self.hands.pool_large_size,
+            pool_size = self.hands.pool_size,
             max_hands = self.hands.max_hands,
             lease_seconds = self.hands.lease_seconds,
             "hand pool and lease API enabled"
@@ -1083,37 +1075,22 @@ struct HandsArgs {
     /// Hand image. Users extend the base image and select it here.
     #[arg(id = "hands_image", long = "hands-image", env = "CENTAUR_HANDS_IMAGE")]
     image: Option<String>,
-    /// Ready default-size hands the replenisher keeps.
+    /// Ready hands the replenisher keeps.
     #[arg(
-        id = "hands_pool_default_size",
-        long = "hands-pool-default-size",
-        env = "CENTAUR_HANDS_POOL_DEFAULT_SIZE",
+        id = "hands_pool_size",
+        long = "hands-pool-size",
+        env = "CENTAUR_HANDS_POOL_SIZE",
         default_value_t = 0
     )]
-    pool_default_size: usize,
-    /// Ready large-size hands the replenisher keeps.
+    pool_size: usize,
+    /// Hand container resources as a JSON Kubernetes `ResourceRequirements`
+    /// object.
     #[arg(
-        id = "hands_pool_large_size",
-        long = "hands-pool-large-size",
-        env = "CENTAUR_HANDS_POOL_LARGE_SIZE",
-        default_value_t = 0
+        id = "hands_resources",
+        long = "hands-resources",
+        env = "CENTAUR_HANDS_RESOURCES"
     )]
-    pool_large_size: usize,
-    /// Default-size hand container resources as a JSON Kubernetes
-    /// `ResourceRequirements` object.
-    #[arg(
-        id = "hands_resources_default",
-        long = "hands-resources-default",
-        env = "CENTAUR_HANDS_RESOURCES_DEFAULT"
-    )]
-    resources_default_json: Option<String>,
-    /// Large-size hand container resources as JSON.
-    #[arg(
-        id = "hands_resources_large",
-        long = "hands-resources-large",
-        env = "CENTAUR_HANDS_RESOURCES_LARGE"
-    )]
-    resources_large_json: Option<String>,
+    resources_json: Option<String>,
     /// Hand iron-proxy sidecar resources as JSON.
     #[arg(
         id = "hands_resources_proxy",

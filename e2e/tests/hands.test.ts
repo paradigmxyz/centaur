@@ -84,7 +84,6 @@ test('a thread keeps its hand across turns via Code Mode cells, and an unused ha
   const lease = await hands.lease(thread)
   expect(lease).toBeDefined()
   expect(lease!.state).toBe('leased')
-  expect(lease!.size).toBe('default')
   expect(lease!.lease_id).toStartWith('hls_')
   expect(lease!.principal).toBe(principalId)
   const leasedPod = await cluster.pod(hands.podName(lease!.id))

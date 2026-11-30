@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 use thiserror::Error;
 
-use crate::model::{HandBox, HandSize, LeaseClaim};
+use crate::model::{HandBox, LeaseClaim};
 
 pub type HandsResult<T> = Result<T, HandsError>;
 
@@ -36,14 +36,13 @@ pub trait HandStore: Send + Sync {
     /// The thread's `binding` or `leased` row; at most one by construction.
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
     /// Insert the authoritative row before any proxy, Secret, or pod exists.
-    async fn insert_creating(&self, id: &str, size: HandSize) -> HandsResult<HandBox>;
+    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox>;
     /// `creating -> warming` once the proxy and pod exist, recording the proxy.
     async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
     /// `warming -> ready` with the pod's IP.
     async fn mark_ready(&self, id: &str, pod_ip: &str) -> HandsResult<Option<HandBox>>;
-    /// `ready -> binding` for the oldest ready hand of `size`.
-    async fn claim_ready(&self, size: HandSize, claim: &LeaseClaim)
-    -> HandsResult<Option<HandBox>>;
+    /// `ready -> binding` for the oldest ready hand.
+    async fn claim_ready(&self, claim: &LeaseClaim) -> HandsResult<Option<HandBox>>;
     /// `binding -> leased`, only for the winning `lease_id`.
     async fn mark_leased(
         &self,
@@ -116,16 +115,11 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn insert_creating(&self, id: &str, size: HandSize) -> HandsResult<HandBox> {
+    async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
         Ok(sqlx::query_as::<_, HandBox>(
-            r#"
-            insert into hand_boxes (id, size, state)
-            values ($1, $2, 'creating')
-            returning *
-            "#,
+            "insert into hand_boxes (id, state) values ($1, 'creating') returning *",
         )
         .bind(id)
-        .bind(size.as_str())
         .fetch_one(&self.pool)
         .await?)
     }
@@ -160,22 +154,18 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn claim_ready(
-        &self,
-        size: HandSize,
-        claim: &LeaseClaim,
-    ) -> HandsResult<Option<HandBox>> {
+    async fn claim_ready(&self, claim: &LeaseClaim) -> HandsResult<Option<HandBox>> {
         sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
             set state = 'binding',
-                lease_id = $2,
-                thread_key = $3,
-                principal = $4,
+                lease_id = $1,
+                thread_key = $2,
+                principal = $3,
                 updated_at = now()
             where id = (
                 select id from hand_boxes
-                where state = 'ready' and size = $1
+                where state = 'ready'
                 order by created_at
                 for update skip locked
                 limit 1
@@ -183,7 +173,6 @@ impl HandStore for PgHandStore {
             returning *
             "#,
         )
-        .bind(size.as_str())
         .bind(&claim.lease_id)
         .bind(&claim.thread_key)
         .bind(&claim.principal)
@@ -349,10 +338,7 @@ mod tests {
     }
 
     async fn ready_hand(store: &PgHandStore, id: &str) -> HandBox {
-        store
-            .insert_creating(id, HandSize::Default)
-            .await
-            .expect("insert creating");
+        store.insert_creating(id).await.expect("insert creating");
         store
             .mark_warming(id, &format!("prx_{id}"))
             .await
@@ -369,7 +355,7 @@ mod tests {
         ready_hand(store, id).await;
         let claim = claim(thread);
         store
-            .claim_ready(HandSize::Default, &claim)
+            .claim_ready(&claim)
             .await
             .expect("claim")
             .expect("ready row");
@@ -388,10 +374,7 @@ mod tests {
             return;
         };
         let claim = claim("test:hands:lifecycle");
-        store
-            .insert_creating("hnd_life", HandSize::Default)
-            .await
-            .expect("insert");
+        store.insert_creating("hnd_life").await.expect("insert");
         assert!(
             store
                 .mark_ready("hnd_life", "10.0.0.1")
@@ -407,11 +390,7 @@ mod tests {
             .expect("creating row");
         assert_eq!(warming.iron_proxy_id.as_deref(), Some("prx_life"));
         assert!(
-            store
-                .claim_ready(HandSize::Default, &claim)
-                .await
-                .unwrap()
-                .is_none(),
+            store.claim_ready(&claim).await.unwrap().is_none(),
             "a warming hand is not claimable"
         );
         store
@@ -427,19 +406,7 @@ mod tests {
                 .is_none(),
             "mark_ready is warming-only"
         );
-        assert!(
-            store
-                .claim_ready(HandSize::Large, &claim)
-                .await
-                .unwrap()
-                .is_none(),
-            "claims match the size"
-        );
-        let binding = store
-            .claim_ready(HandSize::Default, &claim)
-            .await
-            .unwrap()
-            .expect("ready row");
+        let binding = store.claim_ready(&claim).await.unwrap().expect("ready row");
         assert_eq!(binding.state, "binding");
         assert_eq!(binding.principal.as_deref(), Some("prn_hand_test"));
         assert!(
@@ -496,13 +463,9 @@ mod tests {
         }
         let thread = "test:hands:unique";
         let first = claim(thread);
-        let winner = store
-            .claim_ready(HandSize::Default, &first)
-            .await
-            .unwrap()
-            .expect("a hand");
+        let winner = store.claim_ready(&first).await.unwrap().expect("a hand");
         assert!(matches!(
-            store.claim_ready(HandSize::Default, &claim(thread)).await,
+            store.claim_ready(&claim(thread)).await,
             Err(HandsError::ThreadBusy)
         ));
         store
@@ -511,7 +474,7 @@ mod tests {
             .unwrap()
             .expect("binding row");
         assert!(matches!(
-            store.claim_ready(HandSize::Default, &claim(thread)).await,
+            store.claim_ready(&claim(thread)).await,
             Err(HandsError::ThreadBusy)
         ));
         assert_eq!(
@@ -520,7 +483,7 @@ mod tests {
         );
         assert!(
             store
-                .claim_ready(HandSize::Default, &claim("test:hands:other"))
+                .claim_ready(&claim("test:hands:other"))
                 .await
                 .unwrap()
                 .is_some(),
@@ -533,11 +496,7 @@ mod tests {
             .expect("leased row");
         store.delete_deleting(&winner.id).await.unwrap();
         assert!(
-            store
-                .claim_ready(HandSize::Default, &claim(thread))
-                .await
-                .unwrap()
-                .is_some(),
+            store.claim_ready(&claim(thread)).await.unwrap().is_some(),
             "a deleted hand frees the thread"
         );
     }

@@ -1,8 +1,4 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use time::OffsetDateTime;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep};
@@ -10,10 +6,7 @@ use tracing::{info, warn};
 
 use crate::{
     k8s::{HandInfra, HandObservation},
-    model::{
-        HandBox, HandLease, HandSize, LeaseClaim, LeaseExpiry, LeaseRequest, new_hand_id,
-        new_lease_id,
-    },
+    model::{HandBox, HandLease, LeaseClaim, LeaseExpiry, LeaseRequest, new_hand_id, new_lease_id},
     store::{HandStore, HandsError, HandsResult},
 };
 
@@ -22,12 +15,13 @@ const READY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// many rounds rather than spin.
 const MAX_ACQUIRE_ATTEMPTS: usize = 4;
 
-/// Pool targets, lifetimes, and sweep cadence. Deployments set the sizes, the
+/// Pool target, lifetimes, and sweep cadence. Deployments set the pool size, the
 /// lease, and the cap ([`HandPoolConfig::new`]); the timings are fixed, and
 /// only tests change them.
 #[derive(Clone, Debug)]
 pub struct HandPoolConfig {
-    pub pool_sizes: BTreeMap<HandSize, usize>,
+    /// Ready hands the replenisher keeps.
+    pub pool_size: usize,
     pub replenish_interval: Duration,
     pub sweep_interval: Duration,
     /// How long a lease lives without use. Every checkout and touch pushes the
@@ -49,13 +43,9 @@ pub struct HandPoolConfig {
 
 impl HandPoolConfig {
     #[must_use]
-    pub fn new(
-        pool_sizes: BTreeMap<HandSize, usize>,
-        lease_duration: Duration,
-        max_hands: usize,
-    ) -> Self {
+    pub fn new(pool_size: usize, lease_duration: Duration, max_hands: usize) -> Self {
         Self {
-            pool_sizes,
+            pool_size,
             replenish_interval: Duration::from_secs(5),
             sweep_interval: Duration::from_secs(15),
             lease_duration,
@@ -99,7 +89,7 @@ impl HandPool {
         }
     }
 
-    /// Start the per-size replenisher and the lease/orphan sweeper.
+    /// Start the replenisher and the lease/orphan sweeper.
     pub fn spawn_background(self: Arc<Self>) {
         let replenisher = self.clone();
         tokio::spawn(async move {
@@ -131,7 +121,6 @@ impl HandPool {
     /// a hand bound to another principal is retired and replaced. A hand is
     /// never rebound.
     pub async fn lease(&self, request: LeaseRequest<'_>) -> HandsResult<HandLease> {
-        let size = request.size.unwrap_or(HandSize::Default);
         for _ in 0..MAX_ACQUIRE_ATTEMPTS {
             if let Some(lease) = self.wait_for_thread(&request).await? {
                 return Ok(lease);
@@ -141,7 +130,7 @@ impl HandPool {
                 thread_key: request.thread_key.to_owned(),
                 principal: request.principal.to_owned(),
             };
-            match self.store.claim_ready(size, &claim).await {
+            match self.store.claim_ready(&claim).await {
                 Ok(Some(binding)) => return self.bind_claimed(binding, &claim).await,
                 Ok(None) => {}
                 // Another checkout won the thread's claim: its hand is ours.
@@ -153,7 +142,7 @@ impl HandPool {
             if !self.has_capacity().await? {
                 return Err(HandsError::Capacity);
             }
-            let warming = self.create_warming(size).await?;
+            let warming = self.create_warming().await?;
             self.wait_until_ready(&warming).await?;
         }
         Err(HandsError::NotReady(
@@ -179,33 +168,25 @@ impl HandPool {
         Ok(LeaseExpiry { expires_at })
     }
 
-    /// Bring each size pool back to its target and promote warming hands whose
-    /// pods became ready.
+    /// Bring the pool back to its target and promote warming hands whose pods
+    /// became ready.
     pub async fn replenish_once(&self) -> HandsResult<()> {
         let rows = self.store.list_all().await?;
         self.reconcile_warming(&rows, None).await?;
         let total = rows.iter().filter(|hand| hand.state != "deleting").count();
-        let mut room = match self.config.max_hands {
+        let room = match self.config.max_hands {
             0 => usize::MAX,
             cap => cap.saturating_sub(total),
         };
-        for size in HandSize::ALL {
-            let target = self.config.pool_sizes.get(&size).copied().unwrap_or(0);
-            // Hands still being created count: a slow create is never doubled.
-            let pooled = rows
-                .iter()
-                .filter(|hand| {
-                    hand.size() == size
-                        && matches!(hand.state.as_str(), "creating" | "warming" | "ready")
-                })
-                .count();
-            let needed = target.saturating_sub(pooled).min(room);
-            for _ in 0..needed {
-                if let Err(error) = self.create_warming(size).await {
-                    warn!(%size, %error, "failed to add a warming hand");
-                    break;
-                }
-                room -= 1;
+        // Hands still being created count: a slow create is never doubled.
+        let pooled = rows
+            .iter()
+            .filter(|hand| matches!(hand.state.as_str(), "creating" | "warming" | "ready"))
+            .count();
+        for _ in 0..self.config.pool_size.saturating_sub(pooled).min(room) {
+            if let Err(error) = self.create_warming().await {
+                warn!(%error, "failed to add a warming hand");
+                break;
             }
         }
         Ok(())
@@ -280,7 +261,7 @@ impl HandPool {
             match self.infra.observe_hand(&hand.id).await {
                 HandObservation::Ready { pod_ip } => {
                     if let Some(ready) = self.store.mark_ready(&hand.id, &pod_ip).await? {
-                        info!(hand_id = %ready.id, size = %ready.size, "hand became ready");
+                        info!(hand_id = %ready.id, "hand became ready");
                     }
                 }
                 HandObservation::Gone => {
@@ -387,13 +368,13 @@ impl HandPool {
         }
     }
 
-    async fn create_warming(&self, size: HandSize) -> HandsResult<HandBox> {
+    async fn create_warming(&self) -> HandsResult<HandBox> {
         let id = new_hand_id();
         // The row exists before the proxy, Secret, or pod. Everything without a
         // row is therefore an orphan, and a row that never learned its proxy
         // id finds the proxy by the hand's label when it is deleted.
-        let creating = self.store.insert_creating(&id, size).await?;
-        let proxy_id = match self.infra.create_hand(&id, size).await {
+        let creating = self.store.insert_creating(&id).await?;
+        let proxy_id = match self.infra.create_hand(&id).await {
             Ok(proxy_id) => proxy_id,
             Err(error) => {
                 self.retire(&creating, "creating").await?;
@@ -479,7 +460,6 @@ impl HandPool {
         Ok(HandLease {
             lease_id,
             hand_id: hand.id.clone(),
-            size: hand.size(),
             principal: principal.to_owned(),
             url: format!("http://{host}:7070"),
             token,
@@ -552,12 +532,11 @@ mod tests {
     }
 
     impl FakeStore {
-        fn with_ready(count: usize, size: HandSize) -> Self {
+        fn with_ready(count: usize) -> Self {
             let mut hands = Vec::new();
             for index in 0..count {
                 hands.push(hand(
                     &format!("hnd_ready{index}"),
-                    size,
                     "ready",
                     Some(&format!("10.0.0.{}", index + 2)),
                 ));
@@ -576,10 +555,10 @@ mod tests {
             self.hands.lock().expect("fake store lock")
         }
 
-        fn count(&self, size: HandSize, states: &[&str]) -> usize {
+        fn count(&self, states: &[&str]) -> usize {
             self.hands()
                 .iter()
-                .filter(|hand| hand.size() == size && states.contains(&hand.state.as_str()))
+                .filter(|hand| states.contains(&hand.state.as_str()))
                 .count()
         }
 
@@ -604,11 +583,10 @@ mod tests {
         }
     }
 
-    fn hand(id: &str, size: HandSize, state: &str, pod_ip: Option<&str>) -> HandBox {
+    fn hand(id: &str, state: &str, pod_ip: Option<&str>) -> HandBox {
         let now = OffsetDateTime::now_utc();
         HandBox {
             id: id.to_owned(),
-            size: size.as_str().to_owned(),
             state: state.to_owned(),
             pod_ip: pod_ip.map(ToOwned::to_owned),
             iron_proxy_id: Some(format!("prx_{id}")),
@@ -638,8 +616,8 @@ mod tests {
                 .cloned())
         }
 
-        async fn insert_creating(&self, id: &str, size: HandSize) -> HandsResult<HandBox> {
-            let mut hand = hand(id, size, "creating", None);
+        async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
+            let mut hand = hand(id, "creating", None);
             hand.iron_proxy_id = None;
             self.hands().push(hand.clone());
             Ok(hand)
@@ -659,11 +637,7 @@ mod tests {
             }))
         }
 
-        async fn claim_ready(
-            &self,
-            size: HandSize,
-            claim: &LeaseClaim,
-        ) -> HandsResult<Option<HandBox>> {
+        async fn claim_ready(&self, claim: &LeaseClaim) -> HandsResult<Option<HandBox>> {
             if let Some(winner) = self.race_winner.lock().expect("race lock").take() {
                 let mut hands = self.hands();
                 if !hands.iter().any(|hand| hand.id == winner.id) {
@@ -678,10 +652,7 @@ mod tests {
             }) {
                 return Err(HandsError::ThreadBusy);
             }
-            let Some(hand) = hands
-                .iter_mut()
-                .find(|hand| hand.state == "ready" && hand.size() == size)
-            else {
+            let Some(hand) = hands.iter_mut().find(|hand| hand.state == "ready") else {
                 return Ok(None);
             };
             hand.state = "binding".to_owned();
@@ -770,7 +741,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeInfraState {
-        proxies: Vec<(String, HandSize)>,
+        proxies: Vec<String>,
         delete_attempts: Vec<String>,
         deleted: Vec<String>,
         delete_failures: BTreeMap<String, usize>,
@@ -804,8 +775,8 @@ mod tests {
 
     #[async_trait]
     impl HandInfra for FakeInfra {
-        async fn create_hand(&self, id: &str, size: HandSize) -> HandsResult<String> {
-            self.state().proxies.push((id.to_owned(), size));
+        async fn create_hand(&self, id: &str) -> HandsResult<String> {
+            self.state().proxies.push(id.to_owned());
             Ok(format!("prx_{id}"))
         }
 
@@ -876,7 +847,7 @@ mod tests {
         fn store_hands(&self) -> std::sync::MutexGuard<'_, Vec<HandBox>> {
             self.store.hands()
         }
-        fn infra_created(&self) -> Vec<(String, HandSize)> {
+        fn infra_created(&self) -> Vec<String> {
             self.infra.state().proxies.clone()
         }
         fn infra_deleted(&self) -> Vec<String> {
@@ -895,7 +866,7 @@ mod tests {
                 store.clone(),
                 infra.clone(),
                 HandPoolConfig {
-                    pool_sizes: BTreeMap::from([(HandSize::Default, 2), (HandSize::Large, 0)]),
+                    pool_size: 2,
                     replenish_interval: Duration::from_secs(60),
                     sweep_interval: Duration::from_secs(60),
                     lease_duration: Duration::from_secs(300),
@@ -915,13 +886,12 @@ mod tests {
         LeaseRequest {
             thread_key: thread,
             principal,
-            size: None,
         }
     }
 
     #[tokio::test]
     async fn the_threads_hand_is_reused_across_turns_and_extended() {
-        let store = FakeStore::with_ready(2, HandSize::Default);
+        let store = FakeStore::with_ready(2);
         let infra = FakeInfra::default();
         let pool = pool(store, infra, 10);
         let first = pool
@@ -958,7 +928,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_different_principal_retires_the_old_hand_and_returns_a_new_one() {
-        let store = FakeStore::with_ready(2, HandSize::Default);
+        let store = FakeStore::with_ready(2);
         let infra = FakeInfra::default();
         let pool = pool(store, infra, 10);
         let first = pool
@@ -983,7 +953,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_failure_transitions_the_hand_to_deleting() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
+        let store = FakeStore::with_ready(1);
         let infra = FakeInfra::default();
         infra.fail_bind("hnd_ready0");
         let pool = pool(store, infra, 10);
@@ -998,8 +968,8 @@ mod tests {
 
     #[tokio::test]
     async fn unique_race_loser_waits_for_the_winner_and_leaves_its_pod_alone() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
-        let mut winner = hand("hnd_winner", HandSize::Default, "leased", Some("10.0.0.20"));
+        let store = FakeStore::with_ready(1);
+        let mut winner = hand("hnd_winner", "leased", Some("10.0.0.20"));
         winner.thread_key = Some("thread:a".to_owned());
         winner.principal = Some("prn_channel".to_owned());
         winner.lease_id = Some("hls_winner".to_owned());
@@ -1037,7 +1007,7 @@ mod tests {
 
     #[tokio::test]
     async fn lease_replaces_a_live_lease_whose_hand_vanished() {
-        let store = FakeStore::with_ready(2, HandSize::Default);
+        let store = FakeStore::with_ready(2);
         let infra = FakeInfra::default();
         let pool = pool(store, infra, 10);
         let first = pool
@@ -1066,7 +1036,7 @@ mod tests {
 
     #[tokio::test]
     async fn lease_does_not_destroy_a_live_lease_whose_secret_cannot_be_read() {
-        let store = FakeStore::with_ready(1, HandSize::Default);
+        let store = FakeStore::with_ready(1);
         let infra = FakeInfra::default();
         let pool = pool(store, infra, 10);
         let first = pool
@@ -1097,7 +1067,7 @@ mod tests {
         let store = FakeStore::default();
         let old = OffsetDateTime::now_utc() - time::Duration::seconds(600);
         let row = |id: &str, state: &str| {
-            let mut row = hand(id, HandSize::Default, state, Some("10.0.0.8"));
+            let mut row = hand(id, state, Some("10.0.0.8"));
             row.updated_at = old;
             row
         };
@@ -1157,11 +1127,7 @@ mod tests {
     /// `NotReady` and destroys nothing.
     #[tokio::test]
     async fn an_unknown_observation_never_destroys_on_request() {
-        let pool = pool(
-            FakeStore::with_ready(1, HandSize::Default),
-            FakeInfra::default(),
-            10,
-        );
+        let pool = pool(FakeStore::with_ready(1), FakeInfra::default(), 10);
         let lease = pool
             .lease(request("thread:a", "prn_channel"))
             .await
@@ -1172,11 +1138,7 @@ mod tests {
             pool.lease(request("thread:a", "prn_channel")).await,
             Err(HandsError::NotReady(_))
         ));
-        let warming = pool
-            .pool
-            .create_warming(HandSize::Default)
-            .await
-            .expect("create warming");
+        let warming = pool.pool.create_warming().await.expect("create warming");
         pool.infra.observe(&warming.id, unknown());
         assert!(matches!(
             pool.pool.wait_until_ready(&warming).await,
@@ -1186,17 +1148,16 @@ mod tests {
         assert_eq!(pool.store_hands().len(), 2);
     }
 
-    /// The replenisher fills each size to its target, counting hands still
+    /// The replenisher fills the pool to its target, counting hands still
     /// being created, so a slow create never makes the pool overshoot.
     #[tokio::test]
-    async fn the_replenisher_fills_each_size_counting_hands_being_created() {
+    async fn the_replenisher_fills_the_pool_counting_hands_being_created() {
         let store = FakeStore::default();
-        store.insert_raw(hand("hnd_slow", HandSize::Default, "creating", None));
+        store.insert_raw(hand("hnd_slow", "creating", None));
         let pool = pool(store, FakeInfra::default(), 10);
         pool.replenish_once().await.expect("replenish");
         assert_eq!(pool.infra_created().len(), 1, "one more, not two");
         let pooled = ["creating", "warming", "ready"];
-        assert_eq!(pool.store.count(HandSize::Default, &pooled), 2);
-        assert_eq!(pool.store.count(HandSize::Large, &pooled), 0);
+        assert_eq!(pool.store.count(&pooled), 2);
     }
 }

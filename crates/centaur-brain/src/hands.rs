@@ -21,7 +21,7 @@ use nanocode::{
     turnlog::{EffectClass, Effects},
 };
 use reqwest::StatusCode;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use tracing::{info, warn};
 
@@ -111,24 +111,6 @@ impl Hands {
     }
 }
 
-/// Which hand size to lease. A size applies when a new hand is created; the
-/// thread's existing hand keeps its own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Size {
-    Default,
-    Large,
-}
-
-impl Size {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Large => "large",
-        }
-    }
-}
-
 /// A live lease from api-rs. `token` is the hand's bearer and is never logged
 /// or returned to the model.
 #[derive(Clone, Deserialize)]
@@ -139,15 +121,7 @@ struct Lease {
     url: String,
     token: String,
     #[serde(default)]
-    size: Option<Size>,
-    #[serde(default)]
     expires_at: Option<String>,
-}
-
-#[derive(Serialize)]
-struct LeaseRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    size: Option<Size>,
 }
 
 struct CachedLease {
@@ -207,8 +181,8 @@ impl ThreadHands {
         Some(target)
     }
 
-    async fn checkout(&self, size: Option<Size>, token: &HandsToken) -> Result<String, String> {
-        let lease = self.lease(size, &token.token).await?;
+    async fn checkout(&self, token: &HandsToken) -> Result<String, String> {
+        let lease = self.lease(&token.token).await?;
         if lease.principal != token.principal {
             warn!(
                 thread_key = %self.thread_key,
@@ -243,15 +217,14 @@ impl ThreadHands {
         Ok(checkout_text(&lease))
     }
 
-    async fn lease(&self, size: Option<Size>, bearer: &str) -> Result<Lease, String> {
+    async fn lease(&self, bearer: &str) -> Result<Lease, String> {
         let url = format!("{}{LEASES_PATH}", self.hands.base_url);
-        let body = LeaseRequest { size };
         match http::post_json(
             &self.hands.client,
             &SERVICE,
             &url,
             bearer,
-            &body,
+            &json!({}),
             LEASE_TIMEOUT,
         )
         .await?
@@ -312,21 +285,11 @@ impl ThreadHands {
 }
 
 fn checkout_text(lease: &Lease) -> String {
-    let details = [
-        lease.size.map(|size| format!("size: {}", size.as_str())),
-        lease
-            .expires_at
-            .as_deref()
-            .map(|expires_at| format!("expires: {expires_at}")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>();
-    let meta = if details.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", details.join(", "))
-    };
+    let meta = lease
+        .expires_at
+        .as_deref()
+        .map(|expires_at| format!(" (expires: {expires_at})"))
+        .unwrap_or_default();
     format!(
         "Hand `{}` is ready{meta}. Call its tools from `centaur_execute` cells via `tools.hand.<name>(...)`: `exec_command`, `write_stdin`, `apply_patch`, `job_start`, `job_wait`, `job_kill`.",
         lease.hand_id
@@ -342,17 +305,7 @@ impl Tool for CheckoutTool {
         ToolDefinition::function(
             CHECKOUT,
             "Check out a Linux machine (hand) for this conversation, or reconnect to its existing live hand. Once checked out, call tools.hand.<name>(...) from centaur_execute cells.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "size": {
-                        "type": "string",
-                        "enum": ["default", "large"],
-                        "description": "Machine size when creating a new hand. Ignored if this conversation already has a live hand."
-                    }
-                },
-                "additionalProperties": false
-            }),
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
         )
     }
 
@@ -369,18 +322,12 @@ impl Tool for CheckoutTool {
         Box::pin(async move {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
-            struct Args {
-                #[serde(default)]
-                size: Option<Size>,
+            struct Args {}
+            if let Err(error) = input.decode_json::<Args>() {
+                return Ok(ToolOutput::error(format!(
+                    "Invalid arguments for {CHECKOUT}: {error}"
+                )));
             }
-            let Args { size } = match input.decode_json::<Args>() {
-                Ok(args) => args,
-                Err(error) => {
-                    return Ok(ToolOutput::error(format!(
-                        "Invalid arguments for {CHECKOUT}: {error}"
-                    )));
-                }
-            };
             let token = match self.thread.log.running().await {
                 Ok(Some(running)) => running.hands_token,
                 Ok(None) => None,
@@ -401,7 +348,7 @@ impl Tool for CheckoutTool {
                 .thread
                 .hands
                 .runtime
-                .spawn(async move { thread.checkout(size, &token).await });
+                .spawn(async move { thread.checkout(&token).await });
             Ok(match AbortOnDrop(task).await {
                 Ok(Ok(text)) => ToolOutput::text(text),
                 Ok(Err(message)) => ToolOutput::error(message),
@@ -490,7 +437,6 @@ pub(crate) mod tests {
         json!({
             "lease_id": "hls_1",
             "hand_id": "hnd_1",
-            "size": "default",
             "principal": principal,
             "url": "http://hand.test:7070/",
             "token": "hand-secret",
@@ -541,7 +487,7 @@ pub(crate) mod tests {
             "nothing before checkout"
         );
 
-        let text = thread.checkout(None, &token).await.unwrap();
+        let text = thread.checkout(&token).await.unwrap();
         assert!(
             text.contains("hnd_1") && text.contains("exec_command"),
             "{text}"
@@ -569,7 +515,7 @@ pub(crate) mod tests {
         let seen = Seen::default();
         let thread = thread(lease_json("prn_other"), 200, &seen).await;
         let token = hands_token("prn_a", now_secs() + 600);
-        assert!(thread.checkout(None, &token).await.is_err());
+        assert!(thread.checkout(&token).await.is_err());
         let other = hands_token("prn_other", now_secs() + 600);
         assert!(thread.target_for(Some(&other)).is_none(), "nothing cached");
     }
@@ -593,7 +539,7 @@ pub(crate) mod tests {
             touch_interval: Duration::from_millis(50),
         });
         let token = hands_token("prn_a", now_secs() + 600);
-        thread.checkout(None, &token).await.unwrap();
+        thread.checkout(&token).await.unwrap();
         let touches = || {
             seen.lock()
                 .unwrap()

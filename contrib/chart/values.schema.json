@@ -452,24 +452,11 @@
             "tag": { "type": "string" }
           }
         },
-        "pool": {
-          "type": "object",
-          "properties": {
-            "default": {
-              "type": "object",
-              "properties": { "size": { "type": "integer", "minimum": 0 } }
-            },
-            "large": {
-              "type": "object",
-              "properties": { "size": { "type": "integer", "minimum": 0 } }
-            }
-          }
-        },
+        "poolSize": { "type": "integer", "minimum": 0 },
         "resources": {
           "type": "object",
           "properties": {
-            "default": { "type": "object" },
-            "large": { "type": "object" },
+            "hand": { "type": "object" },
             "proxy": { "type": "object" }
           }
         },

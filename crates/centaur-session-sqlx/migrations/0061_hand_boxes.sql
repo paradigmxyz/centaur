@@ -6,7 +6,6 @@
 -- deleted after `lease_expires_at` passes without use and never reused.
 create table if not exists hand_boxes (
     id text primary key,
-    size text not null,
     state text not null,
     pod_ip text,
     iron_proxy_id text,
@@ -16,8 +15,6 @@ create table if not exists hand_boxes (
     lease_expires_at timestamptz,
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now(),
-    constraint hand_boxes_size_supported
-        check (size in ('default', 'large')),
     constraint hand_boxes_state_supported
         check (state in ('creating', 'warming', 'ready', 'binding', 'leased', 'deleting'))
 );
@@ -33,5 +30,5 @@ create unique index if not exists hand_boxes_lease_id_idx
     where lease_id is not null;
 
 create index if not exists hand_boxes_claim_idx
-    on hand_boxes (size, created_at)
+    on hand_boxes (created_at)
     where state = 'ready';

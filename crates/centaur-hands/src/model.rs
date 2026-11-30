@@ -1,40 +1,13 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use time::OffsetDateTime;
 use uuid::Uuid;
-
-/// The hand sizes the chart maps to pod resources.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HandSize {
-    Default,
-    Large,
-}
-
-impl HandSize {
-    pub const ALL: [Self; 2] = [Self::Default, Self::Large];
-
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::Large => "large",
-        }
-    }
-}
-
-impl fmt::Display for HandSize {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
 
 /// One `hand_boxes` row.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct HandBox {
     pub id: String,
-    pub size: String,
     pub state: String,
     pub pod_ip: Option<String>,
     pub iron_proxy_id: Option<String>,
@@ -47,15 +20,6 @@ pub struct HandBox {
 }
 
 impl HandBox {
-    #[must_use]
-    pub fn size(&self) -> HandSize {
-        if self.size == HandSize::Large.as_str() {
-            HandSize::Large
-        } else {
-            HandSize::Default
-        }
-    }
-
     /// Whether this lease belongs to `thread_key` and was bound to
     /// `principal`. A hand's identity is fixed when it is bound.
     #[must_use]
@@ -73,7 +37,6 @@ impl HandBox {
 pub struct LeaseRequest<'a> {
     pub thread_key: &'a str,
     pub principal: &'a str,
-    pub size: Option<HandSize>,
 }
 
 /// The transition that turns a ready or freshly-created hand into a lease.
@@ -89,7 +52,6 @@ pub struct LeaseClaim {
 pub struct HandLease {
     pub lease_id: String,
     pub hand_id: String,
-    pub size: HandSize,
     pub principal: String,
     pub url: String,
     pub token: String,
@@ -104,7 +66,6 @@ impl fmt::Debug for HandLease {
             .debug_struct("HandLease")
             .field("lease_id", &self.lease_id)
             .field("hand_id", &self.hand_id)
-            .field("size", &self.size)
             .field("principal", &self.principal)
             .field("url", &self.url)
             .field("expires_at", &self.expires_at)
@@ -155,7 +116,6 @@ mod tests {
         let lease = HandLease {
             lease_id: "hls_test".to_owned(),
             hand_id: "hnd_test".to_owned(),
-            size: HandSize::Default,
             principal: "prn_test".to_owned(),
             url: "http://127.0.0.1:7070".to_owned(),
             token: "hand-secret-token".to_owned(),
