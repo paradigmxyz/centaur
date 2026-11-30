@@ -26,7 +26,7 @@ use centaur_codemode_protocol::{
     },
 };
 use nanocode::{
-    session_host::{TurnRecord, TurnState},
+    session_host::TurnState,
     tool_contract::{Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult},
     turnlog::{EffectClass, Effects, OneLog},
 };
@@ -421,34 +421,29 @@ pub trait Turns: Send + Sync {
 impl Turns for OneLog {
     fn running(&self) -> RunningFuture<'_> {
         Box::pin(async move {
+            #[derive(Default, Deserialize)]
+            struct Metadata {
+                #[serde(default)]
+                tool_token: Option<TurnToken>,
+                #[serde(default)]
+                hands_token: Option<HandsToken>,
+            }
             let pending = self.pending().await.map_err(|error| error.to_string())?;
-            Ok(pending
+            let Some(record) = pending
                 .into_iter()
                 .find(|record| record.state == TurnState::Running)
-                .map(Running::from))
+            else {
+                return Ok(None);
+            };
+            // Metadata the brain did not write reads as no token.
+            let metadata =
+                serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
+            Ok(Some(Running {
+                request_id: record.request_id,
+                token: metadata.tool_token,
+                hands_token: metadata.hands_token,
+            }))
         })
-    }
-}
-
-impl From<TurnRecord> for Running {
-    /// A turn's tokens, from the metadata the brain gave it. Metadata the
-    /// brain did not write reads as no token.
-    fn from(record: TurnRecord) -> Self {
-        #[derive(Deserialize)]
-        struct Metadata {
-            #[serde(default)]
-            tool_token: Option<TurnToken>,
-            #[serde(default)]
-            hands_token: Option<HandsToken>,
-        }
-        let metadata = serde_json::from_str::<Metadata>(record.metadata.get()).ok();
-        Self {
-            request_id: record.request_id,
-            token: metadata
-                .as_ref()
-                .and_then(|metadata| metadata.tool_token.clone()),
-            hands_token: metadata.and_then(|metadata| metadata.hands_token),
-        }
     }
 }
 

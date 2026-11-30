@@ -12,13 +12,8 @@ ca_mount="/etc/centaur-hand/ca.crt"
 if [ -s "$ca_mount" ]; then
     # Always start from the image roots: hands may egress directly, not only
     # through the proxy, so public CAs must stay trusted.
-    system_bundle="/etc/ssl/certs/ca-certificates.crt"
     combined="$state/ca-certificates.crt"
-    if [ -r "$system_bundle" ]; then
-        cat "$system_bundle" "$ca_mount" > "$combined"
-    else
-        cat "$ca_mount" > "$combined"
-    fi
+    cat /etc/ssl/certs/ca-certificates.crt "$ca_mount" > "$combined"
     export SSL_CERT_FILE="$combined"
     export REQUESTS_CA_BUNDLE="$combined"
     export NODE_EXTRA_CA_CERTS="$combined"
