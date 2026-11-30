@@ -534,25 +534,6 @@ mod tests {
             format!("Bearer {token}")
         }
 
-        async fn submit_hands(
-            &self,
-            thread_key: &str,
-            request_id: &str,
-            token: Option<&str>,
-            hands_token: Option<&str>,
-        ) -> (u16, Value) {
-            self.submit_body(
-                thread_key,
-                json!({
-                    "request_id": request_id,
-                    "input_line": {"type": "user", "message": {"content": [{"type": "text", "text": "hi"}]}},
-                    "tool_token": token,
-                    "hands_token": hands_token,
-                }),
-            )
-            .await
-        }
-
         async fn submit_body(&self, thread_key: &str, body: Value) -> (u16, Value) {
             let response = self
                 .client
@@ -605,22 +586,6 @@ mod tests {
             verified_hands_token(&state, "slack:T:C:2", Some(&token)).is_none(),
             "a token for another thread is dropped"
         );
-    }
-
-    /// A hands token the brain cannot verify is dropped, like an unverifiable
-    /// Code Mode token: the turn still runs.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_unverifiable_hands_token_still_runs_the_turn() {
-        let (brain, seen, _) = brain_with_cells(None).await;
-        let (tool, _) = brain.token("slack:T:C:1", now());
-        let (status, body) = brain
-            .submit_hands("slack:T:C:1", "exe_1", Some(&tool), Some("junk"))
-            .await;
-        assert_eq!(status, 200, "{body}");
-        let stream = events(&brain, "slack:T:C:1", "exe_1").await;
-        assert!(stream.contains("The answer is 42."), "{stream}");
-        // The turn ran its Code Mode cell with its valid tool token.
-        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     /// A brain whose model runs one cell per turn, on a mock executor.

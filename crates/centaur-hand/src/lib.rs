@@ -3,8 +3,8 @@
 //! A hand is a single-use Linux box that serves nanocode's Codex workspace
 //! tools over HTTP:
 //!
-//! - `GET /tools` and `POST /tools/{name}` on `CENTAUR_HAND_LISTEN`
-//!   (`0.0.0.0:7070`), all authenticated with `Authorization: Bearer <token>`;
+//! - `POST /tools/{name}` on `CENTAUR_HAND_LISTEN` (`0.0.0.0:7070`),
+//!   authenticated with `Authorization: Bearer <token>`;
 //! - `GET /healthz` on `CENTAUR_HAND_HEALTH_LISTEN` (`0.0.0.0:7071`), bound
 //!   only once the tool listener is serving.
 //!
@@ -39,7 +39,7 @@ use nanocode::tools::{
     contract::{DEFAULT_TOOL_OUTPUT_TOKENS, ToolOutputBody, ToolOutputContent},
 };
 use serde::Serialize;
-use serde_json::{Value, json, value::RawValue};
+use serde_json::{json, value::RawValue};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use tracing::{info, warn};
@@ -63,14 +63,6 @@ pub struct Config {
     pub workspace: PathBuf,
 }
 
-/// One tool advertised by `GET /tools`.
-#[derive(Clone, Debug, Serialize)]
-pub struct ToolDescriptor {
-    pub name: String,
-    pub description: String,
-    pub input_schema: Value,
-}
-
 /// Response body of `POST /tools/{name}`.
 #[derive(Clone, Debug, Serialize)]
 pub struct ToolResponse {
@@ -85,7 +77,6 @@ struct RegisteredTool {
 
 struct AppState {
     token: String,
-    descriptors: Vec<ToolDescriptor>,
     tools: HashMap<String, RegisteredTool>,
     /// nanocode's workspace tools use `nanocode_platform` timers and tasks,
     /// which require a `nanocode_executor` runtime.
@@ -168,10 +159,9 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         .into_source()
         .create(env, None);
 
-    let (descriptors, tools) = register_tools(executor.tools());
+    let tools = register_tools(executor.tools());
     let state = Arc::new(AppState {
         token,
-        descriptors,
         tools,
         nanocode,
         calls: AtomicU64::new(0),
@@ -216,7 +206,6 @@ pub async fn start(config: Config) -> Result<RunningHand> {
 
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/tools", get(list_tools))
         .route("/tools/{name}", post(call_tool))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state)
@@ -249,10 +238,6 @@ fn bearer(value: &str) -> Option<&str> {
         .strip_prefix("Bearer ")
         .map(str::trim)
         .filter(|token| !token.is_empty())
-}
-
-async fn list_tools(State(state): State<Arc<AppState>>) -> Json<Vec<ToolDescriptor>> {
-    Json(state.descriptors.clone())
 }
 
 async fn call_tool(
@@ -352,65 +337,22 @@ fn render_output(body: &ToolOutputBody) -> String {
     }
 }
 
-fn register_tools(
-    workspace_tools: Vec<Arc<dyn Tool>>,
-) -> (Vec<ToolDescriptor>, HashMap<String, RegisteredTool>) {
-    let mut descriptors = Vec::new();
-    let mut tools = HashMap::new();
-    for tool in workspace_tools {
-        let Some((descriptor, freeform)) = describe_tool(&tool.definition()) else {
-            continue;
-        };
-        tools.insert(descriptor.name.clone(), RegisteredTool { tool, freeform });
-        descriptors.push(descriptor);
-    }
-    descriptors.sort_by(|a, b| a.name.cmp(&b.name));
-    (descriptors, tools)
-}
-
-fn describe_tool(definition: &ToolDefinition) -> Option<(ToolDescriptor, bool)> {
-    match definition {
-        ToolDefinition::Function {
-            name,
-            description,
-            parameters,
-            ..
-        } => {
-            let input_schema = serde_json::to_value(parameters).unwrap_or_else(|_| json!({}));
-            Some((
-                ToolDescriptor {
-                    name: name.to_string(),
-                    description: description.to_string(),
-                    input_schema,
-                },
-                false,
-            ))
-        }
-        ToolDefinition::Custom {
-            name, description, ..
-        } => {
-            let input_schema = json!({
-                "type": "object",
-                "properties": {
-                    "input": {
-                        "type": "string",
-                        "description": "Freeform input for this tool."
-                    }
-                },
-                "required": ["input"],
-                "additionalProperties": false
-            });
-            Some((
-                ToolDescriptor {
-                    name: name.to_string(),
-                    description: description.to_string(),
-                    input_schema,
-                },
-                true,
-            ))
-        }
-        ToolDefinition::Namespace { .. } | ToolDefinition::ToolSearch { .. } => None,
-    }
+/// The workspace tools by name. A tool nanocode defines with a freeform
+/// grammar (`apply_patch`) also accepts its input as a JSON string.
+fn register_tools(workspace_tools: Vec<Arc<dyn Tool>>) -> HashMap<String, RegisteredTool> {
+    workspace_tools
+        .into_iter()
+        .filter_map(|tool| {
+            let (name, freeform) = match tool.definition() {
+                ToolDefinition::Function { name, .. } => (name.to_string(), false),
+                ToolDefinition::Custom { name, .. } => (name.to_string(), true),
+                ToolDefinition::Namespace { .. } | ToolDefinition::ToolSearch { .. } => {
+                    return None;
+                }
+            };
+            Some((name, RegisteredTool { tool, freeform }))
+        })
+        .collect()
 }
 
 /// Aborts the spawned nanocode task when the HTTP handler future is dropped.

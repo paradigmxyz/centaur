@@ -1,5 +1,6 @@
-//! The brain's HTTP call helpers: bearer-authenticated JSON `POST` and `GET`
-//! to in-cluster services, with bounded answers and redacted URLs in errors.
+//! The brain's one HTTP call shape: a bearer-authenticated JSON `POST` to an
+//! in-cluster service, with a bounded answer. Code Mode and the hand lease API
+//! both use it.
 
 use std::time::Duration;
 
@@ -24,38 +25,15 @@ pub(crate) struct Service {
     pub too_large: &'static str,
 }
 
-/// `POST` `body` as JSON with `token` as the bearer.
+/// `POST` `body` as JSON with `token` as the bearer. Transport failures, a
+/// too-large answer, and unreadable JSON are `Err` with a model-readable
+/// message; any HTTP status is a [`Reply`].
 pub(crate) async fn post_json(
     client: &reqwest::Client,
     service: &Service,
     url: &str,
     token: &str,
     body: &impl Serialize,
-    timeout: Duration,
-) -> Result<Reply, String> {
-    let request = client
-        .post(url)
-        .bearer_auth(token)
-        .json(body)
-        .timeout(timeout);
-    send_json(request, service, timeout).await
-}
-
-/// `GET` JSON with `token` as the bearer.
-pub(crate) async fn get_json(
-    client: &reqwest::Client,
-    service: &Service,
-    url: &str,
-    token: &str,
-    timeout: Duration,
-) -> Result<Reply, String> {
-    let request = client.get(url).bearer_auth(token).timeout(timeout);
-    send_json(request, service, timeout).await
-}
-
-async fn send_json(
-    request: reqwest::RequestBuilder,
-    service: &Service,
     timeout: Duration,
 ) -> Result<Reply, String> {
     let unreachable = |error: reqwest::Error| {
@@ -69,7 +47,14 @@ async fn send_json(
             format!("{} is unreachable: {}", service.name, without_url(&error))
         }
     };
-    let mut response = request.send().await.map_err(unreachable)?;
+    let mut response = client
+        .post(url)
+        .bearer_auth(token)
+        .json(body)
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(unreachable)?;
     let status = response.status();
     let max = service.max_response_bytes;
     if response

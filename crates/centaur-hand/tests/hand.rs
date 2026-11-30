@@ -87,10 +87,9 @@ fn read_token_validates_file() {
 }
 
 #[tokio::test]
-async fn health_auth_and_tool_listing() {
+async fn health_needs_no_token_and_tools_need_the_hand_token() {
     let fixture = Fixture::start().await;
 
-    // Health endpoint requires no auth.
     let health = fixture
         .client
         .get(format!("http://{}/healthz", fixture.hand.health()))
@@ -100,55 +99,18 @@ async fn health_auth_and_tool_listing() {
     assert_eq!(health.status(), 200);
     assert_eq!(health.text().await.unwrap(), "ok");
 
-    // Missing and wrong bearer tokens are rejected.
-    let unauth = fixture
-        .client
-        .get(format!("{}/tools", fixture.base_url()))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauth.status(), 401);
-
-    let wrong = fixture
-        .client
-        .get(format!("{}/tools", fixture.base_url()))
-        .bearer_auth("wrong-token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong.status(), 401);
-
-    let wrong_post = fixture
-        .client
-        .post(format!("{}/tools/exec_command", fixture.base_url()))
-        .bearer_auth("wrong-token")
-        .json(&json!({"cmd": "echo hi"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(wrong_post.status(), 401);
-
-    // Valid token returns tool descriptors.
-    let resp = fixture
-        .client
-        .get(format!("{}/tools", fixture.base_url()))
-        .bearer_auth(&fixture.token)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let tools: Vec<Value> = resp.json().await.unwrap();
-    let names: Vec<&str> = tools
-        .iter()
-        .map(|tool| tool["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"exec_command"), "{names:?}");
-    assert!(names.contains(&"write_stdin"), "{names:?}");
-    assert!(names.contains(&"apply_patch"), "{names:?}");
-    for tool in &tools {
-        assert!(tool["description"].is_string());
-        assert!(tool["input_schema"].is_object());
+    let url = format!("{}/tools/exec_command", fixture.base_url());
+    for bearer in [None, Some("wrong-token")] {
+        let mut request = fixture.client.post(&url).json(&json!({"cmd": "echo hi"}));
+        if let Some(bearer) = bearer {
+            request = request.bearer_auth(bearer);
+        }
+        assert_eq!(request.send().await.unwrap().status(), 401, "{bearer:?}");
     }
+    let (status, body) = fixture
+        .call_tool("exec_command", json!({"cmd": "echo hi"}))
+        .await;
+    assert_eq!(status, 200, "{body}");
 }
 
 #[tokio::test]

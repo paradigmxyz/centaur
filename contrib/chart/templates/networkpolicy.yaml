@@ -457,14 +457,6 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.apiRs.port }}
-    # Hands: checkout verifies GET /tools on a leased pod.
-    - to:
-        - podSelector:
-            matchLabels:
-              centaur.ai/workload: hand
-      ports:
-        - protocol: TCP
-          port: 7070
 {{- end }}
     # Direct HTTPS to model providers until model egress moves behind a dedicated
     # iron-proxy with a model-only principal (follow-up).
@@ -691,8 +683,8 @@ spec:
 {{- end }}
 {{- end }}
 # Hand pods are single-use Linux boxes driven from Code Mode cells. Ingress is
-# the tool HTTP server on :7070 from the brain (checkout GET /tools) and the
-# Code Mode executor (tools.hand.* calls), the iron-proxy management API from
+# the tool HTTP server on :7070 from the Code Mode executor (tools.hand.*
+# calls), the iron-proxy management API from
 # api-rs (the lease principal barrier), and the readiness probe ports. Egress
 # is the public internet only (private, CGNAT, and link-local ranges denied,
 # plus the IPv4 entries of ironProxy.upstreamDenyCidrs), and DNS and proxy-sync.
@@ -711,9 +703,6 @@ spec:
     - Egress
   ingress:
     - from:
-        - podSelector:
-            matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 14 }}
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
