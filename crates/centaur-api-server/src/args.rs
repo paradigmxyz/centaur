@@ -167,11 +167,18 @@ impl Args {
         &self,
         pool: PgPool,
         bootstrap_principal: &str,
+        signer: Option<&TurnTokenSigner>,
     ) -> Result<Option<HandsRuntime>, ServerError> {
         if !self.hands.enabled {
             return Ok(None);
         }
-        let signer = self.codemode_token_signer()?.ok_or_else(|| {
+        // Only brain turns check out hands, and the brain needs the signer too.
+        if self.brain_url().is_none() {
+            return Err(ServerError::UnsupportedConfig(
+                "hands require CENTAUR_BRAIN_URL: only brain turns check out hands".to_owned(),
+            ));
+        }
+        let signer = signer.ok_or_else(|| {
             ServerError::UnsupportedConfig(
                 "hands require CENTAUR_CODEMODE_TOKEN_SIGNING_KEY so leases can verify turn tokens"
                     .to_owned(),
@@ -254,7 +261,7 @@ impl Args {
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
         let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
-        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), &signer)))
+        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), signer)))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to

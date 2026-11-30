@@ -78,10 +78,10 @@ pub struct AppState {
     console_write_db: Option<PgPool>,
     /// Rust-issued Console sessions, when the console API layer is enabled.
     console_session: Option<ConsoleSessionConfig>,
-    /// Whether the hands lease routes should exist. The runtime itself is set
-    /// once startup finishes, so routes can be mounted before it is ready.
+    /// Whether the hands lease routes should exist. The hand pool arrives
+    /// with the rest of the runtime, so routes can be mounted before it is
+    /// ready.
     hands_enabled: bool,
-    hands: Arc<RwLock<Option<crate::hands::HandsRuntime>>>,
 }
 
 #[derive(Clone)]
@@ -89,6 +89,7 @@ struct AppRuntimeState {
     runtime: SessionRuntime,
     workflows: Option<WorkflowRuntime>,
     pool: Option<PgPool>,
+    hands: Option<crate::hands::HandsRuntime>,
 }
 
 impl AppState {
@@ -101,13 +102,11 @@ impl AppState {
             console_write_db: None,
             console_session: None,
             hands_enabled: false,
-            hands: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// Mount the hand lease routes. The runtime can be installed later with
-    /// [`Self::set_hands`], so startup does not have to finish before the
-    /// listener starts.
+    /// Mount the hand lease routes. They answer once the runtime, with its
+    /// hand pool, is marked ready.
     pub fn with_hands_enabled(mut self, enabled: bool) -> Self {
         self.hands_enabled = enabled;
         self
@@ -117,18 +116,8 @@ impl AppState {
         self.hands_enabled
     }
 
-    pub fn set_hands(&self, hands: crate::hands::HandsRuntime) {
-        *self
-            .hands
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hands);
-    }
-
     pub(crate) fn hands(&self) -> Option<crate::hands::HandsRuntime> {
-        self.hands
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        self.initialized()?.hands
     }
 
     /// Enables the browser-facing Console layer. Mounted only when configured.
@@ -195,7 +184,7 @@ impl AppState {
         auth: ApiAuthConfig,
     ) -> Self {
         let state = Self::unready(auth);
-        state.mark_ready(runtime, workflows, pool);
+        state.mark_ready(runtime, workflows, pool, None);
         state
     }
 
@@ -204,6 +193,7 @@ impl AppState {
         runtime: SessionRuntime,
         workflows: Option<WorkflowRuntime>,
         pool: Option<PgPool>,
+        hands: Option<crate::hands::HandsRuntime>,
     ) {
         let mut initialized = self
             .initialized
@@ -213,6 +203,7 @@ impl AppState {
             runtime,
             workflows,
             pool,
+            hands,
         });
     }
 

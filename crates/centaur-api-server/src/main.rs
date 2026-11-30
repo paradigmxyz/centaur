@@ -193,6 +193,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let pool = store.pool().clone();
     let codemode_token_signer = args.codemode_token_signer()?;
     let brain = args.brain_client(codemode_token_signer.clone())?;
+    let hands_signer = codemode_token_signer.clone();
     let sandbox_runtime = args.sandbox_runtime().await?;
     let iron_control = args.iron_control_runtime().await?;
     let hands_bootstrap = iron_control.warm_pool_bootstrap_principal.clone();
@@ -247,9 +248,11 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     }
     let workflows = Some(workflows);
 
-    if let Some(hands) = args.hands_runtime(pool.clone(), &hands_bootstrap).await? {
+    let hands = args
+        .hands_runtime(pool.clone(), &hands_bootstrap, hands_signer.as_deref())
+        .await?;
+    if let Some(hands) = &hands {
         hands.spawn_background();
-        app_state.set_hands(hands);
     }
 
     // Adopt executions orphaned by another control plane process
@@ -268,7 +271,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }
     }
 
-    app_state.mark_ready(runtime, workflows, Some(pool));
+    app_state.mark_ready(runtime, workflows, Some(pool), hands);
     info!("centaur api-rs runtime initialized");
     Ok(())
 }
