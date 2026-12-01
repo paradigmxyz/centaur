@@ -96,6 +96,11 @@ jobs:
             context: .
             dockerfile: services/hand/Dockerfile
             target: ""
+          - service: chart-renderer
+            image: centaur-chart-renderer
+            context: .
+            dockerfile: services/chart-renderer/Dockerfile
+            target: ""
           - service: slackbotv2
             image: centaur-slackbotv2
             context: .
