@@ -71,7 +71,10 @@ COPY --from=builder /usr/local/bin/centaur-hand /usr/local/bin/centaur-hand
 COPY --chown=agent:agent services/hand/AGENTS.md /home/agent/AGENTS.md
 COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
 
-ENV HOME=/home/agent
+# Plain output: color escapes only cost the model tokens.
+ENV HOME=/home/agent \
+    NO_COLOR=1 \
+    PY_COLORS=0
 WORKDIR /home/agent/workspace
 USER agent
 EXPOSE 7070 7071

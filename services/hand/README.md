@@ -32,6 +32,11 @@ Everything else comes from the pod spec, `hands.extraEnv` included. When
 `SSL_CERT_FILE` and the usual client variables at the image's roots plus that
 certificate.
 
+The image sets `NO_COLOR=1` and `PY_COLORS=0` so tool output carries no color
+escapes. Git has no identity: set `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`,
+`GIT_COMMITTER_NAME`, and `GIT_COMMITTER_EMAIL` in `hands.extraEnv` or a
+derived image so the hand's commits are attributed the way you want.
+
 Git rewrites GitHub SSH URLs to HTTPS and uses `gh auth git-credential`. For
 private clones, pushes, and `gh`, set `GITHUB_TOKEN` in `hands.extraEnv` to the
 principal's iron-proxy replace placeholder (by convention the literal
