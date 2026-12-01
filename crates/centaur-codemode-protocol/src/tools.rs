@@ -25,7 +25,7 @@ pub const INSTRUCTIONS: &str = concat!(
     "`Promise.all` or `Promise.allSettled` in one cell instead of several tool calls, ",
     "and `return` the JSON-serializable value you want back. `console.log` output is ",
     "returned with the result. A cell has no `fetch`, no module imports, no file access ",
-    "and no state between calls, and is limited to 120 s, 1000 calls and 8 concurrent ",
+    "and no state between calls, and is limited to 10 minutes, 1000 calls and 8 concurrent ",
     "calls."
 );
 
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 "same cell instead of several tool calls, and `return` a JSON-serializable value, ",
                 "which becomes the result. `console.log` output is returned too. There is no ",
                 "`fetch`, no module imports, no file access and no state between cells. A cell is ",
-                "limited to 120 s, 1000 calls and 8 concurrent calls."
+                "limited to 10 minutes, 1000 calls and 8 concurrent calls."
             ),
             input_schema: json!({
                 "type": "object",

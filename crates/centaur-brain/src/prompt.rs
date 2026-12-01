@@ -1,13 +1,26 @@
 //! The instructions a thread's model sees after nanocode's own system prompt.
 //!
-//! They are, in order: the brain's base prompt, the Code Mode tool
-//! instructions, the hand tool instructions when hands are on, and the
+//! They are, in order: the brain's base prompt (whose workspace line depends
+//! on whether hands are on), the Code Mode tool instructions, the hand
+//! instructions when hands are on, and the
 //! deployment's custom system prompt, set in the Console, when it is not
 //! empty. The custom prompt is last because it is the most specific. Each part
 //! is separated by a horizontal rule, as the sandbox composes its prompt.
 
-/// The brain's built-in prompt.
-pub const BASE: &str = include_str!("prompts/base.md");
+/// The brain's built-in prompt, with a `{workspace}` line [`base`] fills in.
+const BASE: &str = include_str!("prompts/base.md");
+
+const NO_WORKSPACE: &str = "You run as a hosted agent, not in a sandbox. You have no shell, filesystem, workspace, repository checkout, or package manager, and you cannot run commands or read or write local files. Guidance about editing files, running terminal commands, applying patches, or working in a repository does not apply here.";
+
+const HAND_WORKSPACE: &str = "You run as a hosted agent, not in a sandbox. You have no shell, filesystem, or repository checkout of your own; for that work, check out a hand (see [Hands]), a Linux machine for this conversation, and work there. Guidance about editing files, running terminal commands, applying patches, or working in a repository applies to work on the hand.";
+
+/// The brain's built-in prompt for a thread with or without hands.
+pub fn base(hands: bool) -> String {
+    BASE.trim().replace(
+        "{workspace}",
+        if hands { HAND_WORKSPACE } else { NO_WORKSPACE },
+    )
+}
 
 const SEPARATOR: &str = "\n\n---\n\n";
 
@@ -22,7 +35,11 @@ pub fn custom(prompt: Option<&str>) -> Option<String> {
 
 /// The instructions for a thread.
 pub fn compose(custom: Option<&str>, hands: bool) -> String {
-    let mut parts = vec![BASE.trim(), centaur_codemode_protocol::tools::INSTRUCTIONS];
+    let base = base(hands);
+    let mut parts = vec![
+        base.as_str(),
+        centaur_codemode_protocol::tools::INSTRUCTIONS,
+    ];
     if hands {
         parts.push(crate::hands::INSTRUCTIONS);
     }
@@ -46,7 +63,7 @@ mod tests {
             compose(None, false),
             format!(
                 "{}\n\n---\n\n{}",
-                BASE.trim(),
+                base(false),
                 centaur_codemode_protocol::tools::INSTRUCTIONS
             )
         );
@@ -75,5 +92,17 @@ mod tests {
         let custom = composed.find("Be terse.").unwrap();
         assert!(tools < hands && hands < custom);
         assert!(!compose(None, false).contains(crate::hands::INSTRUCTIONS));
+    }
+
+    /// The base prompt says the model has no machine unless hands are on, and
+    /// points at the hand when they are.
+    #[test]
+    fn the_workspace_line_follows_hands() {
+        assert!(!BASE.contains(NO_WORKSPACE) && BASE.contains("{workspace}"));
+        let without = compose(None, false);
+        assert!(without.contains(NO_WORKSPACE) && !without.contains("[Hands]"));
+        let with = compose(None, true);
+        assert!(with.contains(HAND_WORKSPACE) && with.contains("[Hands]"));
+        assert!(!with.contains("{workspace}") && !with.contains(NO_WORKSPACE));
     }
 }

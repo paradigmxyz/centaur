@@ -719,7 +719,7 @@ mod tests {
                 "{name} must not be offered: {request}"
             );
         }
-        assert!(request.contains("Hands: when a task needs"), "{request}");
+        assert!(request.contains("[Hands]"), "{request}");
 
         // Without hands, the same thread gets the Code Mode tools and neither
         // nanocode's code mode nor the hand tools.
@@ -739,7 +739,7 @@ mod tests {
             let definition = format!("\"name\":\"{name}\"");
             assert!(!request.contains(&definition), "{name} is off: {request}");
         }
-        assert!(!request.contains("Hands: when a task needs"), "{request}");
+        assert!(!request.contains("[Hands]"), "{request}");
     }
 
     /// A scripted OpenAI Responses endpoint: it calls `centaur_execute` once,
@@ -1052,7 +1052,7 @@ mod tests {
             let bodies = bodies.lock().unwrap();
             developer_texts(bodies.last().unwrap())
                 .into_iter()
-                .filter(|text| text.contains(crate::prompt::BASE.trim()))
+                .filter(|text| text.contains(&crate::prompt::base(false)))
                 .collect::<Vec<_>>()
         };
         let thread = "slack:T:C:prompt";
@@ -1214,7 +1214,7 @@ mod tests {
         assert_eq!(last["model"], "gpt-6.1-terra", "the turn's model");
         let instructions = developer_texts(last)
             .into_iter()
-            .find(|text| text.contains(crate::prompt::BASE.trim()))
+            .find(|text| text.contains(&crate::prompt::base(false)))
             .unwrap();
         assert!(
             instructions.contains("Answer like a poet."),

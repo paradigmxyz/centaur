@@ -52,7 +52,18 @@ const UNAVAILABLE: &str = "Hands are not available for this turn.";
 const EXPIRED: &str = "This turn's hand access expired, so no hand was checked out.";
 const NOT_READY: &str = "No hand is ready right now; try again in a few seconds.";
 
-pub const INSTRUCTIONS: &str = "Hands: when a task needs a Linux machine (shell, files, git, builds), call `centaur_hand_checkout` once per conversation. Then call `tools.hand.exec_command`, `tools.hand.write_stdin`, and `tools.hand.apply_patch` from `centaur_execute` cells, chaining multiple calls per cell (and mixing in connectors when useful). The hand keeps its files and running processes across turns and is deleted after 72 hours without use. If a cell fails because no hand is attached (for example after a restart), call `centaur_hand_checkout` again to reconnect to the same hand. For builds, tests, or any command that may take more than ~1 minute, pass `yield_time_ms` (e.g. `30000`) to `tools.hand.exec_command` so it returns a session id while the process keeps running, then poll with `tools.hand.write_stdin({ session_id, chars: \"\", yield_time_ms: 30000 })` in the same or later cells until it exits; never block a single call for minutes.";
+/// The `[Hands]` section of a thread's instructions when hands are on.
+pub const INSTRUCTIONS: &str = r#"[Hands]
+|For work that needs a machine, such as code, repositories, builds, tests, or shell commands, call `centaur_hand_checkout` once in this conversation. It gives you a hand: a Linux machine with a shell, git, `gh`, and internet access. The hand stays with this conversation across turns, files and running processes included, and is deleted after a long period without use. Checking out again returns the same hand, so if a cell says no hand is attached (for example after a restart), check out again.
+|Use the hand from `centaur_execute` cells through `tools.hand`, alongside connectors in the same cell:
+|- `tools.hand.exec_command({ cmd, workdir, yield_time_ms })` runs a shell command.
+|- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
+|- `tools.hand.apply_patch({ input })` applies a patch in the `*** Begin Patch` format.
+|- `tools.hand.job_start({ cmd, workdir })`, `tools.hand.job_wait({ session_id })`, and `tools.hand.job_kill({ session_id })` manage background jobs.
+|Each returns `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
+|Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.
+|A cell may run for 10 minutes and one hand call for 5. For builds, tests, installs, and anything else that may take more than a minute, pass `yield_time_ms` (at most 30000), then, while the result has a `session_id`, poll it with `write_stdin({ session_id, chars: "", yield_time_ms: 30000 })` in the same or later cells until it reports `exit_code`. Never block one call for minutes.
+|Git uses HTTPS, and the hand's proxy adds this conversation's credentials on the wire. Never put tokens in commands or files."#;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
