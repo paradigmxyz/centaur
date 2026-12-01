@@ -1,0 +1,5 @@
+description = "Reducto: parse, extract structured data from, and split PDFs, images, Office documents, and URLs"
+
+secrets = [
+    {type = "http", name = "REDUCTO_API_KEY", mode = "inject", inject_header = "Authorization", inject_formatter = "Bearer {{ .Value }}", hosts = ["platform.reducto.ai"]},
+]
