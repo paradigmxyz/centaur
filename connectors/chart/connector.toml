@@ -1,0 +1,3 @@
+description = "Chart: render declarative Vega-Lite JSON specifications to PNG or SVG images"
+
+# No secrets: talks to the internal chart-renderer service (CHART_RENDERER_URL).

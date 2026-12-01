@@ -343,6 +343,23 @@ hands:
   # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
   maxHands: 20
 
+# Stateless Vega-Lite chart rendering service backing the `chart` Code Mode
+# connector. Off by default.
+chartRenderer:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: centaur-chart-renderer
+    tag: latest
+    pullPolicy: Always
+  port: 8080
+  maxConcurrency: 4
+  timeoutSeconds: 30
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  resources: {}
+
 sandbox:
   image:
     repository: centaur-agent

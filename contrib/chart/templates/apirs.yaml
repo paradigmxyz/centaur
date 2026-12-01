@@ -611,6 +611,13 @@ spec:
             - name: KUBERNETES_IRON_PROXY_COMPANY_CONTEXT_POD_LABEL_SELECTOR
               value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=company-context" (include "centaur.name" .) .Release.Name | quote }}
 {{- end }}
+{{- if .Values.chartRenderer.enabled }}
+            # Sandboxes call the chart-renderer API through their proxy.
+            - name: KUBERNETES_IRON_PROXY_CHART_RENDERER_URL
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port | quote }}
+            - name: KUBERNETES_IRON_PROXY_CHART_RENDERER_POD_LABEL_SELECTOR
+              value: {{ printf "app.kubernetes.io/name=%s,app.kubernetes.io/instance=%s,app.kubernetes.io/component=chart-renderer" (include "centaur.name" .) .Release.Name | quote }}
+{{- end }}
             - name: FIREWALL_MANAGER_SECRET_SOURCE
               value: {{ .Values.ironProxy.secretSource | quote }}
             - name: FIREWALL_MANAGER_SECRET_TTL
@@ -659,6 +666,10 @@ spec:
 {{- if and $companyContext.enabled (not (hasKey .Values.sandbox.extraEnv "COMPANY_CONTEXT_API_URL")) }}
 {{- /* The company_context Code Mode connector and `slack search` call this query API through the proxy. */}}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "COMPANY_CONTEXT_API_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port)) }}
+{{- end }}
+{{- if and .Values.chartRenderer.enabled (not (hasKey .Values.sandbox.extraEnv "CHART_RENDERER_URL")) }}
+{{- /* The chart Code Mode connector calls this renderer service through the proxy. */}}
+{{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CHART_RENDERER_URL" "value" (printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port)) }}
 {{- end }}
 {{- if .Values.codex.customProviders }}
 {{- $sandboxEnvList = append $sandboxEnvList (dict "name" "CODEX_CUSTOM_PROVIDERS" "value" (.Values.codex.customProviders | toJson)) }}

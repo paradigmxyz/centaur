@@ -79,6 +79,10 @@ spec:
             - name: COMPANY_CONTEXT_API_URL
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "company-context")) $companyContext.port | quote }}
 {{- end }}
+{{- if .Values.chartRenderer.enabled }}
+            - name: CHART_RENDERER_URL
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port | quote }}
+{{- end }}
             - name: HOME
               value: /tmp
             # Verifies the turn token on every request. The executor holds no
@@ -349,6 +353,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ $companyContext.port }}
+{{- end }}
+{{- if .Values.chartRenderer.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "chart-renderer") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.chartRenderer.port }}
 {{- end }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
     - to:
