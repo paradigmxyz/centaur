@@ -379,8 +379,14 @@ async fn each_cell_gets_an_isolated_ephemeral_files_dir() {
 
     let path_a = res_a["result"]["path"].as_str().unwrap();
     let path_b = res_b["result"]["path"].as_str().unwrap();
-    assert_eq!(path_a, "out/chart.txt", "ephemeral files should return relative paths");
-    assert_eq!(path_b, "out/chart.txt", "ephemeral files should return relative paths");
+    assert_eq!(
+        path_a, "out/chart.txt",
+        "ephemeral files should return relative paths"
+    );
+    assert_eq!(
+        path_b, "out/chart.txt",
+        "ephemeral files should return relative paths"
+    );
 
     // Out-of-root errors must not leak the host temp directory path.
     let err = fx
@@ -415,5 +421,8 @@ fn cleanup_stale_scratch_dirs_removes_only_matching_directories() {
     assert!(!stale.exists(), "stale scratch dir should be removed");
     assert!(keep_dir.exists(), "unrelated dir must be kept");
     assert!(target.exists(), "symlink target must not be touched");
-    assert!(symlink.symlink_metadata().is_ok(), "symlink must not be followed");
+    assert!(
+        symlink.symlink_metadata().is_ok(),
+        "symlink must not be followed"
+    );
 }

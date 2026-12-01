@@ -914,9 +914,7 @@ impl Cell {
         let Some(parts) = parts else {
             return Ok(None);
         };
-        let has_files = parts
-            .iter()
-            .any(|part| matches!(part, BodyPart::File(_)));
+        let has_files = parts.iter().any(|part| matches!(part, BodyPart::File(_)));
         if !has_files {
             let mut body = Vec::new();
             for part in parts {
