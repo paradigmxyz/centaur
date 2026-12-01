@@ -109,7 +109,7 @@ mod tests {
         let store = PgSessionStore::new(pool.clone());
         let result = check_index_recovery(store).await;
         pool.close().await;
-        sqlx::query(&format!("drop database {database}"))
+        sqlx::query(&format!("drop database if exists {database} with (force)"))
             .execute(&admin)
             .await?;
         admin.close().await;
