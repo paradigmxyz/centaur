@@ -1,0 +1,852 @@
+import {
+  createServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from "node:http";
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+} from "bun:test";
+import { createMemoryState } from "@chat-adapter/state-memory";
+import type { LarkAdapter } from "@larksuite/vercel-chat-adapter";
+import {
+  clearConversationNameCacheForTests,
+  createLarkbot,
+  hasLiveActiveExecution,
+  type Larkbot,
+  type LarkbotAppendMessagesRequest,
+  type LarkbotCreateSessionRequest,
+  type LarkbotExecuteSessionRequest,
+  type LarkbotOptions,
+} from "../src/index";
+import {
+  LARK_REACTION_DONE,
+  LARK_REACTION_RATE_LIMITED,
+  LARK_REACTION_WORKING,
+} from "../src/lark-narrator";
+import { noopLogger } from "../src/utils";
+
+type LarkChannel = ReturnType<NonNullable<LarkbotOptions["channelFactory"]>>;
+type NormalizedMessage = Parameters<LarkAdapter["parseMessage"]>[0];
+
+type RecordedRequest<T> = {
+  threadKey: string;
+  body: T;
+};
+
+class FakeLarkChannel {
+  readonly botIdentity = { openId: "ou_bot", name: "centaur" };
+  readonly sentMessages: Array<{
+    to: string;
+    input: unknown;
+    opts?: unknown;
+  }> = [];
+  readonly streamedMessages: Array<{
+    to: string;
+    content: string;
+    opts?: unknown;
+  }> = [];
+  readonly reactions: Array<{
+    action: "add" | "remove";
+    messageId: string;
+    emoji: string;
+  }> = [];
+  failStreamStart = false;
+  chatNames = new Map<string, string>([["oc_group_1", "Eng Ops"]]);
+  readonly getChatInfoCalls: string[] = [];
+  private readonly handlers = new Map<string, (...args: unknown[]) => unknown>();
+  private messageCounter = 0;
+
+  on(event: string, handler: (...args: unknown[]) => unknown): () => void {
+    this.handlers.set(event, handler);
+    return () => {
+      if (this.handlers.get(event) === handler) {
+        this.handlers.delete(event);
+      }
+    };
+  }
+
+  async connect(): Promise<void> {}
+  async disconnect(): Promise<void> {}
+
+  async emitMessage(nm: NormalizedMessage): Promise<void> {
+    const handler = this.handlers.get("message");
+    if (!handler) throw new Error("no message handler registered");
+    await handler(nm);
+  }
+
+  async send(
+    to: string,
+    input: unknown,
+    opts?: unknown,
+  ): Promise<{ messageId: string }> {
+    this.messageCounter += 1;
+    this.sentMessages.push({ to, input, opts });
+    return { messageId: `om_bot_${this.messageCounter}` };
+  }
+
+  async stream(
+    to: string,
+    input: {
+      markdown?: (controller: {
+        append(chunk: string): Promise<void>;
+        setContent(full: string): Promise<void>;
+        readonly messageId: string;
+      }) => Promise<void>;
+    },
+    opts?: unknown,
+  ): Promise<{ messageId: string }> {
+    if (this.failStreamStart) {
+      throw new Error("cardkit permission denied");
+    }
+    this.messageCounter += 1;
+    const messageId = `om_stream_${this.messageCounter}`;
+    let content = "";
+    await input.markdown?.({
+      messageId,
+      async append(chunk: string) {
+        content += chunk;
+      },
+      async setContent(full: string) {
+        content = full;
+      },
+    });
+    this.streamedMessages.push({ to, content, opts });
+    return { messageId };
+  }
+
+  async addReaction(messageId: string, emoji: string): Promise<string> {
+    this.reactions.push({ action: "add", messageId, emoji });
+    return `rx_${this.reactions.length}`;
+  }
+
+  async removeReactionByEmoji(
+    messageId: string,
+    emoji: string,
+  ): Promise<boolean> {
+    this.reactions.push({ action: "remove", messageId, emoji });
+    return true;
+  }
+
+  async getChatInfo(chatId: string): Promise<{
+    chatId: string;
+    name?: string;
+    chatType: "p2p" | "group";
+  }> {
+    this.getChatInfoCalls.push(chatId);
+    return {
+      chatId,
+      name: this.chatNames.get(chatId),
+      chatType: chatId === "oc_dm_1" ? "p2p" : "group",
+    };
+  }
+
+  readonly rawClient = {
+    im: {
+      v1: {
+        message: {
+          async list() {
+            return { data: { items: [], has_more: false } };
+          },
+          async get() {
+            return { data: { items: [] } };
+          },
+        },
+      },
+    },
+  };
+}
+
+class MockSessionApi {
+  readonly creates: Array<RecordedRequest<LarkbotCreateSessionRequest>> = [];
+  readonly appends: Array<RecordedRequest<LarkbotAppendMessagesRequest>> = [];
+  readonly executes: Array<RecordedRequest<LarkbotExecuteSessionRequest>> = [];
+  eventsCalls = 0;
+  failEventsCount = 0;
+  private executionCounter = 0;
+  private server!: HttpServer;
+  url = "";
+
+  reset(): void {
+    this.creates.length = 0;
+    this.appends.length = 0;
+    this.executes.length = 0;
+    this.eventsCalls = 0;
+    this.failEventsCount = 0;
+    this.executionCounter = 0;
+  }
+
+  async start(): Promise<void> {
+    this.server = createServer((req, res) => {
+      void this.handle(req, res);
+    });
+    await new Promise<void>((resolve) => {
+      this.server.listen(0, "127.0.0.1", resolve);
+    });
+    const addr = this.server.address();
+    if (!addr || typeof addr === "string") throw new Error("invalid address");
+    this.url = `http://127.0.0.1:${addr.port}`;
+  }
+
+  async close(): Promise<void> {
+    await new Promise<void>((resolve, reject) => {
+      this.server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+
+  private async handle(
+    req: IncomingMessage,
+    res: ServerResponse,
+  ): Promise<void> {
+    const parsedUrl = new URL(req.url ?? "/", this.url);
+    const match = /^\/api\/session\/([^/]+)(?:\/(messages|execute|events))?$/.exec(
+      parsedUrl.pathname,
+    );
+    if (!match) {
+      res.writeHead(404).end("not found");
+      return;
+    }
+    const threadKey = decodeURIComponent(match[1]!);
+    const suffix = match[2];
+
+    if (req.method === "GET" && suffix === "events") {
+      this.eventsCalls += 1;
+      if (this.failEventsCount > 0) {
+        this.failEventsCount -= 1;
+        res.writeHead(503, { "content-type": "text/plain" });
+        res.end("temporary stream outage");
+        return;
+      }
+      const execId = parsedUrl.searchParams.get("execution_id") ?? "exec-1";
+      const deltaLine = JSON.stringify({
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: threadKey,
+          turnId: execId,
+          itemId: `msg-${execId}`,
+          delta: `Executed ${execId}.`,
+        },
+      });
+      const completedLine = JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: threadKey, turnId: execId },
+      });
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`id: 1\nevent: session.output.line\ndata: ${deltaLine}\n\n`);
+      res.write(
+        `id: 2\nevent: session.output.line\ndata: ${completedLine}\n\n`,
+      );
+      res.end();
+      return;
+    }
+
+    const rawBody = await readBody(req);
+    const body = rawBody ? JSON.parse(rawBody) : {};
+
+    if (!suffix) {
+      this.creates.push({ threadKey, body });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, thread_key: threadKey }));
+      return;
+    }
+    if (suffix === "messages") {
+      this.appends.push({ threadKey, body });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, message_ids: [] }));
+      return;
+    }
+    if (suffix === "execute") {
+      this.executionCounter += 1;
+      const executionId = `exec-${this.executionCounter}`;
+      this.executes.push({ threadKey, body });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          execution_id: executionId,
+          status: "running",
+          thread_key: threadKey,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  }
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+async function waitFor(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 3_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms`);
+}
+
+function makeNormalizedMessage(
+  overrides: Partial<NormalizedMessage> = {},
+): NormalizedMessage {
+  return {
+    chatId: "oc_group_1",
+    chatType: "group",
+    content: "hello centaur",
+    createTime: Date.now(),
+    mentionAll: false,
+    mentionedBot: true,
+    mentions: [],
+    messageId: "om_1",
+    rawContentType: "text",
+    resources: [],
+    senderId: "ou_alice",
+    senderIsBot: false,
+    senderName: "Alice",
+    senderType: "user",
+    ...overrides,
+  };
+}
+
+let sessionApi: MockSessionApi;
+let channel: FakeLarkChannel;
+
+beforeAll(async () => {
+  sessionApi = new MockSessionApi();
+  await sessionApi.start();
+});
+
+beforeEach(() => {
+  sessionApi.reset();
+  clearConversationNameCacheForTests();
+  channel = new FakeLarkChannel();
+});
+
+afterAll(async () => {
+  await sessionApi.close();
+});
+
+async function bootBot(
+  overrides: Partial<LarkbotOptions> = {},
+): Promise<{ bot: Larkbot; state: ReturnType<typeof createMemoryState> }> {
+  const state = createMemoryState();
+  await state.connect();
+  const bot = createLarkbot({
+    apiKey: "lark-key",
+    apiUrl: sessionApi.url,
+    appId: "cli_test",
+    appSecret: "secret",
+    channelFactory: () => channel as unknown as LarkChannel,
+    chatAllowlist: ["oc_group_1"],
+    dmAllowlist: ["ou_alice"],
+    logger: noopLogger,
+    recoverRenderObligationsOnStart: false,
+    state,
+    ...overrides,
+  });
+  await bot.chat.initialize();
+  return { bot, state };
+}
+
+describe("larkbot end-to-end", () => {
+  // Validates full group lifecycle: mention executes and streams via CardKit, non-mention thread reply appends only, and a second mention executes again.
+  it("handles group mentions, subscribed follow-ups, streaming, and reaction lifecycle", async () => {
+    const { state } = await bootBot();
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "check failing tests",
+        mentionedBot: true,
+        messageId: "om_root_1",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+
+    // Follow-up in same reply chain without @mention should append only.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "here is extra context",
+        mentionedBot: false,
+        messageId: "om_reply_1",
+        rootId: "om_root_1",
+      }),
+    );
+    await waitFor(() => sessionApi.appends.length === 2);
+
+    // Second @mention in same thread triggers another execution.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "now fix it",
+        mentionedBot: true,
+        messageId: "om_reply_2",
+        rootId: "om_root_1",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 2,
+    );
+
+    const key = "lark:oc_group_1:om_root_1";
+    expect(sessionApi.creates.map((c) => c.threadKey)).toEqual([key, key, key]);
+    expect(sessionApi.executes).toHaveLength(2);
+    expect(channel.streamedMessages.map((m) => m.content)).toEqual([
+      "Executed exec-1.",
+      "Executed exec-2.",
+    ]);
+    expect(channel.reactions.slice(0, 3)).toEqual([
+      { action: "add", messageId: "om_root_1", emoji: LARK_REACTION_WORKING },
+      { action: "add", messageId: "om_root_1", emoji: LARK_REACTION_DONE },
+      {
+        action: "remove",
+        messageId: "om_root_1",
+        emoji: LARK_REACTION_WORKING,
+      },
+    ]);
+
+    const threadState = await state.get<Record<string, unknown>>(
+      `thread-state:${key}`,
+    );
+    expect(threadState).toEqual(
+      expect.objectContaining({
+        activeExecution: false,
+        renderObligation: null,
+      }),
+    );
+  });
+
+  // Validates DM messages execute without @mention for allowlisted users and ignore non-allowlisted chats/users.
+  it("executes allowlisted DMs without mention and drops unallowlisted traffic", async () => {
+    await bootBot();
+
+    // Unallowlisted group chat is dropped.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        chatId: "oc_unlisted",
+        mentionedBot: true,
+        messageId: "om_bad_group",
+      }),
+    );
+    // Unallowlisted DM sender is dropped.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        chatId: "oc_dm_2",
+        chatType: "p2p",
+        mentionedBot: false,
+        messageId: "om_bad_dm",
+        senderId: "ou_stranger",
+      }),
+    );
+    // Allowlisted DM sender executes without @mention.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        chatId: "oc_dm_1",
+        chatType: "p2p",
+        content: "summarize today",
+        mentionedBot: false,
+        messageId: "om_dm_1",
+        senderId: "ou_alice",
+      }),
+    );
+    await waitFor(() => channel.streamedMessages.length === 1);
+
+    expect(sessionApi.creates.map((c) => c.threadKey)).toEqual([
+      "lark:oc_dm_1:om_dm_1",
+    ]);
+    expect(sessionApi.creates[0]?.body.metadata.lark_conversation_name).toBe(
+      "Alice",
+    );
+    expect(channel.getChatInfoCalls).toEqual([]);
+    expect(channel.streamedMessages[0]?.content).toBe("Executed exec-1.");
+  });
+
+  // Verifies CardKit startup errors before consuming any output degrade seamlessly to postMessage markdown delivery.
+  it("falls back to postMessage when CardKit streaming fails before startup", async () => {
+    channel.failStreamStart = true;
+    await bootBot();
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "hello fallback",
+        mentionedBot: true,
+        messageId: "om_fallback_1",
+      }),
+    );
+    await waitFor(() => channel.sentMessages.length === 1);
+
+    expect(channel.streamedMessages).toHaveLength(0);
+    expect(channel.sentMessages[0]?.input).toEqual({
+      markdown: "Executed exec-1.",
+    });
+  });
+
+  // Verifies startup recovery resumes a persisted render obligation and clears it once delivered.
+  it("recovers persisted render obligations on startup", async () => {
+    const state = createMemoryState();
+    await state.connect();
+    const key = "lark:oc_group_1:om_recover_1";
+    await state.set(`thread-state:${key}`, {
+      activeExecution: true,
+      activeExecutionStartedAt: Date.now(),
+      lastEventId: 0,
+      renderObligation: {
+        afterEventId: 0,
+        executionId: "exec-recovered",
+        message: {
+          attachments: [],
+          author: {
+            fullName: "Alice",
+            isBot: false,
+            isMe: false,
+            userId: "ou_alice",
+            userName: "Alice",
+          },
+          id: "om_recover_1",
+          isMention: true,
+          raw: {},
+          text: "resume me",
+          threadId: key,
+          timestamp: new Date().toISOString(),
+        },
+      },
+    });
+    await state.appendToList("larkbot:render:index", key);
+
+    createLarkbot({
+      apiKey: "lark-key",
+      apiUrl: sessionApi.url,
+      appId: "cli_test",
+      appSecret: "secret",
+      channelFactory: () => channel as unknown as LarkChannel,
+      chatAllowlist: ["oc_group_1"],
+      logger: noopLogger,
+      recoverRenderObligationsOnStart: true,
+      state,
+    });
+
+    await waitFor(() => channel.streamedMessages.length === 1);
+    expect(channel.streamedMessages[0]?.content).toBe(
+      "Executed exec-recovered.",
+    );
+    await waitFor(async () => {
+      const updated = await state.get<Record<string, unknown>>(
+        `thread-state:${key}`,
+      );
+      return updated?.renderObligation === null;
+    });
+    await waitFor(
+      async () => (await state.get(`larkbot:render:lease:${key}`)) === null,
+    );
+  });
+
+  // Verifies a retryable 503 on GET /events after POST /execute retries only the stream without re-executing the turn or leaking the render lease.
+  it("retries transient event stream failures without re-posting /execute or leaking leases", async () => {
+    sessionApi.failEventsCount = 1;
+    const { state } = await bootBot();
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "run with transient stream error",
+        mentionedBot: true,
+        messageId: "om_retry_1",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+
+    expect(sessionApi.executes).toHaveLength(1);
+    expect(sessionApi.eventsCalls).toBe(2);
+    expect(channel.streamedMessages.map((m) => m.content)).toEqual([
+      "Executed exec-1.",
+    ]);
+    await waitFor(
+      async () =>
+        (await state.get("larkbot:render:lease:lark:oc_group_1:om_retry_1")) ===
+        null,
+    );
+  });
+
+  // Ensures ChatExecutionLimiter slots are released via finally when an unexpected error throws before execution handoff.
+  it("releases per-chat execution limiter slots when a pre-handoff step throws", async () => {
+    const { bot } = await bootBot({ maxConcurrentExecutionsPerChat: 1 });
+    const origGetChannel = bot.adapter._getChannel.bind(bot.adapter);
+    let injectedFailure = false;
+    bot.adapter._getChannel = () => {
+      if (!injectedFailure) {
+        injectedFailure = true;
+        throw new Error("transient pre-handoff failure");
+      }
+      return origGetChannel();
+    };
+
+    await channel
+      .emitMessage(
+        makeNormalizedMessage({
+          content: "first attempt fails pre-handoff",
+          mentionedBot: true,
+          messageId: "om_throw_1",
+        }),
+      )
+      .catch(() => undefined);
+    await waitFor(() => injectedFailure);
+
+    // A subsequent turn in the same chat must still acquire the single slot.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "second attempt succeeds",
+        mentionedBot: true,
+        messageId: "om_after_throw_2",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+
+    expect(
+      channel.reactions.some((r) => r.emoji === LARK_REACTION_RATE_LIMITED),
+    ).toBe(false);
+    expect(channel.streamedMessages.map((m) => m.content)).toEqual([
+      "Executed exec-1.",
+    ]);
+  });
+
+  // Validates connectState() retries transient Postgres connection errors with backoff so chat.initialize() does not latch onto a failed initPromise.
+  it("retries transient state connect errors in connectState before chat.initialize", async () => {
+    const memory = createMemoryState();
+    let connectAttempts = 0;
+    const flakyState = Object.assign(
+      Object.create(Object.getPrototypeOf(memory)),
+      memory,
+      {
+        async connect() {
+          connectAttempts += 1;
+          if (connectAttempts === 1) {
+            throw new Error("ECONNREFUSED 127.0.0.1:5432");
+          }
+          await memory.connect();
+        },
+      },
+    );
+
+    const bot = createLarkbot({
+      apiKey: "lark-key",
+      apiUrl: sessionApi.url,
+      appId: "cli_test",
+      appSecret: "secret",
+      channelFactory: () => channel as unknown as LarkChannel,
+      chatAllowlist: ["oc_group_1"],
+      logger: noopLogger,
+      recoverRenderObligationsOnStart: false,
+      state: flakyState,
+    });
+
+    await bot.connectState();
+    expect(connectAttempts).toBe(2);
+    await bot.chat.initialize();
+  });
+
+  // Verifies indexRenderObligation retries Postgres 40P01 deadlocks and still finishes the execution if indexing keeps deadlocking.
+  it("retries Postgres deadlocks when indexing render obligations and degrades gracefully when exhausted", async () => {
+    const deadlock = Object.assign(new Error("deadlock detected"), {
+      code: "40P01",
+    });
+
+    // Case 1: two transient 40P01 deadlocks succeed on attempt 3 and index the thread.
+    const state1 = createMemoryState();
+    await state1.connect();
+    const origAppend1 = state1.appendToList.bind(state1);
+    let appendAttempts1 = 0;
+    state1.appendToList = async (key, value, opts) => {
+      if (key === "larkbot:render:index") {
+        appendAttempts1 += 1;
+        if (appendAttempts1 <= 2) throw deadlock;
+      }
+      return origAppend1(key, value, opts);
+    };
+    const bot1 = createLarkbot({
+      apiKey: "lark-key",
+      apiUrl: sessionApi.url,
+      appId: "cli_test",
+      appSecret: "secret",
+      channelFactory: () => channel as unknown as LarkChannel,
+      chatAllowlist: ["oc_group_1"],
+      logger: noopLogger,
+      recoverRenderObligationsOnStart: false,
+      state: state1,
+    });
+    await bot1.chat.initialize();
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "retry index deadlock",
+        mentionedBot: true,
+        messageId: "om_deadlock_1",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+    expect(appendAttempts1).toBe(3);
+    expect(await state1.getList<string>("larkbot:render:index")).toContain(
+      "lark:oc_group_1:om_deadlock_1",
+    );
+
+    // Case 2: persistent 40P01 deadlocks exhaust retries without aborting reply delivery.
+    channel = new FakeLarkChannel();
+    const state2 = createMemoryState();
+    await state2.connect();
+    let appendAttempts2 = 0;
+    state2.appendToList = async (key) => {
+      if (key === "larkbot:render:index") {
+        appendAttempts2 += 1;
+        throw deadlock;
+      }
+    };
+    const bot2 = createLarkbot({
+      apiKey: "lark-key",
+      apiUrl: sessionApi.url,
+      appId: "cli_test",
+      appSecret: "secret",
+      channelFactory: () => channel as unknown as LarkChannel,
+      chatAllowlist: ["oc_group_1"],
+      logger: noopLogger,
+      recoverRenderObligationsOnStart: false,
+      state: state2,
+    });
+    await bot2.chat.initialize();
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "persistent index deadlock",
+        mentionedBot: true,
+        messageId: "om_deadlock_2",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+    expect(appendAttempts2).toBe(4);
+    expect(channel.streamedMessages[0]?.content).toBe("Executed exec-2.");
+  });
+
+  // Verifies persisted renderObligation strips inlined attachment payloads so large base64 blobs are not stored in Postgres state.
+  it("omits attachment payloads from persisted renderObligation state", async () => {
+    let capturedObligationAttachments: unknown[] | undefined;
+    const state = createMemoryState();
+    await state.connect();
+    const origSet = state.set.bind(state);
+    state.set = async (key, value, ttlMs) => {
+      if (
+        key === "thread-state:lark:oc_group_1:om_att_state" &&
+        value &&
+        typeof value === "object" &&
+        "renderObligation" in value &&
+        (value as { renderObligation?: { message?: { attachments?: unknown[] } } })
+          .renderObligation
+      ) {
+        capturedObligationAttachments = (
+          value as { renderObligation: { message: { attachments: unknown[] } } }
+        ).renderObligation.message.attachments;
+      }
+      return origSet(key, value, ttlMs);
+    };
+
+    const channelWithMedia = Object.assign(channel, {
+      async downloadResourceWithMeta() {
+        return { buffer: Buffer.from("large-image"), contentType: "image/jpeg" };
+      },
+    });
+    const bot = createLarkbot({
+      apiKey: "lark-key",
+      apiUrl: sessionApi.url,
+      appId: "cli_test",
+      appSecret: "secret",
+      channelFactory: () => channelWithMedia as unknown as LarkChannel,
+      chatAllowlist: ["oc_group_1"],
+      logger: noopLogger,
+      recoverRenderObligationsOnStart: false,
+      state,
+    });
+    await bot.chat.initialize();
+
+    await channelWithMedia.emitMessage(
+      makeNormalizedMessage({
+        content: "inspect attachment",
+        mentionedBot: true,
+        messageId: "om_att_state",
+        resources: [{ type: "image", fileKey: "img_big" }],
+      }),
+    );
+    await waitFor(
+      () =>
+        channelWithMedia.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+
+    expect(capturedObligationAttachments).toEqual([]);
+  });
+
+  // Verifies /health reflects gateway liveness and hasLiveActiveExecution enforces the staleness TTL.
+  it("reports /health status from isGatewayActive and expires stale activeExecution flags", async () => {
+    let active = false;
+    const { bot } = await bootBot({ isGatewayActive: () => active });
+
+    const downRes = await bot.app.request("/health");
+    expect(downRes.status).toBe(503);
+
+    active = true;
+    const upRes = await bot.app.request("/health");
+    expect(upRes.status).toBe(200);
+    expect(await upRes.json()).toEqual({
+      ok: true,
+      service: "larkbot",
+      gateway: true,
+    });
+
+    expect(
+      hasLiveActiveExecution(
+        { activeExecution: true, activeExecutionStartedAt: 1000 },
+        500,
+        1400,
+      ),
+    ).toBe(true);
+    expect(
+      hasLiveActiveExecution(
+        { activeExecution: true, activeExecutionStartedAt: 1000 },
+        500,
+        1600,
+      ),
+    ).toBe(false);
+    expect(hasLiveActiveExecution({ activeExecution: true }, 500, 1600)).toBe(
+      false,
+    );
+  });
+});

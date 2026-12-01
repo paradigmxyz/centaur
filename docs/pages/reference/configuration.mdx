@@ -52,7 +52,9 @@ Optional required-by-mode variables:
 | `OP_CONNECT_CREDENTIALS_FILE` | Local shell before `just deploy`. | Enables the 1Password Connect subchart and creates its credentials Secret. |
 | `OP_CONNECT_TOKEN` | Secret or local bootstrap shell env. | Token used by iron-proxy when `ironProxy.secretSource=onepassword-connect`. |
 | `TEAMS_BOT_APP_ID`, `TEAMS_BOT_APP_PASSWORD`, `TEAMS_BOT_APP_TENANT_ID` | Local shell before `just bootstrap-secrets`; production Secret. | Required by Teamsbot when `teamsbot.enabled=true`. |
+| `LARK_APP_ID`, `LARK_APP_SECRET` | Local shell before `just bootstrap-secrets`; production Secret. | Required by Larkbot when `larkbot.enabled=true`. |
 | `TEAMSBOT_API_KEY` | `secretManager.existingSecretName`; local bootstrap generates it when Teams credentials are present and it is omitted. | Static API key used by Teamsbot. |
+| `LARKBOT_API_KEY` | `secretManager.existingSecretName`; local bootstrap generates it when Lark credentials are present and it is omitted. | Static API key used by Larkbot. |
 | `CENTAUR_APIRS_ADMIN_API_KEY` | `secretManager.existingSecretName` or the api-rs environment. | Optional static bearer token with every api-rs capability. Generate a distinct value with `openssl rand -hex 32`. |
 
 ## Console and Permission Control Plane
@@ -179,6 +181,22 @@ per-execution idle timeout; deletion is controlled by sandbox max lifetime.
 | `TEAMS_DOWNLOAD_ATTACHMENTS` | `teamsbot.downloadAttachments`. | Enables allowed Teams attachment downloads into base64 payloads; defaults to `false`. |
 | `TEAMS_ATTACHMENT_MAX_BYTES`, `TEAMS_ATTACHMENT_ALLOWED_HOSTS` | Runtime env. | Attachment download size cap and HTTPS host allowlist. |
 | `TEAMS_GRAPH_BEARER_TOKEN`, `TEAMS_GRAPH_TOKEN_SCOPE` | Runtime env or Secret. | Optional Graph auth fallback for Graph/SharePoint-backed attachment URLs. |
+
+## Larkbot
+
+| Env var | Set from | Controls |
+| --- | --- | --- |
+| `PORT` | Runtime env. | Larkbot health server port; defaults to `3001`. |
+| `CENTAUR_API_URL` | Chart-rendered API service URL. | API base URL used by Larkbot; local default is `http://127.0.0.1:8080`. |
+| `LARKBOT_API_KEY` | `secretManager.existingSecretName`. | Dedicated API key used by Larkbot to call api-rs (scoped to `lark:` sessions). |
+| `LARKBOT_DATABASE_URL`, `DATABASE_URL`, `POSTGRES_URL` | Secret. | Larkbot Postgres state store. The service refuses to boot without one. |
+| `LARKBOT_STATE_KEY_PREFIX` | Runtime env. | Postgres state namespace; defaults to `centaur-larkbot`. |
+| `LARK_APP_ID`, `LARK_APP_SECRET` | Secret. | Required Lark/Feishu self-built app credentials. |
+| `LARK_DOMAIN` | `larkbot.domain`. | Open-platform domain: `"lark"` (`open.larksuite.com`, default), `"feishu"` (`open.feishu.cn`), or a private `https://` origin. |
+| `LARKBOT_CHAT_ALLOWLIST`, `LARKBOT_DM_ALLOWLIST`, `LARKBOT_USER_ALLOWLIST` | `larkbot.chatAllowlist`, `larkbot.dmAllowlist`, `larkbot.userAllowlist`. | Comma/space-separated allowlists. Fail-closed: empty `chatAllowlist` and `dmAllowlist` ignore all Lark messages. |
+| `LARKBOT_STREAM_ANSWERS` | `larkbot.streamAnswers`. | Streams answers via Lark CardKit 2.0 (falls back to markdown posts when unavailable); defaults to `true`. |
+| `LARKBOT_DOWNLOAD_ATTACHMENTS` | `larkbot.downloadAttachments`. | Downloads received Lark images/files into base64 payloads; defaults to `true`. |
+| `SESSION_IDLE_TIMEOUT_MS`, `SESSION_MAX_DURATION_MS` | Runtime env. | Forwarded to api-rs execute. |
 
 ## Sandbox
 
