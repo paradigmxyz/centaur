@@ -61,9 +61,8 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |- `tools.hand.apply_patch({ input })` applies a patch in the `*** Begin Patch` format.
 |- `tools.hand.job_start({ cmd, workdir })`, `tools.hand.job_wait({ session_id })`, and `tools.hand.job_kill({ session_id })` manage background jobs.
 |Each returns `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
-|Chain hand calls in one cell instead of one call per cell, for example `const [readme, log] = await Promise.all([tools.hand.exec_command({ cmd: "cat README.md", workdir }), tools.hand.exec_command({ cmd: "git log --oneline -5", workdir })]); return { readme, log };`.
 |Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.
-|You are not root. The hand has only what its image ships, so check once for the runtime the task needs. If it is missing, install it under `$HOME` (for example from a release tarball) when that is quick; otherwise tell the user this deployment's hand image lacks it.
+|After checking out, read `~/AGENTS.md` on the hand once: it describes this hand's image, such as what is installed and how to use it. You are not root; if the task needs something the image lacks, install it under `$HOME` when that is quick, otherwise tell the user.
 |A cell may run for 10 minutes and one hand call for 5. For builds, tests, installs, and anything else that may take more than a minute, pass `yield_time_ms` (at most 30000), then, while the result has a `session_id`, poll it with `write_stdin({ session_id, chars: "", yield_time_ms: 30000 })` in the same or later cells until it reports `exit_code`. Never block one call for minutes.
 |Git uses HTTPS, and the hand's proxy adds this conversation's credentials on the wire. Never put tokens in commands or files."#;
 

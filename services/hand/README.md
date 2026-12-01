@@ -39,14 +39,24 @@ principal's iron-proxy replace placeholder (by convention the literal
 
 ## Extending the image
 
+Deployments build their own hand image with the toolchains their repositories
+need, and describe them in `~/AGENTS.md`, which the model reads after checkout.
+The base image's `~/AGENTS.md` describes the base; append a section for what
+you add:
+
 ```dockerfile
 FROM centaur-hand:latest
 
 USER root
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-client \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-unknown-linux-gnu.tar.gz \
+       | tar -xz --strip-components=1 -C /usr/local/bin uv-x86_64-unknown-linux-gnu/uv
 USER agent
+RUN printf '%s\n' '' '## Python' \
+    '- Python 3.12 and uv are installed. Use `uv venv` and `uv pip install`; system pip refuses installs.' \
+    >> /home/agent/AGENTS.md
 ```
 
 Keep the full entrypoint, `["/usr/bin/tini", "--", "/entrypoint.sh"]`, and the

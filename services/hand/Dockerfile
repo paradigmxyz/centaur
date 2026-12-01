@@ -67,6 +67,8 @@ RUN printf '%s\n' \
     > /etc/gitconfig
 
 COPY --from=builder /usr/local/bin/centaur-hand /usr/local/bin/centaur-hand
+# The model reads ~/AGENTS.md after checkout; derived images append to it.
+COPY --chown=agent:agent services/hand/AGENTS.md /home/agent/AGENTS.md
 COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
 
 ENV HOME=/home/agent
