@@ -9,6 +9,7 @@ RUN case "$TARGETARCH" in \
     esac && \
     archive="sccache-v${SCCACHE_VERSION}-${archive_arch}-unknown-linux-musl.tar.gz" && \
     curl --fail --location --silent --show-error \
+      --retry 5 --retry-delay 2 --retry-all-errors \
       --output "/tmp/${archive}" \
       "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${archive}" && \
     echo "${checksum}  /tmp/${archive}" | sha256sum --check - && \
