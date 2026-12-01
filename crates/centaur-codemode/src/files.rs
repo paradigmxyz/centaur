@@ -96,7 +96,10 @@ impl Files {
         }
     }
 
-    async fn acquire_buffer(&self, bytes: usize) -> Result<Option<OwnedSemaphorePermit>> {
+    pub(crate) async fn acquire_buffer(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<OwnedSemaphorePermit>> {
         let Some(budget) = &self.buffer_budget else {
             return Ok(None);
         };
@@ -165,14 +168,19 @@ impl Files {
     }
 
     /// Open an existing regular file for streaming without loading it into RAM.
+    /// Re-checks file type and size via `fstat` on the opened descriptor.
     pub async fn open(&self, path: &str) -> Result<(FileInfo, tokio::fs::File)> {
-        let (full, metadata) = self.existing(path).await?;
-        if metadata.len() > MAX_FILE_BYTES as u64 {
-            bail!("file is over the {MAX_FILE_BYTES}-byte limit");
-        }
+        let (full, _) = self.existing(path).await?;
         let file = tokio::fs::File::open(&full)
             .await
             .wrap_err("opening file")?;
+        let metadata = file.metadata().await.wrap_err("statting opened file")?;
+        if !metadata.is_file() {
+            bail!("not a regular file");
+        }
+        if metadata.len() > MAX_FILE_BYTES as u64 {
+            bail!("file is over the {MAX_FILE_BYTES}-byte limit");
+        }
         Ok((
             FileInfo {
                 path: self.display_path(full),

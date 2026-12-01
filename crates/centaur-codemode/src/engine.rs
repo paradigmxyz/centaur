@@ -1734,6 +1734,8 @@ fn connector_host<'js>(
         )?,
     )?;
     let download_cell = cell.clone();
+    let download_files = files.clone();
+    let download_deadline = deadline.clone();
     host.set(
         "filesDownload",
         Function::new(
@@ -1746,8 +1748,8 @@ fn connector_host<'js>(
                       headers: String,
                       timeout_ms: f64,
                       body: Opt<Value<'js>>| {
-                    let (cell, files) = (download_cell.clone(), files.clone());
-                    let timeout = cell.request_timeout(&deadline, timeout_ms);
+                    let (cell, files) = (download_cell.clone(), download_files.clone());
+                    let timeout = cell.request_timeout(&download_deadline, timeout_ms);
                     let parts = body_parts(body.0);
                     async move {
                         let parts =
@@ -1792,7 +1794,104 @@ fn connector_host<'js>(
             ),
         )?,
     )?;
+    let pdf_info_cell = cell.clone();
+    let pdf_info_files = files.clone();
+    let pdf_info_deadline = deadline.clone();
+    host.set(
+        "filesPdfInfo",
+        Function::new(
+            ctx.clone(),
+            Async(move |ctx: Ctx<'js>, path: String| {
+                let (cell, files, deadline) = (
+                    pdf_info_cell.clone(),
+                    pdf_info_files.clone(),
+                    pdf_info_deadline.clone(),
+                );
+                async move {
+                    let remaining = deadline
+                        .get()
+                        .saturating_duration_since(Instant::now())
+                        .min(crate::pdf::MAX_PDF_TIMEOUT);
+                    let result = crate::pdf::info(&files, &path, remaining).await;
+                    cell.record_file(
+                        call,
+                        "pdf_info",
+                        &path,
+                        result.as_ref().map(|(info, _)| info),
+                    );
+                    let (_, parsed) = result.map_err(|error| {
+                        Exception::throw_message(
+                            &ctx,
+                            &format!("files.pdfInfo({path:?}): {error:#}"),
+                        )
+                    })?;
+                    serde_json::to_string(&parsed).map_err(|error| {
+                        Exception::throw_message(&ctx, &format!("serializing pdfInfo: {error}"))
+                    })
+                }
+            }),
+        )?,
+    )?;
+    let pdf_text_cell = cell.clone();
+    host.set(
+        "filesPdfText",
+        Function::new(
+            ctx.clone(),
+            Async(
+                move |ctx: Ctx<'js>,
+                      path: String,
+                      first_page: Option<f64>,
+                      last_page: Option<f64>,
+                      layout: bool| {
+                    let (cell, files, deadline) =
+                        (pdf_text_cell.clone(), files.clone(), deadline.clone());
+                    async move {
+                        let first_page = parse_page_arg("first_page", first_page)
+                            .map_err(|message| Exception::throw_type(&ctx, &message))?;
+                        let last_page = parse_page_arg("last_page", last_page)
+                            .map_err(|message| Exception::throw_type(&ctx, &message))?;
+                        let remaining = deadline
+                            .get()
+                            .saturating_duration_since(Instant::now())
+                            .min(crate::pdf::MAX_PDF_TIMEOUT);
+                        let options = crate::pdf::ExtractOptions {
+                            first_page,
+                            last_page,
+                            layout,
+                        };
+                        let result =
+                            crate::pdf::extract_text(&files, &path, options, remaining).await;
+                        cell.record_file(
+                            call,
+                            "pdf_text",
+                            &path,
+                            result.as_ref().map(|(info, _)| info),
+                        );
+                        let (_, extracted) = result.map_err(|error| {
+                            Exception::throw_message(
+                                &ctx,
+                                &format!("files.pdfText({path:?}): {error:#}"),
+                            )
+                        })?;
+                        serde_json::to_string(&extracted).map_err(|error| {
+                            Exception::throw_message(&ctx, &format!("serializing pdfText: {error}"))
+                        })
+                    }
+                },
+            ),
+        )?,
+    )?;
     Ok(host)
+}
+
+fn parse_page_arg(name: &str, value: Option<f64>) -> Result<Option<u32>, String> {
+    let Some(n) = value else {
+        return Ok(None);
+    };
+    if !n.is_finite() || n.fract() != 0.0 || n < 1.0 || n > u32::MAX as f64 {
+        return Err(format!("{name} must be a positive integer >= 1"));
+    }
+    Ok(Some(n as u32))
 }
 
 /// The websocket host functions of one connector call. Sockets are handles

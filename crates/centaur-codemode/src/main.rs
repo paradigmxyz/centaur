@@ -21,6 +21,7 @@ mod executor;
 #[cfg(test)]
 mod executor_tests;
 mod files;
+mod pdf;
 mod reload;
 mod search;
 mod server;
