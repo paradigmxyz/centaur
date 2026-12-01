@@ -68,12 +68,16 @@ impl Projector {
             Some("running") => self.start(&mut out, request_id, entry.created_at_ms),
             Some("result") => self.finish(&mut out, request_id, entry.body),
             Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
-                if let Some(payload) = entry.body.get("payload") {
+                if self.turns.contains_key(request_id)
+                    && let Some(payload) = entry.body.get("payload")
+                {
                     out.push(SESSION_ACTIVITY_SUMMARY_EVENT, payload.to_string(), false);
                 }
             }
             Some(SESSION_PROGRESS_UPDATE_EVENT) => {
-                if let Some(payload) = entry.body.get("payload") {
+                if self.turns.contains_key(request_id)
+                    && let Some(payload) = entry.body.get("payload")
+                {
                     out.push(SESSION_PROGRESS_UPDATE_EVENT, payload.to_string(), false);
                 }
             }
@@ -358,6 +362,9 @@ mod tests {
     #[test]
     fn projects_activity_summary_and_progress_update_entries() {
         let mut projector = Projector::new("sess", "slack:T:C:1");
+        let running = json!({"type": "running", "request_id": "exe_1"});
+        projector.project(&entry(1, "exe_1", 1_000, &running));
+
         let summary_entry = json!({
             "type": SESSION_ACTIVITY_SUMMARY_EVENT,
             "request_id": "exe_1",
@@ -397,6 +404,20 @@ mod tests {
         assert_eq!(
             parsed["text"],
             "I found the vault contract; now tracing its yield."
+        );
+
+        // Entries appended after a turn finishes are never emitted past its terminal event.
+        let result = json!({"type": "result", "request_id": "exe_1", "status": "completed"});
+        projector.project(&entry(5, "exe_1", 3_000, &result));
+        assert!(
+            projector
+                .project(&entry(6, "exe_1", 3_100, &summary_entry))
+                .is_empty()
+        );
+        assert!(
+            projector
+                .project(&entry(7, "exe_1", 3_200, &progress_entry))
+                .is_empty()
         );
     }
 }

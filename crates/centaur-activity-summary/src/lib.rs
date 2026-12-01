@@ -346,16 +346,41 @@ pub fn is_low_signal_commentary(text: &str) -> bool {
 }
 
 pub fn one_line(value: &str, max_chars: usize) -> String {
-    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.chars().count() <= max_chars {
-        return normalized;
+    if max_chars == 0 {
+        return String::new();
     }
-    let mut out = normalized
-        .chars()
-        .take(max_chars.saturating_sub(3))
-        .collect::<String>();
-    out.push_str("...");
-    out
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    let mut in_space = true;
+    for ch in value.chars() {
+        if ch.is_whitespace() {
+            in_space = true;
+            continue;
+        }
+        if in_space && !out.is_empty() {
+            if count == max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        in_space = false;
+        if count == max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    if !truncated {
+        return out;
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut clipped: String = out.chars().take(keep).collect();
+    clipped.push_str("...");
+    clipped
 }
 
 pub fn sanitize_summary(summary: &str) -> Option<String> {
@@ -579,7 +604,7 @@ fn progress_fact_text(value: &Value) -> String {
         .or_else(|| string_at(value, &["params", "name"]))
         .or_else(|| string_at(value, &["params", "toolName"]))
         .unwrap_or_else(|| "tool".to_owned());
-    format!("waiting on {name}")
+    format!("waiting on {}", one_line(&name, 80))
 }
 
 fn assistant_tool_fact(value: &Value) -> Option<ActivityFact> {
@@ -605,13 +630,14 @@ fn tool_result_fact(value: &Value) -> Option<ActivityFact> {
 }
 
 fn tool_name(item: &Value) -> String {
-    string_at(item, &["name"])
+    let name = string_at(item, &["name"])
         .or_else(|| string_at(item, &["toolName"]))
         .or_else(|| string_at(item, &["tool_name"]))
         .or_else(|| string_at(item, &["tool"]))
         .or_else(|| string_at(item, &["serverLabel"]))
         .or_else(|| string_at(item, &["server_label"]))
-        .unwrap_or_else(|| "tool".to_owned())
+        .unwrap_or_else(|| "tool".to_owned());
+    one_line(&name, 80)
 }
 
 fn command_tool_name(command: &str) -> Option<String> {
@@ -628,7 +654,7 @@ fn command_tool_name(command: &str) -> Option<String> {
     if name.is_empty() || is_shell_or_package_command(name) {
         return None;
     }
-    Some(name.to_owned())
+    Some(one_line(name, 80))
 }
 
 fn is_low_signal_command(command: &str) -> bool {
@@ -1294,5 +1320,34 @@ mod tests {
     fn summary_request_omits_the_effort_when_unset() {
         let body = client_with_effort(None).request_body(SYSTEM_PROMPT, "prompt", 128);
         assert!(body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn one_line_caps_output_and_normalizes_whitespace() {
+        assert_eq!(one_line("  hello\n\tworld  ", 20), "hello world");
+        assert_eq!(one_line("hello   ", 5), "hello");
+        assert_eq!(one_line("hello   world", 5), "he...");
+        let huge = "word ".repeat(50_000);
+        let clipped = one_line(&huge, 20);
+        assert_eq!(clipped.chars().count(), 20);
+        assert!(clipped.ends_with("..."));
+    }
+
+    #[test]
+    fn tool_names_are_truncated_in_facts() {
+        let long_name = "t".repeat(200);
+        let fact = activity_fact_from_value(&json!({
+            "method": "item/started",
+            "params": {
+                "item": {
+                    "id": "call-1",
+                    "type": "mcpToolCall",
+                    "tool": long_name
+                }
+            }
+        }))
+        .unwrap();
+        assert!(fact.text.chars().count() <= "using ".len() + 80);
+        assert!(fact.text.ends_with("..."));
     }
 }

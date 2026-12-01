@@ -96,7 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .config(args.openai_base_url.as_deref())
     {
         let worker = activity_summary::BrainActivitySummaryWorker::new(config, commands.clone())?;
-        let (activity_tx, activity_rx) = mpsc::unbounded_channel();
+        let (activity_tx, activity_rx) = mpsc::channel(activity_summary::ACTIVITY_CHANNEL_CAPACITY);
         tokio::spawn(worker.run(activity_rx));
         Some(activity_tx)
     } else {

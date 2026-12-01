@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -64,7 +64,7 @@ pub struct Config {
     /// Registers the hand tools on every thread when set.
     pub hands: Option<Arc<hands::Hands>>,
     /// When set, forwards committed turn events to the activity summary worker.
-    pub activity_events: Option<mpsc::UnboundedSender<ActivityInput>>,
+    pub activity_events: Option<mpsc::Sender<ActivityInput>>,
 }
 
 /// A Centaur thread and the nanocode session that holds it.
@@ -206,7 +206,7 @@ struct Brain {
     anthropic_base_url: Option<String>,
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
-    activity_events: Option<mpsc::UnboundedSender<ActivityInput>>,
+    activity_events: Option<mpsc::Sender<ActivityInput>>,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
     /// Serializes opening, so a thread is opened once.
     opening: tokio::sync::Mutex<()>,
@@ -356,12 +356,12 @@ impl Brain {
         if outcome.created
             && let Some(tx) = &self.activity_events
         {
-            let _ = tx.send(ActivityInput::TurnGoal {
-                thread_key: thread_ref.key.clone(),
-                session_id: thread.session_id.clone(),
-                request_id: request_id.to_owned(),
-                text: turn.text,
-            });
+            let _ = tx.try_send(ActivityInput::turn_goal(
+                thread_ref.key.clone(),
+                thread.session_id.clone(),
+                request_id.to_owned(),
+                &turn.text,
+            ));
         }
         thread.drive();
         Ok(outcome)
@@ -484,6 +484,7 @@ impl Brain {
         let host = Arc::new(Host {
             log: Arc::clone(&parts.log),
             wake: wake.clone(),
+            last_forwarded_seq: AtomicU64::new(durable),
             session_id: session_id.to_owned(),
             thread_key: thread_key.to_owned(),
             activity_events: self.activity_events.clone(),
@@ -755,9 +756,13 @@ struct Host {
     log: Arc<OneLog>,
     /// The highest committed seq.
     wake: watch::Sender<u64>,
+    /// The highest seq already forwarded to `activity_events`, tracked
+    /// independently of `wake` so host-appended summary events advancing `wake`
+    /// never cause published turn events to be skipped.
+    last_forwarded_seq: AtomicU64,
     session_id: String,
     thread_key: String,
-    activity_events: Option<mpsc::UnboundedSender<ActivityInput>>,
+    activity_events: Option<mpsc::Sender<ActivityInput>>,
 }
 
 impl InboxHost for Host {
@@ -766,21 +771,27 @@ impl InboxHost for Host {
             let Some(seq) = events.iter().map(|event| event.seq).max() else {
                 return Ok(());
             };
-            if seq <= *self.wake.borrow() {
+            if seq > *self.wake.borrow() {
+                let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
+                self.log
+                    .effect(DURABLE_KEY, marker)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.wake.send_if_modified(|latest| {
+                    let newer = seq > *latest;
+                    *latest = (*latest).max(seq);
+                    newer
+                });
+            }
+            let prev_forwarded = self.last_forwarded_seq.fetch_max(seq, Ordering::AcqRel);
+            if seq <= prev_forwarded {
                 return Ok(());
             }
-            let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
-            self.log
-                .effect(DURABLE_KEY, marker)
-                .await
-                .map_err(|error| error.to_string())?;
-            self.wake.send_if_modified(|latest| {
-                let newer = seq > *latest;
-                *latest = (*latest).max(seq);
-                newer
-            });
             if let Some(tx) = &self.activity_events {
                 for event in events {
+                    if event.seq <= prev_forwarded {
+                        continue;
+                    }
                     let expanded = match event.expanded(&self.session_id) {
                         Ok(expanded) => expanded,
                         Err(error) => {
@@ -790,13 +801,15 @@ impl InboxHost for Host {
                     };
                     let body: Value =
                         serde_json::from_str(expanded.event.get()).unwrap_or_default();
-                    let _ = tx.send(ActivityInput::Logged {
-                        thread_key: self.thread_key.clone(),
-                        session_id: self.session_id.clone(),
-                        seq: expanded.seq,
-                        request_id: expanded.request_id,
-                        body,
-                    });
+                    if let Some(input) = ActivityInput::from_logged(
+                        &self.thread_key,
+                        &self.session_id,
+                        expanded.seq,
+                        expanded.request_id.as_deref(),
+                        &body,
+                    ) {
+                        let _ = tx.try_send(input);
+                    }
                 }
             }
             Ok(())
