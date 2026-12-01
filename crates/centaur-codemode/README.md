@@ -86,6 +86,10 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
   the turn token as the tunnel's `Proxy-Authorization`, over clients built
   per token; iron-proxy applies that principal's credentials. `--ca-file`
   trusts iron-proxy's MITM CA.
+- Each `/v1/exec` cell receives its own ephemeral temporary directory as
+  `ctx.files` (deleted when the cell completes), so `@requires files`
+  connectors can chain within one cell without persisting or sharing files
+  across cells or principals.
 - When `ExecRequest.hand` (`{url, token}`) is present, the cell gets a built-in
   `tools.hand.<name>(args)` namespace implemented in the Rust host. Each call
   POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`

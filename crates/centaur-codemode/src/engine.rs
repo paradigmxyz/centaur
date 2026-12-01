@@ -120,6 +120,10 @@ pub struct ExecRequest {
     /// Set only by the authenticated executor, never from an unauthenticated body.
     #[serde(skip)]
     pub hand: Option<HandTarget>,
+    /// Per-cell files root, in place of the engine's `--files-dir` (used by
+    /// `serve-executor` to give each cell an isolated ephemeral scratch dir).
+    #[serde(skip)]
+    pub files: Option<Files>,
 }
 
 /// The HTTP clients a cell's connectors use: one for requests, one
@@ -376,7 +380,7 @@ impl Engine {
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
             hand: request.hand.clone(),
-            files: self.files.clone(),
+            files: request.files.clone().or_else(|| self.files.clone()),
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             deadline: Deadline::new(started + CELL_TIMEOUT),
@@ -2179,6 +2183,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                files: None,
             })
             .await
     }
@@ -2549,6 +2554,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                files: None,
             })
             .await;
         assert!(response.ok, "{:?}", response.error);
@@ -3014,6 +3020,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             egress: None,
             context: None,
             hand: None,
+            files: None,
         };
         let response = engine
             .exec(request(
@@ -3129,6 +3136,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: Some(broken_proxy),
                 context: None,
                 hand: Some(hand),
+                files: None,
             })
             .await;
         assert!(response.ok, "{response:?}");
@@ -3209,6 +3217,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     egress: None,
                     context: None,
                     hand: Some(hand),
+                    files: None,
                 })
                 .await
         });

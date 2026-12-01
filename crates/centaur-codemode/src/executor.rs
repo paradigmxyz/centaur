@@ -38,6 +38,7 @@ use tokio::sync::Semaphore;
 use crate::{
     catalog::{Policy, connector_brief},
     engine::{Egress, Engine, ExecRequest, permissions_data, turn_context},
+    files::Files,
     search,
     telemetry::TraceParent,
 };
@@ -189,6 +190,28 @@ async fn exec(
                 .into_response();
         }
     };
+    let scratch = match tempfile::Builder::new().prefix("codemode-cell-").tempdir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            tracing::error!(%error, "creating per-cell scratch directory");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "internal error" })),
+            )
+                .into_response();
+        }
+    };
+    let files = match Files::new(scratch.path()) {
+        Ok(files) => files,
+        Err(error) => {
+            tracing::error!(%error, "initializing per-cell files capability");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "internal error" })),
+            )
+                .into_response();
+        }
+    };
     let context = state.context(&turn, &egress).await;
     let trace = headers
         .get("traceparent")
@@ -204,8 +227,10 @@ async fn exec(
             egress: Some(egress),
             context: Some(context.to_string()),
             hand: request.hand,
+            files: Some(files),
         })
         .await;
+    drop(scratch);
     // Cell code, arguments, results and logs are never logged.
     tracing::info!(
         route = EXEC_PATH,

@@ -211,12 +211,10 @@ fn main() -> Result<()> {
 async fn run(cli: Cli) -> Result<()> {
     let Cli { common, command } = cli;
     // Only `serve` hides `@requires files` functions when it has no files
-    // capability: it backs MCP clients that cannot use them. The CLI shows
-    // the whole catalog, and such a call fails with a clear error instead.
-    let files = !matches!(
-        command,
-        Command::Serve { .. } | Command::ServeExecutor { .. }
-    ) || common.files_dir.is_some();
+    // capability: it backs MCP clients that cannot use them. `serve-executor`
+    // gives every cell an ephemeral per-cell scratch directory, and the CLI
+    // shows the whole catalog (failing with a clear error without `--files-dir`).
+    let files = !matches!(command, Command::Serve { .. }) || common.files_dir.is_some();
     let catalog = Arc::new(Catalog::load(&common.roots, files)?);
     match command {
         Command::List => {
@@ -264,6 +262,7 @@ async fn run(cli: Cli) -> Result<()> {
                     egress: None,
                     context: None,
                     hand: None,
+                    files: None,
                 })
                 .await;
             // Before any exit: the process ends right after this.
