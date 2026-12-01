@@ -125,6 +125,10 @@ pub struct IronProxyConfig {
     /// sandboxes, and the labels of its pods. Unset allows no such egress.
     pub company_context_url: Option<String>,
     pub company_context_pod_labels: BTreeMap<String, String>,
+    /// In-cluster chart-renderer API that proxies may reach on behalf of
+    /// sandboxes, and the labels of its pods. Unset allows no such egress.
+    pub chart_renderer_url: Option<String>,
+    pub chart_renderer_pod_labels: BTreeMap<String, String>,
     pub resources: Option<ResourceRequirements>,
 }
 
@@ -169,6 +173,11 @@ impl IronProxyConfig {
             company_context_pod_labels: BTreeMap::from([(
                 "app.kubernetes.io/component".to_owned(),
                 "company-context".to_owned(),
+            )]),
+            chart_renderer_url: None,
+            chart_renderer_pod_labels: BTreeMap::from([(
+                "app.kubernetes.io/component".to_owned(),
+                "chart-renderer".to_owned(),
             )]),
             resources: None,
         }
@@ -439,6 +448,13 @@ impl AgentSandboxBackend {
                 url,
                 &self.config.namespace,
                 iron_proxy.company_context_pod_labels.clone(),
+            ));
+        }
+        if let Some(url) = &iron_proxy.chart_renderer_url {
+            control_targets.push(control_plane_egress_target(
+                url,
+                &self.config.namespace,
+                iron_proxy.chart_renderer_pod_labels.clone(),
             ));
         }
         for policy in build_iron_proxy_network_policies(

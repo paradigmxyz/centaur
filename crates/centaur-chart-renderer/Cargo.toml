@@ -1,0 +1,41 @@
+[package]
+name = "centaur-chart-renderer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/paradigmxyz/centaur"
+description = "Stateless HTTP service rendering declarative Vega-Lite specifications to PNG or SVG"
+
+# Own workspace root, so deno_runtime / V8 (and its pinned hyper-util version)
+# stay out of the repository-root Cargo.lock.
+[workspace]
+
+[[bin]]
+name = "centaur-chart-renderer"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = ">=1.0, <1.0.220", features = ["derive"] }
+serde_json = ">=1.0, <1.0.146"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# vl-convert-rs 1.9 pins tokio =1.36.0 via deno_runtime; keep tokio-util/tokio-stream compatible with 1.36.
+tokio-stream = ">=0.1.0, <0.1.16"
+tokio-util = ">=0.7.0, <0.7.12"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+vl-convert-rs = "1.9"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+# Unoptimized swc_ecma_codegen / deno_runtime overflows the default thread stack
+# when transpiling Vega/Vega-Lite bundles in debug builds.
+[profile.dev.package."*"]
+opt-level = 2

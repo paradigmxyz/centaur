@@ -71,6 +71,7 @@ build-one service:
       proxy-sync) just _build-proxy-sync ;;
       codemode) just _build-codemode ;;
       hand) just _build-hand ;;
+      chart-renderer) just _build-chart-renderer ;;
       token-broker) just _build-token-broker ;;
       brain) just _build-brain ;;
       iron-proxy) just _build-iron-proxy ;;
@@ -98,6 +99,9 @@ _build-codemode:
 
 _build-hand:
     {{docker_build}} -t centaur-hand:latest -f services/hand/Dockerfile .
+
+_build-chart-renderer:
+    {{docker_build}} -t centaur-chart-renderer:latest -f services/chart-renderer/Dockerfile .
 
 _build-token-broker:
     {{docker_build}} -t centaur-token-broker:latest -f services/token-broker/Dockerfile .
