@@ -263,6 +263,7 @@ async fn run(cli: Cli) -> Result<()> {
                     trace: telemetry::TraceParent::for_cli(),
                     egress: None,
                     context: None,
+                    hand: None,
                 })
                 .await;
             // Before any exit: the process ends right after this.

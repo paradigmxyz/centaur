@@ -43,7 +43,7 @@ async fn main() -> Result<(), ServerError> {
         "starting centaur api-rs server"
     );
 
-    let mut app_state = AppState::unready(api_auth);
+    let mut app_state = AppState::unready(api_auth).with_hands_enabled(args.hands_enabled());
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);
     }
@@ -212,11 +212,14 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let pool = store.pool().clone();
     let codemode_token_signer = args.codemode_token_signer()?;
     let brain = args.brain_client(codemode_token_signer.clone())?;
+    let hands_signer = codemode_token_signer.clone();
     let sandbox_runtime = args.sandbox_runtime().await?;
     let iron_control = args.iron_control_runtime().await?;
+    let hands_bootstrap = iron_control.warm_pool_bootstrap_principal.clone();
     let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
         .with_brain(brain)
         .with_codemode_token_signer(codemode_token_signer)
+        .with_hands_tokens(args.hands_enabled())
         .with_system_prompt_source(args.console_db().map(|pool| {
             std::sync::Arc::new(ConsoleSystemPrompt(pool)) as std::sync::Arc<dyn SystemPromptSource>
         }))
@@ -264,6 +267,13 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     }
     let workflows = Some(workflows);
 
+    let hands = args
+        .hands_runtime(pool.clone(), &hands_bootstrap, hands_signer.as_deref())
+        .await?;
+    if let Some(hands) = &hands {
+        hands.spawn_background();
+    }
+
     // Adopt executions orphaned by another control plane process
     // (deploy/crash): recover finished turns from recorded sandbox output,
     // re-attach still running sandboxes, and fail the rest so their threads
@@ -280,7 +290,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }
     }
 
-    app_state.mark_ready(runtime, workflows, Some(pool));
+    app_state.mark_ready(runtime, workflows, Some(pool), hands);
     info!("centaur api-rs runtime initialized");
     Ok(())
 }

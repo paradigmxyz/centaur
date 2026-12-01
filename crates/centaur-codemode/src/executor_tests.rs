@@ -312,3 +312,23 @@ async fn the_turn_token_decides_policy_and_context() {
     assert_eq!(status, 200);
     assert!(load["brief"].as_str().unwrap().contains("get(args"));
 }
+
+/// The request's hand reaches the cell; the engine tests cover the calls.
+#[tokio::test]
+async fn exec_gives_the_cell_the_requests_hand() {
+    let fx = executor().await;
+    let token = fx.token("prn_hand", ToolPolicy::default());
+    let code = "return typeof tools.hand;";
+    let hand = json!({ "url": "http://127.0.0.1:1", "token": "hand-tok-1" });
+    for (body, expected) in [
+        (json!({ "code": code, "cell_id": "c1" }), "undefined"),
+        (
+            json!({ "code": code, "cell_id": "c2", "hand": hand }),
+            "object",
+        ),
+    ] {
+        let (status, response) = fx.post("/v1/exec", Some(&token), body).await;
+        assert_eq!(status, 200, "{response}");
+        assert_eq!(response["result"], expected, "{response}");
+    }
+}

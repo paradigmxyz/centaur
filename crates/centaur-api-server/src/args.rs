@@ -13,10 +13,13 @@ use std::{
 use std::os::unix::fs::PermissionsExt;
 
 use centaur_api_server::{
-    ConsoleSessionConfig, DiscoveredToolProxyFragment, SandboxRuntime, ToolDiscoveryConfig,
-    discover_persona_registry, discover_tool_proxy_fragment,
+    ConsoleSessionConfig, DiscoveredToolProxyFragment, HandsRuntime, SandboxRuntime,
+    ToolDiscoveryConfig, discover_persona_registry, discover_tool_proxy_fragment,
 };
 use centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV;
+use centaur_hands::{
+    HandInfra, HandK8sConfig, HandPool, HandPoolConfig, KubernetesHandInfra, PgHandStore,
+};
 use centaur_iron_control::{
     IdentityInput, IronControlClient, IronControlError, PrincipalInput, RegisterError, RoleSpec,
     SessionRegistrar, register_role,
@@ -95,6 +98,8 @@ pub(crate) struct Args {
     console_session: ConsoleSessionArgs,
     #[command(flatten)]
     console_bootstrap: ConsoleBootstrapArgs,
+    #[command(flatten)]
+    hands: HandsArgs,
 }
 
 impl Args {
@@ -148,6 +153,106 @@ impl Args {
         })?;
         info!("nanocode turns get Code Mode turn tokens");
         Ok(Some(Arc::new(signer)))
+    }
+
+    pub(crate) fn hands_enabled(&self) -> bool {
+        self.hands.enabled
+    }
+
+    /// Build the hand pool and its hands-token verifier when hands are enabled.
+    /// The verifier comes from api-rs's own token signing key and accepts only
+    /// the `centaur-hands` audience, so a Code Mode turn token cannot lease a
+    /// hand.
+    pub(crate) async fn hands_runtime(
+        &self,
+        pool: PgPool,
+        bootstrap_principal: &str,
+        signer: Option<&TurnTokenSigner>,
+    ) -> Result<Option<HandsRuntime>, ServerError> {
+        if !self.hands.enabled {
+            return Ok(None);
+        }
+        // Only brain turns check out hands, and the brain needs the signer too.
+        if self.brain_url().is_none() {
+            return Err(ServerError::UnsupportedConfig(
+                "hands require CENTAUR_BRAIN_URL: only brain turns check out hands".to_owned(),
+            ));
+        }
+        let signer = signer.ok_or_else(|| {
+            ServerError::UnsupportedConfig(
+                "hands require CENTAUR_CODEMODE_TOKEN_SIGNING_KEY so leases can verify turn tokens"
+                    .to_owned(),
+            )
+        })?;
+        let iron_control_client = self.sandbox.iron_control.required_client()?;
+        let proxy = self.sandbox.iron_proxy.to_config()?;
+        let control_url = self.sandbox.iron_control.settings()?.control_url;
+        let kube = self.sandbox.kube_client().await?;
+        let infra = KubernetesHandInfra::new(
+            kube,
+            iron_control_client,
+            HandK8sConfig {
+                // Hand pods live with the release: its RBAC and
+                // NetworkPolicies are namespace scoped.
+                namespace: self.sandbox.k8s_namespace.clone(),
+                image: clean_optional_value(self.hands.image.as_deref())
+                    .unwrap_or_else(|| "centaur-hand:latest".to_owned()),
+                image_pull_policy: self.sandbox.agent_image_pull_policy.clone(),
+                image_pull_secrets: self
+                    .sandbox
+                    .image_pull_secrets
+                    .iter()
+                    .map(|secret| secret.trim())
+                    .filter(|secret| !secret.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                iron_proxy_image: proxy.image.clone(),
+                iron_proxy_image_pull_policy: proxy.image_pull_policy.clone(),
+                // Hand code drives its own sidecar, so the sidecar has the
+                // hands' own bound, independent of other iron-proxies.
+                iron_proxy_resources: resource_requirements(
+                    self.hands.resources_proxy_json.as_deref(),
+                    "CENTAUR_HANDS_RESOURCES_PROXY",
+                )?,
+                iron_proxy_env_from_secret_names: proxy.env_from_secret_names.clone(),
+                iron_proxy_extra_env: proxy.extra_env.clone(),
+                iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
+                ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
+                ca_cert_secret_key: proxy.ca_cert_secret_key.clone(),
+                ca_key_secret_name: proxy.ca_key_secret_name.clone(),
+                ca_key_secret_key: proxy.ca_key_secret_key.clone(),
+                control_url,
+                bootstrap_principal: bootstrap_principal.to_owned(),
+                resources: resource_requirements(
+                    self.hands.resources_json.as_deref(),
+                    "CENTAUR_HANDS_RESOURCES",
+                )?,
+                extra_env: self.hands.extra_env()?,
+                node_selector: self.sandbox.node_selector()?,
+                tolerations: self.sandbox.tolerations()?,
+                runtime_class_name: clean_optional_value(
+                    self.sandbox.runtime_class_name.as_deref(),
+                ),
+                priority_class_name: clean_optional_value(
+                    self.sandbox.priority_class_name.as_deref(),
+                ),
+                pod_annotations: self.sandbox.pod_annotations()?,
+            },
+        );
+        let config = HandPoolConfig::new(
+            self.hands.pool_size,
+            Duration::from_secs(self.hands.lease_seconds),
+            self.hands.max_hands,
+        );
+        info!(
+            pool_size = self.hands.pool_size,
+            max_hands = self.hands.max_hands,
+            lease_seconds = self.hands.lease_seconds,
+            "hand pool and lease API enabled"
+        );
+        let infra: Arc<dyn HandInfra> = Arc::new(infra);
+        let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
+        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), signer)))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to
@@ -954,6 +1059,109 @@ pub(crate) struct ServerArgs {
         default_value_t = 15
     )]
     execution_adoption_interval_secs: u64,
+}
+
+#[derive(Debug, ClapArgs)]
+struct HandsArgs {
+    /// Serve the hand lease API and keep a warm pool of hand pods.
+    #[arg(
+        id = "hands_enabled",
+        long = "hands-enabled",
+        env = "CENTAUR_HANDS_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    enabled: bool,
+    /// Hand image. Users extend the base image and select it here.
+    #[arg(id = "hands_image", long = "hands-image", env = "CENTAUR_HANDS_IMAGE")]
+    image: Option<String>,
+    /// Ready hands the replenisher keeps.
+    #[arg(
+        id = "hands_pool_size",
+        long = "hands-pool-size",
+        env = "CENTAUR_HANDS_POOL_SIZE",
+        default_value_t = 0
+    )]
+    pool_size: usize,
+    /// Hand container resources as a JSON Kubernetes `ResourceRequirements`
+    /// object.
+    #[arg(
+        id = "hands_resources",
+        long = "hands-resources",
+        env = "CENTAUR_HANDS_RESOURCES"
+    )]
+    resources_json: Option<String>,
+    /// Hand iron-proxy sidecar resources as JSON.
+    #[arg(
+        id = "hands_resources_proxy",
+        long = "hands-resources-proxy",
+        env = "CENTAUR_HANDS_RESOURCES_PROXY"
+    )]
+    resources_proxy_json: Option<String>,
+    /// Extra environment variables rendered onto the hand container, as a JSON
+    /// object of string key/value pairs.
+    #[arg(
+        id = "hands_extra_env",
+        long = "hands-extra-env",
+        env = "CENTAUR_HANDS_EXTRA_ENV"
+    )]
+    extra_env_json: Option<String>,
+    #[arg(
+        id = "hands_lease_seconds",
+        long = "hands-lease-seconds",
+        env = "CENTAUR_HANDS_LEASE_SECONDS",
+        default_value_t = 259_200,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    lease_seconds: u64,
+    /// Cap on warming + ready + leased hands. 0 leaves it unbounded.
+    #[arg(
+        id = "hands_max_hands",
+        long = "hands-max-hands",
+        env = "CENTAUR_HANDS_MAX_HANDS",
+        default_value_t = 20
+    )]
+    max_hands: usize,
+}
+
+impl HandsArgs {
+    fn extra_env(&self) -> Result<BTreeMap<String, String>, ServerError> {
+        let Some(raw) = self
+            .extra_env_json
+            .as_deref()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        else {
+            return Ok(BTreeMap::new());
+        };
+        let map = serde_json::from_str::<BTreeMap<String, String>>(raw).map_err(|error| {
+            ServerError::UnsupportedConfig(format!(
+                "CENTAUR_HANDS_EXTRA_ENV must be a JSON object of string key/value pairs: {error}"
+            ))
+        })?;
+        for name in map.keys() {
+            if is_reserved_hand_env(name) {
+                return Err(ServerError::UnsupportedConfig(format!(
+                    "CENTAUR_HANDS_EXTRA_ENV cannot override reserved hand variable `{name}`"
+                )));
+            }
+        }
+        Ok(map)
+    }
+}
+
+fn is_reserved_hand_env(name: &str) -> bool {
+    name.starts_with("CENTAUR_HAND_")
+        || matches!(
+            name,
+            "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "http_proxy"
+                | "https_proxy"
+                | "NO_PROXY"
+                | "no_proxy"
+                | "HOME"
+        )
 }
 
 #[derive(Debug, ClapArgs)]
@@ -4646,5 +4854,63 @@ mod tests {
             placeholders.get("NOUS_API_KEY").map(String::as_str),
             Some("NOUS_API_KEY")
         );
+    }
+
+    #[test]
+    fn hands_defaults_to_72h_lease_and_parses_extra_env() {
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--hands-extra-env",
+            r#"{"FOO":"bar","GITHUB_TOKEN":"GITHUB_TOKEN"}"#,
+        ])
+        .unwrap();
+
+        assert_eq!(args.hands.lease_seconds, 259_200);
+        assert_eq!(
+            args.hands.extra_env().unwrap(),
+            BTreeMap::from([
+                ("FOO".to_owned(), "bar".to_owned()),
+                ("GITHUB_TOKEN".to_owned(), "GITHUB_TOKEN".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn hands_extra_env_rejects_reserved_daemon_and_proxy_vars() {
+        for reserved in [
+            "CENTAUR_HAND_LISTEN",
+            "CENTAUR_HAND_HEALTH_LISTEN",
+            "CENTAUR_HAND_TOKEN_FILE",
+            "CENTAUR_HAND_WORKSPACE",
+            "CENTAUR_HAND_CUSTOM",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "NO_PROXY",
+            "no_proxy",
+            "HOME",
+        ] {
+            let json = format!(r#"{{"{reserved}":"override"}}"#);
+            let args = Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--hands-extra-env",
+                &json,
+            ])
+            .unwrap();
+            let err = args
+                .hands
+                .extra_env()
+                .expect_err(&format!("expected {reserved} to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("CENTAUR_HANDS_EXTRA_ENV") && msg.contains(reserved),
+                "unexpected error for {reserved}: {msg}"
+            );
+        }
     }
 }

@@ -2,6 +2,8 @@
 
 mod blocks;
 mod codemode;
+mod hands;
+mod http;
 mod migrate;
 mod projector;
 mod prompt;
@@ -80,6 +82,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         setup.endpoints,
         tokio::runtime::Handle::current(),
     )?);
+    let hands = hands::from_env()?;
+    match &hands {
+        Some(_) => tracing::info!("hand tools are on"),
+        None => tracing::info!("hand tools are off"),
+    }
     let (commands, receiver) = mpsc::unbounded_channel();
     let _worker = worker::spawn(
         worker::Config {
@@ -89,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             openai_base_url: args.openai_base_url,
             anthropic_base_url: args.anthropic_base_url,
             code_mode,
+            hands,
         },
         receiver,
     )?;
@@ -100,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             commands,
             sessions,
             verifier: setup.verifier,
+            hands_verifier: setup.hands_verifier,
         }),
     )
     .with_graceful_shutdown(async {

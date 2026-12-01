@@ -50,7 +50,7 @@ const CONTEXT_TTL: Duration = Duration::from_secs(60);
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(5);
 const PERMISSIONS_PATH: &str = "/api/v1/sandbox/permissions";
 /// Per-token clients unused this long are dropped.
-const EGRESS_IDLE: Duration = Duration::from_secs(10 * 60);
+const EGRESS_IDLE: Duration = Duration::from_secs(12 * 60);
 
 pub struct Config {
     pub verifier: TurnTokenVerifier,
@@ -203,6 +203,7 @@ async fn exec(
             trace,
             egress: Some(egress),
             context: Some(context.to_string()),
+            hand: request.hand,
         })
         .await;
     // Cell code, arguments, results and logs are never logged.

@@ -307,6 +307,42 @@ codemode:
       tolerations: []
       resources: {}
 
+# Hands: Linux boxes nanocode conversations check out and drive from Code Mode
+# cells. Off by default. See services/hand/README.md.
+hands:
+  enabled: false
+  image:
+    repository: centaur-hand
+    tag: latest
+  # Ready hands kept warm. A cold checkout creates one and waits for it.
+  poolSize: 2
+  # Kubernetes ResourceRequirements for the hand container and for its
+  # iron-proxy sidecar.
+  resources:
+    hand:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    proxy:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi
+  # Environment for the hand container; the daemon's and proxy's own variables
+  # are refused. Placeholders only, never secrets: for GitHub, set
+  #   GITHUB_TOKEN: "GITHUB_TOKEN"
+  # and the sidecar swaps it for the principal's credential on the wire.
+  extraEnv: {}
+  # How long a thread's hand lives without use.
+  leaseSeconds: 259200
+  # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
+  maxHands: 20
+
 sandbox:
   image:
     repository: centaur-agent

@@ -19,9 +19,11 @@ use std::{
 
 use centaur_codemode_protocol::{
     EXECUTOR_URL_ENV, TOKEN_PUBLIC_KEY_ENV,
-    token::TurnTokenVerifier,
+    token::{HANDS_AUDIENCE, TurnTokenVerifier},
     tools::{self, Rendered, ToolSpec},
-    wire::{EXEC_PATH, ExecRequest, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest},
+    wire::{
+        EXEC_PATH, ExecRequest, HandTarget, LOAD_PATH, LoadRequest, SEARCH_PATH, SearchRequest,
+    },
 };
 use nanocode::{
     session_host::TurnState,
@@ -33,11 +35,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 
+use crate::http::{self, Reply};
+
 /// Search and load answer from the executor's catalog.
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(20);
-/// A cell runs for at most 120 s, but may queue behind others for a slot.
+/// A cell runs for at most 10 min, and may queue briefly behind others for a slot.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(12 * 60);
 const MAX_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+const SERVICE: http::Service = http::Service {
+    name: "Code Mode",
+    max_response_bytes: MAX_RESPONSE_BYTES,
+    too_large: "Code Mode's answer is larger than 24 MiB; return less data from the cell.",
+};
 
 pub const UNAVAILABLE: &str = "Code Mode is not available for this conversation.";
 pub const EXPIRED: &str = "This turn's Code Mode access expired, so the tool was not run. \
@@ -57,6 +66,8 @@ pub struct Endpoints {
 pub struct Setup {
     /// Verifies the turn tokens api-rs submits.
     pub verifier: TurnTokenVerifier,
+    /// Verifies the hands tokens api-rs submits.
+    pub hands_verifier: TurnTokenVerifier,
     pub endpoints: Endpoints,
 }
 
@@ -82,8 +93,11 @@ impl Setup {
         };
         let verifier = TurnTokenVerifier::from_pem(pem.as_bytes())
             .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
+        let hands_verifier = TurnTokenVerifier::from_pem_for(pem.as_bytes(), HANDS_AUDIENCE)
+            .map_err(|error| format!("{TOKEN_PUBLIC_KEY_ENV}: {error}"))?;
         Ok(Self {
             verifier,
+            hands_verifier,
             endpoints: Endpoints {
                 executor_url: executor_url.trim_end_matches('/').to_owned(),
             },
@@ -157,8 +171,15 @@ impl CodeMode {
 
     /// The three tools, bound to one thread. `log` is the thread's session
     /// log: a call reads the running turn from it and uses the token stored
-    /// in that turn's own record, never another turn's.
-    pub fn tools(self: &Arc<Self>, thread_key: &str, log: &Arc<dyn Turns>) -> Vec<CentaurTool> {
+    /// in that turn's own record, never another turn's. When `hands` is
+    /// present, `centaur_execute` attaches the thread's cached hand whenever
+    /// the running turn's hands token matches it.
+    pub fn tools(
+        self: &Arc<Self>,
+        thread_key: &str,
+        log: &Arc<dyn Turns>,
+        hands: Option<Arc<crate::hands::ThreadHands>>,
+    ) -> Vec<CentaurTool> {
         Kind::ALL
             .into_iter()
             .map(|kind| CentaurTool {
@@ -167,6 +188,7 @@ impl CodeMode {
                 spec: kind.spec(),
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
+                hands: hands.clone(),
             })
             .collect()
     }
@@ -195,7 +217,9 @@ impl CodeMode {
             return Rendered::error(EXPIRED);
         }
         let started = std::time::Instant::now();
-        let rendered = self.request(kind, &token.token, call_id, args).await;
+        let rendered = self
+            .request(kind, &token.token, call_id, args, turn.hand.clone())
+            .await;
         info!(
             thread_key,
             request_id,
@@ -208,7 +232,14 @@ impl CodeMode {
         rendered
     }
 
-    async fn request(&self, kind: Kind, token: &str, call_id: &str, args: Value) -> Rendered {
+    async fn request(
+        &self,
+        kind: Kind,
+        token: &str,
+        call_id: &str,
+        args: Value,
+        hand: Option<HandTarget>,
+    ) -> Rendered {
         let invalid = |error: serde_json::Error| {
             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
         };
@@ -252,6 +283,7 @@ impl CodeMode {
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
+                    hand,
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
                 match self.post(&url, token, &body, EXEC_TIMEOUT).await {
@@ -266,7 +298,6 @@ impl CodeMode {
             }
         }
     }
-
     async fn post(
         &self,
         url: &str,
@@ -274,49 +305,8 @@ impl CodeMode {
         body: &impl Serialize,
         timeout: Duration,
     ) -> Result<Reply, String> {
-        let unreachable = |error: reqwest::Error| {
-            if error.is_timeout() {
-                format!("Code Mode did not answer within {} s.", timeout.as_secs())
-            } else {
-                format!("Code Mode is unreachable: {}", without_url(&error))
-            }
-        };
-        let mut response = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .json(body)
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(unreachable)?;
-        let status = response.status();
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(too_large());
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
-            if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                return Err(too_large());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if status != StatusCode::OK {
-            return Ok(Reply::Status(status, error_message(&bytes)));
-        }
-        serde_json::from_slice(&bytes)
-            .map(Reply::Ok)
-            .map_err(|error| format!("Code Mode answered unreadable JSON: {error}"))
+        http::post_json(&self.client, &SERVICE, url, token, body, timeout).await
     }
-}
-
-enum Reply {
-    Ok(Value),
-    /// A non-200 status and the body's error message.
-    Status(StatusCode, String),
 }
 
 impl Reply {
@@ -339,45 +329,6 @@ impl Reply {
     }
 }
 
-fn too_large() -> String {
-    format!(
-        "Code Mode's answer is larger than {} MiB; return less data from the cell.",
-        MAX_RESPONSE_BYTES / (1024 * 1024)
-    )
-}
-
-/// The `error` of a JSON error body, or its text, shortened.
-fn error_message(bytes: &[u8]) -> String {
-    let text = serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
-    let text = text.trim();
-    match text.char_indices().nth(500) {
-        Some((at, _)) => format!("{}…", &text[..at]),
-        None => text.to_owned(),
-    }
-}
-
-/// A transport error without its URL, which names in-cluster hosts.
-fn without_url(error: &reqwest::Error) -> String {
-    use std::error::Error as _;
-    let mut message = String::new();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        if !message.is_empty() {
-            message.push_str(": ");
-        }
-        message.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    if message.is_empty() {
-        "request failed".to_owned()
-    } else {
-        message
-    }
-}
-
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -385,7 +336,7 @@ fn now_secs() -> i64 {
 }
 
 /// A tokio task the dropped future cancels.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+pub(crate) struct AbortOnDrop<T>(pub(crate) tokio::task::JoinHandle<T>);
 
 impl<T> Future for AbortOnDrop<T> {
     type Output = Result<T, tokio::task::JoinError>;
@@ -408,6 +359,7 @@ pub struct CentaurTool {
     spec: ToolSpec,
     thread_key: String,
     log: Arc<dyn Turns>,
+    hands: Option<Arc<crate::hands::ThreadHands>>,
 }
 
 /// A turn's Code Mode token and its expiry, in unix seconds. The brain keeps
@@ -419,19 +371,42 @@ pub struct TurnToken {
     pub expires_at: i64,
 }
 
-/// The turn a tool call belongs to, with its token if it was given one.
+/// A verified hands token and the principal it was minted for. A hand belongs
+/// to its thread and that principal; the token names no requester.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandsToken {
+    pub token: String,
+    pub expires_at: i64,
+    pub principal: String,
+}
+
+impl HandsToken {
+    /// Whether the token may still be presented to the lease API.
+    pub fn live(&self) -> bool {
+        self.expires_at > now_secs()
+    }
+}
+
+/// The turn a Code Mode tool call belongs to, with its token if it was given
+/// one.
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub thread_key: String,
     pub request_id: String,
     pub token: Option<TurnToken>,
+    pub hand: Option<HandTarget>,
 }
 
 /// The thread's running turn, as a tool call sees it.
 #[derive(Clone, Debug)]
 pub struct Running {
     pub request_id: String,
+    /// The turn's Code Mode token, for the executor and proxy.
     pub token: Option<TurnToken>,
+    /// The turn's verified hands token, for the lease API. It is a different
+    /// token from `token`, so a token forwarded to the executor cannot lease a
+    /// hand.
+    pub hands_token: Option<HandsToken>,
 }
 
 type RunningFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Running>, String>> + Send + 'a>>;
@@ -446,6 +421,13 @@ pub trait Turns: Send + Sync {
 impl Turns for OneLog {
     fn running(&self) -> RunningFuture<'_> {
         Box::pin(async move {
+            #[derive(Default, Deserialize)]
+            struct Metadata {
+                #[serde(default)]
+                tool_token: Option<TurnToken>,
+                #[serde(default)]
+                hands_token: Option<HandsToken>,
+            }
             let pending = self.pending().await.map_err(|error| error.to_string())?;
             let Some(record) = pending
                 .into_iter()
@@ -453,18 +435,13 @@ impl Turns for OneLog {
             else {
                 return Ok(None);
             };
-            #[derive(Deserialize)]
-            struct Metadata {
-                #[serde(default)]
-                tool_token: Option<TurnToken>,
-            }
             // Metadata the brain did not write reads as no token.
-            let token = serde_json::from_str::<Metadata>(record.metadata.get())
-                .ok()
-                .and_then(|metadata| metadata.tool_token);
+            let metadata =
+                serde_json::from_str::<Metadata>(record.metadata.get()).unwrap_or_default();
             Ok(Some(Running {
                 request_id: record.request_id,
-                token,
+                token: metadata.tool_token,
+                hands_token: metadata.hands_token,
             }))
         })
     }
@@ -514,10 +491,18 @@ impl Tool for CentaurTool {
                     )));
                 }
             };
+            let hand = (self.kind == Kind::Execute)
+                .then(|| {
+                    self.hands
+                        .as_ref()
+                        .and_then(|hands| hands.target_for(running.hands_token.as_ref()))
+                })
+                .flatten();
             let turn = Turn {
                 thread_key: self.thread_key.clone(),
                 request_id: running.request_id,
                 token: running.token,
+                hand,
             };
             let rendered = match args {
                 Ok(args) => self.code_mode.run(self.kind, turn, &call_id, args).await,
@@ -610,6 +595,7 @@ pub(crate) mod tests {
                 token: token.into(),
                 expires_at,
             }),
+            hand: None,
         }
     }
 
@@ -887,8 +873,9 @@ pub(crate) mod tests {
                 token: "t".into(),
                 expires_at: now_secs() + 60,
             }),
+            hands_token: None,
         })));
-        let output = execute_on_nanocode(&code_mode, running, "return 7").await;
+        let output = execute_on_nanocode(&code_mode, running, None, "return 7").await;
         assert!(output.success);
         assert_eq!(output.output.structured_result(), json!("7"));
         assert_eq!(seen.lock().unwrap()[0].2["cell_id"], "call-9");
@@ -898,9 +885,10 @@ pub(crate) mod tests {
     async fn execute_on_nanocode(
         code_mode: &Arc<CodeMode>,
         turns: Arc<dyn Turns>,
+        hands: Option<Arc<crate::hands::ThreadHands>>,
         code: &str,
     ) -> ToolOutput {
-        let tools = code_mode.tools("thread-1", &turns);
+        let tools = code_mode.tools("thread-1", &turns, hands);
         let input =
             ToolInput::Function(serde_json::value::to_raw_value(&json!({ "code": code })).unwrap());
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -934,9 +922,10 @@ pub(crate) mod tests {
             Fixed(Some(Running {
                 request_id: "exe_2".into(),
                 token: None,
+                hands_token: None,
             })),
         ] {
-            let output = execute_on_nanocode(&code_mode, Arc::new(turns), "1").await;
+            let output = execute_on_nanocode(&code_mode, Arc::new(turns), None, "1").await;
             assert!(!output.success);
             assert_eq!(output.output.structured_result(), json!(UNAVAILABLE));
         }
@@ -1007,6 +996,48 @@ pub(crate) mod tests {
                 _ => all(name),
             })
             .starts_with(TOKEN_PUBLIC_KEY_ENV)
+        );
+    }
+
+    /// A cell carries the thread's hand once it is checked out, and not
+    /// before. Which turns may use it is tested with `target_for`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_attaches_the_checked_out_hand() {
+        use crate::hands::{Hands, tests};
+        let seen = Seen::default();
+        let server = serve(vec![("/v1/exec", 200, json!({"ok": true}))], &seen).await;
+        let code_mode = code_mode(&server);
+        let api = tests::fake_api(Some(tests::lease_json("prn_ok")), 200, Default::default()).await;
+        let hands = Arc::new(
+            Hands::new(&format!("http://{api}"), tokio::runtime::Handle::current()).unwrap(),
+        );
+        let turns: Arc<dyn Turns> = Arc::new(Fixed(Some(Running {
+            request_id: "exe_1".into(),
+            token: Some(TurnToken {
+                token: "cm-tok".into(),
+                expires_at: now_secs() + 600,
+            }),
+            hands_token: Some(tests::hands_token("prn_ok", now_secs() + 600)),
+        })));
+        let thread = hands.thread("thread-1", Arc::clone(&turns));
+
+        execute_on_nanocode(
+            &code_mode,
+            Arc::clone(&turns),
+            Some(Arc::clone(&thread)),
+            "1",
+        )
+        .await;
+        let input = ToolInput::Function(serde_json::value::to_raw_value(&json!({})).unwrap());
+        let context = ToolContext::new("luna", "session-1", "call-co", &[], usize::MAX);
+        assert!(thread.tool().execute(input, context).await.unwrap().success);
+        execute_on_nanocode(&code_mode, turns, Some(thread), "1").await;
+
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].2.get("hand").is_none(), "{:?}", seen[0].2);
+        assert_eq!(
+            seen[1].2["hand"],
+            json!({"url": "http://hand.test:7070", "token": "hand-secret"})
         );
     }
 

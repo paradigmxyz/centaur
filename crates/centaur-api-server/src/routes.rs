@@ -50,6 +50,7 @@ use crate::{
     api_jwt::{bearer_jwt_from_headers, decode_jwt_payload, verify_console_jwt},
     auth::{ApiAuthConfig, AuthenticatedCaller, CallerClass, Capability},
     console_session::ConsoleSessionConfig,
+    hands::{create_hand_lease, touch_hand_lease},
     mcp::{mcp_enabled, mcp_get, mcp_post, mcp_protected_resource_metadata},
     slack_external_teams::{get_slack_external_team_ids, replace_slack_external_team_ids},
     slack_proxy::slack_proxy_router,
@@ -77,6 +78,10 @@ pub struct AppState {
     console_write_db: Option<PgPool>,
     /// Rust-issued Console sessions, when the console API layer is enabled.
     console_session: Option<ConsoleSessionConfig>,
+    /// Whether the hands lease routes should exist. The hand pool arrives
+    /// with the rest of the runtime, so routes can be mounted before it is
+    /// ready.
+    hands_enabled: bool,
 }
 
 #[derive(Clone)]
@@ -84,6 +89,7 @@ struct AppRuntimeState {
     runtime: SessionRuntime,
     workflows: Option<WorkflowRuntime>,
     pool: Option<PgPool>,
+    hands: Option<crate::hands::HandsRuntime>,
 }
 
 impl AppState {
@@ -95,7 +101,23 @@ impl AppState {
             console_db: None,
             console_write_db: None,
             console_session: None,
+            hands_enabled: false,
         }
+    }
+
+    /// Mount the hand lease routes. They answer once the runtime, with its
+    /// hand pool, is marked ready.
+    pub fn with_hands_enabled(mut self, enabled: bool) -> Self {
+        self.hands_enabled = enabled;
+        self
+    }
+
+    pub(crate) fn hands_enabled(&self) -> bool {
+        self.hands_enabled
+    }
+
+    pub(crate) fn hands(&self) -> Option<crate::hands::HandsRuntime> {
+        self.initialized()?.hands
     }
 
     /// Enables the browser-facing Console layer. Mounted only when configured.
@@ -162,7 +184,7 @@ impl AppState {
         auth: ApiAuthConfig,
     ) -> Self {
         let state = Self::unready(auth);
-        state.mark_ready(runtime, workflows, pool);
+        state.mark_ready(runtime, workflows, pool, None);
         state
     }
 
@@ -171,6 +193,7 @@ impl AppState {
         runtime: SessionRuntime,
         workflows: Option<WorkflowRuntime>,
         pool: Option<PgPool>,
+        hands: Option<crate::hands::HandsRuntime>,
     ) {
         let mut initialized = self
             .initialized
@@ -180,6 +203,7 @@ impl AppState {
             runtime,
             workflows,
             pool,
+            hands,
         });
     }
 
@@ -376,6 +400,13 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
         .route("/metrics", get(metrics))
         .route("/api/webhooks/{slug}", any(invoke_workflow_webhook))
         .merge(protected);
+    if state.hands_enabled() {
+        // Hands authenticate with the turn token itself, not the Console or
+        // ingress API keys, so these routes deliberately bypass GuardedRoutes.
+        app = app
+            .route("/api/hands/leases", post(create_hand_lease))
+            .route("/api/hands/leases/{lease_id}/touch", post(touch_hand_lease));
+    }
     if state.console_session().is_some() {
         app = app
             .merge(crate::console::router(state.clone()))

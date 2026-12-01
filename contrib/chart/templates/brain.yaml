@@ -122,6 +122,12 @@ spec:
             - name: CENTAUR_CODEMODE_EXECUTOR_URL
               value: {{ printf "http://%s:8790" (include "centaur.codemodeExecutorName" .) | quote }}
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
+{{- if .Values.hands.enabled }}
+            # Hands: the thread's hand is checked out and kept alive through
+            # api-rs's lease API.
+            - name: CENTAUR_HANDS_URL
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "api-rs")) .Values.apiRs.port | quote }}
+{{- end }}
             - name: RUST_LOG
               value: info
 {{- range $name, $value := $brain.extraEnv }}

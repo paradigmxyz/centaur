@@ -11,6 +11,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::{
+    encoding::AsDer,
+    signature::{Ed25519KeyPair, KeyPair},
+};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -21,6 +25,10 @@ pub const AUDIENCE: &str = "centaur-codemode";
 /// thread routes. Distinct from [`AUDIENCE`] so neither kind of token can be
 /// accepted as the other.
 pub const BRAIN_AUDIENCE: &str = "centaur-brain";
+/// The audience of the hands token: a distinct credential so the Code Mode
+/// turn token cannot authorize hand leases, even though both are forwarded to
+/// the brain.
+pub const HANDS_AUDIENCE: &str = "centaur-hands";
 /// How long a turn token is valid: the longest a turn is expected to run.
 /// A steer re-mints it, so a turn that keeps being steered never runs out.
 pub const TTL_SECS: i64 = 60 * 60;
@@ -122,6 +130,9 @@ pub enum TokenError {
 #[derive(Clone)]
 pub struct TurnTokenSigner {
     key: EncodingKey,
+    /// The public half, so api-rs can verify the tokens it mints without a
+    /// second copy of the key pair.
+    public: DecodingKey,
 }
 
 impl std::fmt::Debug for TurnTokenSigner {
@@ -133,16 +144,46 @@ impl std::fmt::Debug for TurnTokenSigner {
 impl TurnTokenSigner {
     /// From a PKCS#8 PEM Ed25519 private key.
     pub fn from_pem(pem: &[u8]) -> Result<Self, TokenError> {
-        EncodingKey::from_ed_pem(pem)
-            .map(|key| Self { key })
-            .map_err(|error| TokenError::Key(error.to_string()))
+        let key =
+            EncodingKey::from_ed_pem(pem).map_err(|error| TokenError::Key(error.to_string()))?;
+        let pair = Ed25519KeyPair::from_pkcs8(key.as_bytes())
+            .map_err(|error| TokenError::Key(error.to_string()))?;
+        let public_der = pair
+            .public_key()
+            .as_der()
+            .map_err(|error| TokenError::Key(error.to_string()))?;
+        Ok(Self {
+            key,
+            public: DecodingKey::from_ed_der(public_der.as_ref()),
+        })
     }
 
-    /// Mint a token for `grant`, valid from `now` (unix seconds) for [`TTL_SECS`].
+    /// A verifier that accepts only tokens this signer minted for `audience`.
+    #[must_use]
+    pub fn verifier_for(&self, audience: &str) -> TurnTokenVerifier {
+        TurnTokenVerifier {
+            key: self.public.clone(),
+            audience: audience.to_owned(),
+        }
+    }
+
+    /// Mint a Code Mode turn token for `grant`, valid from `now` (unix
+    /// seconds) for [`TTL_SECS`].
     pub fn sign(&self, grant: &TurnGrant, now: i64) -> Result<(String, TurnClaims), TokenError> {
+        self.sign_for(grant, now, AUDIENCE)
+    }
+
+    /// Mint a token for `grant` with an explicit audience. The claims and TTL
+    /// are the same as a turn token; only the audience differs.
+    pub fn sign_for(
+        &self,
+        grant: &TurnGrant,
+        now: i64,
+        audience: &str,
+    ) -> Result<(String, TurnClaims), TokenError> {
         let claims = TurnClaims {
             iss: ISSUER.to_owned(),
-            aud: AUDIENCE.to_owned(),
+            aud: audience.to_owned(),
             sub: grant.principal.clone(),
             requester: grant.requester.clone(),
             thread_key: grant.thread_key.clone(),
@@ -181,6 +222,7 @@ impl TurnTokenSigner {
 #[derive(Clone)]
 pub struct TurnTokenVerifier {
     key: DecodingKey,
+    audience: String,
 }
 
 impl std::fmt::Debug for TurnTokenVerifier {
@@ -190,10 +232,19 @@ impl std::fmt::Debug for TurnTokenVerifier {
 }
 
 impl TurnTokenVerifier {
-    /// From an SPKI PEM Ed25519 public key.
+    /// From an SPKI PEM Ed25519 public key, accepting Code Mode turn tokens.
     pub fn from_pem(pem: &[u8]) -> Result<Self, TokenError> {
+        Self::from_pem_for(pem, AUDIENCE)
+    }
+
+    /// From an SPKI PEM Ed25519 public key, accepting only tokens minted for
+    /// `audience`.
+    pub fn from_pem_for(pem: &[u8], audience: &str) -> Result<Self, TokenError> {
         DecodingKey::from_ed_pem(pem)
-            .map(|key| Self { key })
+            .map(|key| Self {
+                key,
+                audience: audience.to_owned(),
+            })
             .map_err(|error| TokenError::Key(error.to_string()))
     }
 
@@ -201,7 +252,7 @@ impl TurnTokenVerifier {
     pub fn verify(&self, token: &str) -> Result<TurnClaims, TokenError> {
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.set_issuer(&[ISSUER]);
-        validation.set_audience(&[AUDIENCE]);
+        validation.set_audience(&[self.audience.as_str()]);
         validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
         validation.leeway = LEEWAY_SECS;
         let data = jsonwebtoken::decode::<TurnClaims>(token, &self.key, &validation)
@@ -360,6 +411,36 @@ mod tests {
             verifier.verify(&parts.join(".")).is_err(),
             "a tampered token"
         );
+    }
+
+    /// Code Mode and hands tokens share a key but not an audience: each
+    /// verifier, derived or loaded from the public key, accepts only its own.
+    #[test]
+    fn hands_and_code_mode_tokens_need_their_own_verifier() {
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
+        let (codemode, codemode_claims) = signer.sign(&grant(), now()).expect("sign");
+        let (hands, hands_claims) = signer
+            .sign_for(&grant(), now(), HANDS_AUDIENCE)
+            .expect("sign hands token");
+        assert_eq!(hands_claims.aud, HANDS_AUDIENCE);
+        assert_eq!(hands_claims.exp - hands_claims.iat, TTL_SECS);
+        let codemode_verifiers = [
+            signer.verifier_for(AUDIENCE),
+            TurnTokenVerifier::from_pem(public.as_bytes()).expect("verifier"),
+        ];
+        let hands_verifiers = [
+            signer.verifier_for(HANDS_AUDIENCE),
+            TurnTokenVerifier::from_pem_for(public.as_bytes(), HANDS_AUDIENCE).expect("verifier"),
+        ];
+        for verifier in &codemode_verifiers {
+            assert_eq!(verifier.verify(&codemode).expect("verify"), codemode_claims);
+            assert!(verifier.verify(&hands).is_err());
+        }
+        for verifier in &hands_verifiers {
+            assert_eq!(verifier.verify(&hands).expect("verify"), hands_claims);
+            assert!(verifier.verify(&codemode).is_err());
+        }
     }
 
     #[test]
