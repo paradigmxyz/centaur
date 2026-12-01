@@ -40,7 +40,6 @@ RUN --mount=type=cache,id=chart-renderer-apt-cache,target=/var/cache/apt,sharing
       ca-certificates \
       fontconfig \
       fonts-dejavu-core \
-      fonts-liberation \
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 1001 agent \

@@ -55,7 +55,7 @@ pub fn validate_scale(scale: f32) -> Result<f32, SpecError> {
 
 fn default_config() -> Map<String, Value> {
     match json!({
-        "font": "Inter, 'IBM Plex Sans', 'Source Sans 3', 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif",
+        "font": "Inter, DejaVu Sans, sans-serif",
         "background": "#F8F9FA",
         "view": {
             "continuousWidth": 800,
