@@ -196,6 +196,7 @@ deploy:
           --set codemode.image.repository=ghcr.io/paradigmxyz/centaur/centaur-codemode
           --set tokenBroker.image.repository=ghcr.io/paradigmxyz/centaur/centaur-token-broker
           --set brain.image.repository=ghcr.io/paradigmxyz/centaur/centaur-brain
+          --set chartRenderer.image.repository=ghcr.io/paradigmxyz/centaur/centaur-chart-renderer
           --set ironProxy.image.repository=ghcr.io/paradigmxyz/centaur/centaur-iron-proxy
           --set slackbotv2.image.repository=ghcr.io/paradigmxyz/centaur/centaur-slackbotv2
           --set linearbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-linearbot
