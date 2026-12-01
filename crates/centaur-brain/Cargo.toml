@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 axum.workspace = true
+centaur-activity-summary.workspace = true
 centaur-codemode-protocol.workspace = true
 clap.workspace = true
 futures-util.workspace = true
@@ -19,6 +20,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true
+time.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing.workspace = true
 url.workspace = true
