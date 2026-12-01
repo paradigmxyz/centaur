@@ -74,6 +74,15 @@
       const ok = raw.status >= 200 && raw.status < 300;
       return Object.freeze({ ...raw, ok, headers: JSON.parse(raw.headers) });
     },
+    pdfInfo: async (path) => JSON.parse(await host.filesPdfInfo(String(path))),
+    pdfText: async (path, options = {}) => {
+      const opts = options ?? {};
+      const firstPage = opts.first_page === undefined || opts.first_page === null ? null : Number(opts.first_page);
+      const lastPage = opts.last_page === undefined || opts.last_page === null ? null : Number(opts.last_page);
+      return JSON.parse(
+        await host.filesPdfText(String(path), firstPage, lastPage, Boolean(opts.layout)),
+      );
+    },
   });
 
   const base64 = Object.freeze({

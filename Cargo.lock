@@ -654,6 +654,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "libc",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",

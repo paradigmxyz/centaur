@@ -14,7 +14,7 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
     && apt-get update && apt-get install -y --no-install-recommends \
     openssh-client git curl wget ca-certificates=${CA_CERTIFICATES_VERSION} gnupg lsb-release sudo \
     build-essential pkg-config cmake ninja-build \
-    ffmpeg ghostscript dvisvgm file \
+    ffmpeg ghostscript dvisvgm file poppler-utils \
     libssl-dev libclang-dev protobuf-compiler \
     libcairo2-dev libpango1.0-dev \
     ripgrep fd-find jq tree tmux unzip xz-utils gettext-base vim \

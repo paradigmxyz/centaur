@@ -38,7 +38,7 @@ FROM debian:bookworm-slim
 RUN --mount=type=cache,id=codemode-apt-cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=codemode-apt-lib,target=/var/lib/apt,sharing=locked \
     printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
-    && apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --gid 1001 agent \
     && useradd --uid 1001 --gid 1001 --create-home --home-dir /home/agent --shell /bin/bash agent

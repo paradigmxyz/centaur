@@ -52,6 +52,52 @@ export interface Download {
   body?: string;
 }
 
+/** Metadata extracted from a PDF file via `pdfinfo`. */
+export interface PdfInfo {
+  /** Resolved path of the PDF file. */
+  path: string;
+  /** File size in bytes. */
+  bytes: number;
+  /** Total number of pages. */
+  pages: number;
+  /** Whether the PDF is encrypted. */
+  encrypted: boolean;
+  title?: string;
+  author?: string;
+  subject?: string;
+  keywords?: string;
+  creator?: string;
+  producer?: string;
+  creation_date?: string;
+  mod_date?: string;
+  page_size?: string;
+  pdf_version?: string;
+}
+
+/** Options for `Files.pdfText`. */
+export interface PdfTextOptions {
+  /** 1-based first page to extract (inclusive). */
+  first_page?: number;
+  /** 1-based last page to extract (inclusive). */
+  last_page?: number;
+  /** Preserve physical layout using spaces (`pdftotext -layout`). */
+  layout?: boolean;
+}
+
+/** Plain text extracted from a PDF file via `pdftotext`. */
+export interface PdfText {
+  /** Resolved path of the PDF file. */
+  path: string;
+  /** File size in bytes. */
+  bytes: number;
+  /** 1-based first page requested, when set. */
+  first_page?: number;
+  /** 1-based last page requested, when set. */
+  last_page?: number;
+  /** Extracted UTF-8 plain text (pages separated by `\f`). */
+  text: string;
+}
+
 /**
  * Read and write files under the runner's files directory (in a Centaur sandbox, the agent's
  * workspace). Paths are relative to it, or absolute paths inside it; parent directories are
@@ -69,6 +115,10 @@ export interface Files {
    * files that may take longer than the call's remaining time to transfer.
    */
   download(url: string, path: string, init?: RequestInit): Promise<Download>;
+  /** Extract PDF metadata (page count, title, author, dates, version) via `pdfinfo`. */
+  pdfInfo(path: string): Promise<PdfInfo>;
+  /** Extract UTF-8 plain text from a PDF file via `pdftotext` (output capped at 10 MiB). */
+  pdfText(path: string, options?: PdfTextOptions): Promise<PdfText>;
 }
 
 export interface OAuthCredential {

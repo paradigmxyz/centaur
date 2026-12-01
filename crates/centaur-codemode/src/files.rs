@@ -164,6 +164,23 @@ impl Files {
         Ok((full, metadata))
     }
 
+    /// Resolve an existing regular file within the files root and check it is
+    /// under `MAX_FILE_BYTES`. Returns its caller-facing `FileInfo` alongside
+    /// the canonical host path for bounded host-side processing.
+    pub async fn resolve_existing(&self, path: &str) -> Result<(FileInfo, PathBuf)> {
+        let (full, metadata) = self.existing(path).await?;
+        if metadata.len() > MAX_FILE_BYTES as u64 {
+            bail!("file is over the {MAX_FILE_BYTES}-byte limit");
+        }
+        Ok((
+            FileInfo {
+                path: self.display_path(full.clone()),
+                bytes: metadata.len(),
+            },
+            full,
+        ))
+    }
+
     /// Open an existing regular file for streaming without loading it into RAM.
     pub async fn open(&self, path: &str) -> Result<(FileInfo, tokio::fs::File)> {
         let (full, metadata) = self.existing(path).await?;

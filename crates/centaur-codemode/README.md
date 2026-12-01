@@ -200,10 +200,12 @@ With `--files-dir`, connectors get `ctx.files`, rooted at that directory: in a
 Centaur sandbox, the agent's workspace. Without it `ctx.files` is `null`.
 Cells never get file access; they pass paths between tools.
 
-- `read`, `readText`, `write`, `stat`. Paths are relative to the root or
+- `read`, `readText`, `write`, `stat`, `pdfInfo`, `pdfText`. Paths are relative to the root or
   absolute inside it, and must stay inside it after symlinks resolve. Writes
   create parent directories and land atomically (temporary file, then
-  rename), so they never follow a symlink at the destination.
+  rename), so they never follow a symlink at the destination. `pdfInfo` and
+  `pdfText` run bounded `pdfinfo`/`pdftotext` (`poppler-utils`) subprocesses
+  on resolved files.
 - `download(url, path, init?)` streams a 2xx body to disk in the host, past the
   10 MiB response limit and without the bytes entering the realm. A non-2xx
   response saves nothing and returns the start of its body.
