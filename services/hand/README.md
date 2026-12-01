@@ -11,7 +11,7 @@ its own.
 
 | Route | Auth | Answer |
 |---|---|---|
-| `POST /tools/{name}` on `:7070` | `Authorization: Bearer <hand token>` | `{success, output}` for the tool's JSON input (at most 4 MiB); `404` for an unknown tool, `400` for bad JSON |
+| `POST /tools/{name}` on `:7070` | `Authorization: Bearer <hand token>` | The tool's answer for its JSON input (at most 4 MiB): `{success, output}`, and for `exec_command` and `write_stdin` also `exit_code` once the command exits or a numeric `session_id` while it runs; `404` for an unknown tool, `400` for bad JSON |
 | `GET /healthz` on `:7071` | none | `ok`, once the tool server is serving |
 
 Process state (`exec_command` sessions polled by `write_stdin`) lives in the

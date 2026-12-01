@@ -62,15 +62,6 @@ impl Fixture {
     }
 }
 
-fn extract_session_id(text: &str) -> Option<i64> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("Process running with session ID ") {
-            return rest.trim().parse().ok();
-        }
-    }
-    None
-}
-
 #[test]
 fn read_token_validates_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -169,8 +160,12 @@ async fn exec_command_write_stdin_and_apply_patch_work() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(out["success"], true);
-    let session_id = extract_session_id(out["output"].as_str().unwrap())
-        .expect("expected session ID in yielded output");
+    // The answer is the tool's structured result: a running process reports
+    // its session id as a number, ready for write_stdin.
+    let session_id = out["session_id"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("a running process reports its session id: {out}"));
+    assert!(out.get("exit_code").is_none(), "{out}");
 
     let mut completed = false;
     for _ in 0..10 {
@@ -182,8 +177,7 @@ async fn exec_command_write_stdin_and_apply_patch_work() {
             .await;
         assert_eq!(status, 200);
         assert_eq!(poll["success"], true);
-        let poll_text = poll["output"].as_str().unwrap();
-        if poll_text.contains("polled_done") && poll_text.contains("Process exited with code 0") {
+        if poll["exit_code"] == 0 && poll["output"].as_str().unwrap().contains("polled_done") {
             completed = true;
             break;
         }
@@ -238,8 +232,7 @@ async fn client_disconnect_kills_only_that_calls_process() {
         )
         .await;
     assert_eq!(status, 200);
-    let bg_session_id =
-        extract_session_id(bg["output"].as_str().unwrap()).expect("expected background session id");
+    let bg_session_id = bg["session_id"].as_i64().expect("background session id");
 
     // 2. Start a foreground command over a dedicated HTTP client and abort the
     //    request once the child writes its PID.
@@ -297,8 +290,7 @@ async fn client_disconnect_kills_only_that_calls_process() {
             )
             .await;
         assert_eq!(status, 200);
-        let text = poll["output"].as_str().unwrap();
-        if text.contains("bg_survived") && text.contains("Process exited with code 0") {
+        if poll["exit_code"] == 0 && poll["output"].as_str().unwrap().contains("bg_survived") {
             survived = true;
             break;
         }

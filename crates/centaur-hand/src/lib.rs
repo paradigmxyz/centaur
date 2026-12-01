@@ -35,11 +35,10 @@ use axum::{
     routing::{get, post},
 };
 use nanocode::tools::{
-    Tool, ToolContext, ToolDefinition, ToolInput, WorkspaceTools,
+    Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, WorkspaceTools,
     contract::{DEFAULT_TOOL_OUTPUT_TOKENS, ToolOutputBody, ToolOutputContent},
 };
-use serde::Serialize;
-use serde_json::{json, value::RawValue};
+use serde_json::{Map, Value, json, value::RawValue};
 use subtle::ConstantTimeEq;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use tracing::{info, warn};
@@ -61,13 +60,6 @@ pub struct Config {
     pub token_file: PathBuf,
     /// Directory the workspace tools run in.
     pub workspace: PathBuf,
-}
-
-/// Response body of `POST /tools/{name}`.
-#[derive(Clone, Debug, Serialize)]
-pub struct ToolResponse {
-    pub success: bool,
-    pub output: String,
 }
 
 struct RegisteredTool {
@@ -288,20 +280,10 @@ async fn call_tool(
         );
         tool.execute(input, context).await
     });
-    let outcome = AbortOnDrop(handle).await;
-    let response = match outcome {
-        Ok(Ok(output)) => ToolResponse {
-            success: output.success,
-            output: render_output(&output.output),
-        },
-        Ok(Err(error)) => ToolResponse {
-            success: false,
-            output: error.to_string(),
-        },
-        Err(error) => ToolResponse {
-            success: false,
-            output: format!("tool task failed: {error}"),
-        },
+    let response = match AbortOnDrop(handle).await {
+        Ok(Ok(output)) => answer(&output),
+        Ok(Err(error)) => failure(error.to_string()),
+        Err(error) => failure(format!("tool task failed: {error}")),
     };
     Json(response).into_response()
 }
@@ -316,6 +298,25 @@ fn parse_tool_input(bytes: &[u8], freeform: bool) -> Result<ToolInput, String> {
         return Ok(ToolInput::Freeform(s));
     }
     Ok(ToolInput::Function(raw))
+}
+
+/// A tool's answer: its structured result when it has one (`exec_command`
+/// and `write_stdin` report `output`, `exit_code`, and a running process's
+/// `session_id`), else its text as `output`; plus `success` either way.
+fn answer(output: &ToolOutput) -> Value {
+    let mut body = match output.structured_result() {
+        Value::Object(fields) if fields.contains_key("output") => fields,
+        _ => Map::from_iter([(
+            "output".to_owned(),
+            Value::String(render_output(&output.output)),
+        )]),
+    };
+    body.insert("success".to_owned(), Value::Bool(output.success));
+    Value::Object(body)
+}
+
+fn failure(message: String) -> Value {
+    json!({ "success": false, "output": message })
 }
 
 fn render_output(body: &ToolOutputBody) -> String {
