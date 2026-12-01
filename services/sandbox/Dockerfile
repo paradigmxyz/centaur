@@ -144,7 +144,7 @@ RUN set -eux; \
       arm64) echo aarch64 ;; \
       *) echo unsupported-architecture >&2; exit 1 ;; \
     esac)"; \
-    curl -fsSL \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
       "https://github.com/nushell/nushell/releases/download/${NUSHELL_VERSION}/nu-${NUSHELL_VERSION}-${nu_arch}-unknown-linux-gnu.tar.gz" \
       -o /tmp/nu.tar.gz; \
     mkdir -p /tmp/nu; \
