@@ -17,10 +17,16 @@ use std::{
 };
 
 use eyre::{Result, WrapErr, bail, eyre};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// Largest file a connector may read, write or download.
+/// Largest file a connector may write, download, or stream as a request body.
 pub const MAX_FILE_BYTES: usize = 100 * 1024 * 1024;
+/// Largest file a connector may read into a QuickJS realm (`files.read` /
+/// `files.readText`). Matches the HTTP response limit; larger files should be
+/// streamed with `{ file: path }` or `files.download`.
+pub const MAX_REALM_READ_BYTES: usize = 10 * 1024 * 1024;
+const MIB: usize = 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Files {
@@ -28,18 +34,40 @@ pub struct Files {
     given: Arc<PathBuf>,
     /// The root with symlinks resolved; containment is checked against it.
     root: Arc<PathBuf>,
+    /// When true (ephemeral per-cell scratch dirs in `serve-executor`), return
+    /// relative paths in `FileInfo` and omit the host root from error messages.
+    relative_paths: bool,
+    /// Optional process-wide in-memory buffer budget (1 permit = 1 MiB) shared
+    /// across concurrent cells in `serve-executor`.
+    buffer_budget: Option<Arc<Semaphore>>,
 }
 
 /// A file a host function read or wrote.
 #[derive(Clone, Debug)]
 pub struct FileInfo {
-    /// Absolute path, as the agent's other tools would open it.
+    /// Absolute path in a sandbox workspace, or relative path in an ephemeral
+    /// per-cell scratch dir.
     pub path: PathBuf,
     pub bytes: u64,
 }
 
 impl Files {
     pub fn new(root: &Path) -> Result<Self> {
+        Self::build(root, false, None)
+    }
+
+    /// Per-cell ephemeral files root: returns relative paths and omits the
+    /// host temp directory from error text, and bounds in-memory read/write
+    /// buffers against `buffer_budget` (1 permit = 1 MiB).
+    pub fn new_ephemeral(root: &Path, buffer_budget: Option<Arc<Semaphore>>) -> Result<Self> {
+        Self::build(root, true, buffer_budget)
+    }
+
+    fn build(
+        root: &Path,
+        relative_paths: bool,
+        buffer_budget: Option<Arc<Semaphore>>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(root)
             .wrap_err_with(|| format!("creating files dir {}", root.display()))?;
         let canonical = root
@@ -53,7 +81,32 @@ impl Files {
         Ok(Self {
             given: Arc::new(given),
             root: Arc::new(canonical),
+            relative_paths,
+            buffer_budget,
         })
+    }
+
+    fn display_path(&self, full: PathBuf) -> PathBuf {
+        if self.relative_paths {
+            full.strip_prefix(self.root.as_path())
+                .map(Path::to_owned)
+                .unwrap_or(full)
+        } else {
+            full
+        }
+    }
+
+    async fn acquire_buffer(&self, bytes: usize) -> Result<Option<OwnedSemaphorePermit>> {
+        let Some(budget) = &self.buffer_budget else {
+            return Ok(None);
+        };
+        let permits = bytes.div_ceil(MIB).max(1) as u32;
+        let permit = budget
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|_| eyre!("file buffer budget closed"))?;
+        Ok(Some(permit))
     }
 
     #[cfg(test)]
@@ -65,6 +118,9 @@ impl Files {
     fn relative(&self, path: &str) -> Result<PathBuf> {
         let candidate = Path::new(path);
         let relative = if candidate.is_absolute() {
+            if self.relative_paths {
+                bail!("path is outside the files directory");
+            }
             candidate
                 .strip_prefix(self.root.as_path())
                 .or_else(|_| candidate.strip_prefix(self.given.as_path()))
@@ -108,15 +164,44 @@ impl Files {
         Ok((full, metadata))
     }
 
-    pub async fn read(&self, path: &str) -> Result<(FileInfo, Vec<u8>)> {
+    /// Open an existing regular file for streaming without loading it into RAM.
+    pub async fn open(&self, path: &str) -> Result<(FileInfo, tokio::fs::File)> {
         let (full, metadata) = self.existing(path).await?;
         if metadata.len() > MAX_FILE_BYTES as u64 {
             bail!("file is over the {MAX_FILE_BYTES}-byte limit");
         }
-        let data = tokio::fs::read(&full).await?;
+        let file = tokio::fs::File::open(&full)
+            .await
+            .wrap_err("opening file")?;
         Ok((
             FileInfo {
-                path: full,
+                path: self.display_path(full),
+                bytes: metadata.len(),
+            },
+            file,
+        ))
+    }
+
+    pub async fn read(&self, path: &str) -> Result<(FileInfo, Vec<u8>)> {
+        let (full, metadata) = self.existing(path).await?;
+        if metadata.len() > MAX_REALM_READ_BYTES as u64 {
+            bail!("file is over the {MAX_REALM_READ_BYTES}-byte read limit");
+        }
+        let _permit = self.acquire_buffer(metadata.len() as usize).await?;
+        let file = tokio::fs::File::open(&full)
+            .await
+            .wrap_err("opening file")?;
+        let mut data = Vec::with_capacity(metadata.len() as usize);
+        file.take((MAX_REALM_READ_BYTES + 1) as u64)
+            .read_to_end(&mut data)
+            .await
+            .wrap_err("reading file")?;
+        if data.len() > MAX_REALM_READ_BYTES {
+            bail!("file is over the {MAX_REALM_READ_BYTES}-byte read limit");
+        }
+        Ok((
+            FileInfo {
+                path: self.display_path(full),
                 bytes: data.len() as u64,
             },
             data,
@@ -131,7 +216,7 @@ impl Files {
         }
         let (full, metadata) = self.existing(path).await?;
         Ok(Some(FileInfo {
-            path: full,
+            path: self.display_path(full),
             bytes: metadata.len(),
         }))
     }
@@ -140,6 +225,7 @@ impl Files {
         if data.len() > MAX_FILE_BYTES {
             bail!("data is over the {MAX_FILE_BYTES}-byte limit");
         }
+        let _permit = self.acquire_buffer(data.len()).await?;
         let mut writer = self.create(path).await?;
         writer.write(data).await?;
         writer.finish().await
@@ -176,10 +262,12 @@ impl Files {
             .open(&temporary)
             .await
             .wrap_err("creating file")?;
+        let display_path = self.display_path(target.clone());
         Ok(Writer {
             file: Some(file),
             temporary,
             target,
+            display_path,
             bytes: 0,
         })
     }
@@ -204,6 +292,9 @@ impl Files {
             current = tokio::fs::canonicalize(&next).await?;
             self.contained(&current)?;
             if !tokio::fs::metadata(&current).await?.is_dir() {
+                if self.relative_paths {
+                    bail!("path component is not a directory");
+                }
                 bail!("{} is not a directory", next.display());
             }
         }
@@ -215,6 +306,7 @@ pub struct Writer {
     file: Option<tokio::fs::File>,
     temporary: PathBuf,
     target: PathBuf,
+    display_path: PathBuf,
     bytes: u64,
 }
 
@@ -238,7 +330,7 @@ impl Writer {
             .await
             .wrap_err("moving file into place")?;
         Ok(FileInfo {
-            path: self.target.clone(),
+            path: self.display_path.clone(),
             bytes: self.bytes,
         })
     }
@@ -294,5 +386,38 @@ mod tests {
         writer.write(b"partial").await.unwrap();
         drop(writer);
         assert_eq!(std::fs::read_dir(files.root()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_files_return_relative_paths_and_enforce_read_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = Arc::new(Semaphore::new(16));
+        let files = Files::new_ephemeral(dir.path(), Some(budget)).unwrap();
+
+        let written = files.write("sub/a.txt", b"hello").await.unwrap();
+        assert_eq!(written.path, Path::new("sub/a.txt"));
+
+        let (read_info, data) = files.read("sub/a.txt").await.unwrap();
+        assert_eq!(read_info.path, Path::new("sub/a.txt"));
+        assert_eq!(data, b"hello");
+
+        let (open_info, _file) = files.open("sub/a.txt").await.unwrap();
+        assert_eq!(open_info.path, Path::new("sub/a.txt"));
+        assert_eq!(open_info.bytes, 5);
+
+        let err = files.read("/etc/hosts").await.unwrap_err().to_string();
+        assert!(
+            !err.contains(&dir.path().display().to_string()),
+            "ephemeral error leaked root: {err}"
+        );
+
+        // Files above MAX_REALM_READ_BYTES cannot be read into QuickJS,
+        // but can still be opened for streaming uploads.
+        let big_path = dir.path().join("big.bin");
+        let big = std::fs::File::create(&big_path).unwrap();
+        big.set_len((MAX_REALM_READ_BYTES + 1) as u64).unwrap();
+        assert!(files.read("big.bin").await.is_err());
+        let (big_info, _) = files.open("big.bin").await.unwrap();
+        assert_eq!(big_info.bytes, (MAX_REALM_READ_BYTES + 1) as u64);
     }
 }

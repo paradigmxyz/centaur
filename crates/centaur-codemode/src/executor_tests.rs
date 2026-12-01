@@ -36,6 +36,17 @@ export async function context(args: {}, ctx: Ctx): Promise<{ thread_key: string 
     harness: ctx.context?.harness ?? null,
   };
 }
+
+/**
+ * Write text to a workspace file and read it back.
+ * @requires files
+ */
+export async function save_and_read(args: { path: string; text: string }, ctx: Ctx): Promise<{ path: string; content: string }> {
+  if (!ctx.files) throw new Error("no files capability");
+  const info = await ctx.files.write(args.path, args.text);
+  const content = await ctx.files.readText(info.path);
+  return { path: info.path, content };
+}
 "#;
 
 const OTHER: &str = r#"
@@ -105,7 +116,7 @@ async fn executor() -> Fixture {
         .unwrap();
         std::fs::write(connector.join("index.ts"), source).unwrap();
     }
-    let catalog = Catalog::load(&[dir.path().join("connectors")], false).unwrap();
+    let catalog = Catalog::load(&[dir.path().join("connectors")], true).unwrap();
     let engine = Engine::new(Arc::new(catalog), None, None, None).unwrap();
     let (proxy, seen) = fake_proxy().await;
     let (private, public) = testing::pair();
@@ -331,4 +342,87 @@ async fn exec_gives_the_cell_the_requests_hand() {
         assert_eq!(status, 200, "{response}");
         assert_eq!(response["result"], expected, "{response}");
     }
+}
+
+#[tokio::test]
+async fn each_cell_gets_an_isolated_ephemeral_files_dir() {
+    let fx = executor().await;
+    let token_a = fx.token("prn_a", ToolPolicy::default());
+    let token_b = fx.token("prn_b", ToolPolicy::default());
+
+    // `@requires files` functions are visible in the executor's catalog.
+    let (status, load) = fx
+        .post("/v1/load", Some(&token_a), json!({ "tool": "demo" }))
+        .await;
+    assert_eq!(status, 200);
+    assert!(
+        load["brief"].as_str().unwrap().contains("save_and_read"),
+        "{load}"
+    );
+
+    // Two concurrent cells writing the same relative path stay isolated and
+    // their scratch directories are removed once each cell returns.
+    let (res_a, res_b) = tokio::join!(
+        fx.exec(
+            &token_a,
+            r#"return await tools.demo.save_and_read({ path: "out/chart.txt", text: "from-a" });"#
+        ),
+        fx.exec(
+            &token_b,
+            r#"return await tools.demo.save_and_read({ path: "out/chart.txt", text: "from-b" });"#
+        ),
+    );
+    assert_eq!(res_a["ok"], true, "{res_a}");
+    assert_eq!(res_b["ok"], true, "{res_b}");
+    assert_eq!(res_a["result"]["content"], "from-a");
+    assert_eq!(res_b["result"]["content"], "from-b");
+
+    let path_a = res_a["result"]["path"].as_str().unwrap();
+    let path_b = res_b["result"]["path"].as_str().unwrap();
+    assert_eq!(
+        path_a, "out/chart.txt",
+        "ephemeral files should return relative paths"
+    );
+    assert_eq!(
+        path_b, "out/chart.txt",
+        "ephemeral files should return relative paths"
+    );
+
+    // Out-of-root errors must not leak the host temp directory path.
+    let err = fx
+        .exec(
+            &token_a,
+            r#"return await tools.demo.save_and_read({ path: "/etc/passwd", text: "x" });"#,
+        )
+        .await;
+    assert_eq!(err["ok"], false, "{err}");
+    let message = err["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        !message.contains("codemode-cell-"),
+        "error leaked host scratch dir: {message}"
+    );
+}
+
+#[test]
+fn cleanup_stale_scratch_dirs_removes_only_matching_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = dir.path().join("codemode-cell-old123");
+    let keep_dir = dir.path().join("unrelated-dir");
+    let target = dir.path().join("real-target");
+    let symlink = dir.path().join("codemode-cell-symlink");
+    std::fs::create_dir_all(stale.join("nested")).unwrap();
+    std::fs::write(stale.join("nested/f.txt"), "leftover").unwrap();
+    std::fs::create_dir_all(&keep_dir).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &symlink).unwrap();
+
+    executor::cleanup_stale_scratch_dirs(dir.path());
+
+    assert!(!stale.exists(), "stale scratch dir should be removed");
+    assert!(keep_dir.exists(), "unrelated dir must be kept");
+    assert!(target.exists(), "symlink target must not be touched");
+    assert!(
+        symlink.symlink_metadata().is_ok(),
+        "symlink must not be followed"
+    );
 }

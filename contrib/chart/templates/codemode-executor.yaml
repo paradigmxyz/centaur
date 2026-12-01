@@ -123,7 +123,8 @@ spec:
 {{- end }}
       volumes:
         - name: tmp
-          emptyDir: {}
+          emptyDir:
+            sizeLimit: 5Gi
         - name: release-ca
           secret:
             secretName: {{ include "centaur.trustedCaSecretName" . }}

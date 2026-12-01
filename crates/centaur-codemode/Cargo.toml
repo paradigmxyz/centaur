@@ -28,7 +28,8 @@ rquickjs = { version = "0.14", features = ["futures", "loader", "parallel"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 toml.workspace = true
 tracing.workspace = true
@@ -37,7 +38,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 [dev-dependencies]
 centaur-codemode-protocol = { workspace = true, features = ["testing"] }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
-tempfile.workspace = true
 tower.workspace = true
 
 [lints]
