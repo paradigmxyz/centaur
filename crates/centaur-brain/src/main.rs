@@ -27,7 +27,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum CliCommand {
     /// Serve the brain API for api-rs.
-    Serve(Box<ServeArgs>),
+    Serve(ServeArgs),
     /// Apply the brain's schema migrations with the database owner's
     /// credentials, then exit.
     Migrate(MigrateArgs),
@@ -59,8 +59,6 @@ struct ServeArgs {
     openai_base_url: Option<String>,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
-    #[command(flatten)]
-    activity_summary: activity_summary::ActivitySummaryArgs,
 }
 
 #[tokio::main]
@@ -91,9 +89,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => tracing::info!("hand tools are off"),
     }
     let (commands, receiver) = mpsc::unbounded_channel();
-    let activity_events = if let Some(config) = args
-        .activity_summary
-        .config(args.openai_base_url.as_deref())
+    let activity_events = if let Some(config) =
+        activity_summary::from_env(args.openai_base_url.as_deref())
     {
         let worker = activity_summary::BrainActivitySummaryWorker::new(config, commands.clone())?;
         let (activity_tx, activity_rx) = mpsc::channel(activity_summary::ACTIVITY_CHANNEL_CAPACITY);

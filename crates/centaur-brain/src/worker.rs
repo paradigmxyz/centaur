@@ -357,7 +357,6 @@ impl Brain {
             && let Some(tx) = &self.activity_events
         {
             let _ = tx.try_send(ActivityInput::turn_goal(
-                thread_ref.key.clone(),
                 thread.session_id.clone(),
                 request_id.to_owned(),
                 &turn.text,
@@ -486,7 +485,6 @@ impl Brain {
             wake: wake.clone(),
             last_forwarded_seq: AtomicU64::new(durable),
             session_id: session_id.to_owned(),
-            thread_key: thread_key.to_owned(),
             activity_events: self.activity_events.clone(),
         });
         let record = SessionRecord::root(
@@ -761,7 +759,6 @@ struct Host {
     /// never cause published turn events to be skipped.
     last_forwarded_seq: AtomicU64,
     session_id: String,
-    thread_key: String,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
 }
 
@@ -802,7 +799,6 @@ impl InboxHost for Host {
                     let body: Value =
                         serde_json::from_str(expanded.event.get()).unwrap_or_default();
                     if let Some(input) = ActivityInput::from_logged(
-                        &self.thread_key,
                         &self.session_id,
                         expanded.seq,
                         expanded.request_id.as_deref(),
