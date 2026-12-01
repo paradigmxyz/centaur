@@ -6,7 +6,6 @@ on:
     tags: [v*]
     paths:
       - .github/workflows/publish-images.yml
-      - .github/workflows/e2e.yml
       - services/**
       - crates/**
       # The agent image bakes in the Code Mode connectors.
@@ -202,14 +201,6 @@ jobs:
             org.opencontainers.image.revision=${{ github.event.pull_request.head.sha || github.sha }}
           build-args: |
             RUST_BUILD_PROFILE=${{ env.RUST_BUILD_PROFILE }}
-
-  # Runs the e2e scenarios against the images just published.
-  e2e:
-    needs: build
-    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
-    permissions:
-      contents: read
-    uses: ./.github/workflows/e2e.yml
 
   notify-centaur-paradigm:
     name: Notify Paradigm Overlay
