@@ -96,7 +96,10 @@ impl Files {
         }
     }
 
-    pub(crate) async fn acquire_buffer(&self, bytes: usize) -> Result<Option<OwnedSemaphorePermit>> {
+    pub(crate) async fn acquire_buffer(
+        &self,
+        bytes: usize,
+    ) -> Result<Option<OwnedSemaphorePermit>> {
         let Some(budget) = &self.buffer_budget else {
             return Ok(None);
         };

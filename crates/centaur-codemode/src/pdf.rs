@@ -45,12 +45,12 @@ const MAX_TEXT_OUTPUT_BYTES: usize = MAX_FETCH_BYTES;
 const MAX_INFO_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Maximum stderr bytes retained for error diagnostics (excess is drained and discarded).
 const MAX_STDERR_BYTES: usize = 8 * 1024;
-/// Virtual address space cap (512 MiB) for Poppler child processes on Unix.
-#[cfg(unix)]
+/// Virtual address space cap (512 MiB) for Poppler child processes on Linux.
+#[cfg(target_os = "linux")]
 const CHILD_RLIMIT_AS_BYTES: libc::rlim_t = 512 * 1024 * 1024;
 /// Open file descriptor cap for Poppler child processes on Unix.
 #[cfg(unix)]
-const CHILD_RLIMIT_NOFILE: libc::rlim_t = 32;
+const CHILD_RLIMIT_NOFILE: libc::rlim_t = 128;
 
 fn pdf_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -138,7 +138,7 @@ async fn info_with(
         MAX_INFO_OUTPUT_BYTES,
     )
     .await?;
-    let raw = String::from_utf8(stdout).wrap_err("pdfinfo output is not valid UTF-8")?;
+    let raw = String::from_utf8_lossy(&stdout);
     let parsed = parse_pdfinfo(&raw, &file_info)?;
     Ok((file_info, parsed))
 }
@@ -177,7 +177,7 @@ async fn extract_text_with(
         MAX_TEXT_OUTPUT_BYTES,
     )
     .await?;
-    let mut text = String::from_utf8(stdout).wrap_err("pdftotext output is not valid UTF-8")?;
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
     if text.contains("\r\n") {
         text = text.replace("\r\n", "\n");
     }
@@ -216,7 +216,10 @@ fn validate_options(options: ExtractOptions) -> Result<()> {
 async fn open_validated_pdf(files: &Files, path: &str) -> Result<(FileInfo, std::fs::File)> {
     let (file_info, mut file) = files.open(path).await?;
     let mut header = [0u8; 1024];
-    let n = file.read(&mut header).await.wrap_err("reading PDF header")?;
+    let n = file
+        .read(&mut header)
+        .await
+        .wrap_err("reading PDF header")?;
     if !header[..n].windows(5).any(|w| w == b"%PDF-") {
         bail!("file does not appear to be a PDF (missing %PDF- header)");
     }
@@ -286,6 +289,7 @@ async fn run_bounded(
         let cpu_secs = timeout.as_secs().max(1) as libc::rlim_t;
         unsafe {
             command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
                 set_rlimit_best_effort(libc::RLIMIT_AS, CHILD_RLIMIT_AS_BYTES)?;
                 set_rlimit_best_effort(libc::RLIMIT_CPU, cpu_secs)?;
                 set_rlimit_best_effort(libc::RLIMIT_FSIZE, 0)?;
@@ -335,7 +339,9 @@ async fn run_bounded(
             .wrap_err_with(|| format!("waiting for {program}"))?;
         let stderr = match (&mut stderr_task.0).await {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(error)) => return Err(error).wrap_err_with(|| format!("reading {program} stderr")),
+            Ok(Err(error)) => {
+                return Err(error).wrap_err_with(|| format!("reading {program} stderr"));
+            }
             Err(_) => Vec::new(),
         };
 
@@ -356,8 +362,16 @@ async fn run_bounded(
         .map_err(|_| eyre::eyre!("{program} timed out after {}s", timeout.as_secs()))?
 }
 
+#[cfg(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc")))]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", any(target_env = "gnu", target_env = "uclibc")))
+))]
+type RlimitResource = libc::c_int;
+
 #[cfg(unix)]
-fn set_rlimit_best_effort(resource: libc::__rlimit_resource_t, value: libc::rlim_t) -> std::io::Result<()> {
+fn set_rlimit_best_effort(resource: RlimitResource, value: libc::rlim_t) -> std::io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: value,
         rlim_max: value,
@@ -434,22 +448,42 @@ fn parse_pdfinfo(output: &str, file_info: &FileInfo) -> Result<PdfInfo> {
             continue;
         }
         match key.trim() {
-            "Title" => title = Some(value.to_owned()),
-            "Author" => author = Some(value.to_owned()),
-            "Subject" => subject = Some(value.to_owned()),
-            "Keywords" => keywords = Some(value.to_owned()),
-            "Creator" => creator = Some(value.to_owned()),
-            "Producer" => producer = Some(value.to_owned()),
-            "CreationDate" => creation_date = Some(value.to_owned()),
-            "ModDate" => mod_date = Some(value.to_owned()),
-            "Page size" => page_size = Some(value.to_owned()),
-            "PDF version" => pdf_version = Some(value.to_owned()),
+            "Title" => {
+                title.get_or_insert_with(|| value.to_owned());
+            }
+            "Author" => {
+                author.get_or_insert_with(|| value.to_owned());
+            }
+            "Subject" => {
+                subject.get_or_insert_with(|| value.to_owned());
+            }
+            "Keywords" => {
+                keywords.get_or_insert_with(|| value.to_owned());
+            }
+            "Creator" => {
+                creator.get_or_insert_with(|| value.to_owned());
+            }
+            "Producer" => {
+                producer.get_or_insert_with(|| value.to_owned());
+            }
+            "CreationDate" => {
+                creation_date.get_or_insert_with(|| value.to_owned());
+            }
+            "ModDate" => {
+                mod_date.get_or_insert_with(|| value.to_owned());
+            }
+            "Page size" => {
+                page_size.get_or_insert_with(|| value.to_owned());
+            }
+            "PDF version" => {
+                pdf_version.get_or_insert_with(|| value.to_owned());
+            }
             "Pages" => {
-                pages = Some(
-                    value
-                        .parse::<u32>()
-                        .wrap_err_with(|| format!("invalid page count in pdfinfo: {value:?}"))?,
-                );
+                // Poppler emits `Pages` after metadata fields; ignore any
+                // non-numeric spoofed line injected via a multiline metadata value.
+                if let Ok(n) = value.parse::<u32>() {
+                    pages = Some(n);
+                }
             }
             "Encrypted" => {
                 encrypted = !value.eq_ignore_ascii_case("no");
@@ -526,6 +560,18 @@ PDF version:    1.7
         assert_eq!(parsed.pages, 3);
         assert!(parsed.encrypted);
         assert_eq!(parsed.title, None);
+    }
+
+    #[test]
+    fn ignores_injected_pages_line_in_metadata() {
+        let sample = "Title: Benign\nPages: not-a-number\nPages: 7\nEncrypted: no\n";
+        let fi = FileInfo {
+            path: PathBuf::from("craft.pdf"),
+            bytes: 256,
+        };
+        let parsed = parse_pdfinfo(sample, &fi).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Benign"));
+        assert_eq!(parsed.pages, 7);
     }
 
     #[test]
@@ -641,7 +687,11 @@ PDF version:    1.7
         .await
         .unwrap();
         assert!(extracted.text.contains("stdin:%PDF-1.4"));
-        assert!(extracted.text.contains("args:-enc UTF-8 -layout -f 1 -l 2 - -"));
+        assert!(
+            extracted
+                .text
+                .contains("args:-enc UTF-8 -layout -f 1 -l 2 - -")
+        );
         assert!(!extracted.text.contains('\r'));
         assert!(!extracted.text.ends_with('\x0c'));
         assert_eq!(extracted.first_page, Some(1));
@@ -686,7 +736,10 @@ PDF version:    1.7
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("exceeds the 64-byte limit"), "{err:#}");
+        assert!(
+            err.to_string().contains("exceeds the 64-byte limit"),
+            "{err:#}"
+        );
         assert!(started.elapsed() < Duration::from_secs(3));
 
         // Timeout enforcement

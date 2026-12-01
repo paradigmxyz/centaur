@@ -77,10 +77,21 @@
     pdfInfo: async (path) => JSON.parse(await host.filesPdfInfo(String(path))),
     pdfText: async (path, options = {}) => {
       const opts = options ?? {};
-      const firstPage = opts.first_page === undefined || opts.first_page === null ? null : Number(opts.first_page);
-      const lastPage = opts.last_page === undefined || opts.last_page === null ? null : Number(opts.last_page);
+      const pageArg = (name, value) => {
+        if (value === undefined || value === null) return null;
+        if (typeof value !== "number") throw new TypeError(`${name} must be a number`);
+        return value;
+      };
+      if (opts.layout !== undefined && opts.layout !== null && typeof opts.layout !== "boolean") {
+        throw new TypeError("layout must be a boolean");
+      }
       return JSON.parse(
-        await host.filesPdfText(String(path), firstPage, lastPage, Boolean(opts.layout)),
+        await host.filesPdfText(
+          String(path),
+          pageArg("first_page", opts.first_page),
+          pageArg("last_page", opts.last_page),
+          opts.layout === true,
+        ),
       );
     },
   });
