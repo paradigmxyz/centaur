@@ -5,12 +5,13 @@
 
 use std::collections::HashMap;
 
+use centaur_activity_summary::{SESSION_ACTIVITY_SUMMARY_EVENT, SESSION_PROGRESS_UPDATE_EVENT};
 use serde_json::{Value, json};
 
 use crate::translate::Turn;
 
 /// Events derived from one log entry share its seq; the low bits order them.
-const EVENTS_PER_ENTRY: u64 = 64;
+pub const EVENTS_PER_ENTRY: u64 = 64;
 
 /// One event on the Centaur session stream.
 #[derive(Clone, Debug, PartialEq)]
@@ -66,6 +67,20 @@ impl Projector {
         match entry.body["type"].as_str() {
             Some("running") => self.start(&mut out, request_id, entry.created_at_ms),
             Some("result") => self.finish(&mut out, request_id, entry.body),
+            Some(SESSION_ACTIVITY_SUMMARY_EVENT) => {
+                if self.turns.contains_key(request_id)
+                    && let Some(payload) = entry.body.get("payload")
+                {
+                    out.push(SESSION_ACTIVITY_SUMMARY_EVENT, payload.to_string(), false);
+                }
+            }
+            Some(SESSION_PROGRESS_UPDATE_EVENT) => {
+                if self.turns.contains_key(request_id)
+                    && let Some(payload) = entry.body.get("payload")
+                {
+                    out.push(SESSION_PROGRESS_UPDATE_EVENT, payload.to_string(), false);
+                }
+            }
             _ if entry.body["source"] == "agent" => {
                 self.agent(&mut out, request_id, entry);
             }
@@ -342,5 +357,67 @@ mod tests {
 
         let steered = json!({"type": "result", "request_id": "c", "status": "cancelled", "cancelled": true, "steered": true});
         assert!(projector.project(&entry(4, "c", 0, &steered)).is_empty());
+    }
+
+    #[test]
+    fn projects_activity_summary_and_progress_update_entries() {
+        let mut projector = Projector::new("sess", "slack:T:C:1");
+        let running = json!({"type": "running", "request_id": "exe_1"});
+        projector.project(&entry(1, "exe_1", 1_000, &running));
+
+        let summary_entry = json!({
+            "type": SESSION_ACTIVITY_SUMMARY_EVENT,
+            "request_id": "exe_1",
+            "payload": {
+                "execution_id": "exe_1",
+                "model": "gpt-5.4-nano",
+                "source_event_id": 128,
+                "summary": "I'm tracing the vault yield"
+            }
+        });
+        let events = projector.project(&entry(3, "exe_1", 2_000, &summary_entry));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, 3 * EVENTS_PER_ENTRY);
+        assert_eq!(events[0].event_type, SESSION_ACTIVITY_SUMMARY_EVENT);
+        assert_eq!(events[0].execution_id, "exe_1");
+        assert!(!events[0].terminal);
+        let parsed: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(parsed["summary"], "I'm tracing the vault yield");
+
+        let progress_entry = json!({
+            "type": SESSION_PROGRESS_UPDATE_EVENT,
+            "request_id": "exe_1",
+            "payload": {
+                "created_at_ms": 2_500,
+                "elapsed_secs": 65,
+                "execution_id": "exe_1",
+                "model": "gpt-5.4-nano",
+                "text": "I found the vault contract; now tracing its yield."
+            }
+        });
+        let events = projector.project(&entry(4, "exe_1", 2_500, &progress_entry));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, 4 * EVENTS_PER_ENTRY);
+        assert_eq!(events[0].event_type, SESSION_PROGRESS_UPDATE_EVENT);
+        assert!(!events[0].terminal);
+        let parsed: Value = serde_json::from_str(&events[0].data).unwrap();
+        assert_eq!(
+            parsed["text"],
+            "I found the vault contract; now tracing its yield."
+        );
+
+        // Entries appended after a turn finishes are never emitted past its terminal event.
+        let result = json!({"type": "result", "request_id": "exe_1", "status": "completed"});
+        projector.project(&entry(5, "exe_1", 3_000, &result));
+        assert!(
+            projector
+                .project(&entry(6, "exe_1", 3_100, &summary_entry))
+                .is_empty()
+        );
+        assert!(
+            projector
+                .project(&entry(7, "exe_1", 3_200, &progress_entry))
+                .is_empty()
+        );
     }
 }

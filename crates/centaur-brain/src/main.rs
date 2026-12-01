@@ -1,5 +1,6 @@
 //! centaur-brain: runs agent loops for harness `nanocode` outside sandboxes.
 
+mod activity_summary;
 mod blocks;
 mod codemode;
 mod hands;
@@ -88,6 +89,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         None => tracing::info!("hand tools are off"),
     }
     let (commands, receiver) = mpsc::unbounded_channel();
+    let activity_events = if let Some(config) =
+        activity_summary::from_env(args.openai_base_url.as_deref())
+    {
+        let worker = activity_summary::BrainActivitySummaryWorker::new(config, commands.clone())?;
+        let (activity_tx, activity_rx) = mpsc::channel(activity_summary::ACTIVITY_CHANNEL_CAPACITY);
+        tokio::spawn(worker.run(activity_rx));
+        Some(activity_tx)
+    } else {
+        None
+    };
     let _worker = worker::spawn(
         worker::Config {
             database_url: args.database_url,
@@ -97,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             anthropic_base_url: args.anthropic_base_url,
             code_mode,
             hands,
+            activity_events,
         },
         receiver,
     )?;

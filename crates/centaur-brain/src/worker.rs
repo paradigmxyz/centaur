@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -20,7 +20,8 @@ use nanocode::{
     claude::ClaudeEnvironment,
     durability::SessionRecord,
     session_host::{
-        Driven, InboxHost, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox, TurnState,
+        Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox,
+        TurnState,
     },
     tools::ToolExposure,
     turnlog::{LogHost, MemoryLog, OneLog, Policy, SqlLog},
@@ -31,6 +32,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
 
 use crate::{
+    activity_summary::ActivityInput,
     blocks::{self, Input},
     codemode::{self, CodeMode},
     hands, prompt,
@@ -61,6 +63,8 @@ pub struct Config {
     pub code_mode: Arc<CodeMode>,
     /// Registers the hand tools on every thread when set.
     pub hands: Option<Arc<hands::Hands>>,
+    /// When set, forwards committed turn events to the activity summary worker.
+    pub activity_events: Option<mpsc::Sender<ActivityInput>>,
 }
 
 /// A Centaur thread and the nanocode session that holds it.
@@ -98,6 +102,15 @@ pub enum Command {
     Status {
         thread: ThreadRef,
         reply: oneshot::Sender<Result<ThreadStatus, String>>,
+    },
+    /// Durably append a host-generated event (activity summary or progress
+    /// update) to an open thread if `request_id` is still running.
+    AppendEvent {
+        session_id: String,
+        request_id: String,
+        event_type: &'static str,
+        payload: Value,
+        reply: oneshot::Sender<Result<bool, String>>,
     },
 }
 
@@ -159,6 +172,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         anthropic_base_url: config.anthropic_base_url,
         code_mode: config.code_mode,
         hands: config.hands,
+        activity_events: config.activity_events,
         threads: Default::default(),
         opening: Default::default(),
         opened: watch::channel(0).0,
@@ -192,6 +206,7 @@ struct Brain {
     anthropic_base_url: Option<String>,
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
+    activity_events: Option<mpsc::Sender<ActivityInput>>,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
     /// Serializes opening, so a thread is opened once.
     opening: tokio::sync::Mutex<()>,
@@ -285,6 +300,19 @@ impl Brain {
                 };
                 let _ = reply.send(outcome);
             }
+            Command::AppendEvent {
+                session_id,
+                request_id,
+                event_type,
+                payload,
+                reply,
+            } => {
+                let outcome = match self.open_thread(&session_id) {
+                    Some(thread) => thread.append_event(&request_id, event_type, payload).await,
+                    None => Ok(false),
+                };
+                let _ = reply.send(outcome);
+            }
         }
     }
 
@@ -325,6 +353,15 @@ impl Brain {
                 hands_token,
             )
             .await?;
+        if outcome.created
+            && let Some(tx) = &self.activity_events
+        {
+            let _ = tx.try_send(ActivityInput::turn_goal(
+                thread.session_id.clone(),
+                request_id.to_owned(),
+                &turn.text,
+            ));
+        }
         thread.drive();
         Ok(outcome)
     }
@@ -446,6 +483,9 @@ impl Brain {
         let host = Arc::new(Host {
             log: Arc::clone(&parts.log),
             wake: wake.clone(),
+            last_forwarded_seq: AtomicU64::new(durable),
+            session_id: session_id.to_owned(),
+            activity_events: self.activity_events.clone(),
         });
         let record = SessionRecord::root(
             session_id,
@@ -596,6 +636,42 @@ impl Thread {
         Ok(Some(running))
     }
 
+    async fn append_event(
+        &self,
+        request_id: &str,
+        event_type: &'static str,
+        payload: Value,
+    ) -> Result<bool, String> {
+        if self.running().await?.as_deref() != Some(request_id) {
+            return Ok(false);
+        }
+        let body = json!({
+            "type": event_type,
+            "request_id": request_id,
+            "payload": payload,
+        });
+        let entry = LogEntry {
+            request_id: Some(request_id.to_owned()),
+            event: to_raw_value(&body).map_err(|error| error.to_string())?,
+        };
+        let appended = self
+            .inbox
+            .log()
+            .append(&[entry])
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some(seq) = appended.iter().map(|event| event.seq).max() {
+            let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
+            self.inbox
+                .log()
+                .effect(DURABLE_KEY, marker)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.wake(seq);
+        }
+        Ok(true)
+    }
+
     async fn page(&self, after: u64) -> Result<Page, String> {
         let page = self
             .inbox
@@ -678,6 +754,12 @@ struct Host {
     log: Arc<OneLog>,
     /// The highest committed seq.
     wake: watch::Sender<u64>,
+    /// The highest seq already forwarded to `activity_events`, tracked
+    /// independently of `wake` so host-appended summary events advancing `wake`
+    /// never cause published turn events to be skipped.
+    last_forwarded_seq: AtomicU64,
+    session_id: String,
+    activity_events: Option<mpsc::Sender<ActivityInput>>,
 }
 
 impl InboxHost for Host {
@@ -686,19 +768,46 @@ impl InboxHost for Host {
             let Some(seq) = events.iter().map(|event| event.seq).max() else {
                 return Ok(());
             };
-            if seq <= *self.wake.borrow() {
+            if seq > *self.wake.borrow() {
+                let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
+                self.log
+                    .effect(DURABLE_KEY, marker)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                self.wake.send_if_modified(|latest| {
+                    let newer = seq > *latest;
+                    *latest = (*latest).max(seq);
+                    newer
+                });
+            }
+            let prev_forwarded = self.last_forwarded_seq.fetch_max(seq, Ordering::AcqRel);
+            if seq <= prev_forwarded {
                 return Ok(());
             }
-            let marker = to_raw_value(&seq).map_err(|error| error.to_string())?;
-            self.log
-                .effect(DURABLE_KEY, marker)
-                .await
-                .map_err(|error| error.to_string())?;
-            self.wake.send_if_modified(|latest| {
-                let newer = seq > *latest;
-                *latest = (*latest).max(seq);
-                newer
-            });
+            if let Some(tx) = &self.activity_events {
+                for event in events {
+                    if event.seq <= prev_forwarded {
+                        continue;
+                    }
+                    let expanded = match event.expanded(&self.session_id) {
+                        Ok(expanded) => expanded,
+                        Err(error) => {
+                            warn!(%error, session_id = %self.session_id, "failed to expand event for activity summary");
+                            continue;
+                        }
+                    };
+                    let body: Value =
+                        serde_json::from_str(expanded.event.get()).unwrap_or_default();
+                    if let Some(input) = ActivityInput::from_logged(
+                        &self.session_id,
+                        expanded.seq,
+                        expanded.request_id.as_deref(),
+                        &body,
+                    ) {
+                        let _ = tx.try_send(input);
+                    }
+                }
+            }
             Ok(())
         })
     }

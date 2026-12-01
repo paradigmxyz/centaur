@@ -476,6 +476,7 @@ mod tests {
                 openai_base_url: Some(model_url.into()),
                 anthropic_base_url: Some(model_url.into()),
                 code_mode,
+                activity_events: None,
             },
             receiver,
         )

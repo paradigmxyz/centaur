@@ -12,6 +12,7 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 bcrypt = "0.19"
+centaur-activity-summary.workspace = true
 centaur-codemode-protocol.workspace = true
 centaur-console-db.workspace = true
 centaur-hands.workspace = true
