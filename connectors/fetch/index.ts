@@ -4,6 +4,15 @@ import { dispositionFilename, downloadTo, outputPath, safeFilename } from "../_l
 // Generic HTTP/HTTPS fetch and file download connector. Requests go through
 // the principal's iron-proxy like every other connector.
 
+const DEFAULT_USER_AGENT = "centaur-fetch/1.0";
+
+function requestHeaders(headers?: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = headers ? { ...headers } : {};
+  const hasUa = Object.keys(out).some((key) => key.toLowerCase() === "user-agent");
+  if (!hasUa) out["user-agent"] = DEFAULT_USER_AGENT;
+  return out;
+}
+
 /** Response from an HTTP GET request. */
 export interface FetchResponse {
   url: string;
@@ -75,7 +84,7 @@ export async function download(
   const url = validateUrl(args.url);
   const target = outputPath(args.path, "fetch", filenameFromUrl(url));
   const saved = await downloadTo(ctx, url, target, "fetch.download", {
-    ...(args.headers ? { headers: args.headers } : {}),
+    headers: requestHeaders(args.headers),
     ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
   });
   return { url, ...saved };
@@ -96,7 +105,7 @@ export async function get(
   const url = validateUrl(args.url);
   const res = await ctx.fetch(url, {
     method: "GET",
-    ...(args.headers ? { headers: args.headers } : {}),
+    headers: requestHeaders(args.headers),
     ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
   });
   const text = await res.text();
@@ -129,7 +138,7 @@ export async function head(
   const url = validateUrl(args.url);
   const res = await ctx.fetch(url, {
     method: "HEAD",
-    ...(args.headers ? { headers: args.headers } : {}),
+    headers: requestHeaders(args.headers),
     ...(args.timeout_ms !== undefined ? { timeout_ms: args.timeout_ms } : {}),
   });
   const contentType = res.headers["content-type"];
