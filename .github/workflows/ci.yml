@@ -31,6 +31,7 @@ jobs:
       tool_tests: ${{ steps.filter.outputs.tool_tests }}
       slackbotv2_tests: ${{ steps.filter.outputs.slackbotv2_tests }}
       discordbot_checks: ${{ steps.filter.outputs.discordbot_checks }}
+      larkbot_checks: ${{ steps.filter.outputs.larkbot_checks }}
       githubbot_checks: ${{ steps.filter.outputs.githubbot_checks }}
       teamsbot_checks: ${{ steps.filter.outputs.teamsbot_checks }}
       connector_checks: ${{ steps.filter.outputs.connector_checks }}
@@ -149,6 +150,13 @@ jobs:
             '^\.github/workflows/ci\.yml$'
           set_output discordbot_checks \
             '^services/discordbot/' \
+            '^package\.json$' \
+            '^pnpm-lock\.yaml$' \
+            '^pnpm-workspace\.yaml$' \
+            '^\.github/workflows/ci\.yml$'
+          set_output larkbot_checks \
+            '^services/larkbot/' \
+            '^packages/' \
             '^package\.json$' \
             '^pnpm-lock\.yaml$' \
             '^pnpm-workspace\.yaml$' \
@@ -644,6 +652,38 @@ jobs:
         working-directory: services/discordbot
         run: bun run test
 
+  larkbot-checks:
+    name: Larkbot typecheck and tests
+    runs-on: depot-ubuntu-24.04-16
+    needs: ci_changes
+    if: needs.ci_changes.outputs.larkbot_checks == 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.22.3"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.34.9
+          run_install: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+
+      - name: Install Node dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck Larkbot
+        working-directory: services/larkbot
+        run: bun run check:types
+
+      - name: Larkbot tests
+        working-directory: services/larkbot
+        run: bun run test
+
   githubbot-checks:
     name: Githubbot typecheck and tests
     runs-on: depot-ubuntu-24.04-16
@@ -774,6 +814,7 @@ jobs:
       - tool-tests
       - slackbotv2-tests
       - discordbot-checks
+      - larkbot-checks
       - githubbot-checks
       - teamsbot-checks
       - connector-checks
@@ -782,5 +823,5 @@ jobs:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
         with:
-          allowed-skips: migration-order, rust-checks, harness-server-checks, harness-server-conformance, company-context-checks, proxy-sync-checks, token-broker-checks, rust-api, rust-api-postgres, sandbox-tests, workflow-python-tests, tool-tests, slackbotv2-tests, discordbot-checks, githubbot-checks, teamsbot-checks, connector-checks
+          allowed-skips: migration-order, rust-checks, harness-server-checks, harness-server-conformance, company-context-checks, proxy-sync-checks, token-broker-checks, rust-api, rust-api-postgres, sandbox-tests, workflow-python-tests, tool-tests, slackbotv2-tests, discordbot-checks, larkbot-checks, githubbot-checks, teamsbot-checks, connector-checks
           jobs: ${{ toJSON(needs) }}

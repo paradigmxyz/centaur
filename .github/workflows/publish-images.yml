@@ -115,6 +115,11 @@ jobs:
             context: .
             dockerfile: services/discordbot/Dockerfile
             target: ""
+          - service: larkbot
+            image: centaur-larkbot
+            context: .
+            dockerfile: services/larkbot/Dockerfile
+            target: ""
           - service: githubbot
             image: centaur-githubbot
             context: .

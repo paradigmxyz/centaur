@@ -1,0 +1,30 @@
+{
+  "name": "larkbot",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --hot --watch src/server.ts",
+    "start": "bun src/server.ts",
+    "test": "bun test test",
+    "check:types": "bun tsgo --project tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@centaur/harness-events": "workspace:*",
+    "@centaur/rendering": "workspace:*",
+    "@chat-adapter/state-pg": "4.31.0",
+    "@larksuite/channel": "0.7.1",
+    "@larksuite/vercel-chat-adapter": "0.3.0",
+    "chat": "4.31.0",
+    "hono": "^4.13.17",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@chat-adapter/state-memory": "4.31.0",
+    "@types/bun": "^1.4.4",
+    "@types/node": "^26.6.6",
+    "@types/pg": "^8.23.1",
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2",
+    "typescript": "^7.0.2"
+  }
+}

@@ -28,6 +28,7 @@ updates:
       - /services/discordbot
       - /services/githubbot
       - /services/iron-proxy
+      - /services/larkbot
       - /services/linearbot
       - /services/proxy-sync
       - /services/sandbox
@@ -103,6 +104,7 @@ updates:
       - /services/linearbot
       - /services/slackbotv2
       - /services/discordbot
+      - /services/larkbot
       - /services/teamsbot
       - /services/githubbot
     schedule:

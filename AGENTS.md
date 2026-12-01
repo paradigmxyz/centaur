@@ -68,7 +68,7 @@ Ownership by tree:
   (`Cargo.toml`, `Cargo.lock`). A Rust service's code lives here, while its
   `services/<name>/` directory holds the Dockerfile and docs. Run `cargo` from
   the repository root.
-- `services/slackbotv2/`, `discordbot/`, `githubbot/`, `linearbot/`,
+- `services/slackbotv2/`, `discordbot/`, `larkbot/`, `githubbot/`, `linearbot/`,
   `teamsbot/`: platform transport, policy gates, session forwarding, and
   platform rendering.
 - `services/sandbox/`: agent image, startup composition, tool installation,
