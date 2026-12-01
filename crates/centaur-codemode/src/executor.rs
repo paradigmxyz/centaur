@@ -13,6 +13,7 @@
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -45,6 +46,10 @@ use crate::{
 
 /// Concurrent cells per executor process.
 pub const MAX_CELLS: usize = 64;
+/// Prefix for per-cell scratch directories under the temp dir.
+const SCRATCH_PREFIX: &str = "codemode-cell-";
+/// Process-wide in-memory buffer budget (in MiB) for `files.read` / `files.write`.
+const EXECUTOR_BUFFER_BUDGET_MIB: usize = 64;
 /// How long a principal's Console permissions are reused for `context`.
 const CONTEXT_TTL: Duration = Duration::from_secs(60);
 /// Time for one Console permissions fetch.
@@ -81,6 +86,7 @@ struct AppState {
     egress: Arc<Mutex<HashMap<String, (Egress, Instant)>>>,
     contexts: Arc<Mutex<Contexts>>,
     permits: Arc<Semaphore>,
+    buffer_budget: Arc<Semaphore>,
 }
 
 pub fn router(engine: Engine, config: Config) -> Router {
@@ -92,6 +98,7 @@ pub fn router(engine: Engine, config: Config) -> Router {
         egress: Arc::default(),
         contexts: Arc::default(),
         permits: Arc::new(Semaphore::new(config.max_cells.max(1))),
+        buffer_budget: Arc::new(Semaphore::new(EXECUTOR_BUFFER_BUDGET_MIB)),
     };
     Router::new()
         .route(EXEC_PATH, post(exec))
@@ -103,12 +110,43 @@ pub fn router(engine: Engine, config: Config) -> Router {
         .with_state(state)
 }
 
+/// Remove leftover per-cell scratch directories from a previous crashed or
+/// OOM-killed executor instance. Never follows symlinks.
+pub(crate) fn cleanup_stale_scratch_dirs(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(SCRATCH_PREFIX) {
+            continue;
+        }
+        // `file_type()` uses lstat and does not follow symlinks.
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => removed += 1,
+                Err(error) => {
+                    tracing::warn!(%error, path = %entry.path().display(), "failed removing stale scratch dir");
+                }
+            }
+        }
+    }
+    if removed > 0 {
+        tracing::info!(removed, "cleaned up stale executor scratch directories");
+    }
+}
+
 /// Serve until ctrl-c.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     engine: Engine,
     config: Config,
 ) -> std::io::Result<()> {
+    cleanup_stale_scratch_dirs(&std::env::temp_dir());
     axum::serve(listener, router(engine, config))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
@@ -190,7 +228,7 @@ async fn exec(
                 .into_response();
         }
     };
-    let scratch = match tempfile::Builder::new().prefix("codemode-cell-").tempdir() {
+    let scratch = match tempfile::Builder::new().prefix(SCRATCH_PREFIX).tempdir() {
         Ok(dir) => dir,
         Err(error) => {
             tracing::error!(%error, "creating per-cell scratch directory");
@@ -201,7 +239,7 @@ async fn exec(
                 .into_response();
         }
     };
-    let files = match Files::new(scratch.path()) {
+    let files = match Files::new_ephemeral(scratch.path(), Some(state.buffer_budget.clone())) {
         Ok(files) => files,
         Err(error) => {
             tracing::error!(%error, "initializing per-cell files capability");

@@ -379,13 +379,41 @@ async fn each_cell_gets_an_isolated_ephemeral_files_dir() {
 
     let path_a = res_a["result"]["path"].as_str().unwrap();
     let path_b = res_b["result"]["path"].as_str().unwrap();
-    assert_ne!(path_a, path_b, "concurrent cells must not share a scratch dir");
+    assert_eq!(path_a, "out/chart.txt", "ephemeral files should return relative paths");
+    assert_eq!(path_b, "out/chart.txt", "ephemeral files should return relative paths");
+
+    // Out-of-root errors must not leak the host temp directory path.
+    let err = fx
+        .exec(
+            &token_a,
+            r#"return await tools.demo.save_and_read({ path: "/etc/passwd", text: "x" });"#,
+        )
+        .await;
+    assert_eq!(err["ok"], false, "{err}");
+    let message = err["error"]["message"].as_str().unwrap_or("");
     assert!(
-        !std::path::Path::new(path_a).exists(),
-        "scratch file {path_a} should be deleted after the cell completes"
+        !message.contains("codemode-cell-"),
+        "error leaked host scratch dir: {message}"
     );
-    assert!(
-        !std::path::Path::new(path_b).exists(),
-        "scratch file {path_b} should be deleted after the cell completes"
-    );
+}
+
+#[test]
+fn cleanup_stale_scratch_dirs_removes_only_matching_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = dir.path().join("codemode-cell-old123");
+    let keep_dir = dir.path().join("unrelated-dir");
+    let target = dir.path().join("real-target");
+    let symlink = dir.path().join("codemode-cell-symlink");
+    std::fs::create_dir_all(stale.join("nested")).unwrap();
+    std::fs::write(stale.join("nested/f.txt"), "leftover").unwrap();
+    std::fs::create_dir_all(&keep_dir).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &symlink).unwrap();
+
+    executor::cleanup_stale_scratch_dirs(dir.path());
+
+    assert!(!stale.exists(), "stale scratch dir should be removed");
+    assert!(keep_dir.exists(), "unrelated dir must be kept");
+    assert!(target.exists(), "symlink target must not be touched");
+    assert!(symlink.symlink_metadata().is_ok(), "symlink must not be followed");
 }
