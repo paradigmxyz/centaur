@@ -15,19 +15,15 @@ const MAX_IMAGE_BASE64_BYTES_PER_TURN: usize = 24 * 1024 * 1024;
 #[derive(Debug)]
 pub enum Input {
     User(UserTurn),
-    Interrupt { thread_key: Option<String> },
-    Ignored { kind: String },
+    Interrupt,
+    Ignored,
 }
 
 #[derive(Debug)]
 pub struct UserTurn {
-    pub thread_key: Option<String>,
-    pub request_id: Option<String>,
     pub model: Option<String>,
-    pub reasoning: Option<String>,
     pub prompt: Prompt,
     pub goal_text: String,
-    pub steer: bool,
 }
 
 #[derive(Default)]
@@ -62,27 +58,13 @@ pub fn parse(line: &str) -> Result<Input, String> {
         "user" => {
             let (prompt, goal_text) = prompt(&value, thread_key.as_deref());
             Ok(Input::User(UserTurn {
-                request_id: string(&value, "client_user_message_id").or_else(|| {
-                    value
-                        .pointer("/trace_metadata/execution_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                }),
                 model: string(&value, "model"),
-                reasoning: string(&value, "reasoning"),
                 prompt,
                 goal_text,
-                steer: value
-                    .pointer("/trace_metadata/action")
-                    .and_then(Value::as_str)
-                    == Some("steer_active_execution"),
-                thread_key,
             }))
         }
-        "interrupt" => Ok(Input::Interrupt { thread_key }),
-        other => Ok(Input::Ignored {
-            kind: other.to_owned(),
-        }),
+        "interrupt" => Ok(Input::Interrupt),
+        _ => Ok(Input::Ignored),
     }
 }
 
@@ -425,23 +407,17 @@ mod tests {
         let Input::User(turn) = parse(line).unwrap() else {
             panic!("not a user turn")
         };
-        assert_eq!(turn.thread_key.as_deref(), Some("slack:T1:C1:1.2"));
-        assert_eq!(turn.request_id.as_deref(), Some("m1"));
         assert_eq!(turn.model.as_deref(), Some("luna"));
-        assert_eq!(turn.reasoning.as_deref(), Some("high"));
-        assert!(!turn.steer);
         assert_eq!(turn.goal_text, "hi\nthere");
         assert!(matches!(turn.prompt.instruction, PromptInput::Text(t) if t == "hi\nthere"));
     }
 
     #[test]
-    fn falls_back_to_the_execution_id_and_marks_steers() {
-        let line = r#"{"type":"user","thread_key":"t","message":{"content":[]},"trace_metadata":{"execution_id":"e1","action":"steer_active_execution"}}"#;
+    fn defaults_empty_user_content_to_continue() {
+        let line = r#"{"type":"user","thread_key":"t","message":{"content":[]}}"#;
         let Input::User(turn) = parse(line).unwrap() else {
             panic!("not a user turn")
         };
-        assert_eq!(turn.request_id.as_deref(), Some("e1"));
-        assert!(turn.steer);
         assert!(matches!(turn.prompt.instruction, PromptInput::Text(t) if t == "continue"));
     }
 
@@ -549,12 +525,14 @@ mod tests {
 
     #[test]
     fn parses_interrupts_and_ignores_other_kinds() {
-        assert!(
-            matches!(parse(r#"{"type":"interrupt","thread_key":"t"}"#).unwrap(), Input::Interrupt { thread_key } if thread_key.as_deref() == Some("t"))
-        );
-        assert!(
-            matches!(parse(r#"{"type":"attachment.chunk"}"#).unwrap(), Input::Ignored { kind } if kind == "attachment.chunk")
-        );
+        assert!(matches!(
+            parse(r#"{"type":"interrupt","thread_key":"t"}"#).unwrap(),
+            Input::Interrupt
+        ));
+        assert!(matches!(
+            parse(r#"{"type":"attachment.chunk"}"#).unwrap(),
+            Input::Ignored
+        ));
         assert!(parse("nope").is_err());
         assert!(parse("{}").is_err());
     }
