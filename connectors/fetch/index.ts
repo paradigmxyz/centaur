@@ -4,7 +4,8 @@ import { dispositionFilename, downloadTo, outputPath, safeFilename } from "../_l
 // Generic HTTP/HTTPS fetch and file download connector. Requests go through
 // the principal's iron-proxy like every other connector.
 
-const DEFAULT_USER_AGENT = "centaur-fetch/1.0";
+const DEFAULT_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 
 function requestHeaders(headers?: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = headers ? { ...headers } : {};
