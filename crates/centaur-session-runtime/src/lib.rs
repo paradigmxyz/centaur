@@ -2231,10 +2231,7 @@ impl SessionRuntime {
             )));
         }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
-        let line = folded
-            .into_iter()
-            .next()
-            .expect("exactly one input line");
+        let line = folded.into_iter().next().expect("exactly one input line");
         let lines = match self.persona_model(session) {
             Some(model) => input_lines_with_persona_model(vec![line], model),
             None => vec![line],
@@ -7728,10 +7725,7 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
             entry.data.clear();
             continue;
         };
-        let is_final = value
-            .get("final")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let is_final = value.get("final").and_then(Value::as_bool).unwrap_or(false);
         if entry.complete || chunk_index != entry.next_index {
             entry.invalid = true;
             entry.data.clear();
@@ -7741,8 +7735,7 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
             .get("dataBase64")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if total_buffered_chars.saturating_add(chunk.len())
-            > MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS
+        if total_buffered_chars.saturating_add(chunk.len()) > MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS
         {
             entry.invalid = true;
             entry.data.clear();
@@ -7756,7 +7749,7 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
         }
     }
 
-    for (line, parsed) in remaining.iter_mut().zip(parsed_remaining.into_iter()) {
+    for (line, parsed) in remaining.iter_mut().zip(parsed_remaining) {
         let Some(mut value) = parsed else {
             continue;
         };
@@ -7804,7 +7797,12 @@ fn is_supported_brain_image_attachment(part: &Value) -> bool {
         .and_then(Value::as_str)
     {
         return matches!(
-            mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase().as_str(),
+            mime.split(';')
+                .next()
+                .unwrap_or(mime)
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
             "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
         );
     }

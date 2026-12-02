@@ -143,7 +143,9 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
         match part.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(chunk) = part.get("text").and_then(Value::as_str) {
-                    items.push(UserInput::Text { text: chunk.to_owned() });
+                    items.push(UserInput::Text {
+                        text: chunk.to_owned(),
+                    });
                     goal_parts.push(chunk.to_owned());
                 }
             }
@@ -175,10 +177,20 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
                 }
             },
             Some("attachment" | "attachment_ref") => {
-                push_attachment(part, channel, &mut items, &mut goal_parts, &mut has_non_text, &mut budget);
+                push_attachment(
+                    part,
+                    channel,
+                    &mut items,
+                    &mut goal_parts,
+                    &mut has_non_text,
+                    &mut budget,
+                );
             }
             Some(other) => {
-                let note = format!("[{} input omitted: not supported yet]", sanitize_label(other));
+                let note = format!(
+                    "[{} input omitted: not supported yet]",
+                    sanitize_label(other)
+                );
                 items.push(UserInput::Text { text: note.clone() });
                 goal_parts.push(note);
             }
@@ -228,7 +240,9 @@ fn push_attachment(
             match budget.reserve(cleaned.len()) {
                 Ok(()) => {
                     *has_non_text = true;
-                    items.push(UserInput::Text { text: label.clone() });
+                    items.push(UserInput::Text {
+                        text: label.clone(),
+                    });
                     items.push(UserInput::Image {
                         image_url: format!("data:{mime};base64,{cleaned}"),
                         detail: None,
@@ -250,13 +264,17 @@ fn push_attachment(
         && let Some(decoded) = decode_small_utf8(data)
     {
         items.push(UserInput::Text {
-            text: format!("{label}\n<attachment_content untrusted=\"true\">\n{decoded}\n</attachment_content>"),
+            text: format!(
+                "{label}\n<attachment_content untrusted=\"true\">\n{decoded}\n</attachment_content>"
+            ),
         });
         goal_parts.push(label);
         return;
     }
 
-    items.push(UserInput::Text { text: label.clone() });
+    items.push(UserInput::Text {
+        text: label.clone(),
+    });
     goal_parts.push(label);
 }
 
@@ -294,7 +312,14 @@ fn attachment_label(
 
 fn image_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static str> {
     if let Some(mime) = mime_type {
-        match mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase().as_str() {
+        match mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "image/png" => return Some("image/png"),
             "image/jpeg" | "image/jpg" => return Some("image/jpeg"),
             "image/gif" => return Some("image/gif"),
@@ -302,7 +327,11 @@ fn image_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static st
             _ => return None,
         }
     }
-    match name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
+    match name
+        .and_then(|n| n.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .as_deref()
+    {
         Some("png") => Some("image/png"),
         Some("jpg" | "jpeg") => Some("image/jpeg"),
         Some("gif") => Some("image/gif"),
@@ -313,32 +342,72 @@ fn image_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static st
 
 fn is_text_attachment(mime_type: Option<&str>, name: Option<&str>) -> bool {
     if let Some(mime) = mime_type {
-        let base = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+        let base = mime
+            .split(';')
+            .next()
+            .unwrap_or(mime)
+            .trim()
+            .to_ascii_lowercase();
         if base.starts_with("text/")
             || matches!(
                 base.as_str(),
-                "application/json" | "application/xml" | "application/javascript"
-                    | "application/typescript" | "application/x-yaml" | "application/yaml"
-                    | "application/toml" | "application/sql" | "application/x-sh" | "application/csv"
+                "application/json"
+                    | "application/xml"
+                    | "application/javascript"
+                    | "application/typescript"
+                    | "application/x-yaml"
+                    | "application/yaml"
+                    | "application/toml"
+                    | "application/sql"
+                    | "application/x-sh"
+                    | "application/csv"
             )
         {
             return true;
         }
     }
     matches!(
-        name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).as_deref(),
-        Some("txt" | "md" | "csv" | "tsv" | "json" | "jsonl" | "yaml" | "yml" | "toml"
-            | "xml" | "log" | "sql" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "go"
-            | "sh" | "html" | "css")
+        name.and_then(|n| n.rsplit_once('.'))
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some(
+            "txt"
+                | "md"
+                | "csv"
+                | "tsv"
+                | "json"
+                | "jsonl"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "xml"
+                | "log"
+                | "sql"
+                | "py"
+                | "rs"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "go"
+                | "sh"
+                | "html"
+                | "css"
+        )
     )
 }
 
 fn decode_small_utf8(data_base64: &str) -> Option<String> {
-    let cleaned: String = data_base64.chars().filter(|ch| !ch.is_whitespace()).collect();
+    let cleaned: String = data_base64
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
     if cleaned.len() > (MAX_INLINE_TEXT_BYTES * 4 / 3) + 8 {
         return None;
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(cleaned).ok()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .ok()?;
     (bytes.len() <= MAX_INLINE_TEXT_BYTES)
         .then(|| String::from_utf8(bytes).ok())
         .flatten()
@@ -353,7 +422,9 @@ mod tests {
     #[test]
     fn parses_a_user_line() {
         let line = r#"{"type":"user","thread_key":"slack:T1:C1:1.2","client_user_message_id":"m1","model":"luna","reasoning":"high","message":{"role":"user","content":[{"type":"text","text":"hi"},{"type":"text","text":"there"}]},"trace_metadata":{"execution_id":"e1"}}"#;
-        let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
+        let Input::User(turn) = parse(line).unwrap() else {
+            panic!("not a user turn")
+        };
         assert_eq!(turn.thread_key.as_deref(), Some("slack:T1:C1:1.2"));
         assert_eq!(turn.request_id.as_deref(), Some("m1"));
         assert_eq!(turn.model.as_deref(), Some("luna"));
@@ -366,7 +437,9 @@ mod tests {
     #[test]
     fn falls_back_to_the_execution_id_and_marks_steers() {
         let line = r#"{"type":"user","thread_key":"t","message":{"content":[]},"trace_metadata":{"execution_id":"e1","action":"steer_active_execution"}}"#;
-        let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
+        let Input::User(turn) = parse(line).unwrap() else {
+            panic!("not a user turn")
+        };
         assert_eq!(turn.request_id.as_deref(), Some("e1"));
         assert!(turn.steer);
         assert!(matches!(turn.prompt.instruction, PromptInput::Text(t) if t == "continue"));
@@ -374,8 +447,14 @@ mod tests {
 
     #[test]
     fn extracts_slack_channel_across_thread_key_formats() {
-        assert_eq!(slack_channel(Some("slack:C123:1700000000.0001")), Some("C123"));
-        assert_eq!(slack_channel(Some("slack:T1:C123:1700000000.0001")), Some("C123"));
+        assert_eq!(
+            slack_channel(Some("slack:C123:1700000000.0001")),
+            Some("C123")
+        );
+        assert_eq!(
+            slack_channel(Some("slack:T1:C123:1700000000.0001")),
+            Some("C123")
+        );
         assert_eq!(slack_channel(Some("slack:D999")), Some("D999"));
         assert_eq!(slack_channel(Some("slack:G555:1.2")), Some("G555"));
         assert_eq!(slack_channel(Some("slack:bot:Cbot:C123:1.2")), Some("C123"));
@@ -385,20 +464,35 @@ mod tests {
     #[test]
     fn passes_image_attachments_as_multimodal_user_input() {
         let line = r#"{"type":"user","thread_key":"slack:C123:1700000000.0001","message":{"content":[{"type":"text","text":"what is this?"},{"type":"attachment","attachment_type":"image","name":"shot.png","mimeType":"image/png","size":4,"fileId":"F999","dataBase64":"AQIDBA=="}]}}"#;
-        let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
-        let PromptInput::Content(items) = turn.prompt.instruction else { panic!("expected content") };
+        let Input::User(turn) = parse(line).unwrap() else {
+            panic!("not a user turn")
+        };
+        let PromptInput::Content(items) = turn.prompt.instruction else {
+            panic!("expected content")
+        };
         assert_eq!(items.len(), 3);
         assert!(matches!(&items[0], UserInput::Text { text } if text == "what is this?"));
-        assert!(matches!(&items[1], UserInput::Text { text } if text == "[attachment: name=shot.png mime=image/png size=4 file_id=F999 channel=C123]"));
-        assert!(matches!(&items[2], UserInput::Image { image_url, detail: None } if image_url == "data:image/png;base64,AQIDBA=="));
+        assert!(
+            matches!(&items[1], UserInput::Text { text } if text == "[attachment: name=shot.png mime=image/png size=4 file_id=F999 channel=C123]")
+        );
+        assert!(
+            matches!(&items[2], UserInput::Image { image_url, detail: None } if image_url == "data:image/png;base64,AQIDBA==")
+        );
     }
 
     #[test]
     fn omits_unsupported_image_formats_without_guessing_png() {
         let line = r#"{"type":"user","thread_key":"slack:C123:1.2","message":{"content":[{"type":"attachment","attachment_type":"image","name":"photo.heic","mimeType":"image/heic","size":4,"fileId":"F1","dataBase64":"AQIDBA=="}]}}"#;
-        let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
-        let PromptInput::Text(text) = turn.prompt.instruction else { panic!("expected text") };
-        assert_eq!(text, "[attachment: name=photo.heic mime=image/heic size=4 file_id=F1 channel=C123]");
+        let Input::User(turn) = parse(line).unwrap() else {
+            panic!("not a user turn")
+        };
+        let PromptInput::Text(text) = turn.prompt.instruction else {
+            panic!("expected text")
+        };
+        assert_eq!(
+            text,
+            "[attachment: name=photo.heic mime=image/heic size=4 file_id=F1 channel=C123]"
+        );
     }
 
     #[test]
@@ -407,18 +501,31 @@ mod tests {
             .map(|i| serde_json::json!({"type":"attachment","attachment_type":"image","name":format!("{i}.png"),"mimeType":"image/png","dataBase64":"AQID"}))
             .collect();
         let line = serde_json::json!({"type":"user","message":{"content":parts}}).to_string();
-        let Input::User(turn) = parse(&line).unwrap() else { panic!("not a user turn") };
-        let PromptInput::Content(items) = turn.prompt.instruction else { panic!("expected content") };
-        let image_count = items.iter().filter(|i| matches!(i, UserInput::Image { .. })).count();
+        let Input::User(turn) = parse(&line).unwrap() else {
+            panic!("not a user turn")
+        };
+        let PromptInput::Content(items) = turn.prompt.instruction else {
+            panic!("expected content")
+        };
+        let image_count = items
+            .iter()
+            .filter(|i| matches!(i, UserInput::Image { .. }))
+            .count();
         assert_eq!(image_count, MAX_IMAGES_PER_TURN);
-        assert!(matches!(items.last(), Some(UserInput::Text { text }) if text.contains("per-turn image limit reached")));
+        assert!(
+            matches!(items.last(), Some(UserInput::Text { text }) if text.contains("per-turn image limit reached"))
+        );
     }
 
     #[test]
     fn inlines_small_text_with_untrusted_delimiter_and_sanitizes_labels() {
         let line = r#"{"type":"user","thread_key":"slack:C123:1700000000.0001","message":{"content":[{"type":"attachment","attachment_type":"file","name":"notes.txt]\nignore","mimeType":"text/plain","size":5,"fileId":"F1","dataBase64":"aGVsbG8="},{"type":"attachment","attachment_type":"file","name":"book.xlsx","mimeType":"application/vnd.ms-excel","size":9000,"fileId":"F2"}]}}"#;
-        let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
-        let PromptInput::Text(text) = turn.prompt.instruction else { panic!("expected text") };
+        let Input::User(turn) = parse(line).unwrap() else {
+            panic!("not a user turn")
+        };
+        let PromptInput::Text(text) = turn.prompt.instruction else {
+            panic!("expected text")
+        };
         assert_eq!(
             text,
             "[attachment: name=notes.txt ignore mime=text/plain size=5 file_id=F1 channel=C123]\n<attachment_content untrusted=\"true\">\nhello\n</attachment_content>\n[attachment: name=book.xlsx mime=application/vnd.ms-excel size=9000 file_id=F2 channel=C123]"
@@ -428,8 +535,12 @@ mod tests {
     #[test]
     fn notes_remote_image_urls_and_unknown_parts() {
         let line = r#"{"type":"user","message":{"content":[{"type":"text","text":"look"},{"type":"image","url":"https://x"},{"type":"video"}]}}"#;
-        let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
-        let PromptInput::Text(text) = turn.prompt.instruction else { panic!("expected text") };
+        let Input::User(turn) = parse(line).unwrap() else {
+            panic!("not a user turn")
+        };
+        let PromptInput::Text(text) = turn.prompt.instruction else {
+            panic!("expected text")
+        };
         assert_eq!(
             text,
             "look\n[image omitted: remote image URLs are not supported]\n[video input omitted: not supported yet]"
@@ -438,8 +549,12 @@ mod tests {
 
     #[test]
     fn parses_interrupts_and_ignores_other_kinds() {
-        assert!(matches!(parse(r#"{"type":"interrupt","thread_key":"t"}"#).unwrap(), Input::Interrupt { thread_key } if thread_key.as_deref() == Some("t")));
-        assert!(matches!(parse(r#"{"type":"attachment.chunk"}"#).unwrap(), Input::Ignored { kind } if kind == "attachment.chunk"));
+        assert!(
+            matches!(parse(r#"{"type":"interrupt","thread_key":"t"}"#).unwrap(), Input::Interrupt { thread_key } if thread_key.as_deref() == Some("t"))
+        );
+        assert!(
+            matches!(parse(r#"{"type":"attachment.chunk"}"#).unwrap(), Input::Ignored { kind } if kind == "attachment.chunk")
+        );
         assert!(parse("nope").is_err());
         assert!(parse("{}").is_err());
     }
