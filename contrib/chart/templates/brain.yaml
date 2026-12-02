@@ -3,6 +3,14 @@
 {{- $brain := .Values.brain }}
 {{- $databaseUrl := $brain.databaseUrl }}
 apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "brain") | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
 kind: Service
 metadata:
   name: {{ $name }}
@@ -38,6 +46,7 @@ spec:
       labels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 8 }}
     spec:
+      serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
