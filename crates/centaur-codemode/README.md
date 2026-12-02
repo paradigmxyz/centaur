@@ -99,7 +99,7 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
 
 ## Packaging
 
-A dedicated slim image, built from `services/codemode/Dockerfile`, runs Code
+A dedicated slim image, built from the `codemode` target of `Dockerfile.rust`, runs Code
 Mode sandboxes and is configured by `codemode.image` /
 `CENTAUR_CODEMODE_IMAGE` (default `centaur-codemode:latest`). It
 contains only the `centaur-codemode` binary at
