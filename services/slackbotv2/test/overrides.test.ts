@@ -540,6 +540,19 @@ describe('validateStrategyOverrides', () => {
       provider: undefined,
       reasoning: 'high'
     })
+    expect(validateStrategyOverrides({ harness: 'nanocode', model: 'claude-opus-5-5' })).toEqual({
+      harnessType: 'nanocode',
+      model: 'claude-opus-5-5',
+      provider: undefined,
+      reasoning: undefined
+    })
+    expect(validateStrategyOverrides({ harness: 'nanocode', model: 'gpt-5.5' })).toEqual({
+      harnessType: 'nanocode',
+      model: 'gpt-5.5',
+      provider: undefined,
+      reasoning: undefined
+    })
+    expect(validateStrategyOverrides({ harness: 'nanocode', model: 'fast' })).toEqual({})
     for (const harness of ['pi', 'omp']) {
       expect(validateStrategyOverrides({ harness, reasoning: 'none' })).toEqual({
         harnessType: harness,

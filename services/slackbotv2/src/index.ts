@@ -2176,10 +2176,12 @@ async function syncThreadMessageToSession(
   const selectedHarnessType =
     effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
     input.options.defaultHarnessType ?? 'codex'
-  const modelHarness = validateStrategyOverrides({
-    model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
-      ? undefined : effectiveOverrides.model ?? channelDefault?.model
-  }).harnessType ?? selectedHarnessType
+  const modelHarness = selectedHarnessType === 'nanocode'
+    ? selectedHarnessType
+    : validateStrategyOverrides({
+        model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
+          ? undefined : effectiveOverrides.model ?? channelDefault?.model
+      }).harnessType ?? selectedHarnessType
   if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
     const fallbackHarness = input.options.defaultHarnessType ?? 'codex'

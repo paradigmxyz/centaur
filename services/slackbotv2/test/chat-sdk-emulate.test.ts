@@ -1403,6 +1403,75 @@ describe('slackbotv2', () => {
     expect(executeBody.metadata.model).toBe('claude-opus-4-8')
   })
 
+  it('activates nanocode in a channel with default persona, harness, model, and provider', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      enabledHarnesses: ['codex', 'nanocode'],
+      channelDefaults: {
+        [CHANNEL_ID]: {
+          personaId: 'invest',
+          harnessType: 'claudecode',
+          model: 'claude-opus-5-5',
+          provider: 'amazon-bedrock',
+          reasoning: 'high'
+        }
+      }
+    })
+
+    const parent = await postUserMessage('Channel defaults thread context.')
+    const runMention = async (text: string) => {
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      expect(mention.response.status).toBe(200)
+      await mention.finished()
+    }
+
+    await runMention('--nanocode investigate this')
+    await runMention('follow up without flags')
+
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([
+      'nanocode',
+      'nanocode'
+    ])
+    expect(codexApi.creates.map(create => create.body.on_harness_conflict)).toEqual([
+      'restart',
+      'restart'
+    ])
+    expect(codexApi.executes).toHaveLength(2)
+    for (const execute of codexApi.executes) {
+      const inputLine = JSON.parse(execute.body.input_lines.at(-1)!) as Record<string, unknown>
+      expect(inputLine.model).toBeUndefined()
+      expect(inputLine.provider).toBeUndefined()
+      expect(execute.body.metadata.harness_type).toBe('nanocode')
+    }
+  })
+
+  it('keeps nanocode active when paired with a Claude model even if claudecode is disabled', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      enabledHarnesses: ['codex', 'nanocode'],
+      channelDefaults: {
+        [CHANNEL_ID]: { personaId: 'invest', harnessType: 'codex', model: 'gpt-5.4' }
+      }
+    })
+
+    const parent = await postUserMessage('Nanocode with model thread context.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> --nanocode --model opus check this`, {
+      threadTs: parent.ts
+    })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual(['nanocode'])
+    const executeBody = codexApi.executes[0]!.body
+    const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
+    expect(inputLine.model).toBe('claude-opus-5-5')
+    expect(executeBody.metadata.harness_type).toBe('nanocode')
+  })
+
   it('materializes Slack event files on root mentions without fetching thread replies', async () => {
     const mention = await postUserMessage(`<@${BOT_USER_ID}> inspect this root screenshot`)
     const fileUrl = 'https://files.slack.com/files/captured.png'

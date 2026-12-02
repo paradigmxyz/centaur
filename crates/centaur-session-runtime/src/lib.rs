@@ -1242,19 +1242,19 @@ impl SessionRuntime {
             // A persona-pinned harness replaces the requested one, so a switch
             // request can only move the session onto the pin. A session from
             // before the pin keeps its harness while requests still match it.
+            // Requesting `nanocode` bypasses a persona's pinned harness so
+            // users can opt into nanocode in channels with a default persona.
             let requested_harness = harness_type;
             let pinned_harness = persona_resolution
                 .persona_id
                 .as_deref()
                 .zip(self.personas.as_deref())
                 .and_then(|(persona_id, personas)| personas.harness_for(persona_id));
-            let harness_type = match pinned_harness {
-                Some(_) if existing_harness.as_ref() == Some(requested_harness) => {
-                    requested_harness
-                }
-                Some(pinned) => pinned,
-                None => requested_harness,
-            };
+            let harness_type = resolve_session_harness(
+                requested_harness,
+                existing_harness.as_ref(),
+                pinned_harness,
+            );
             // A persona-pinned harness can also select nanocode.
             self.admit_harness(harness_type)?;
             if harness_type != requested_harness {
@@ -6187,6 +6187,19 @@ fn resolve_persona_selection(
     })
 }
 
+fn resolve_session_harness<'a>(
+    requested_harness: &'a HarnessType,
+    existing_harness: Option<&HarnessType>,
+    pinned_harness: Option<&'a HarnessType>,
+) -> &'a HarnessType {
+    match pinned_harness {
+        Some(_) if *requested_harness == HarnessType::Nanocode => requested_harness,
+        Some(_) if existing_harness == Some(requested_harness) => requested_harness,
+        Some(pinned) => pinned,
+        None => requested_harness,
+    }
+}
+
 fn upsert_spec_env(spec: &mut SandboxSpec, name: &str, value: String) {
     if let Some(existing) = spec.env.iter_mut().find(|env| env.name == name) {
         existing.value = value;
@@ -9036,6 +9049,39 @@ mod tests {
     }
 
     #[test]
+    fn nanocode_bypasses_persona_pinned_harness() {
+        let pinned = HarnessType::ClaudeCode;
+        assert_eq!(
+            resolve_session_harness(&HarnessType::Nanocode, None, Some(&pinned)),
+            &HarnessType::Nanocode
+        );
+        assert_eq!(
+            resolve_session_harness(
+                &HarnessType::Nanocode,
+                Some(&HarnessType::ClaudeCode),
+                Some(&pinned)
+            ),
+            &HarnessType::Nanocode
+        );
+        assert_eq!(
+            resolve_session_harness(
+                &HarnessType::Nanocode,
+                Some(&HarnessType::Nanocode),
+                Some(&pinned)
+            ),
+            &HarnessType::Nanocode
+        );
+        assert_eq!(
+            resolve_session_harness(&HarnessType::Codex, None, Some(&pinned)),
+            &HarnessType::ClaudeCode
+        );
+        assert_eq!(
+            resolve_session_harness(&HarnessType::Codex, None, Some(&HarnessType::Nanocode)),
+            &HarnessType::Nanocode
+        );
+    }
+
+    #[test]
     fn legacy_mcp_tool_host_executions_are_recognized_by_metadata() {
         let now = OffsetDateTime::now_utc();
         let execution = |metadata: Value| SessionExecution {
@@ -11065,6 +11111,68 @@ mod adoption_tests {
             assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
             assert!(!outcome.harness_switched);
         }
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nanocode_overrides_persona_pinned_harness_on_create_and_switch() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with_personas(&store, backend).with_brain(Some(Arc::new(brain)));
+
+        let new_thread = ThreadKey::parse(format!(
+            "test:persona-pinned-nanocode-new-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        let created = runtime
+            .create_or_get_session(
+                &new_thread,
+                &HarnessType::Nanocode,
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("create nanocode session despite pinned persona");
+        assert_eq!(created.session.harness_type, HarnessType::Nanocode);
+        assert_eq!(created.session.persona_id.as_deref(), Some("pinned"));
+        assert!(!created.harness_switched);
+
+        let existing_thread = ThreadKey::parse(format!(
+            "test:persona-pinned-nanocode-switch-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        let initial = runtime
+            .create_or_get_session(
+                &existing_thread,
+                &HarnessType::Codex,
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("create pinned session");
+        assert_eq!(initial.session.harness_type, HarnessType::ClaudeCode);
+
+        let switched = runtime
+            .create_or_get_session(
+                &existing_thread,
+                &HarnessType::Nanocode,
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("switch pinned session to nanocode");
+        assert_eq!(switched.session.harness_type, HarnessType::Nanocode);
+        assert!(switched.harness_switched);
         reset_test_store(&store).await;
     }
 
