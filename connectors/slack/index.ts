@@ -455,6 +455,30 @@ export async function user_details(args: { user: string }, ctx: Ctx): Promise<{ 
 
 const DEFAULT_READ_FILE_MAX_BYTES = 256 * 1024;
 const HARD_READ_FILE_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_FETCH_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+/** Trim a byte slice so it never ends mid UTF-8 code point. */
+function trimUtf8Boundary(bytes: Uint8Array): Uint8Array {
+  let end = bytes.byteLength;
+  if (end === 0) return bytes;
+  let lead = end - 1;
+  let continuations = 0;
+  while (lead > 0 && continuations < 3 && (bytes[lead]! & 0xc0) === 0x80) {
+    lead -= 1;
+    continuations += 1;
+  }
+  const first = bytes[lead]!;
+  const expected =
+    (first & 0x80) === 0 ? 1
+    : (first & 0xe0) === 0xc0 ? 2
+    : (first & 0xf0) === 0xe0 ? 3
+    : (first & 0xf8) === 0xf0 ? 4
+    : 1;
+  if (end - lead < expected) {
+    end = lead;
+  }
+  return bytes.subarray(0, end);
+}
 
 async function resolveFileDownload(
   args: { file: string; channel?: string },
@@ -499,7 +523,7 @@ export async function download_file(
  * Fetch a Slack file (F…) on the fly and return its contents directly to the cell, plus Slack's
  * metadata. `channel` is the conversation the file is shared in, required through the Centaur API.
  * `encoding` defaults to `"utf8"` (use `"base64"` for binary files). `max_bytes` defaults to 256 KiB
- * (capped at 4 MiB); larger responses are truncated with `truncated: true`.
+ * (capped at 4 MiB); files over 10 MiB cannot be buffered in a cell and should use `download_file`.
  */
 export async function read_file(
   args: { file: string; channel?: string; encoding?: "utf8" | "base64"; max_bytes?: number },
@@ -511,6 +535,11 @@ export async function read_file(
     : DEFAULT_READ_FILE_MAX_BYTES;
   const maxBytes = Math.max(1, Math.min(HARD_READ_FILE_MAX_BYTES, requested));
   const { info, url, init } = await resolveFileDownload(args, "read_file", ctx);
+  if (typeof info.size === "number" && info.size > MAX_FETCH_RESPONSE_BYTES) {
+    throw new Error(
+      `Slack file ${args.file} is ${info.size} bytes (exceeds ${MAX_FETCH_RESPONSE_BYTES}-byte read_file limit); use slack.download_file instead`,
+    );
+  }
   const res = await ctx.fetch(url, init);
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
@@ -518,7 +547,10 @@ export async function read_file(
   }
   const bytes = await res.bytes();
   const truncated = bytes.byteLength > maxBytes;
-  const slice = truncated ? bytes.subarray(0, maxBytes) : bytes;
+  let slice = truncated ? bytes.subarray(0, maxBytes) : bytes;
+  if (truncated && encoding === "utf8") {
+    slice = trimUtf8Boundary(slice);
+  }
   const b64 = ctx.base64.encode(slice);
   const content = encoding === "base64" ? b64 : ctx.base64.decodeText(b64);
   return { file: info, encoding, content, bytes: bytes.byteLength, truncated };

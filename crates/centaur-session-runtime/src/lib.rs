@@ -7629,52 +7629,141 @@ fn harness_admission(
 /// `nanocode` turn (matches `centaur-brain`'s 32 MiB turn body limit with headroom).
 const MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS: usize = 24 * 1024 * 1024;
 
+struct StagedImageBuffer {
+    data: String,
+    next_index: u64,
+    complete: bool,
+    invalid: bool,
+}
+
+impl StagedImageBuffer {
+    fn new() -> Self {
+        Self {
+            data: String::new(),
+            next_index: 0,
+            complete: false,
+            invalid: false,
+        }
+    }
+}
+
 /// Reassemble leading `attachment.chunk` lines into the `user` line's
 /// `type: "attachment"` blocks for `nanocode` turns.
 ///
-/// Image attachments are inlined as `dataBase64` (up to
-/// [`MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS`]) so the model sees them directly.
-/// Large non-image attachments drop `stagedAttachmentId` while keeping their
-/// metadata (`name`, `mimeType`, `size`, `fileId`) so the model can fetch them
-/// on demand via Code Mode without bloating the turn payload.
+/// Only chunks referenced by an image attachment in the turn are buffered,
+/// under a single aggregate per-turn base64 budget
+/// ([`MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS`]), and each assembly must have
+/// contiguous `chunkIndex` values starting at `0` with exactly one `final: true`
+/// chunk. Large non-image attachments drop `stagedAttachmentId` while keeping
+/// their metadata (`name`, `mimeType`, `size`, `fileId`) so the model can fetch
+/// them on demand via Code Mode without bloating the turn payload.
 fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
     if input_lines.len() <= 1 {
         return input_lines;
     }
-    let mut staged: HashMap<String, Option<String>> = HashMap::new();
+    let mut chunk_lines = Vec::new();
     let mut remaining = Vec::with_capacity(input_lines.len());
+    let mut parsed_remaining: Vec<Option<Value>> = Vec::with_capacity(input_lines.len());
+    let mut referenced_image_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+
     for line in input_lines {
-        if let Ok(value) = serde_json::from_str::<Value>(&line)
-            && value.get("type").and_then(Value::as_str) == Some("attachment.chunk")
-            && let Some(id) = value
-                .get("attachmentId")
-                .or_else(|| value.get("attachment_id"))
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-        {
-            let chunk = value
-                .get("dataBase64")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let entry = staged
-                .entry(id.to_owned())
-                .or_insert_with(|| Some(String::new()));
-            if let Some(buf) = entry {
-                if buf.len() + chunk.len() <= MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS {
-                    buf.push_str(chunk);
-                } else {
-                    *entry = None;
+        if let Ok(value) = serde_json::from_str::<Value>(&line) {
+            if value.get("type").and_then(Value::as_str) == Some("attachment.chunk") {
+                chunk_lines.push(value);
+                continue;
+            }
+            if let Some(parts) = value.pointer("/message/content").and_then(Value::as_array) {
+                for part in parts {
+                    if part.get("type").and_then(Value::as_str) != Some("attachment") {
+                        continue;
+                    }
+                    let Some(staged_id) = part
+                        .get("stagedAttachmentId")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    let is_image = part
+                        .get("mimeType")
+                        .or_else(|| part.get("mime_type"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
+                        || part.get("attachment_type").and_then(Value::as_str) == Some("image");
+                    if is_image {
+                        referenced_image_ids.insert(staged_id.to_owned());
+                    }
                 }
             }
-            continue;
+            parsed_remaining.push(Some(value));
+            remaining.push(line);
+        } else {
+            parsed_remaining.push(None);
+            remaining.push(line);
         }
-        remaining.push(line);
     }
-    if staged.is_empty() {
+
+    if chunk_lines.is_empty() {
         return remaining;
     }
-    for line in &mut remaining {
-        let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+
+    let mut staged: HashMap<String, StagedImageBuffer> = HashMap::new();
+    let mut total_buffered_chars: usize = 0;
+
+    for value in chunk_lines {
+        let Some(id) = value
+            .get("attachmentId")
+            .or_else(|| value.get("attachment_id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !referenced_image_ids.contains(id) {
+            continue;
+        }
+        let entry = staged
+            .entry(id.to_owned())
+            .or_insert_with(StagedImageBuffer::new);
+        if entry.invalid {
+            continue;
+        }
+        let Some(chunk_index) = value.get("chunkIndex").and_then(Value::as_u64) else {
+            entry.invalid = true;
+            entry.data.clear();
+            continue;
+        };
+        let is_final = value
+            .get("final")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if entry.complete || chunk_index != entry.next_index {
+            entry.invalid = true;
+            entry.data.clear();
+            continue;
+        }
+        let chunk = value
+            .get("dataBase64")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if total_buffered_chars.saturating_add(chunk.len())
+            > MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS
+        {
+            entry.invalid = true;
+            entry.data.clear();
+            continue;
+        }
+        total_buffered_chars += chunk.len();
+        entry.data.push_str(chunk);
+        entry.next_index += 1;
+        if is_final {
+            entry.complete = true;
+        }
+    }
+
+    for (line, parsed) in remaining.iter_mut().zip(parsed_remaining.into_iter()) {
+        let Some(mut value) = parsed else {
             continue;
         };
         let Some(parts) = value
@@ -7698,15 +7787,12 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
             else {
                 continue;
             };
-            let is_image = obj
-                .get("mimeType")
-                .or_else(|| obj.get("mime_type"))
-                .and_then(Value::as_str)
-                .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
-                || obj.get("attachment_type").and_then(Value::as_str) == Some("image");
             obj.remove("stagedAttachmentId");
-            if is_image && let Some(Some(data)) = staged.remove(&staged_id) {
-                obj.insert("dataBase64".to_owned(), Value::String(data));
+            if let Some(buf) = staged.remove(&staged_id)
+                && !buf.invalid
+                && buf.complete
+            {
+                obj.insert("dataBase64".to_owned(), Value::String(buf.data));
             }
             changed = true;
         }
@@ -8389,6 +8475,56 @@ mod tests {
         assert!(content[1].get("dataBase64").is_none());
         assert!(content[1].get("stagedAttachmentId").is_none());
         assert_eq!(content[1]["fileId"], "FZIP");
+    }
+
+    #[test]
+    fn fold_brain_input_lines_rejects_out_of_order_or_unterminated_chunks() {
+        let lines = vec![
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-bad-order",
+                "chunkIndex": 1,
+                "final": true,
+                "dataBase64": "AQID"
+            })
+            .to_string(),
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-no-final",
+                "chunkIndex": 0,
+                "final": false,
+                "dataBase64": "AQID"
+            })
+            .to_string(),
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "attachment",
+                            "attachment_type": "image",
+                            "stagedAttachmentId": "att-bad-order",
+                            "mimeType": "image/png"
+                        },
+                        {
+                            "type": "attachment",
+                            "attachment_type": "image",
+                            "stagedAttachmentId": "att-no-final",
+                            "mimeType": "image/png"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+
+        let folded = fold_brain_input_lines(lines);
+        assert_eq!(folded.len(), 1);
+        let user: Value = serde_json::from_str(&folded[0]).unwrap();
+        let content = user["message"]["content"].as_array().unwrap();
+        assert!(content[0].get("dataBase64").is_none());
+        assert!(content[1].get("dataBase64").is_none());
     }
 
     #[tokio::test]

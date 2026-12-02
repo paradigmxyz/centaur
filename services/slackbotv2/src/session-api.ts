@@ -305,23 +305,15 @@ function matchSlackRawFileId(
   attachment: SlackbotV2ApiAttachment,
   rawFiles: JsonObject[]
 ): string | undefined {
-  if (rawFiles.length === 0) return undefined
   const url = attachment.fetchMetadata?.url ?? attachment.url
-  if (url) {
-    for (const file of rawFiles) {
-      const dl = stringValue(file.url_private_download)
-      const priv = stringValue(file.url_private)
-      if (dl === url || priv === url) {
-        const id = stringValue(file.id)
-        if (id) return id
-      }
+  if (!url || rawFiles.length === 0) return undefined
+  for (const file of rawFiles) {
+    const dl = stringValue(file.url_private_download)
+    const priv = stringValue(file.url_private)
+    if (dl === url || priv === url) {
+      const id = stringValue(file.id)
+      if (id) return id
     }
-  }
-  if (attachment.name) {
-    const matches = rawFiles.filter(
-      file => stringValue(file.name) === attachment.name || stringValue(file.title) === attachment.name
-    )
-    if (matches.length === 1) return stringValue(matches[0]?.id)
   }
   return undefined
 }
