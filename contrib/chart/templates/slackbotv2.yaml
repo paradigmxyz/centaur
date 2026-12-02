@@ -197,6 +197,16 @@ spec:
               value: {{ index $.Values.sandbox.extraEnv $name | toString | quote }}
 {{- end }}
 {{- end }}
+{{- if .Values.brain.enabled }}
+{{- if and .Values.brain.defaultModel (not (hasKey .Values.slackbotv2.extraEnv "BRAIN_DEFAULT_MODEL")) }}
+            - name: BRAIN_DEFAULT_MODEL
+              value: {{ .Values.brain.defaultModel | quote }}
+{{- end }}
+{{- if and .Values.brain.defaultThinking (not (hasKey .Values.slackbotv2.extraEnv "BRAIN_DEFAULT_THINKING")) }}
+            - name: BRAIN_DEFAULT_THINKING
+              value: {{ .Values.brain.defaultThinking | quote }}
+{{- end }}
+{{- end }}
 {{- range $name, $value := .Values.slackbotv2.extraEnv }}
             - name: {{ $name }}
               value: {{ $value | quote }}

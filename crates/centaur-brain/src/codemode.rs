@@ -945,7 +945,8 @@ pub(crate) mod tests {
                 ..Policy::default()
             };
             let session_id = uuid::Uuid::now_v7().to_string();
-            let parts = nanocode::turnlog(Arc::new(MemoryLog::new()), &session_id, policy)
+            let logs = crate::worker::thread_logs(Arc::new(MemoryLog::new()));
+            let parts = crate::worker::open_turnlog(&logs, &session_id, &policy)
                 .await
                 .unwrap();
             assert_eq!(parts.gate.effect(tools::SEARCH), EffectClass::None);

@@ -597,7 +597,11 @@ brain:
     tag: latest
     pullPolicy: Always
   port: 8790
-  # Fallbacks for turns that name no model or reasoning effort.
+  # Fallbacks for turns that name no model or reasoning effort. Accepts
+  # OpenAI/Codex models, Claude models, or Gemini models via nanocode's
+  # Antigravity harness (e.g. `neon`, `gemini-4-neon`, `antigravity/<model>`).
+  # For Gemini models, supply Google credentials (e.g. `GEMINI_API_KEY`,
+  # `GOOGLE_GENAI_USE_VERTEXAI`, or `AGY_LLM_GATEWAY_URL`) via `brain.extraEnv`.
   defaultModel: luna
   defaultThinking: low
   # Optional OpenAI-compatible API base URL (the Responses API over HTTPS/SSE).

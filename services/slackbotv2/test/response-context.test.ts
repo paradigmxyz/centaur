@@ -231,6 +231,9 @@ describe('modelDisplayName', () => {
     expect(modelDisplayName('gpt-5.6')).toBe('GPT 5.6')
     expect(modelDisplayName('gpt-5.2-2025-12-11')).toBe('GPT 5.2')
     expect(modelDisplayName('gpt-5.6-sol-2026-07-01')).toBe('Sol 5.6')
+    expect(modelDisplayName('gemini-4-neon')).toBe('Gemini 4 Neon')
+    expect(modelDisplayName('neon')).toBe('Gemini 4 Neon')
+    expect(modelDisplayName('gemini-2.5-pro')).toBe('Gemini 2.5 Pro')
   })
 
   test('ignores input casing', () => {
