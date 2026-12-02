@@ -253,16 +253,25 @@ const CLAUDE_MODEL_ID = /^claude-([a-z]+)((?:-\d{1,2})*)((?:-[a-z]+)*)(?:-\d{8})
 const GPT_MODEL_ID = /^gpt-(\d+(?:\.\d+)?)((?:-[a-z]+)*)(?:-\d{4}-\d{2}-\d{2})?$/
 // GPT codenames shown in place of the "GPT" prefix (gpt-5.6-sol -> "Sol 5.6").
 const GPT_CODENAMES = new Set(['sol', 'luna', 'terra', 'astra'])
+// Gemini model IDs: version and optional variant words (gemini-4-neon -> "Gemini 4 Neon").
+const GEMINI_MODEL_ID = /^gemini-(\d+(?:\.\d+)?)((?:-[a-z]+)*)$/
 
 /**
  * Formats a model ID for the footer as its product name: claude-opus-5-5 ->
- * "Opus 5.5", gpt-5.6-sol -> "Sol 5.6", gpt-5.2 -> "GPT 5.2". Unrecognized
+ * "Opus 5.5", gpt-5.6-sol -> "Sol 5.6", gpt-5.2 -> "GPT 5.2",
+ * gemini-4-neon / neon -> "Gemini 4 Neon". Unrecognized
  * models (provider-prefixed IDs, o-series) are uppercased.
  */
 export function modelDisplayName(model: string, provider?: string | null): string {
   const configured = findConfiguredModel(model, provider)
   if (configured) return configured.displayName
   const id = model.toLowerCase()
+  if (id === 'neon') return 'Gemini 4 Neon'
+  const gemini = GEMINI_MODEL_ID.exec(id)
+  if (gemini) {
+    const [, version = '', variant = ''] = gemini
+    return ['Gemini', version, titleCase(variant)].filter(Boolean).join(' ')
+  }
   const gpt = GPT_MODEL_ID.exec(id)
   if (gpt) {
     const [, version = '', variant = ''] = gpt

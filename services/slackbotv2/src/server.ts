@@ -75,23 +75,29 @@ const options: SlackbotV2Options = {
     enabled: booleanEnv('SLACKBOTV2_GENERATIVE_UI_ENABLED', false),
     limits: parseGenerativeUiLimits(optionalEnv('SLACKBOTV2_GENERATIVE_UI_LIMITS'))
   },
-  // Same env vars deployers use to override the sandbox harness model
-  // (sandbox.extraEnv); the chart mirrors them here so displayed defaults
-  // track the deployment instead of the baked harness config.
+  // Same env vars deployers use to override the sandbox/brain harness model;
+  // the chart mirrors them here so displayed defaults track the deployment
+  // instead of the baked harness config.
   harnessDefaultModels: {
     ...(optionalEnv('CLAUDE_MODEL') ? { claudecode: optionalEnv('CLAUDE_MODEL')! } : {}),
-    ...(optionalEnv('CODEX_MODEL')
-      ? { codex: optionalEnv('CODEX_MODEL')!, nanocode: optionalEnv('CODEX_MODEL')! }
+    ...(optionalEnv('CODEX_MODEL') ? { codex: optionalEnv('CODEX_MODEL')! } : {}),
+    ...((optionalEnv('BRAIN_DEFAULT_MODEL') ?? optionalEnv('CODEX_MODEL'))
+      ? { nanocode: (optionalEnv('BRAIN_DEFAULT_MODEL') ?? optionalEnv('CODEX_MODEL'))! }
       : {}),
     ...(optionalEnv('CENTAUR_PI_MODEL') ? { pi: optionalEnv('CENTAUR_PI_MODEL')! } : {}),
     ...(optionalEnv('CENTAUR_OMP_MODEL') ? { omp: optionalEnv('CENTAUR_OMP_MODEL')! } : {})
   },
-  harnessDefaultReasoning: optionalEnv('CODEX_MODEL_REASONING_EFFORT')
-    ? {
-        codex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!,
-        nanocode: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!
-      }
-    : {},
+  harnessDefaultReasoning: {
+    ...(optionalEnv('CODEX_MODEL_REASONING_EFFORT')
+      ? { codex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')! }
+      : {}),
+    ...((optionalEnv('BRAIN_DEFAULT_THINKING') ?? optionalEnv('CODEX_MODEL_REASONING_EFFORT'))
+      ? {
+          nanocode: (optionalEnv('BRAIN_DEFAULT_THINKING') ??
+            optionalEnv('CODEX_MODEL_REASONING_EFFORT'))!
+        }
+      : {})
+  },
   idleTimeoutMs: optionalNumberEnv('SESSION_IDLE_TIMEOUT_MS'),
   maxDurationMs: optionalNumberEnv('SESSION_MAX_DURATION_MS'),
   messageOverridesStrategy: createMessageOverridesStrategy(),
