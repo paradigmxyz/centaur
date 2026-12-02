@@ -181,13 +181,19 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   `centaur_hand_checkout` and attaches cached hand leases to `centaur_execute`
   cells.
 - `BRAIN_DEFAULT_MODEL` — default model for turns that name none; defaults to
-  `luna`.
+  `luna`. Accepts OpenAI/Codex models, Claude models, or Gemini models via
+  nanocode's Antigravity harness (`neon`, `gemini-4-neon`, `gemini-*`,
+  `antigravity/<model>`, or `google/<model>`).
 - `BRAIN_DEFAULT_THINKING` — default reasoning effort; defaults to `low`.
-- `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — model provider credentials. The chart
-  sets the placeholders `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (the same
+- `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — OpenAI and Anthropic credentials. The
+  chart sets the placeholders `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` (the same
   literal strings) unless `brain.extraEnv` overrides them: behind a proxy those
   placeholders are what iron-proxy substitutes on the wire, and a direct key can
   be supplied through `extraEnv` instead.
+- `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_GENAI_USE_VERTEXAI` /
+  `AGY_LLM_GATEWAY_URL` — Google / Antigravity credentials for Gemini models
+  (such as `neon` / `gemini-4-neon`), supplied through `brain.extraEnv`.
+  `GEMINI_BASE_URL` optionally overrides the Gemini API base URL.
 - `OPENAI_BASE_URL` — optional API base override, from `brain.openaiBaseUrl`.
   Empty uses the provider default, `https://api.openai.com/v1`, and nanocode
   calls its Responses API over HTTPS with SSE (`{base}/responses`,

@@ -59,6 +59,8 @@ struct ServeArgs {
     openai_base_url: Option<String>,
     #[arg(long, env = "ANTHROPIC_BASE_URL")]
     anthropic_base_url: Option<String>,
+    #[arg(long, env = "GEMINI_BASE_URL")]
+    gemini_base_url: Option<String>,
 }
 
 #[tokio::main]
@@ -106,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             thinking: args.thinking,
             openai_base_url: args.openai_base_url,
             anthropic_base_url: args.anthropic_base_url,
+            gemini_base_url: args.gemini_base_url,
             code_mode,
             hands,
             activity_events,

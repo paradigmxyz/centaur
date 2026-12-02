@@ -480,6 +480,7 @@ mod tests {
                 thinking: "low".into(),
                 openai_base_url: Some(model_url.into()),
                 anthropic_base_url: Some(model_url.into()),
+                gemini_base_url: Some(model_url.into()),
                 code_mode,
                 activity_events: None,
             },
@@ -1403,6 +1404,115 @@ mod tests {
                 .to_string()
                 .contains("upgraded to Code Mode"),
             "{request}"
+        );
+    }
+
+    /// A `neon` / `gemini-4-neon` turn runs on nanocode's Antigravity harness
+    /// with Centaur's system instructions and only the Code Mode tools (never
+    /// local shell or filesystem tools).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn neon_turn_runs_on_antigravity_with_only_code_mode_tools() {
+        let seen_requests: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+            Default::default();
+        let captured = std::sync::Arc::clone(&seen_requests);
+        let gemini_app =
+            Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+                let captured = std::sync::Arc::clone(&captured);
+                async move {
+                    captured.lock().unwrap().push((uri.to_string(), body));
+                    let chunk = json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "Hello from Neon."}]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {
+                            "promptTokenCount": 12,
+                            "candidatesTokenCount": 4,
+                            "totalTokenCount": 16
+                        }
+                    });
+                    let sse = format!("data: {chunk}\n\n");
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gemini_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, gemini_app).await });
+
+        let brain = brain_with(&gemini_url, "http://127.0.0.1:1", None).await;
+        let thread = "slack:T:C:neon";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_neon",
+                    "input_line": {
+                        "type": "user",
+                        "model": "neon",
+                        "message": {"content": [{"type": "text", "text": "say hi"}]}
+                    },
+                    "tool_token": token,
+                    "system_prompt": "Always greet cheerfully.",
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+
+        let stream = events(&brain, thread, "exe_neon").await;
+        assert!(
+            stream.contains("Hello from Neon."),
+            "streamed reply missing Neon text: {stream}"
+        );
+
+        let recorded = seen_requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "expected one Gemini model call");
+        let (uri, req_body) = &recorded[0];
+        assert!(
+            uri.contains("gemini-4-neon"),
+            "expected gemini-4-neon in request URI, got {uri}"
+        );
+        let system_text: String = req_body["systemInstruction"]["parts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            system_text.contains(&crate::prompt::base(false)),
+            "Centaur base prompt missing from Antigravity systemInstruction"
+        );
+        assert!(
+            system_text.contains("Always greet cheerfully."),
+            "custom system prompt missing from Antigravity systemInstruction"
+        );
+        let tool_names: Vec<&str> = req_body["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t["functionDeclarations"].as_array())
+            .flatten()
+            .filter_map(|d| d["name"].as_str())
+            .collect();
+        let mut expected = vec![
+            centaur_codemode_protocol::tools::EXECUTE,
+            centaur_codemode_protocol::tools::LOAD,
+            centaur_codemode_protocol::tools::SEARCH,
+        ];
+        expected.sort();
+        let mut actual = tool_names;
+        actual.sort();
+        assert_eq!(
+            actual, expected,
+            "Antigravity turn must expose only Code Mode tools"
         );
     }
 }

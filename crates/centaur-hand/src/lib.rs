@@ -347,7 +347,9 @@ fn register_tools(workspace_tools: Vec<Arc<dyn Tool>>) -> HashMap<String, Regist
             let (name, freeform) = match tool.definition() {
                 ToolDefinition::Function { name, .. } => (name.to_string(), false),
                 ToolDefinition::Custom { name, .. } => (name.to_string(), true),
-                ToolDefinition::Namespace { .. } | ToolDefinition::ToolSearch { .. } => {
+                ToolDefinition::Namespace { .. }
+                | ToolDefinition::ToolSearch { .. }
+                | ToolDefinition::WebSearch { .. } => {
                     return None;
                 }
             };

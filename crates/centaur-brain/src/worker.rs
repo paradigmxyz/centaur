@@ -16,16 +16,25 @@ use std::{
 use nanocode::{
     ClaudeClient, ClaudeHarness, CodexHarness, HostFuture, ModelSelection, Nanocode, OpenAi,
     Thinking, Tools,
+    antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::Prompt,
     claude::ClaudeEnvironment,
-    durability::SessionRecord,
+    durability::{Error as DurabilityError, SessionRecord, StoreError, StoreFuture},
+    scope::{
+        self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
+        ScopeError, Wiring, Written,
+    },
     session_host::{
         Driven, InboxHost, LogEntry, LoggedEvent, MovedQueued, Submission, Submitted, TurnInbox,
         TurnState,
     },
     tools::ToolExposure,
-    turnlog::{LogHost, MemoryLog, OneLog, Policy, SqlLog},
+    turnlog::{
+        FinishedFilter, LogHost, MemoryLog, OneLog, Parts as TurnLogParts, Policy, SqlLog,
+        ThreadFold, ThreadLogs, ThreadPath, ThreadPaths, ThreadPolicy,
+    },
 };
+use nanocode_partitions::{Partition, Row as PartitionRow};
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
 use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -59,6 +68,7 @@ pub struct Config {
     pub thinking: String,
     pub openai_base_url: Option<String>,
     pub anthropic_base_url: Option<String>,
+    pub gemini_base_url: Option<String>,
     /// The Code Mode tools every thread gets.
     pub code_mode: Arc<CodeMode>,
     /// Registers the hand tools on every thread when set.
@@ -165,11 +175,12 @@ pub fn spawn(
 
 async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> Result<(), Error> {
     let brain = Arc::new(Brain {
-        log_host: log_host(config.database_url.as_deref())?,
-        default_model: config.default_model.parse()?,
+        thread_logs: thread_logs(log_host(config.database_url.as_deref()).await?),
+        default_model: parse_model(&config.default_model)?,
         thinking: config.thinking.parse()?,
         openai_base_url: config.openai_base_url,
         anthropic_base_url: config.anthropic_base_url,
+        gemini_base_url: config.gemini_base_url,
         code_mode: config.code_mode,
         hands: config.hands,
         activity_events: config.activity_events,
@@ -185,11 +196,13 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
     Ok(())
 }
 
-fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
+async fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
     Ok(match database_url {
         Some(url) => {
             let pool = PgPool::new(PgOptions::parse(url)?, PG_CONNECTIONS);
-            Arc::new(SqlLog::new(Arc::new(PgSql::reading(pool.clone(), pool))))
+            let sql = Arc::new(PgSql::reading(pool.clone(), pool));
+            let migrated = SqlLog::migrate(&*sql).await?;
+            Arc::new(SqlLog::new(sql, &migrated))
         }
         None => {
             warn!("BRAIN_DATABASE_URL is unset; sessions do not survive a restart");
@@ -199,11 +212,12 @@ fn log_host(database_url: Option<&str>) -> Result<Arc<dyn LogHost>, Error> {
 }
 
 struct Brain {
-    log_host: Arc<dyn LogHost>,
+    thread_logs: Arc<ThreadLogs>,
     default_model: ModelSelection,
     thinking: Thinking,
     openai_base_url: Option<String>,
     anthropic_base_url: Option<String>,
+    gemini_base_url: Option<String>,
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
@@ -335,7 +349,10 @@ impl Brain {
                 ));
             }
         };
-        let model = turn.model.as_deref().and_then(|model| model.parse().ok());
+        let model = turn
+            .model
+            .as_deref()
+            .and_then(|model| parse_model(model).ok());
         let thread = self
             .thread(thread_ref, Open::Create(model))
             .await
@@ -427,16 +444,12 @@ impl Brain {
             },
             ..Policy::default()
         };
-        let parts = nanocode::turnlog(Arc::clone(&self.log_host), session_id, policy).await?;
-        let model = match open {
-            Open::Create(model) => model,
-            Open::Existing => {
-                if parts.store.summary(session_id).await?.is_none() {
-                    return Ok(None);
-                }
-                // An existing session keeps the model it was created with.
-                None
-            }
+        let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
+        let existing = parts.store.summary(session_id).await?;
+        let session_model = match (open, existing) {
+            (_, Some(summary)) => summary.record.model,
+            (Open::Create(model), None) => model.unwrap_or_else(|| self.default_model.clone()),
+            (Open::Existing, None) => return Ok(None),
         };
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
@@ -462,20 +475,26 @@ impl Brain {
         let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode and hand tools.
-        let runtime = Nanocode::builder()
+        let mut builder = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
                 Arc::clone(&instructions),
             )?)
-            .claude(claude(self.anthropic_base_url.as_deref(), instructions))
+            .claude(claude(
+                self.anthropic_base_url.as_deref(),
+                Arc::clone(&instructions),
+            ))
+            .google(google(self.gemini_base_url.as_deref()))
             .tools(tools)
             .without_cua()
             .runner_management(false)
             .thinking(self.thinking)
             .durability(parts.store.clone())
-            .without_subagents()
-            .build_async()
-            .await?;
+            .without_subagents();
+        if session_model.backend.as_str() == antigravity::FAMILY {
+            builder = builder.model_instructions(session_model.clone(), instructions);
+        }
+        let runtime = builder.build_async().await?;
         // Everything already in the log is durable; later events become
         // visible only once the host has committed them.
         let durable = last_seq(&parts.log).await?;
@@ -487,11 +506,7 @@ impl Brain {
             session_id: session_id.to_owned(),
             activity_events: self.activity_events.clone(),
         });
-        let record = SessionRecord::root(
-            session_id,
-            model.unwrap_or_else(|| self.default_model.clone()),
-            None,
-        );
+        let record = SessionRecord::root(session_id, session_model, None);
         let (inbox, pump) = TurnInbox::open(
             (*runtime).clone(),
             &parts.store,
@@ -858,4 +873,231 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>) -> ClaudeHarness {
                 ClaudeEnvironment::new().project_instructions(instructions.to_string()),
             ))
         })
+}
+
+/// Google / Antigravity harness for Gemini models (`gemini-4-neon`, etc.).
+/// Without a `GEMINI_BASE_URL` override, nanocode discovers Google credentials
+/// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
+/// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
+fn google(base_url: Option<&str>) -> AntigravityHarness {
+    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
+    if let Some(base_url) = base_url {
+        let key = std::env::var("GEMINI_API_KEY")
+            .or_else(|_| std::env::var("GOOGLE_API_KEY"))
+            .unwrap_or_else(|_| "GEMINI_API_KEY".to_owned());
+        harness = harness.endpoint(antigravity::Endpoint {
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            auth: antigravity::Auth::ApiKey(key),
+            user_agent: String::new(),
+            route: antigravity::Route::GeminiApi,
+            notice: None,
+        });
+    }
+    harness
+}
+
+/// Parse a model name into a nanocode [`ModelSelection`].
+///
+/// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
+/// and `google/<model>` to nanocode's Antigravity backend; delegates all other
+/// names to nanocode's built-in OpenAI/Claude parser.
+pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("model identities must not be empty");
+    }
+    if let Some((prefix, rest)) = trimmed.split_once('/')
+        && (prefix.eq_ignore_ascii_case(antigravity::FAMILY)
+            || prefix.eq_ignore_ascii_case("google"))
+    {
+        let model = rest.trim();
+        if model.is_empty() {
+            return Err("model identities must not be empty");
+        }
+        return Ok(AntigravityHarness::selection(model));
+    }
+    if trimmed.eq_ignore_ascii_case("neon") {
+        return Ok(AntigravityHarness::selection(antigravity::DEFAULT_MODEL));
+    }
+    if trimmed.to_ascii_lowercase().starts_with("gemini") {
+        return Ok(AntigravityHarness::selection(trimmed));
+    }
+    trimmed.parse()
+}
+
+/// Single-node [`ThreadLogs`] over `log` using the legacy `OneLog` path,
+/// preserving compatibility with the existing `nanocode_log` table.
+pub(crate) fn thread_logs(log: Arc<dyn LogHost>) -> Arc<ThreadLogs> {
+    Arc::new(
+        ThreadLogs::new(Wiring {
+            fold: Arc::new(ThreadFold::new(ThreadPolicy {
+                part_rows: 64,
+                finished_max: None,
+                row_bytes_max: None,
+                recent_rows: 64,
+                events_ahead: 64,
+                finished_filter: FinishedFilter {
+                    bytes: 1024,
+                    hashes: 4,
+                },
+            })),
+            log,
+            leases: Arc::new(LocalLeases),
+            checkpoints: Arc::new(NoCheckpoints),
+            route: Arc::new(NoRoute),
+            policy: scope::Policy {
+                checkpoint_rows: 64,
+                checkpoint_ms: 60_000,
+                resident_bytes_max: 64 * 1024 * 1024,
+                forward_ms: 5_000,
+                admit_ms: 5_000,
+            },
+            clock: Arc::new(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64)
+            }),
+            claimed: None,
+        })
+        .with_paths(Arc::new(LegacyPaths)),
+    )
+}
+
+pub(crate) async fn open_turnlog(
+    logs: &Arc<ThreadLogs>,
+    session_id: &str,
+    policy: &Policy,
+) -> Result<TurnLogParts, DurabilityError> {
+    let over = OneLog::over(Arc::clone(logs), session_id, policy).await?;
+    let log = over
+        .legacy()
+        .ok_or_else(|| StoreError::Backend("expected legacy OneLog".into()))?;
+    let store = nanocode::session_store(log.store())?.with_logged_prompts();
+    let journals = log.journals().await?;
+    Ok(TurnLogParts {
+        gate: log.gate(),
+        journals,
+        log,
+        store,
+    })
+}
+
+struct LegacyPaths;
+
+impl ThreadPaths for LegacyPaths {
+    fn path(&self, _thread: &str) -> ThreadPath {
+        ThreadPath::Legacy
+    }
+}
+
+struct LocalLeases;
+
+impl Leases for LocalLeases {
+    fn node(&self) -> &str {
+        "local"
+    }
+
+    fn partition(&self, _scope: &str) -> Partition {
+        Partition(0)
+    }
+
+    fn held(&self, _part: Partition) -> Option<u64> {
+        Some(1)
+    }
+
+    fn row(&self, _part: Partition) -> StoreFuture<'_, Result<PartitionRow<String>, StoreError>> {
+        Box::pin(std::future::ready(Ok(PartitionRow::Held {
+            holder: "local".to_owned(),
+            epoch: 1,
+            expires_at: u64::MAX,
+            cursor: 0,
+        })))
+    }
+
+    fn claim(&self, _part: Partition) -> StoreFuture<'_, Result<u64, StoreError>> {
+        Box::pin(std::future::ready(Ok(1)))
+    }
+
+    fn release(&self, _part: Partition) -> StoreFuture<'_, Result<(), StoreError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
+    fn renew(&self) -> StoreFuture<'_, Result<Vec<Partition>, StoreError>> {
+        Box::pin(std::future::ready(Ok(vec![Partition(0)])))
+    }
+}
+
+struct NoCheckpoints;
+
+impl Checkpoints for NoCheckpoints {
+    fn latest<'a>(
+        &'a self,
+        _scope: &'a str,
+    ) -> StoreFuture<'a, Result<Option<Manifest>, StoreError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    fn parts<'a>(
+        &'a self,
+        _digests: &'a [String],
+    ) -> StoreFuture<'a, Result<Vec<(String, String)>, StoreError>> {
+        Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    fn write<'a>(
+        &'a self,
+        _fence: &'a Fence,
+        _manifest: &'a Manifest,
+        _listing: &'a Listing,
+        _parts: &'a [(String, String)],
+    ) -> StoreFuture<'a, Result<Written, StoreError>> {
+        Box::pin(std::future::ready(Ok(Written::Landed)))
+    }
+}
+
+struct NoRoute;
+
+impl<F: Resident> Route<F> for NoRoute {
+    fn forward<'a>(
+        &'a self,
+        holder: &'a str,
+        _scope: &'a str,
+        _command: F::Command,
+    ) -> StoreFuture<'a, Result<Committed<F::Reply>, ScopeError>> {
+        let holder = holder.to_owned();
+        Box::pin(std::future::ready(Err(ScopeError::Routed { holder })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_model_routes_neon_and_gemini_to_antigravity() {
+        let neon = parse_model("neon").unwrap();
+        assert_eq!(neon.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(neon.as_str(), "gemini-4-neon");
+
+        let explicit = parse_model("gemini-4-neon").unwrap();
+        assert_eq!(explicit.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(explicit.as_str(), "gemini-4-neon");
+
+        let prefixed = parse_model("antigravity/gemini-4-neon").unwrap();
+        assert_eq!(prefixed.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(prefixed.as_str(), "gemini-4-neon");
+
+        let google_prefixed = parse_model("google/gemini-4-neon").unwrap();
+        assert_eq!(google_prefixed.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(google_prefixed.as_str(), "gemini-4-neon");
+
+        let luna = parse_model("luna").unwrap();
+        assert_eq!(luna.backend.as_str(), "codex");
+
+        let claude = parse_model("claude-sonnet-4-6").unwrap();
+        assert_eq!(claude.backend.as_str(), "claude");
+
+        assert!(parse_model("").is_err());
+        assert!(parse_model("antigravity/").is_err());
+    }
 }
