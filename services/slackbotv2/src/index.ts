@@ -5007,10 +5007,12 @@ function slackFileAttachment(
   teamId: string
 ): Attachment {
   const url = stringField(file.url_private_download) || stringField(file.url_private)
+  const fileId = stringField(file.id)
   const mimeType = stringField(file.mimetype)
   const fetchMetadata: Record<string, string> = {}
   if (url) fetchMetadata.url = url
   if (teamId) fetchMetadata.teamId = teamId
+  if (fileId) fetchMetadata.fileId = fileId
   return {
     fetchData: url ? () => fetchSlackFile(options, url) : undefined,
     fetchMetadata: Object.keys(fetchMetadata).length > 0 ? fetchMetadata : undefined,

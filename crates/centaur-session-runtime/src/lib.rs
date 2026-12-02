@@ -2223,15 +2223,15 @@ impl SessionRuntime {
         session: &Session,
         input: ExecuteSessionInput,
     ) -> Result<SessionExecution, SessionRuntimeError> {
-        if input.input_lines.len() != 1 {
+        let folded = fold_brain_input_lines(input.input_lines);
+        if folded.len() != 1 {
             return Err(SessionRuntimeError::BadRequest(format!(
                 "nanocode turns take exactly one input line, got {}",
-                input.input_lines.len()
+                folded.len()
             )));
         }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
-        let line = input
-            .input_lines
+        let line = folded
             .into_iter()
             .next()
             .expect("exactly one input line");
@@ -2521,6 +2521,7 @@ impl SessionRuntime {
                 execution_id: None,
             };
         };
+        let input_lines = fold_brain_input_lines(input_lines);
         let input_lines = match self.persona_model(session) {
             Some(model) => input_lines_with_persona_model(input_lines, model),
             None => input_lines,
@@ -7624,6 +7625,98 @@ fn harness_admission(
     Ok(())
 }
 
+/// Largest base64 image payload reassembled from `attachment.chunk` lines for a
+/// `nanocode` turn (matches `centaur-brain`'s 32 MiB turn body limit with headroom).
+const MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS: usize = 24 * 1024 * 1024;
+
+/// Reassemble leading `attachment.chunk` lines into the `user` line's
+/// `type: "attachment"` blocks for `nanocode` turns.
+///
+/// Image attachments are inlined as `dataBase64` (up to
+/// [`MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS`]) so the model sees them directly.
+/// Large non-image attachments drop `stagedAttachmentId` while keeping their
+/// metadata (`name`, `mimeType`, `size`, `fileId`) so the model can fetch them
+/// on demand via Code Mode without bloating the turn payload.
+fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
+    if input_lines.len() <= 1 {
+        return input_lines;
+    }
+    let mut staged: HashMap<String, Option<String>> = HashMap::new();
+    let mut remaining = Vec::with_capacity(input_lines.len());
+    for line in input_lines {
+        if let Ok(value) = serde_json::from_str::<Value>(&line)
+            && value.get("type").and_then(Value::as_str) == Some("attachment.chunk")
+            && let Some(id) = value
+                .get("attachmentId")
+                .or_else(|| value.get("attachment_id"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+        {
+            let chunk = value
+                .get("dataBase64")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let entry = staged
+                .entry(id.to_owned())
+                .or_insert_with(|| Some(String::new()));
+            if let Some(buf) = entry {
+                if buf.len() + chunk.len() <= MAX_BRAIN_REASSEMBLED_IMAGE_B64_CHARS {
+                    buf.push_str(chunk);
+                } else {
+                    *entry = None;
+                }
+            }
+            continue;
+        }
+        remaining.push(line);
+    }
+    if staged.is_empty() {
+        return remaining;
+    }
+    for line in &mut remaining {
+        let Ok(mut value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(parts) = value
+            .pointer_mut("/message/content")
+            .and_then(Value::as_array_mut)
+        else {
+            continue;
+        };
+        let mut changed = false;
+        for part in parts {
+            let Some(obj) = part.as_object_mut() else {
+                continue;
+            };
+            if obj.get("type").and_then(Value::as_str) != Some("attachment") {
+                continue;
+            }
+            let Some(staged_id) = obj
+                .get("stagedAttachmentId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let is_image = obj
+                .get("mimeType")
+                .or_else(|| obj.get("mime_type"))
+                .and_then(Value::as_str)
+                .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
+                || obj.get("attachment_type").and_then(Value::as_str) == Some("image");
+            obj.remove("stagedAttachmentId");
+            if is_image && let Some(Some(data)) = staged.remove(&staged_id) {
+                obj.insert("dataBase64".to_owned(), Value::String(data));
+            }
+            changed = true;
+        }
+        if changed && let Ok(serialized) = serde_json::to_string(&value) {
+            *line = serialized;
+        }
+    }
+    remaining
+}
+
 /// A `nanocode` input line is one blocks-protocol JSON object, exactly what
 /// api-rs would have written to a sandbox's stdin.
 fn brain_input_line(line: &str) -> Result<Value, SessionRuntimeError> {
@@ -8230,6 +8323,72 @@ mod tests {
         assert_eq!(interrupts.len(), 2);
         assert_eq!(interrupts[1].thread_key, thread_key.as_str());
         assert_eq!(interrupts[1].body["reason"], "stop");
+    }
+
+    #[test]
+    fn fold_brain_input_lines_reassembles_staged_images_and_keeps_binary_metadata() {
+        let lines = vec![
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-1",
+                "chunkIndex": 0,
+                "final": false,
+                "dataBase64": "AQID"
+            })
+            .to_string(),
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-1",
+                "chunkIndex": 1,
+                "final": true,
+                "dataBase64": "BA=="
+            })
+            .to_string(),
+            json!({
+                "type": "attachment.chunk",
+                "attachmentId": "att-2",
+                "chunkIndex": 0,
+                "final": true,
+                "dataBase64": "UEsDBAo="
+            })
+            .to_string(),
+            json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "attachment",
+                            "attachment_type": "image",
+                            "stagedAttachmentId": "att-1",
+                            "fileId": "FIMG",
+                            "name": "shot.png",
+                            "mimeType": "image/png"
+                        },
+                        {
+                            "type": "attachment",
+                            "attachment_type": "file",
+                            "stagedAttachmentId": "att-2",
+                            "fileId": "FZIP",
+                            "name": "archive.zip",
+                            "mimeType": "application/zip"
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+
+        let folded = fold_brain_input_lines(lines);
+        assert_eq!(folded.len(), 1);
+        let user: Value = serde_json::from_str(&folded[0]).unwrap();
+        let content = user["message"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["dataBase64"], "AQIDBA==");
+        assert!(content[0].get("stagedAttachmentId").is_none());
+        assert_eq!(content[0]["fileId"], "FIMG");
+        assert!(content[1].get("dataBase64").is_none());
+        assert!(content[1].get("stagedAttachmentId").is_none());
+        assert_eq!(content[1]["fileId"], "FZIP");
     }
 
     #[tokio::test]

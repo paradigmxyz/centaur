@@ -243,8 +243,13 @@ export async function serializeMessage(
   options?: SlackbotV2Options
 ): Promise<SlackbotV2ApiMessage> {
   const attachments: SlackbotV2ApiAttachment[] = []
+  const rawFiles = slackRawFiles(message.raw)
   for (const attachment of message.attachments) {
-    attachments.push(await serializeAttachment(attachment, options))
+    const serialized = await serializeAttachment(attachment, options)
+    if (!serialized.fileId) {
+      serialized.fileId = matchSlackRawFileId(serialized, rawFiles)
+    }
+    attachments.push(serialized)
   }
   if (attachments.length === 0) {
     for (const attachment of slackRawFileAttachments(message.raw, options)) {
@@ -296,17 +301,44 @@ function slackRawFiles(raw: unknown): JsonObject[] {
   return files
 }
 
+function matchSlackRawFileId(
+  attachment: SlackbotV2ApiAttachment,
+  rawFiles: JsonObject[]
+): string | undefined {
+  if (rawFiles.length === 0) return undefined
+  const url = attachment.fetchMetadata?.url ?? attachment.url
+  if (url) {
+    for (const file of rawFiles) {
+      const dl = stringValue(file.url_private_download)
+      const priv = stringValue(file.url_private)
+      if (dl === url || priv === url) {
+        const id = stringValue(file.id)
+        if (id) return id
+      }
+    }
+  }
+  if (attachment.name) {
+    const matches = rawFiles.filter(
+      file => stringValue(file.name) === attachment.name || stringValue(file.title) === attachment.name
+    )
+    if (matches.length === 1) return stringValue(matches[0]?.id)
+  }
+  return undefined
+}
+
 function slackRawFileAttachment(
   file: JsonObject,
   raw: unknown,
   options?: SlackbotV2Options
 ): Attachment {
   const url = stringValue(file.url_private_download) ?? stringValue(file.url_private)
+  const fileId = stringValue(file.id)
   const mimeType = stringValue(file.mimetype)
   const fetchMetadata: Record<string, string> = {}
   const teamId = slackTeamId(raw)
   if (url) fetchMetadata.url = url
   if (teamId) fetchMetadata.teamId = teamId
+  if (fileId) fetchMetadata.fileId = fileId
   return {
     fetchData: url && options ? () => fetchSlackRawFile(options, url) : undefined,
     fetchMetadata: Object.keys(fetchMetadata).length > 0 ? fetchMetadata : undefined,
@@ -753,6 +785,7 @@ export async function serializeAttachment(
 ): Promise<SlackbotV2ApiAttachment> {
   const serialized: SlackbotV2ApiAttachment = {
     fetchMetadata: attachment.fetchMetadata,
+    fileId: attachment.fetchMetadata?.fileId,
     height: attachment.height,
     mimeType: attachment.mimeType,
     name: attachment.name,
@@ -2070,6 +2103,7 @@ function codexAttachmentInput(
       type: 'attachment',
       attachment_type: attachment.type,
       stagedAttachmentId,
+      fileId: attachment.fileId,
       name: attachment.name,
       mimeType: attachment.mimeType,
       size: attachment.size
@@ -2080,6 +2114,7 @@ function codexAttachmentInput(
       type: 'attachment',
       attachment_type: attachment.type,
       dataBase64: attachment.dataBase64,
+      fileId: attachment.fileId,
       mimeType: attachment.mimeType,
       name: attachment.name,
       size: attachment.size
@@ -2095,6 +2130,7 @@ function attachmentDescription(attachment: SlackbotV2ApiAttachment): string {
   const fields = [
     `name=${attachment.name ?? 'attachment'}`,
     `type=${attachment.type}`,
+    attachment.fileId ? `file_id=${attachment.fileId}` : undefined,
     attachment.mimeType ? `mime=${attachment.mimeType}` : undefined,
     attachment.url ? `url=${attachment.url}` : undefined,
     attachment.dataBase64Omitted ? `content=${attachment.dataBase64Omitted}` : undefined,

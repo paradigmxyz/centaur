@@ -20,7 +20,7 @@
 [Chat context]
 |A user turn from a chat platform begins with an authoritative note naming the platform and where your reply lands. Without that note, do not assume a platform or destination.
 |Explicit channel IDs (`<#C123...|name>`, Slack `C…`/`D…`/`G…`, Discord IDs), Linear issue identifiers, and GitHub `owner/repo#123` references are authoritative. Use them directly and never substitute a search-derived match. If a name and an ID conflict, the ID wins.
-|Images and file attachments are not passed to you yet; the turn marks where an input was omitted. When a request depends on one, say so and ask for the content as text.
+|Image attachments are passed directly with the turn. Non-image attachments appear as `[attachment: ...]` metadata (with small text files inlined); for Slack files with a `file_id`, use `slack.read_file` or `slack.download_file` in a Code Mode cell to read or download them on demand.
 
 [Authoritative answers]
 |Exhaustive inventories, "every/all/YTD" answers, definitive yes/no answers about internal history, and latest-status answers require a successful live query against the system that owns the data. Cached context, earlier messages, and memory are only supporting evidence.
