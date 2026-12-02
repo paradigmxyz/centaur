@@ -1239,11 +1239,10 @@ impl SessionRuntime {
             if let Some(context) = persona_resolution.context.as_ref() {
                 add_persona_metadata(&mut session_metadata, context);
             }
-            // A persona-pinned harness replaces the requested one, so a switch
-            // request can only move the session onto the pin. A session from
+            // A persona-pinned harness applies when the caller did not
+            // explicitly override the harness (indicated by
+            // `HarnessConflictPolicy::Restart`). An existing session from
             // before the pin keeps its harness while requests still match it.
-            // Requesting `nanocode` bypasses a persona's pinned harness so
-            // users can opt into nanocode in channels with a default persona.
             let requested_harness = harness_type;
             let pinned_harness = persona_resolution
                 .persona_id
@@ -1254,6 +1253,7 @@ impl SessionRuntime {
                 requested_harness,
                 existing_harness.as_ref(),
                 pinned_harness,
+                on_harness_conflict,
             );
             // A persona-pinned harness can also select nanocode.
             self.admit_harness(harness_type)?;
@@ -6191,9 +6191,12 @@ fn resolve_session_harness<'a>(
     requested_harness: &'a HarnessType,
     existing_harness: Option<&HarnessType>,
     pinned_harness: Option<&'a HarnessType>,
+    on_harness_conflict: HarnessConflictPolicy,
 ) -> &'a HarnessType {
+    if on_harness_conflict == HarnessConflictPolicy::Restart {
+        return requested_harness;
+    }
     match pinned_harness {
-        Some(_) if *requested_harness == HarnessType::Nanocode => requested_harness,
         Some(_) if existing_harness == Some(requested_harness) => requested_harness,
         Some(pinned) => pinned,
         None => requested_harness,
@@ -9049,34 +9052,62 @@ mod tests {
     }
 
     #[test]
-    fn nanocode_bypasses_persona_pinned_harness() {
+    fn explicit_harness_request_bypasses_persona_pinned_harness() {
         let pinned = HarnessType::ClaudeCode;
-        assert_eq!(
-            resolve_session_harness(&HarnessType::Nanocode, None, Some(&pinned)),
-            &HarnessType::Nanocode
-        );
+        for requested in [HarnessType::Nanocode, HarnessType::Codex, HarnessType::Pi] {
+            assert_eq!(
+                resolve_session_harness(
+                    &requested,
+                    None,
+                    Some(&pinned),
+                    HarnessConflictPolicy::Restart
+                ),
+                &requested
+            );
+            assert_eq!(
+                resolve_session_harness(
+                    &requested,
+                    Some(&HarnessType::ClaudeCode),
+                    Some(&pinned),
+                    HarnessConflictPolicy::Restart
+                ),
+                &requested
+            );
+        }
         assert_eq!(
             resolve_session_harness(
-                &HarnessType::Nanocode,
-                Some(&HarnessType::ClaudeCode),
-                Some(&pinned)
+                &HarnessType::Codex,
+                None,
+                Some(&pinned),
+                HarnessConflictPolicy::Reject
             ),
-            &HarnessType::Nanocode
-        );
-        assert_eq!(
-            resolve_session_harness(
-                &HarnessType::Nanocode,
-                Some(&HarnessType::Nanocode),
-                Some(&pinned)
-            ),
-            &HarnessType::Nanocode
-        );
-        assert_eq!(
-            resolve_session_harness(&HarnessType::Codex, None, Some(&pinned)),
             &HarnessType::ClaudeCode
         );
         assert_eq!(
-            resolve_session_harness(&HarnessType::Codex, None, Some(&HarnessType::Nanocode)),
+            resolve_session_harness(
+                &HarnessType::Nanocode,
+                None,
+                Some(&pinned),
+                HarnessConflictPolicy::Reject
+            ),
+            &HarnessType::ClaudeCode
+        );
+        assert_eq!(
+            resolve_session_harness(
+                &HarnessType::Codex,
+                Some(&HarnessType::Codex),
+                Some(&pinned),
+                HarnessConflictPolicy::Reject
+            ),
+            &HarnessType::Codex
+        );
+        assert_eq!(
+            resolve_session_harness(
+                &HarnessType::Codex,
+                None,
+                Some(&HarnessType::Nanocode),
+                HarnessConflictPolicy::Reject
+            ),
             &HarnessType::Nanocode
         );
     }
@@ -11079,7 +11110,7 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persona_pinned_harness_overrides_requested_harness() {
+    async fn persona_pinned_harness_applies_to_default_requests_and_yields_to_explicit_overrides() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -11092,25 +11123,33 @@ mod adoption_tests {
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
         let runtime = runtime_with_personas(&store, backend);
 
-        for policy in [
-            HarnessConflictPolicy::Reject,
-            HarnessConflictPolicy::Restart,
-        ] {
-            let outcome = runtime
-                .create_or_get_session(
-                    &thread_key,
-                    &HarnessType::Codex,
-                    Some("pinned"),
-                    Some(json!({})),
-                    policy,
-                )
-                .await
-                .expect("create or load pinned session");
+        let outcome = runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create pinned session");
+        assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
+        assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
+        assert!(!outcome.harness_switched);
 
-            assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
-            assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
-            assert!(!outcome.harness_switched);
-        }
+        let switched = runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("explicit override switches pinned session");
+        assert_eq!(switched.session.harness_type, HarnessType::Codex);
+        assert_eq!(switched.session.persona_id.as_deref(), Some("pinned"));
+        assert!(switched.harness_switched);
         reset_test_store(&store).await;
     }
 
@@ -11155,7 +11194,7 @@ mod adoption_tests {
                 &HarnessType::Codex,
                 Some("pinned"),
                 Some(json!({})),
-                HarnessConflictPolicy::Restart,
+                HarnessConflictPolicy::Reject,
             )
             .await
             .expect("create pinned session");
@@ -11207,7 +11246,7 @@ mod adoption_tests {
                 &HarnessType::Codex,
                 None,
                 Some(json!({})),
-                HarnessConflictPolicy::Restart,
+                HarnessConflictPolicy::Reject,
             )
             .await
             .expect("load earlier session");
@@ -11224,7 +11263,7 @@ mod adoption_tests {
             )
             .await
             .expect("switch earlier session");
-        assert_eq!(switched.session.harness_type, HarnessType::ClaudeCode);
+        assert_eq!(switched.session.harness_type, HarnessType::Amp);
         assert!(switched.harness_switched);
         reset_test_store(&store).await;
     }

@@ -98,6 +98,7 @@ import {
   extractMessageOverrides,
   extractPersonaOverride,
   isHarnessEnabled,
+  isMultiProviderHarness,
   namesRequestedSelection,
   validateStrategyOverrides,
   type HarnessOverrides
@@ -2176,7 +2177,7 @@ async function syncThreadMessageToSession(
   const selectedHarnessType =
     effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
     input.options.defaultHarnessType ?? 'codex'
-  const modelHarness = selectedHarnessType === 'nanocode'
+  const modelHarness = isMultiProviderHarness(selectedHarnessType)
     ? selectedHarnessType
     : validateStrategyOverrides({
         model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
