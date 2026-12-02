@@ -1,0 +1,272 @@
+# syntax=docker/dockerfile:1.7
+# Multi-target Dockerfile for all root Cargo workspace Rust services.
+#
+# Building every workspace binary in a single shared `rust-builder` stage lets
+# BuildKit compile the common dependency graph (tokio, axum, serde, reqwest,
+# rustls, sqlx, aws-lc-rs, workspace crates) once across all targets instead of
+# once per service. Build a single service with:
+#   docker build --target <service> -f Dockerfile.rust .
+#
+# Targets: api-rs, company-context, proxy-sync, codemode, token-broker, brain, hand.
+
+# ── Shared Rust toolchain + sccache ──────────────────────────────────────────
+FROM rust:1-bookworm AS rust-base
+ARG TARGETARCH
+# aws-lc-rs (the rustls crypto provider) builds native code, so the builder
+# needs cmake + a C toolchain. lld speeds up linking across all workspace
+# binaries, especially debug builds on PRs.
+RUN --mount=type=cache,id=rust-builder-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=rust-builder-apt-lib-${TARGETARCH},target=/var/lib/apt,sharing=locked \
+    printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        cmake perl build-essential pkg-config lld
+
+ARG SCCACHE_VERSION=0.19.0
+RUN case "$TARGETARCH" in \
+      amd64) archive_arch=x86_64; checksum=aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd ;; \
+      arm64) archive_arch=aarch64; checksum=3e47fc4a71b1ddd1b4294a0de9d34498922fdf41e3cd0bda5df3954e3d6deb9d ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 2 ;; \
+    esac && \
+    archive="sccache-v${SCCACHE_VERSION}-${archive_arch}-unknown-linux-musl.tar.gz" && \
+    curl --fail --location --silent --show-error \
+      --retry 5 --retry-delay 2 --retry-all-errors \
+      --output "/tmp/${archive}" \
+      "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/${archive}" && \
+    echo "${checksum}  /tmp/${archive}" | sha256sum --check - && \
+    tar --extract --gzip --file "/tmp/${archive}" --strip-components=1 \
+      --directory /usr/local/bin "sccache-v${SCCACHE_VERSION}-${archive_arch}-unknown-linux-musl/sccache" && \
+    rm "/tmp/${archive}" && \
+    sccache --version
+
+ENV CARGO_INCREMENTAL=0 \
+    RUSTC_WRAPPER=/usr/local/bin/sccache \
+    SCCACHE_DIR=/var/cache/sccache \
+    RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+
+# ── Shared Rust workspace build ──────────────────────────────────────────────
+FROM rust-base AS rust-builder
+ARG TARGETARCH
+ARG RUST_BUILD_PROFILE=release
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+# Embedded by centaur-sandbox-agent-k8s (installed from a chart hook).
+COPY contrib/chart/charts/agent-sandbox/crds/ contrib/chart/charts/agent-sandbox/crds/
+# Embedded with include_bytes!/include_str! by the Rust Console.
+COPY services/console/public/assets/oauth-page/ services/console/public/assets/oauth-page/
+COPY services/console/public/icon.svg services/console/public/icon.svg
+# No DATABASE_URL is required at build time: centaur-session-sqlx only uses
+# sqlx::migrate! (compile-time file embedding), not the query-checking macros.
+RUN --mount=type=cache,id=rust-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=rust-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=rust-sccache-${TARGETARCH},target=/var/cache/sccache,sharing=locked \
+    case "$RUST_BUILD_PROFILE" in \
+      release) profile_flag="--release"; out_dir="target/release" ;; \
+      debug|dev) profile_flag=""; out_dir="target/debug" ;; \
+      *) echo "unsupported RUST_BUILD_PROFILE=$RUST_BUILD_PROFILE" >&2; exit 2 ;; \
+    esac && \
+    cargo build $profile_flag --locked \
+      -p centaur-api-server \
+      -p centaur-company-context \
+      -p centaur-proxy-sync \
+      -p centaur-codemode \
+      -p centaur-token-broker \
+      -p centaur-brain \
+      -p centaur-hand && \
+    cp \
+      "${out_dir}/centaur-api-server" \
+      "${out_dir}/centaur-company-context" \
+      "${out_dir}/centaur-proxy-sync" \
+      "${out_dir}/centaur-codemode" \
+      "${out_dir}/centaur-token-broker" \
+      "${out_dir}/centaur-brain" \
+      "${out_dir}/centaur-hand" \
+      /usr/local/bin/ && \
+    sccache --show-stats
+
+# ── Shared minimal Debian runtime base ───────────────────────────────────────
+FROM debian:bookworm-slim AS debian-base
+ARG TARGETARCH
+RUN --mount=type=cache,id=debian-runtime-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=debian-runtime-apt-lib-${TARGETARCH},target=/var/lib/apt,sharing=locked \
+    printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Target: api-rs ───────────────────────────────────────────────────────────
+# Build the Console SPA: the shell and hashed assets into
+# services/console/public/spa. The runtime image serves both from disk; api-rs
+# embeds no web bundle. Only executed when building `--target api-rs`.
+FROM docker.io/library/node:25-slim AS console-web
+WORKDIR /repo
+RUN --mount=type=cache,target=/root/.npm,sharing=locked \
+    npm install -g pnpm@10.34.9
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches/ patches/
+COPY services/console/web/package.json services/console/web/package.json
+RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
+    pnpm install --filter @centaur/console-web --frozen-lockfile
+COPY services/console/web/ services/console/web/
+RUN pnpm -C services/console/web build \
+    && find services/console/public/spa/assets -type f -name '*.map' -delete \
+    && test -f services/console/public/spa/index.html
+
+FROM debian-base AS api-rs
+ARG TARGETARCH
+RUN --mount=type=cache,id=debian-runtime-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=debian-runtime-apt-lib-${TARGETARCH},target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends curl git \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /usr/share/info
+COPY --from=rust-builder /usr/local/bin/centaur-api-server /usr/local/bin/centaur-api-server
+WORKDIR /app
+# api-rs discovers tool secret metadata from pyproject.toml at startup so it can
+# register the full tool secret set with iron-control before sandboxes claim.
+COPY tools/ /app/tools/
+# No Python runs here: the workflow discovery service and workflow-host
+# sandboxes run workflow code from the agent image.
+# The built Console web app and the root public files its shell fetches. Source
+# maps are removed in the console-web stage. Only the Console shell route serves
+# index.html, with the CSP; /spa/assets serves the assets directory alone.
+COPY --from=console-web /repo/services/console/public/spa/ /app/services/console/public/spa/
+COPY services/console/public/icon-dark.svg \
+     services/console/public/icon-light.svg \
+     services/console/public/robots.txt \
+     /app/services/console/public/
+# The Console static paths default to a checkout; the image points them at the
+# baked copies above. Override any of them through apiRs.extraEnv when needed.
+ENV CENTAUR_CONSOLE_SPA_SHELL=/app/services/console/public/spa/index.html
+ENV CENTAUR_CONSOLE_SPA_ASSETS=/app/services/console/public/spa/assets
+ENV CENTAUR_CONSOLE_PUBLIC_ROOT=/app/services/console/public
+# Infra + harness auth secrets are embedded in the binary at compile time
+# (include_str! of the in-crate infra.yaml); tool secrets are discovered from
+# /app/tools plus any mounted overlay tools.
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/centaur-api-server"]
+
+# ── Target: company-context ──────────────────────────────────────────────────
+# Debian's pandoc predates the pptx and xlsx readers. The release binary is
+# static, so it is fetched on the build platform for the target architecture.
+# Only executed when building `--target company-context`.
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS pandoc
+ARG PANDOC_VERSION=3.14
+ARG TARGETARCH
+ARG BUILDARCH
+RUN --mount=type=cache,id=debian-runtime-apt-cache-${BUILDARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=debian-runtime-apt-lib-${BUILDARCH},target=/var/lib/apt,sharing=locked \
+    printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN case "$TARGETARCH" in \
+      amd64) checksum=c5f4720cdefb3f7bdc5d07202ef579feef0d1370773c873804dd8fdaa8c4f1b8 ;; \
+      arm64) checksum=c692f3d78a415741bbbac4cdbbbe26fa7edca1f43d2301b982fbf4009cc8cf7f ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 2 ;; \
+    esac && \
+    archive="pandoc-${PANDOC_VERSION}-linux-${TARGETARCH}.tar.gz" && \
+    curl --fail --location --silent --show-error \
+      --retry 5 --retry-delay 2 --retry-all-errors \
+      --output "/tmp/${archive}" \
+      "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/${archive}" && \
+    echo "${checksum}  /tmp/${archive}" | sha256sum --check - && \
+    tar --extract --gzip --file "/tmp/${archive}" --strip-components=2 \
+      --directory /usr/local/bin "pandoc-${PANDOC_VERSION}/bin/pandoc" && \
+    rm "/tmp/${archive}"
+
+FROM debian-base AS company-context
+ARG TARGETARCH
+RUN --mount=type=cache,id=debian-runtime-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=debian-runtime-apt-lib-${TARGETARCH},target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends poppler-utils \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=pandoc /usr/local/bin/pandoc /usr/local/bin/pandoc
+COPY --from=rust-builder /usr/local/bin/centaur-company-context /usr/local/bin/centaur-company-context
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/centaur-company-context"]
+
+# ── Target: proxy-sync ───────────────────────────────────────────────────────
+FROM debian-base AS proxy-sync
+COPY --from=rust-builder /usr/local/bin/centaur-proxy-sync /usr/local/bin/centaur-proxy-sync
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/centaur-proxy-sync"]
+
+# ── Target: token-broker ─────────────────────────────────────────────────────
+FROM debian-base AS token-broker
+COPY --from=rust-builder /usr/local/bin/centaur-token-broker /usr/local/bin/centaur-token-broker
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/centaur-token-broker"]
+
+# ── Target: brain ────────────────────────────────────────────────────────────
+FROM debian-base AS brain
+COPY --from=rust-builder /usr/local/bin/centaur-brain /usr/local/bin/centaur-brain
+USER 65532:65532
+EXPOSE 8790
+ENTRYPOINT ["/usr/local/bin/centaur-brain"]
+
+# ── Target: codemode ─────────────────────────────────────────────────────────
+FROM debian-base AS codemode
+ARG TARGETARCH
+RUN --mount=type=cache,id=debian-runtime-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=debian-runtime-apt-lib-${TARGETARCH},target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends poppler-utils \
+    && rm -rf /var/lib/apt/lists/*
+RUN groupadd --gid 1001 agent \
+    && useradd --uid 1001 --gid 1001 --create-home --home-dir /home/agent --shell /bin/bash agent
+COPY --from=rust-builder /usr/local/bin/centaur-codemode /usr/local/bin/centaur-codemode
+COPY --chown=1001:1001 connectors/ /opt/centaur/connectors/
+ENV HOME=/home/agent \
+    CENTAUR_CODEMODE_CONNECTORS=/opt/centaur/connectors
+WORKDIR /home/agent
+USER agent
+ENTRYPOINT ["centaur-codemode"]
+CMD ["serve"]
+
+# ── Target: hand ─────────────────────────────────────────────────────────────
+FROM ubuntu:24.04 AS hand
+ARG TARGETARCH
+ARG DEBIAN_FRONTEND=noninteractive
+RUN --mount=type=cache,id=hand-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=hand-apt-lib-${TARGETARCH},target=/var/lib/apt,sharing=locked \
+    printf '%s\n' "Acquire::Retries \"5\";" "Acquire::http::Timeout \"30\";" "Acquire::https::Timeout \"30\";" > /etc/apt/apt.conf.d/80-network-retries \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash ca-certificates curl git jq less procps ripgrep tini unzip xz-utils \
+    && curl --fail --location --silent --show-error \
+        --output /usr/share/keyrings/githubcli-archive-keyring.gpg \
+        https://cli.github.com/packages/githubcli-archive-keyring.gpg \
+    && chmod 0644 /usr/share/keyrings/githubcli-archive-keyring.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
+        > /etc/apt/sources.list.d/github-cli.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends gh \
+    && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /usr/share/info
+
+RUN groupadd --gid 1001 agent \
+    && useradd --uid 1001 --gid 1001 --create-home --home-dir /home/agent --shell /bin/bash agent \
+    && install --directory --owner=agent --group=agent \
+        /home/agent/workspace /home/agent/.centaur /etc/centaur-hand
+
+# Git is forced to HTTPS so a clone never tries an SSH key the hand does not
+# have, and gh delegates GitHub credentials to the sidecar proxy.
+RUN printf '%s\n' \
+    '[url "https://github.com/"]' \
+    '    insteadOf = git@github.com:' \
+    '    insteadOf = ssh://git@github.com/' \
+    '[credential "https://github.com"]' \
+    '    helper = !gh auth git-credential' \
+    > /etc/gitconfig
+
+COPY --from=rust-builder /usr/local/bin/centaur-hand /usr/local/bin/centaur-hand
+# The model reads ~/AGENTS.md after checkout; derived images append to it.
+COPY --chown=agent:agent services/hand/AGENTS.md /home/agent/AGENTS.md
+COPY --chmod=755 services/hand/entrypoint.sh /entrypoint.sh
+
+# Plain output: color escapes only cost the model tokens.
+ENV HOME=/home/agent \
+    NO_COLOR=1 \
+    PY_COLORS=0
+WORKDIR /home/agent/workspace
+USER agent
+EXPOSE 7070 7071
+ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]

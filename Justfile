@@ -86,28 +86,28 @@ build-one service:
     esac
 
 _build-api-rs:
-    {{docker_build}} -t centaur-api-rs:latest -f services/api-rs/Dockerfile .
+    {{docker_build}} --target api-rs -t centaur-api-rs:latest -f Dockerfile.rust .
 
 _build-company-context:
-    {{docker_build}} -t centaur-company-context:latest -f services/company-context/Dockerfile .
+    {{docker_build}} --target company-context -t centaur-company-context:latest -f Dockerfile.rust .
 
 _build-proxy-sync:
-    {{docker_build}} -t centaur-proxy-sync:latest -f services/proxy-sync/Dockerfile .
+    {{docker_build}} --target proxy-sync -t centaur-proxy-sync:latest -f Dockerfile.rust .
 
 _build-codemode:
-    {{docker_build}} -t centaur-codemode:latest -f services/codemode/Dockerfile .
+    {{docker_build}} --target codemode -t centaur-codemode:latest -f Dockerfile.rust .
 
 _build-hand:
-    {{docker_build}} -t centaur-hand:latest -f services/hand/Dockerfile .
+    {{docker_build}} --target hand -t centaur-hand:latest -f Dockerfile.rust .
 
 _build-chart-renderer:
     {{docker_build}} -t centaur-chart-renderer:latest -f services/chart-renderer/Dockerfile .
 
 _build-token-broker:
-    {{docker_build}} -t centaur-token-broker:latest -f services/token-broker/Dockerfile .
+    {{docker_build}} --target token-broker -t centaur-token-broker:latest -f Dockerfile.rust .
 
 _build-brain:
-    {{docker_build}} -t centaur-brain:latest -f services/brain/Dockerfile .
+    {{docker_build}} --target brain -t centaur-brain:latest -f Dockerfile.rust .
 
 _build-iron-proxy:
     {{docker_build}} -t centaur-iron-proxy:latest -f services/iron-proxy/Dockerfile .
