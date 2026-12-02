@@ -849,11 +849,13 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>) -> ClaudeHarness {
     let base = base_url.map_or("https://api.anthropic.com/v1", |url| {
         url.trim_end_matches('/')
     });
-    ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key)).configure(
-        move |builder| {
+    // Without direct tools nanocode runs Claude in Code Mode only, which
+    // drops the brain's direct-only tools and sends the model none.
+    ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key))
+        .direct_tools_for(|_| true)
+        .configure(move |builder| {
             Ok(builder.environment(
                 ClaudeEnvironment::new().project_instructions(instructions.to_string()),
             ))
-        },
-    )
+        })
 }

@@ -1319,4 +1319,90 @@ mod tests {
             assert_eq!(events.status(), StatusCode::UNAUTHORIZED, "{header:?}");
         }
     }
+
+    /// A Claude turn offers the brain's tools as direct tools. Without them
+    /// nanocode puts the agent in Code Mode and sends no tools at all, so the
+    /// model writes its `exec` calls out as text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claude_turn_sends_the_brain_tools() {
+        use axum::{extract::State as Shared, response::IntoResponse};
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        async fn messages(
+            Shared(bodies): Shared<Bodies>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            bodies.lock().unwrap().push(body);
+            let events = [
+                (
+                    "message_start",
+                    json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": 0}),
+                ),
+                (
+                    "message_delta",
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+                ),
+                ("message_stop", json!({"type": "message_stop"})),
+            ];
+            let stream = events
+                .into_iter()
+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+        let bodies = Bodies::default();
+        let model = Router::new()
+            .route("/v1/messages", post(messages))
+            .with_state(std::sync::Arc::clone(&bodies));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, model).await });
+        let brain = brain_with(&model_url, "http://127.0.0.1:9", None).await;
+        let thread = "slack:T:C:77";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_1",
+                    "input_line": {"type": "user", "model": "claude-opus-5-5", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    "tool_token": token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::timeout(Duration::from_secs(30), events(&brain, thread, "exe_1"))
+            .await
+            .expect("the Claude turn finishes");
+
+        let bodies = bodies.lock().unwrap();
+        let request = bodies.first().expect("the turn reaches the model");
+        let tools: Vec<&str> = request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+        assert!(
+            !request["messages"]
+                .to_string()
+                .contains("upgraded to Code Mode"),
+            "{request}"
+        );
+    }
 }
