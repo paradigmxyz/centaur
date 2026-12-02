@@ -11,15 +11,11 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
     && apt-get update && apt-get install -y --no-install-recommends \
     openssh-client git curl wget ca-certificates gnupg lsb-release sudo \
     build-essential pkg-config cmake ninja-build \
-    ffmpeg ghostscript dvisvgm file \
+    ffmpeg file \
     libssl-dev libclang-dev protobuf-compiler \
-    libcairo2-dev libpango1.0-dev \
     ripgrep fd-find jq tree tmux unzip xz-utils gettext-base vim \
     postgresql-client libpq-dev \
     python3 python3-pip python3-venv python3-dev \
-    texlive texlive-latex-base texlive-latex-extra \
-    texlive-latex-recommended texlive-fonts-recommended \
-    texlive-plain-generic texlive-science tipa cm-super \
     procps htop \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /usr/share/doc /usr/share/man /usr/share/info
@@ -209,7 +205,6 @@ ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin
 
 ARG FOUNDRY_VERSION=v1.9.0
 ARG AMP_CLI_VERSION=0.0.1794945632-gf6a800
-ARG MANIM_VERSION=0.22.1
 ARG BUN_VERSION=bun-v1.4.4
 ARG OMP_VERSION=19.1.1
 
@@ -246,9 +241,6 @@ RUN set -eux; \
       "@oh-my-pi/pi-natives-${omp_platform}@${OMP_VERSION}"; \
     rm -rf "$HOME/.bun/install/cache"; \
     omp --version | grep -Fx "omp/${OMP_VERSION}"
-RUN --mount=type=cache,target=/home/agent/.cache/uv,uid=1001,gid=1001,sharing=locked \
-    uv tool install "manim==${MANIM_VERSION}" \
-    && manim --version
 RUN curl -L https://foundry.paradigm.xyz | bash \
     && /home/agent/.foundry/bin/foundryup --install ${FOUNDRY_VERSION} \
     && for bin in forge cast anvil chisel; do \
