@@ -115,10 +115,12 @@ function base(ctx: Ctx): string {
 }
 
 function headers(ctx: Ctx): Record<string, string> {
-  const value: Record<string, string> = { "content-type": "application/json" };
-  // Behind iron-proxy `Authorization` is replaced on the wire; locally the key comes from the env.
-  if (ctx.env.OPENAI_API_KEY) value["Authorization"] = `Bearer ${ctx.env.OPENAI_API_KEY}`;
-  return value;
+  // Behind iron-proxy `OPENAI_API_KEY` is replaced on the wire; locally the key comes from the env.
+  const key = ctx.env.OPENAI_API_KEY || "OPENAI_API_KEY";
+  return {
+    "content-type": "application/json",
+    Authorization: `Bearer ${key}`,
+  };
 }
 
 /** OpenAI errors are `{ error: { message } }`; fall back to the raw body. */
