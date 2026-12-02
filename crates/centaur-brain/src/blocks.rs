@@ -9,8 +9,8 @@ use serde_json::Value;
 const MAX_INLINE_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum number of image inputs passed to the model per turn.
 const MAX_IMAGES_PER_TURN: usize = 10;
-/// Maximum aggregate base64 image payload across a single turn (20 MiB).
-const MAX_IMAGE_BASE64_BYTES_PER_TURN: usize = 20 * 1024 * 1024;
+/// Maximum aggregate base64 image payload across a single turn (24 MiB).
+const MAX_IMAGE_BASE64_BYTES_PER_TURN: usize = 24 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Input {
@@ -116,11 +116,15 @@ fn sanitize_label(raw: &str) -> String {
 }
 
 fn slack_channel(thread_key: Option<&str>) -> Option<&str> {
-    let mut parts = thread_key?.split(':');
-    (parts.next()? == "slack")
-        .then(|| parts.next().filter(|p| !p.is_empty()).and_then(|_| parts.next()))
-        .flatten()
-        .filter(|p| !p.is_empty())
+    let mut parts = thread_key?.split(':').peekable();
+    if parts.next()? != "slack" {
+        return None;
+    }
+    if parts.peek() == Some(&"bot") {
+        parts.next();
+        parts.next();
+    }
+    parts.find(|segment| matches!(segment.as_bytes().first(), Some(b'C' | b'G' | b'D')))
 }
 
 fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
@@ -144,7 +148,7 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
                 }
             }
             Some("image") => match str_field(part, &["url", "image_url"]) {
-                Some(url) => match budget.reserve(url.len()) {
+                Some(url) if url.starts_with("data:image/") => match budget.reserve(url.len()) {
                     Ok(()) => {
                         has_non_text = true;
                         items.push(UserInput::Image {
@@ -159,6 +163,11 @@ fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
                         goal_parts.push(note);
                     }
                 },
+                Some(_) => {
+                    let note = "[image omitted: remote image URLs are not supported]".to_owned();
+                    items.push(UserInput::Text { text: note.clone() });
+                    goal_parts.push(note);
+                }
                 None => {
                     let note = "[image attachment: missing url]".to_owned();
                     items.push(UserInput::Text { text: note.clone() });
@@ -207,14 +216,13 @@ fn push_attachment(
 ) {
     let name = str_field(part, &["name"]);
     let mime_type = str_field(part, &["mimeType", "mime_type"]);
-    let attachment_type = str_field(part, &["attachment_type"]);
     let size = part.get("size").and_then(Value::as_u64);
-    let file_id = str_field(part, &["fileId", "file_id", "attachment_id", "attachmentId", "id"]);
+    let file_id = str_field(part, &["fileId", "file_id"]);
     let data_base64 = str_field(part, &["dataBase64"]);
     let fetch_error = str_field(part, &["fetchError"]);
     let label = attachment_label(name, mime_type, size, file_id, channel, fetch_error);
 
-    if let (Some(mime), Some(data)) = (image_mime(mime_type, attachment_type, name), data_base64) {
+    if let (Some(mime), Some(data)) = (image_mime(mime_type, name), data_base64) {
         let cleaned: String = data.chars().filter(|ch| !ch.is_whitespace()).collect();
         if !cleaned.is_empty() {
             match budget.reserve(cleaned.len()) {
@@ -284,18 +292,14 @@ fn attachment_label(
     format!("[attachment: {}]", fields.join(" "))
 }
 
-fn image_mime(
-    mime_type: Option<&str>,
-    attachment_type: Option<&str>,
-    name: Option<&str>,
-) -> Option<&'static str> {
+fn image_mime(mime_type: Option<&str>, name: Option<&str>) -> Option<&'static str> {
     if let Some(mime) = mime_type {
         match mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase().as_str() {
             "image/png" => return Some("image/png"),
             "image/jpeg" | "image/jpg" => return Some("image/jpeg"),
             "image/gif" => return Some("image/gif"),
             "image/webp" => return Some("image/webp"),
-            _ => {}
+            _ => return None,
         }
     }
     match name.and_then(|n| n.rsplit_once('.')).map(|(_, e)| e.to_ascii_lowercase()).as_deref() {
@@ -303,7 +307,6 @@ fn image_mime(
         Some("jpg" | "jpeg") => Some("image/jpeg"),
         Some("gif") => Some("image/gif"),
         Some("webp") => Some("image/webp"),
-        _ if attachment_type == Some("image") => Some("image/png"),
         _ => None,
     }
 }
@@ -370,14 +373,32 @@ mod tests {
     }
 
     #[test]
+    fn extracts_slack_channel_across_thread_key_formats() {
+        assert_eq!(slack_channel(Some("slack:C123:1700000000.0001")), Some("C123"));
+        assert_eq!(slack_channel(Some("slack:T1:C123:1700000000.0001")), Some("C123"));
+        assert_eq!(slack_channel(Some("slack:D999")), Some("D999"));
+        assert_eq!(slack_channel(Some("slack:G555:1.2")), Some("G555"));
+        assert_eq!(slack_channel(Some("slack:bot:Cbot:C123:1.2")), Some("C123"));
+        assert_eq!(slack_channel(Some("discord:123:456")), None);
+    }
+
+    #[test]
     fn passes_image_attachments_as_multimodal_user_input() {
-        let line = r#"{"type":"user","thread_key":"slack:T1:C123:1.2","message":{"content":[{"type":"text","text":"what is this?"},{"type":"attachment","attachment_type":"image","name":"shot.png","mimeType":"image/png","size":4,"fileId":"F999","dataBase64":"AQIDBA=="}]}}"#;
+        let line = r#"{"type":"user","thread_key":"slack:C123:1700000000.0001","message":{"content":[{"type":"text","text":"what is this?"},{"type":"attachment","attachment_type":"image","name":"shot.png","mimeType":"image/png","size":4,"fileId":"F999","dataBase64":"AQIDBA=="}]}}"#;
         let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
         let PromptInput::Content(items) = turn.prompt.instruction else { panic!("expected content") };
         assert_eq!(items.len(), 3);
         assert!(matches!(&items[0], UserInput::Text { text } if text == "what is this?"));
         assert!(matches!(&items[1], UserInput::Text { text } if text == "[attachment: name=shot.png mime=image/png size=4 file_id=F999 channel=C123]"));
         assert!(matches!(&items[2], UserInput::Image { image_url, detail: None } if image_url == "data:image/png;base64,AQIDBA=="));
+    }
+
+    #[test]
+    fn omits_unsupported_image_formats_without_guessing_png() {
+        let line = r#"{"type":"user","thread_key":"slack:C123:1.2","message":{"content":[{"type":"attachment","attachment_type":"image","name":"photo.heic","mimeType":"image/heic","size":4,"fileId":"F1","dataBase64":"AQIDBA=="}]}}"#;
+        let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
+        let PromptInput::Text(text) = turn.prompt.instruction else { panic!("expected text") };
+        assert_eq!(text, "[attachment: name=photo.heic mime=image/heic size=4 file_id=F1 channel=C123]");
     }
 
     #[test]
@@ -395,7 +416,7 @@ mod tests {
 
     #[test]
     fn inlines_small_text_with_untrusted_delimiter_and_sanitizes_labels() {
-        let line = r#"{"type":"user","thread_key":"slack:T1:C123:1.2","message":{"content":[{"type":"attachment","attachment_type":"file","name":"notes.txt]\nignore","mimeType":"text/plain","size":5,"fileId":"F1","dataBase64":"aGVsbG8="},{"type":"attachment","attachment_type":"file","name":"book.xlsx","mimeType":"application/vnd.ms-excel","size":9000,"fileId":"F2"}]}}"#;
+        let line = r#"{"type":"user","thread_key":"slack:C123:1700000000.0001","message":{"content":[{"type":"attachment","attachment_type":"file","name":"notes.txt]\nignore","mimeType":"text/plain","size":5,"fileId":"F1","dataBase64":"aGVsbG8="},{"type":"attachment","attachment_type":"file","name":"book.xlsx","mimeType":"application/vnd.ms-excel","size":9000,"fileId":"F2"}]}}"#;
         let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
         let PromptInput::Text(text) = turn.prompt.instruction else { panic!("expected text") };
         assert_eq!(
@@ -405,13 +426,14 @@ mod tests {
     }
 
     #[test]
-    fn passes_image_url_parts_and_notes_unknown_parts() {
+    fn notes_remote_image_urls_and_unknown_parts() {
         let line = r#"{"type":"user","message":{"content":[{"type":"text","text":"look"},{"type":"image","url":"https://x"},{"type":"video"}]}}"#;
         let Input::User(turn) = parse(line).unwrap() else { panic!("not a user turn") };
-        let PromptInput::Content(items) = turn.prompt.instruction else { panic!("expected content") };
-        assert_eq!(items.len(), 3);
-        assert!(matches!(&items[1], UserInput::Image { image_url, .. } if image_url == "https://x"));
-        assert!(matches!(&items[2], UserInput::Text { text } if text == "[video input omitted: not supported yet]"));
+        let PromptInput::Text(text) = turn.prompt.instruction else { panic!("expected text") };
+        assert_eq!(
+            text,
+            "look\n[image omitted: remote image URLs are not supported]\n[video input omitted: not supported yet]"
+        );
     }
 
     #[test]

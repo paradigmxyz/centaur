@@ -7685,13 +7685,7 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
                     else {
                         continue;
                     };
-                    let is_image = part
-                        .get("mimeType")
-                        .or_else(|| part.get("mime_type"))
-                        .and_then(Value::as_str)
-                        .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"))
-                        || part.get("attachment_type").and_then(Value::as_str) == Some("image");
-                    if is_image {
+                    if is_supported_brain_image_attachment(part) {
                         referenced_image_ids.insert(staged_id.to_owned());
                     }
                 }
@@ -7801,6 +7795,27 @@ fn fold_brain_input_lines(input_lines: Vec<String>) -> Vec<String> {
         }
     }
     remaining
+}
+
+fn is_supported_brain_image_attachment(part: &Value) -> bool {
+    if let Some(mime) = part
+        .get("mimeType")
+        .or_else(|| part.get("mime_type"))
+        .and_then(Value::as_str)
+    {
+        return matches!(
+            mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase().as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        );
+    }
+    matches!(
+        part.get("name")
+            .and_then(Value::as_str)
+            .and_then(|n| n.rsplit_once('.'))
+            .map(|(_, e)| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+    )
 }
 
 /// A `nanocode` input line is one blocks-protocol JSON object, exactly what
