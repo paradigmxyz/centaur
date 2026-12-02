@@ -123,28 +123,18 @@ without deleting its stored record.
 
 ## Control User Access
 
-Create a skill privately before granting access, so its instructions are never
-in the public catalog, then add readers and editors by exact Console user email
-or `usr_` OID:
+Owners grant access to a skill they own by exact Console user email or `usr_`
+OID. Create the skill with `--visibility private` first so it is never public:
 
 ```bash
-centaur-skills create team-runbook --private \
-  --description "Team runbook." --instructions-file instructions.md
 centaur-skills add-reader skl_example teammate@example.com
-centaur-skills add-editor skl_example editor@example.com
 centaur-skills readers skl_example
 centaur-skills remove-reader skl_example teammate@example.com
 ```
 
-Access comes from the Console user linked to the sandbox principal, so grants
-apply to that user's own sandboxes; a shared channel principal does not inherit
-the requesting user's grants. Builtin skills are unaffected.
-
-Grants are additive: a public skill stays visible to everyone, and removing a
-reader grant leaves a separate editor grant in place. To revoke all access to a
-private skill, remove both. Disabling a user or archiving the skill also ends
-access. Every catalog request rechecks access, but instructions an agent has
-already loaded cannot be recalled.
+Grants apply to sandboxes whose principal is linked to that Console user; a
+shared channel principal does not inherit the requester's grants. Reader and
+editor grants are independent, so revoking all access means removing both.
 
 ## Verify Builtin Skills
 

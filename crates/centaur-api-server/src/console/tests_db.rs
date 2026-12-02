@@ -125,7 +125,7 @@ impl Fixture {
              VALUES ($1, 'Example', $2, '{}', 'U12345678', $3, $4, $5, now(), now()) \
              RETURNING id",
         )
-        .bind(format!("{}-{kind}", self.name("principal")))
+        .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
         .bind(kind)
         .bind(team_id)
         .bind(console_user_id)
@@ -136,7 +136,7 @@ impl Fixture {
     }
 
     async fn proxy(&self, principal_id: i64) -> (i64, String) {
-        let name = self.name("sandbox");
+        let name = format!("{}-{}", self.name("sandbox"), unique());
         let id = sqlx::query_scalar(
             "INSERT INTO proxies \
                 (name, bearer_token_hash, principal_id, principal_assigned_at, created_at, updated_at) \
@@ -182,7 +182,15 @@ fn app(fixture: &Fixture) -> Router {
                 Some("https://console.example.test"),
             )
             .unwrap()
-            .unwrap(),
+            .unwrap()
+            .with_sandbox_jwt(
+                SandboxJwtConfig::new(
+                    JWT_SECRET,
+                    crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                    crate::auth::SANDBOX_TOKEN_ISSUER,
+                )
+                .unwrap(),
+            ),
         );
     build_router_with_app_state(state)
 }
@@ -2215,30 +2223,6 @@ async fn console_can_delete_oauth_token_secret() {
 // Skill read grants
 // ---------------------------------------------------------------------------
 
-/// A full router whose sandbox tokens verify with [`JWT_SECRET`].
-fn skills_app(fixture: &Fixture) -> Router {
-    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
-        .with_console_db(fixture.pool.clone())
-        .with_console_write_db(fixture.pool.clone())
-        .with_console_session(
-            ConsoleSessionConfig::from_settings(
-                Some(SESSION_SECRET),
-                Some("https://console.example.test"),
-            )
-            .unwrap()
-            .unwrap()
-            .with_sandbox_jwt(
-                SandboxJwtConfig::new(
-                    JWT_SECRET,
-                    crate::auth::SANDBOX_TOKEN_AUDIENCE,
-                    crate::auth::SANDBOX_TOKEN_ISSUER,
-                )
-                .unwrap(),
-            ),
-        );
-    build_router_with_app_state(state)
-}
-
 /// A non-admin Console user who can sign in with [`PASSWORD`], and the bearer
 /// header of a sandbox linked to them.
 struct SkillUser {
@@ -2250,39 +2234,10 @@ struct SkillUser {
 impl Fixture {
     async fn skill_user(&self, label: &str) -> SkillUser {
         let email = format!("{label}-{}@example.com", self.unique);
-        let id = insert_user(
-            &self.pool,
-            &email,
-            "active",
-            false,
-            Some(hash(PASSWORD, 4).unwrap().as_str()),
-        )
-        .await;
-        let principal = sqlx::query_scalar(
-            "INSERT INTO principals \
-                (foreign_id, name, kind, labels, slack_user_id, console_user_id, \
-                 created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Example', 'slack_dm', '{}', 'U12345678', $2, $3, now(), now()) \
-             RETURNING id",
-        )
-        .bind(format!("{label}-{}", self.name("principal")))
-        .bind(id)
-        .bind(self.admin)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
-        let name = format!("{label}-{}", self.name("sandbox"));
-        let proxy: i64 = sqlx::query_scalar(
-            "INSERT INTO proxies \
-                (name, bearer_token_hash, principal_id, principal_assigned_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, now(), now(), now()) RETURNING id",
-        )
-        .bind(&name)
-        .bind(hex::encode(Sha256::digest(name.as_bytes())))
-        .bind(principal)
-        .fetch_one(&self.pool)
-        .await
-        .unwrap();
+        let password = hash(PASSWORD, 4).unwrap();
+        let id = insert_user(&self.pool, &email, "active", false, Some(&password)).await;
+        let principal = self.principal("slack_dm", None, id).await;
+        let (proxy, name) = self.proxy(principal).await;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let token = sandbox_token(
             JWT_SECRET,
@@ -2327,18 +2282,9 @@ async fn session_cookie(app: &Router, email: &str) -> String {
     cookie(&response).expect("sign-in sets a session cookie")
 }
 
-fn ids(body: &Value, key: &str) -> Vec<String> {
-    body["data"][key]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["id"].as_str().unwrap().to_owned())
-        .collect()
-}
-
-fn listed(body: &Value) -> Vec<String> {
-    body["data"]
-        .as_array()
+/// The `id` of each row in a JSON array.
+fn ids(rows: &Value) -> Vec<String> {
+    rows.as_array()
         .unwrap()
         .iter()
         .map(|row| row["id"].as_str().unwrap().to_owned())
@@ -2350,7 +2296,7 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    let app = skills_app(&fixture);
+    let app = app(&fixture);
     let owner = fixture.skill_user("owner").await;
     let reader = fixture.skill_user("reader").await;
     let editor = fixture.skill_user("editor").await;
@@ -2392,13 +2338,13 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
         .await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = json_body(response).await;
-        assert_eq!(ids(&body, "readers"), vec![reader.oid()]);
+        assert_eq!(ids(&body["data"]["readers"]), vec![reader.oid()]);
         assert_eq!(body["data"]["lock_version"].as_i64(), Some(version + 1));
     }
     let response = call(&app, Method::GET, &readers, &owner.sandbox, None).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        ids(&json_body(response).await, "readers"),
+        ids(&json_body(response).await["data"]["readers"]),
         vec![reader.oid()]
     );
 
@@ -2422,7 +2368,7 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
         None,
     )
     .await;
-    assert!(listed(&json_body(response).await).contains(&skill));
+    assert!(ids(&json_body(response).await["data"]).contains(&skill));
     let response = call(
         &app,
         Method::GET,
@@ -2431,7 +2377,7 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
         None,
     )
     .await;
-    assert_eq!(listed(&json_body(response).await), vec![skill.clone()]);
+    assert_eq!(ids(&json_body(response).await["data"]), vec![skill.clone()]);
     for identifier in [&skill, &name] {
         let response = call(
             &app,
@@ -2523,7 +2469,7 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
-        assert!(ids(&json_body(response).await, "readers").is_empty());
+        assert!(ids(&json_body(response).await["data"]["readers"]).is_empty());
     }
     sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
         .bind(reader.id)
@@ -2540,7 +2486,7 @@ async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_onl
         None,
     )
     .await;
-    assert!(listed(&json_body(response).await).is_empty());
+    assert!(ids(&json_body(response).await["data"]).is_empty());
 }
 
 #[tokio::test]
@@ -2548,7 +2494,7 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    let app = skills_app(&fixture);
+    let app = app(&fixture);
     let owner = fixture.skill_user("owner").await;
     let reader = fixture.skill_user("reader").await;
     let editor = fixture.skill_user("editor").await;
@@ -2575,8 +2521,8 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
     assert_eq!(response.status(), StatusCode::CREATED);
     let created = json_body(response).await;
     assert_eq!(created["data"]["visibility"], "private");
-    assert_eq!(ids(&created, "readers"), vec![reader.oid()]);
-    assert_eq!(ids(&created, "editors"), vec![editor.oid()]);
+    assert_eq!(ids(&created["data"]["readers"]), vec![reader.oid()]);
+    assert_eq!(ids(&created["data"]["editors"]), vec![editor.oid()]);
     let skill = created["data"]["id"].as_str().unwrap().to_owned();
     let path = format!("/api/v1/console/skills/{skill}");
 
@@ -2590,7 +2536,7 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
         None,
     )
     .await;
-    assert!(listed(&json_body(response).await).contains(&skill));
+    assert!(ids(&json_body(response).await["data"]).contains(&skill));
     let response = call(&app, Method::GET, &path, &reader_cookie, None).await;
     assert_eq!(response.status(), StatusCode::OK);
     let viewed = json_body(response).await;
@@ -2624,7 +2570,7 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
     let response = call(&app, Method::GET, &path, &owner_cookie, None).await;
     let current = json_body(response).await;
     assert_eq!(current["data"]["visibility"], "private");
-    assert_eq!(ids(&current, "readers"), vec![reader.oid()]);
+    assert_eq!(ids(&current["data"]["readers"]), vec![reader.oid()]);
 
     // An unavailable reader is rejected without saving anything.
     let response = call(
@@ -2652,7 +2598,7 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let saved = json_body(response).await;
-    assert!(ids(&saved, "readers").is_empty());
+    assert!(ids(&saved["data"]["readers"]).is_empty());
     assert_eq!(saved["data"]["instructions"], "Updated by editor");
     let response = call(&app, Method::GET, &path, &reader_cookie, None).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);

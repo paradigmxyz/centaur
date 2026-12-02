@@ -2231,6 +2231,17 @@ struct EditorPayload {
     status: String,
 }
 
+impl From<db::SkillUser> for EditorPayload {
+    fn from(user: db::SkillUser) -> Self {
+        Self {
+            id: user.oid(),
+            email: user.email,
+            name: user.name,
+            status: user.status,
+        }
+    }
+}
+
 /// `editor_management_payload`.
 #[derive(Serialize)]
 struct EditorManagementPayload {
@@ -2246,15 +2257,7 @@ async fn sandbox_editor_payload(
     let editors = db::skill_editors(pool, skill.id).await.map_err(internal)?;
     Ok(EditorManagementPayload {
         id: skill.oid(),
-        editors: editors
-            .into_iter()
-            .map(|editor| EditorPayload {
-                id: editor.oid(),
-                email: editor.email,
-                name: editor.name,
-                status: editor.status,
-            })
-            .collect(),
+        editors: editors.into_iter().map(EditorPayload::from).collect(),
         lock_version: skill.lock_version,
     })
 }
@@ -2276,15 +2279,7 @@ async fn sandbox_reader_payload(
     Ok(ReaderManagementPayload {
         id: skill.oid(),
         visibility: skill.visibility.clone(),
-        readers: readers
-            .into_iter()
-            .map(|reader| EditorPayload {
-                id: reader.oid(),
-                email: reader.email,
-                name: reader.name,
-                status: reader.status,
-            })
-            .collect(),
+        readers: readers.into_iter().map(EditorPayload::from).collect(),
         lock_version: skill.lock_version,
     })
 }
@@ -2605,51 +2600,13 @@ async fn sandbox_skills_readers(
     )))
 }
 
-/// The owner skill and the user a reader request names, or the response that
-/// refuses it. Adding resolves active users; removing resolves any user, so a
-/// disabled user's grant can still be revoked.
-async fn sandbox_reader_target(
-    pool: &sqlx::PgPool,
-    context: &SandboxContext,
-    id: &str,
-    data: &SkillEditorData,
-    adding: bool,
-) -> Result<Result<(db::Skill, db::SkillUser), Response>, ApiError> {
-    let (_, skill) = match sandbox_authored_skill(pool, context, id, false).await? {
-        Ok(found) => found,
-        Err(response) => return Ok(Err(response)),
-    };
-    let reference = match data.validate_fields() {
-        Ok(()) => data.user.trim(),
-        Err(errors) => return Ok(Err(invalid(errors))),
-    };
-    let reader = match sandbox_resolve_editor(pool, reference, adding).await? {
-        Ok(reader) => reader,
-        Err(response) => return Ok(Err(response)),
-    };
-    if adding && reader.id == skill.user_id {
-        let mut errors = FieldErrors::default();
-        errors.add("user", "is already the skill owner");
-        return Ok(Err(invalid(errors)));
-    }
-    Ok(Ok((skill, reader)))
-}
-
 async fn sandbox_skills_add_reader(
     State(state): State<AppState>,
     context: SandboxContext,
     Path(id): Path<String>,
     ConsoleData(data): ConsoleData<SkillEditorData>,
 ) -> Result<Response, ApiError> {
-    let pool = pool(&state)?;
-    let (skill, reader) = match sandbox_reader_target(&pool, &context, &id, &data, true).await? {
-        Ok(found) => found,
-        Err(response) => return Ok(response),
-    };
-    db::add_skill_reader(&pool, skill.id, reader.id)
-        .await
-        .map_err(internal)?;
-    sandbox_reloaded_readers(&pool, skill.id).await
+    sandbox_change_reader(&state, &context, &id, &data, true).await
 }
 
 /// Idempotent: revoking a grant the user does not hold succeeds.
@@ -2659,26 +2616,50 @@ async fn sandbox_skills_remove_reader(
     Path(id): Path<String>,
     ConsoleData(data): ConsoleData<SkillEditorData>,
 ) -> Result<Response, ApiError> {
-    let pool = pool(&state)?;
-    let (skill, reader) = match sandbox_reader_target(&pool, &context, &id, &data, false).await? {
+    sandbox_change_reader(&state, &context, &id, &data, false).await
+}
+
+/// Grant or revoke a read grant on an owned skill. Granting resolves active
+/// users only; revoking resolves any user, so a disabled user's grant can still
+/// be removed.
+async fn sandbox_change_reader(
+    state: &AppState,
+    context: &SandboxContext,
+    id: &str,
+    data: &SkillEditorData,
+    adding: bool,
+) -> Result<Response, ApiError> {
+    let pool = pool(state)?;
+    let (_, skill) = match sandbox_authored_skill(&pool, context, id, false).await? {
         Ok(found) => found,
         Err(response) => return Ok(response),
     };
-    db::remove_skill_reader(&pool, skill.id, reader.id)
-        .await
-        .map_err(internal)?;
-    sandbox_reloaded_readers(&pool, skill.id).await
-}
-
-async fn sandbox_reloaded_readers(
-    pool: &sqlx::PgPool,
-    skill_id: i64,
-) -> Result<Response, ApiError> {
-    let Some(skill) = db::skill_by_id(pool, skill_id).await.map_err(internal)? else {
+    let reference = match data.validate_fields() {
+        Ok(()) => data.user.trim(),
+        Err(errors) => return Ok(invalid(errors)),
+    };
+    let reader = match sandbox_resolve_editor(&pool, reference, adding).await? {
+        Ok(reader) => reader,
+        Err(response) => return Ok(response),
+    };
+    if adding {
+        if reader.id == skill.user_id {
+            let mut errors = FieldErrors::default();
+            errors.add("user", "is already the skill owner");
+            return Ok(invalid(errors));
+        }
+        db::add_skill_reader(&pool, skill.id, reader.id).await
+    } else {
+        db::remove_skill_reader(&pool, skill.id, reader.id)
+            .await
+            .map(|_| ())
+    }
+    .map_err(internal)?;
+    let Some(skill) = db::skill_by_id(&pool, skill.id).await.map_err(internal)? else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
     Ok(no_store(json_data(
-        sandbox_reader_payload(pool, &skill).await?,
+        sandbox_reader_payload(&pool, &skill).await?,
     )))
 }
 

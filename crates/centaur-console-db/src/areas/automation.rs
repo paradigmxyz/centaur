@@ -2083,14 +2083,6 @@ impl SkillAccess {
             Self::Readers => "skill_readers",
         }
     }
-
-    /// The form field an unavailable selection is reported under.
-    fn field(self) -> &'static str {
-        match self {
-            Self::Editors => "editors",
-            Self::Readers => "readers",
-        }
-    }
 }
 
 /// `skill.editors.active.order(:email)`.
@@ -2433,7 +2425,7 @@ pub async fn create_skill(
         None,
         &draft,
         (&name, &description, &content),
-        &unavailable(editors_invalid, readers_invalid),
+        (editors_invalid, readers_invalid),
     )
     .await?;
     let visibility = draft
@@ -2477,24 +2469,6 @@ pub async fn create_skill(
     skill_by_id(pool, id).await?.ok_or(SkillWriteError::Missing)
 }
 
-/// The access lists whose selection named an unavailable user.
-fn unavailable(editors: bool, readers: bool) -> Vec<SkillAccess> {
-    [
-        (editors, SkillAccess::Editors),
-        (readers, SkillAccess::Readers),
-    ]
-    .into_iter()
-    .filter_map(|(invalid, access)| invalid.then_some(access))
-    .collect()
-}
-
-fn errors_with_access(mut errors: FieldErrors, unavailable: &[SkillAccess]) -> FieldErrors {
-    for access in unavailable {
-        errors.add(access.field(), SKILL_EDITORS_UNAVAILABLE);
-    }
-    errors
-}
-
 /// The attributes a skill write stores: the draft's values, or the stored
 /// skill's where the draft leaves one out. A create has no stored skill, so an
 /// omitted attribute is blank.
@@ -2519,9 +2493,9 @@ async fn validated(
     skill_id: Option<i64>,
     draft: &SkillDraft,
     (name, description, content): (&str, &str, &str),
-    unavailable: &[SkillAccess],
+    (editors_invalid, readers_invalid): (bool, bool),
 ) -> SkillWriteResult<()> {
-    let errors = validate_skill(
+    let mut errors = validate_skill(
         executor,
         skill_id,
         SkillAttributes {
@@ -2532,11 +2506,14 @@ async fn validated(
         },
     )
     .await?;
-    if !errors.is_empty() || !unavailable.is_empty() {
-        return Err(SkillWriteError::Invalid(errors_with_access(
-            errors,
-            unavailable,
-        )));
+    if editors_invalid {
+        errors.add("editors", SKILL_EDITORS_UNAVAILABLE);
+    }
+    if readers_invalid {
+        errors.add("readers", SKILL_EDITORS_UNAVAILABLE);
+    }
+    if !errors.is_empty() {
+        return Err(SkillWriteError::Invalid(errors));
     }
     Ok(())
 }
@@ -2565,7 +2542,7 @@ pub async fn update_skill(
         Some(skill.id),
         &draft,
         (&name, &description, &content),
-        &unavailable(editors_invalid, readers_invalid),
+        (editors_invalid, readers_invalid),
     )
     .await?;
     let expected = draft.lock_version.unwrap_or(skill.lock_version);

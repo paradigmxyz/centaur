@@ -229,6 +229,23 @@ export async function unshare(args: { identifier: string }, ctx: Ctx): Promise<{
   };
 }
 
+/** Add or remove one user on a skill's editor or reader list. */
+async function changeAccess<T>(
+  ctx: Ctx,
+  args: { identifier: string; user: string },
+  access: "editors" | "readers",
+  method: "POST" | "DELETE",
+): Promise<T> {
+  const user = args.user.trim();
+  if (!user) throw new Error("user email or OID must not be empty");
+  return dataObject(
+    await request(ctx, `${skillPath(args.identifier)}/${access}`, {
+      method,
+      data: { data: { user } },
+    }),
+  );
+}
+
 /** List the editors of one visible skill by exact name or OID, with its current `lock_version`. */
 export async function list_editors(
   args: { identifier: string },
@@ -245,14 +262,7 @@ export async function add_editor(
   args: { identifier: string; user: string },
   ctx: Ctx,
 ): Promise<EditorList> {
-  const user = args.user.trim();
-  if (!user) throw new Error("user email or OID must not be empty");
-  return dataObject(
-    await request(ctx, `${skillPath(args.identifier)}/editors`, {
-      method: "POST",
-      data: { data: { user } },
-    }),
-  );
+  return changeAccess(ctx, args, "editors", "POST");
 }
 
 /**
@@ -263,14 +273,7 @@ export async function remove_editor(
   args: { identifier: string; user: string },
   ctx: Ctx,
 ): Promise<EditorList> {
-  const user = args.user.trim();
-  if (!user) throw new Error("user email or OID must not be empty");
-  return dataObject(
-    await request(ctx, `${skillPath(args.identifier)}/editors`, {
-      method: "DELETE",
-      data: { data: { user } },
-    }),
-  );
+  return changeAccess(ctx, args, "editors", "DELETE");
 }
 
 /** List the users granted read access to a skill the caller owns, by OID. Owner only. */
@@ -286,14 +289,7 @@ export async function add_reader(
   args: { identifier: string; user: string },
   ctx: Ctx,
 ): Promise<ReaderList> {
-  const user = args.user.trim();
-  if (!user) throw new Error("user email or OID must not be empty");
-  return dataObject(
-    await request(ctx, `${skillPath(args.identifier)}/readers`, {
-      method: "POST",
-      data: { data: { user } },
-    }),
-  );
+  return changeAccess(ctx, args, "readers", "POST");
 }
 
 /**
@@ -304,12 +300,5 @@ export async function remove_reader(
   args: { identifier: string; user: string },
   ctx: Ctx,
 ): Promise<ReaderList> {
-  const user = args.user.trim();
-  if (!user) throw new Error("user email or OID must not be empty");
-  return dataObject(
-    await request(ctx, `${skillPath(args.identifier)}/readers`, {
-      method: "DELETE",
-      data: { data: { user } },
-    }),
-  );
+  return changeAccess(ctx, args, "readers", "DELETE");
 }

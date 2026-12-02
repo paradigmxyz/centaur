@@ -92,15 +92,10 @@ def create(
     visibility: Annotated[
         SkillVisibility, typer.Option("--visibility", help="Who can discover and read the skill")
     ] = SkillVisibility.shared,
-    private: Annotated[
-        bool, typer.Option("--private", help="Shorthand for --visibility private")
-    ] = False,
 ) -> None:
     """Create a private or shared Console-authored skill."""
     resolved_instructions = _resolve_instructions(instructions, instructions_file, required=True)
     assert resolved_instructions is not None
-    if private:
-        visibility = SkillVisibility.private
     with get_client() as client:
         result = client.create(
             name, description, resolved_instructions, visibility=visibility.value
