@@ -21,6 +21,13 @@ pub enum IronControlError {
         resource: &'static str,
         ident: String,
     },
+    /// The turn named a linked requester (for Linear, the triggering Linear
+    /// user), but no eligible Console user has linked that account.
+    #[error("no Console user has linked {provider} account {subject}")]
+    RequesterNotLinked {
+        provider: &'static str,
+        subject: String,
+    },
     /// A Console write was rejected (validation, a missing referenced row, or
     /// bad input): what the Console API would answer with a 4xx.
     #[error("iron-control in-process {operation} failed: {message}")]

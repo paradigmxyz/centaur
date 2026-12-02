@@ -515,3 +515,216 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
     assert_eq!(labels["team"], "finance");
     assert_eq!(labels["managed-by"], "centaur");
 }
+
+/// Seeds the Console rows a linked Linear account is made of, and removes them
+/// again: the account's `provider_subject`, an enabled per-person Linear app,
+/// and one credential per `(user email, dead)` entry.
+struct LinkedLinear {
+    pool: PgPool,
+    unique: String,
+    subject: String,
+}
+
+impl LinkedLinear {
+    async fn new(pool: &PgPool, credentials: &[(&str, bool)]) -> Self {
+        let unique = unique();
+        let this = Self {
+            pool: pool.clone(),
+            subject: format!("lin-user-{unique}"),
+            unique,
+        };
+        let mut first_user = None;
+        let mut users = Vec::new();
+        for (label, _) in credentials {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO users (email, name, admin, status, created_at, updated_at) \
+                 VALUES ($1, $2, false, 'active', now(), now()) RETURNING id",
+            )
+            .bind(format!("linked-{label}-{}@example.com", this.unique))
+            .bind(format!("Linked {label}"))
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            first_user.get_or_insert(id);
+            users.push(id);
+        }
+        for (index, ((_, dead), user)) in credentials.iter().zip(users).enumerate() {
+            let app: i64 = sqlx::query_scalar(
+                "INSERT INTO oauth_apps (slug, provider, client_id, created_by_id, created_at, \
+                                         updated_at) \
+                 VALUES ($1, 'linear', 'client', $2, now(), now()) RETURNING id",
+            )
+            .bind(format!("linked-app-{index}-{}", this.unique))
+            .bind(first_user.unwrap())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO broker_credentials (oauth_app_id, created_by_id, provider_subject, \
+                                                 dead, token_endpoint, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, 'https://example.invalid/token', now(), now())",
+            )
+            .bind(app)
+            .bind(user)
+            .bind(&this.subject)
+            .bind(dead)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        this
+    }
+
+    fn metadata(&self) -> Value {
+        json!({"linear_user_id": self.subject, "linear_user_name": "Ada"})
+    }
+
+    async fn cleanup(&self) {
+        let like = format!("%{}%", self.unique);
+        for statement in [
+            "DELETE FROM principal_roles WHERE principal_id IN \
+             (SELECT p.id FROM principals p JOIN users u ON u.id = p.console_user_id \
+              WHERE u.email LIKE $1)",
+            "DELETE FROM principals WHERE console_user_id IN \
+             (SELECT id FROM users WHERE email LIKE $1)",
+            "DELETE FROM broker_credentials WHERE oauth_app_id IN \
+             (SELECT id FROM oauth_apps WHERE slug LIKE $1)",
+            "DELETE FROM oauth_apps WHERE slug LIKE $1",
+            // The `user-mcp` role keeps `created_by_id` pointing at the first
+            // user provisioned in the database, so that user stays.
+            "DELETE FROM users WHERE email LIKE $1 \
+             AND NOT EXISTS (SELECT 1 FROM roles WHERE roles.created_by_id = users.id)",
+        ] {
+            sqlx::query(statement)
+                .bind(&like)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn linked_linear_requester_resolves_to_the_console_user_principal() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let linked = LinkedLinear::new(&pool, &[("ada", false)]).await;
+    let (registrar, _, _) = registrar(&pool).await;
+
+    let requester = registrar
+        .register_requester("linear:issue-1:c:comment-1", Some(&linked.metadata()))
+        .await
+        .expect("resolve the linked requester")
+        .expect("a linked Linear user resolves");
+
+    assert!(requester.id.starts_with("prn_"), "{requester:?}");
+    assert_eq!(
+        requester.foreign_id.as_deref(),
+        Some(
+            centaur_console_db::areas::auth_pages::console_user_foreign_id(&format!(
+                "linked-ada-{}@example.com",
+                linked.unique
+            ))
+            .as_str()
+        )
+    );
+    // The principal is the Console user's, and resolving never upserts one
+    // under any other identity.
+    let (_, console_user) = sqlx::query_as::<_, (String, Option<i64>)>(
+        "SELECT foreign_id, console_user_id FROM principals WHERE foreign_id = $1",
+    )
+    .bind(requester.foreign_id.as_deref().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(console_user.is_some());
+    linked.cleanup().await;
+}
+
+#[tokio::test]
+async fn unlinked_ambiguous_and_dead_linear_requesters_are_typed_errors() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let (registrar, _, _) = registrar(&pool).await;
+
+    let none = LinkedLinear::new(&pool, &[]).await;
+    let two = LinkedLinear::new(&pool, &[("ada", false), ("grace", false)]).await;
+    let dead = LinkedLinear::new(&pool, &[("ada", true)]).await;
+    for linked in [&none, &two, &dead] {
+        let error = registrar
+            .register_requester("linear:issue-1", Some(&linked.metadata()))
+            .await
+            .expect_err("an account without one live link must not resolve");
+        assert!(
+            matches!(
+                &error,
+                IronControlError::RequesterNotLinked { provider: "linear", subject }
+                    if *subject == linked.subject
+            ),
+            "{error:?}"
+        );
+    }
+    // Neither lookup provisioned a principal.
+    let provisioned: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM principals p JOIN users u ON u.id = p.console_user_id \
+         WHERE u.email LIKE $1 OR u.email LIKE $2",
+    )
+    .bind(format!("%{}%", two.unique))
+    .bind(format!("%{}%", dead.unique))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(provisioned, 0);
+    for linked in [&none, &two, &dead] {
+        linked.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn linear_requester_database_failures_are_not_reported_as_unlinked() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let linked = LinkedLinear::new(&pool, &[("ada", false)]).await;
+    let broken = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&env::var("CONSOLE_DB_TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    broken.close().await;
+    let registrar = SessionRegistrar::new(IronControlClient::new(broken));
+
+    let error = registrar
+        .register_requester("linear:issue-1", Some(&linked.metadata()))
+        .await
+        .expect_err("a failed Console lookup must surface");
+
+    assert!(matches!(error, IronControlError::ConsoleDb(_)), "{error:?}");
+    linked.cleanup().await;
+}
+
+#[tokio::test]
+async fn linear_requester_metadata_is_ignored_off_linear_threads() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let linked = LinkedLinear::new(&pool, &[("ada", false)]).await;
+    let (registrar, _, _) = registrar(&pool).await;
+
+    for thread_key in [
+        "slack:T123:C123:1773364194.179929",
+        "console:9f1b7a3c-2d4e-4f6a-8b0c-1d2e3f4a5b6c",
+    ] {
+        assert!(
+            registrar
+                .register_requester(thread_key, Some(&linked.metadata()))
+                .await
+                .unwrap()
+                .is_none(),
+            "{thread_key}"
+        );
+    }
+    linked.cleanup().await;
+}

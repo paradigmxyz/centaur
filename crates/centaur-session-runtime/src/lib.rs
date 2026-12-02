@@ -2088,7 +2088,11 @@ impl SessionRuntime {
                 return Err(error);
             }
             let requester_principal_id = self
-                .resolve_requester_principal(thread_key, requester_metadata.as_ref())
+                .resolve_requester_principal(
+                    thread_key,
+                    Some(&execution.execution_id),
+                    requester_metadata.as_ref(),
+                )
                 .await;
             let desired_capabilities = match self
                 .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
@@ -2568,7 +2572,9 @@ impl SessionRuntime {
                 return None;
             }
         };
-        let requester = self.resolve_requester_principal(thread_key, metadata).await;
+        let requester = self
+            .resolve_requester_principal(thread_key, None, metadata)
+            .await;
         let grant = TurnGrant {
             principal: principal.to_owned(),
             fallback_principal: fallback_principal.map(ToOwned::to_owned),
@@ -3680,9 +3686,15 @@ impl SessionRuntime {
     /// the execute metadata. `None` for DM and non-Slack threads (the
     /// registrar decides) and on registrar failure: a broken requester lookup
     /// must degrade to today's requester-less turn, never fail the execution.
+    /// A named requester who has not linked their account also runs without
+    /// one, but records `session.requester_unresolved` so the ingress and
+    /// operators can see why the turn lacked that person's credentials.
+    /// `execution_id` is `Some` only for the turn's dispatch lookup, so the
+    /// Code Mode token's second lookup does not record the event twice.
     async fn resolve_requester_principal(
         &self,
         thread_key: &ThreadKey,
+        execution_id: Option<&str>,
         metadata: Option<&Value>,
     ) -> Option<String> {
         match self
@@ -3695,6 +3707,42 @@ impl SessionRuntime {
             .await
         {
             Ok(principal) => principal.map(|principal| principal.id),
+            Err(IronControlError::RequesterNotLinked { provider, subject }) => {
+                info!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_requester_not_linked",
+                    thread_key = %thread_key,
+                    execution_id,
+                    provider,
+                    "requester has not linked their account; proceeding without a requester"
+                );
+                if let Some(execution_id) = execution_id
+                    && let Err(error) = self
+                        .store
+                        .append_event(
+                            thread_key,
+                            Some(execution_id),
+                            "session.requester_unresolved",
+                            json!({
+                                "execution_id": execution_id,
+                                "reason": "not_linked",
+                                "provider": provider,
+                                "subject": subject,
+                            }),
+                        )
+                        .await
+                {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_requester_unresolved_event_failed",
+                        thread_key = %thread_key,
+                        execution_id,
+                        %error,
+                        "failed to record the unresolved requester"
+                    );
+                }
+                None
+            }
             Err(error) => {
                 warn!(
                     component = COMPONENT_SESSION_RUNTIME,
@@ -12960,6 +13008,205 @@ mod adoption_tests {
         assert_eq!(
             slack_requesters, 0,
             "non-Slack executes must not upsert a Slack requester principal"
+        );
+        reset_test_store(&store).await;
+    }
+
+    /// A Console user who linked the Linear account `subject` through an
+    /// enabled per-person Linear app; returns the user's email.
+    async fn link_linear_account(console: &sqlx::PgPool, unique: &str, subject: &str) -> String {
+        let email = format!("runtime-linked-{unique}@example.com");
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, name, admin, status, created_at, updated_at) \
+             VALUES ($1, 'Linked', false, 'active', now(), now()) RETURNING id",
+        )
+        .bind(&email)
+        .fetch_one(console)
+        .await
+        .unwrap();
+        let app: i64 = sqlx::query_scalar(
+            "INSERT INTO oauth_apps (slug, provider, client_id, created_by_id, created_at, \
+                                     updated_at) \
+             VALUES ($1, 'linear', 'client', $2, now(), now()) RETURNING id",
+        )
+        .bind(format!("runtime-linked-{unique}"))
+        .bind(user)
+        .fetch_one(console)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO broker_credentials (oauth_app_id, created_by_id, provider_subject, \
+                                             token_endpoint, created_at, updated_at) \
+             VALUES ($1, $2, $3, 'https://example.invalid/token', now(), now())",
+        )
+        .bind(app)
+        .bind(user)
+        .bind(subject)
+        .execute(console)
+        .await
+        .unwrap();
+        email
+    }
+
+    async fn unlink_linear_account(console: &sqlx::PgPool, unique: &str) {
+        let like = format!("runtime-linked-{unique}%");
+        let email_like = format!("{like}@example.com");
+        for (statement, pattern) in [
+            (
+                "DELETE FROM principal_roles WHERE principal_id IN \
+                 (SELECT p.id FROM principals p JOIN users u ON u.id = p.console_user_id \
+                  WHERE u.email LIKE $1)",
+                &email_like,
+            ),
+            (
+                "DELETE FROM principals WHERE console_user_id IN \
+                 (SELECT id FROM users WHERE email LIKE $1)",
+                &email_like,
+            ),
+            (
+                "DELETE FROM broker_credentials WHERE oauth_app_id IN \
+                 (SELECT id FROM oauth_apps WHERE slug LIKE $1)",
+                &like,
+            ),
+            ("DELETE FROM oauth_apps WHERE slug LIKE $1", &like),
+            // The `user-mcp` role keeps `created_by_id` pointing at the first
+            // user provisioned in the database, so that user stays.
+            (
+                "DELETE FROM users WHERE email LIKE $1 \
+                 AND NOT EXISTS (SELECT 1 FROM roles WHERE roles.created_by_id = users.id)",
+                &email_like,
+            ),
+        ] {
+            sqlx::query(statement)
+                .bind(pattern)
+                .execute(console)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn linked_linear_requester_binds_the_console_user_principal() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let Some((registrar, console)) = console_registrar().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let subject = format!("lin-user-{unique}");
+        let email = link_linear_account(&console, &unique, &subject).await;
+        let thread_key = ThreadKey::parse(format!("linear:issue-{unique}:c:comment-1")).unwrap();
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, _stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with_registrar(&store, backend.clone(), registrar);
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create session");
+
+        let execution = execute_with_metadata(
+            &runtime,
+            &thread_key,
+            json!({"linear_user_id": subject, "linear_user_name": "Ada"}),
+        )
+        .await;
+        store
+            .complete_execution(&execution.execution_id)
+            .await
+            .expect("complete execution");
+
+        let expected: i64 = sqlx::query_scalar(
+            "SELECT p.id FROM principals p JOIN users u ON u.id = p.console_user_id \
+             WHERE u.email = $1",
+        )
+        .bind(&email)
+        .fetch_one(&console)
+        .await
+        .expect("the linked user's principal was provisioned");
+        let spec = backend.created_specs().pop().expect("created cold spec");
+        assert_eq!(
+            spec.iron_control_requester_principal,
+            Some(centaur_console_db::oid("prn", expected))
+        );
+        assert!(
+            events(&store, &thread_key)
+                .await
+                .iter()
+                .all(|event| event.event_type != "session.requester_unresolved"),
+            "a resolved requester records no unresolved event"
+        );
+        unlink_linear_account(&console, &unique).await;
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unlinked_linear_requester_runs_without_a_requester_and_records_why() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let Some((registrar, _console)) = console_registrar().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let subject = format!("lin-ghost-{unique}");
+        let thread_key = ThreadKey::parse(format!("linear:issue-{unique}:c:comment-1")).unwrap();
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, _stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with_registrar(&store, backend.clone(), registrar);
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create session");
+
+        let execution = execute_with_metadata(
+            &runtime,
+            &thread_key,
+            json!({"linear_user_id": subject, "linear_user_name": "Ada"}),
+        )
+        .await;
+        store
+            .complete_execution(&execution.execution_id)
+            .await
+            .expect("complete execution");
+
+        let spec = backend.created_specs().pop().expect("created cold spec");
+        assert_eq!(spec.iron_control_requester_principal, None);
+        let unresolved = events(&store, &thread_key)
+            .await
+            .into_iter()
+            .find(|event| event.event_type == "session.requester_unresolved")
+            .expect("an unlinked requester is recorded on the thread");
+        assert_eq!(
+            unresolved.execution_id.as_deref(),
+            Some(execution.execution_id.as_str())
+        );
+        assert_eq!(
+            unresolved.payload,
+            json!({
+                "execution_id": execution.execution_id,
+                "reason": "not_linked",
+                "provider": "linear",
+                "subject": subject,
+            })
         );
         reset_test_store(&store).await;
     }

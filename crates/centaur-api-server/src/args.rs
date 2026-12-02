@@ -2174,7 +2174,8 @@ fn should_retry_iron_control_register(error: &RegisterError) -> bool {
     match error {
         RegisterError::Translate(_) => false,
         RegisterError::Control(IronControlError::PrincipalDerivation(_))
-        | RegisterError::Control(IronControlError::SessionPrincipalNotPreapproved { .. }) => false,
+        | RegisterError::Control(IronControlError::SessionPrincipalNotPreapproved { .. })
+        | RegisterError::Control(IronControlError::RequesterNotLinked { .. }) => false,
         RegisterError::Control(IronControlError::NotFound { .. })
         | RegisterError::Control(IronControlError::InProcess { .. }) => false,
         RegisterError::Control(IronControlError::ConsoleDb(error)) => {

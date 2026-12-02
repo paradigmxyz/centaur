@@ -123,7 +123,7 @@ pub async fn find_console_api_key(
     Ok(Some((key_id, console_user(&row)?)))
 }
 
-fn console_user(row: &sqlx::postgres::PgRow) -> Result<ConsoleUser> {
+pub(crate) fn console_user(row: &sqlx::postgres::PgRow) -> Result<ConsoleUser> {
     let status: String = row.try_get("status")?;
     Ok(ConsoleUser {
         id: row.try_get("id")?,
