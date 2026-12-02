@@ -629,6 +629,7 @@ dependencies = [
  "nanocode",
  "nanocode-executor",
  "nanocode-store-sql",
+ "nanocode-types-core",
  "reqwest",
  "serde",
  "serde_json",

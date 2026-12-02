@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 centaur-activity-summary.workspace = true
 centaur-codemode-protocol.workspace = true
 clap.workspace = true
@@ -16,6 +17,7 @@ harness-server = { path = "../harness-server" }
 nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "553d76ee73be6044fe27a8198c6f50d2e54fa202", default-features = false }
 nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "553d76ee73be6044fe27a8198c6f50d2e54fa202" }
 nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "553d76ee73be6044fe27a8198c6f50d2e54fa202" }
+nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "553d76ee73be6044fe27a8198c6f50d2e54fa202" }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

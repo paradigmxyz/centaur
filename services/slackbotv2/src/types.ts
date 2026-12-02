@@ -26,6 +26,7 @@ export type SlackbotV2ApiAttachment = {
   dataBase64Omitted?: string
   fetchError?: string
   fetchMetadata?: Record<string, string>
+  fileId?: string
   height?: number
   mimeType?: string
   name?: string

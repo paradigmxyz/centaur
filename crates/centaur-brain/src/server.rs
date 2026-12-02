@@ -4,7 +4,7 @@ use std::{convert::Infallible, time::Duration};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{
@@ -29,6 +29,8 @@ use crate::{
 
 /// Re-read the log at least this often, in case a wake-up was missed.
 const TAIL_POLL: Duration = Duration::from_secs(5);
+/// Maximum turn submission body size (allows inline base64 image attachments).
+const MAX_TURN_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -73,7 +75,10 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     let threads = Router::new()
         .route("/v1/threads/{thread_key}", get(status))
-        .route("/v1/threads/{thread_key}/turns", post(submit))
+        .route(
+            "/v1/threads/{thread_key}/turns",
+            post(submit).layer(DefaultBodyLimit::max(MAX_TURN_BODY_BYTES)),
+        )
         .route("/v1/threads/{thread_key}/interrupt", post(interrupt))
         .route("/v1/threads/{thread_key}/events", get(events))
         // Before any body is read or stream task spawned: every thread route

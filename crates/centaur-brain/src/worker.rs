@@ -346,7 +346,7 @@ impl Brain {
         let outcome = thread
             .submit(
                 request_id,
-                &turn.text,
+                turn.prompt,
                 &thread_ref.key,
                 steer,
                 tool_token,
@@ -359,7 +359,7 @@ impl Brain {
             let _ = tx.try_send(ActivityInput::turn_goal(
                 thread.session_id.clone(),
                 request_id.to_owned(),
-                &turn.text,
+                &turn.goal_text,
             ));
         }
         thread.drive();
@@ -521,7 +521,7 @@ impl Thread {
     async fn submit(
         &self,
         request_id: &str,
-        text: &str,
+        prompt: Prompt,
         thread_key: &str,
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
@@ -541,7 +541,7 @@ impl Thread {
         }
         let submission = Submission {
             request_id: request_id.to_owned(),
-            prompt: Prompt::new(text),
+            prompt,
             hand: None,
             metadata: to_raw_value(&metadata).map_err(|error| internal(&error))?,
         };

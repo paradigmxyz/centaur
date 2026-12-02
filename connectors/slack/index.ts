@@ -98,6 +98,15 @@ export interface DownloadedFile extends SavedFile {
   file: FileInfo;
 }
 
+/** A Slack file read directly into a Code Mode cell, with Slack's metadata. */
+export interface ReadFile {
+  file: FileInfo;
+  encoding: "utf8" | "base64";
+  content: string;
+  bytes: number;
+  truncated: boolean;
+}
+
 /** A completed upload: the new file IDs, and Slack's metadata for each. */
 export interface UploadedFiles {
   file_ids: string[];
@@ -444,11 +453,59 @@ export async function user_details(args: { user: string }, ctx: Ctx): Promise<{ 
   return { user: body.user };
 }
 
+const DEFAULT_READ_FILE_MAX_BYTES = 256 * 1024;
+const HARD_READ_FILE_MAX_BYTES = 4 * 1024 * 1024;
+const MAX_FETCH_RESPONSE_BYTES = 10 * 1024 * 1024;
+
+/** Trim a byte slice so it never ends mid UTF-8 code point. */
+function trimUtf8Boundary(bytes: Uint8Array): Uint8Array {
+  let end = bytes.byteLength;
+  if (end === 0) return bytes;
+  let lead = end - 1;
+  let continuations = 0;
+  while (lead > 0 && continuations < 3 && (bytes[lead]! & 0xc0) === 0x80) {
+    lead -= 1;
+    continuations += 1;
+  }
+  const first = bytes[lead]!;
+  const expected =
+    (first & 0x80) === 0 ? 1
+    : (first & 0xe0) === 0xc0 ? 2
+    : (first & 0xf0) === 0xe0 ? 3
+    : (first & 0xf8) === 0xf0 ? 4
+    : 1;
+  if (end - lead < expected) {
+    end = lead;
+  }
+  return bytes.subarray(0, end);
+}
+
+async function resolveFileDownload(
+  args: { file: string; channel?: string },
+  what: string,
+  ctx: Ctx,
+): Promise<{ info: FileInfo; url: string; init: RequestInit }> {
+  if (access(ctx) === "centaur") {
+    const channelId = requireChannel(args.channel, what);
+    const raw = await centaur(ctx, `/api/slack/files/${seg(args.file)}/info`, { channel_id: channelId });
+    const info = fileInfo(raw.file ?? {});
+    const url = `${centaurBase(ctx)}/api/slack/files/${seg(args.file)}/download?${encode({ channel_id: channelId })}`;
+    return { info, url, init: { headers: centaurHeaders(ctx) } };
+  }
+  const info = fileInfo((await slackGet(ctx, "files.info", { file: args.file.trim() })).file ?? {});
+  const downloadUrl = info.url_private_download;
+  if (!downloadUrl) throw new Error(`file ${args.file} has no download URL`);
+  if (!downloadUrl.startsWith(`https://${FILES_HOST}/`)) {
+    throw new Error(`file ${args.file} downloads from ${downloadUrl}, not https://${FILES_HOST}; refusing to send the token there`);
+  }
+  return { info, url: downloadUrl, init: { headers: { authorization: `Bearer ${token(ctx)}` } } };
+}
+
 /**
- * Download a Slack file (F…) to the sandbox and return where it landed, plus Slack's metadata.
- * `channel` is the conversation the file is shared in, required through the Centaur API. `path`
- * defaults to `downloads/slack/<file name>`. Read it back with `files.read` or hand it to another
- * tool.
+ * Download a Slack file (F…) to the cell's scratch directory and return where it landed, plus
+ * Slack's metadata. `channel` is the conversation the file is shared in, required through the
+ * Centaur API. `path` defaults to `downloads/slack/<file name>`. Use `read_file` when you want
+ * the file's contents directly in the cell.
  *
  * @requires files
  */
@@ -457,27 +514,46 @@ export async function download_file(
   ctx: Ctx,
 ): Promise<DownloadedFile> {
   requireFiles(ctx, "slack.download_file");
-  let info: FileInfo;
-  let url: string;
-  let init: RequestInit;
-  if (access(ctx) === "centaur") {
-    const channelId = requireChannel(args.channel, "download_file");
-    const raw = await centaur(ctx, `/api/slack/files/${seg(args.file)}/info`, { channel_id: channelId });
-    info = fileInfo(raw.file ?? {});
-    url = `${centaurBase(ctx)}/api/slack/files/${seg(args.file)}/download?${encode({ channel_id: channelId })}`;
-    init = { headers: centaurHeaders(ctx) };
-  } else {
-    info = fileInfo((await slackGet(ctx, "files.info", { file: args.file.trim() })).file ?? {});
-    const downloadUrl = info.url_private_download;
-    if (!downloadUrl) throw new Error(`file ${args.file} has no download URL`);
-    if (!downloadUrl.startsWith(`https://${FILES_HOST}/`)) {
-      throw new Error(`file ${args.file} downloads from ${downloadUrl}, not https://${FILES_HOST}; refusing to send the token there`);
-    }
-    url = downloadUrl;
-    init = { headers: { authorization: `Bearer ${token(ctx)}` } };
-  }
+  const { info, url, init } = await resolveFileDownload(args, "download_file", ctx);
   const path = outputPath(args.path, "slack", safeFilename(info.name ?? args.file));
   return { ...(await downloadTo(ctx, url, path, `downloading Slack file ${args.file}`, init)), file: info };
+}
+
+/**
+ * Fetch a Slack file (F…) on the fly and return its contents directly to the cell, plus Slack's
+ * metadata. `channel` is the conversation the file is shared in, required through the Centaur API.
+ * `encoding` defaults to `"utf8"` (use `"base64"` for binary files). `max_bytes` defaults to 256 KiB
+ * (capped at 4 MiB); files over 10 MiB cannot be buffered in a cell and should use `download_file`.
+ */
+export async function read_file(
+  args: { file: string; channel?: string; encoding?: "utf8" | "base64"; max_bytes?: number },
+  ctx: Ctx,
+): Promise<ReadFile> {
+  const encoding = args.encoding ?? "utf8";
+  const requested = typeof args.max_bytes === "number" && Number.isFinite(args.max_bytes)
+    ? Math.floor(args.max_bytes)
+    : DEFAULT_READ_FILE_MAX_BYTES;
+  const maxBytes = Math.max(1, Math.min(HARD_READ_FILE_MAX_BYTES, requested));
+  const { info, url, init } = await resolveFileDownload(args, "read_file", ctx);
+  if (typeof info.size === "number" && info.size > MAX_FETCH_RESPONSE_BYTES) {
+    throw new Error(
+      `Slack file ${args.file} is ${info.size} bytes (exceeds ${MAX_FETCH_RESPONSE_BYTES}-byte read_file limit); use slack.download_file instead`,
+    );
+  }
+  const res = await ctx.fetch(url, init);
+  if (!res.ok) {
+    const body = (await res.text()).slice(0, 300);
+    throw new Error(`reading Slack file ${args.file}: HTTP ${res.status}${body ? `: ${body}` : ""}`);
+  }
+  const bytes = await res.bytes();
+  const truncated = bytes.byteLength > maxBytes;
+  let slice = truncated ? bytes.subarray(0, maxBytes) : bytes;
+  if (truncated && encoding === "utf8") {
+    slice = trimUtf8Boundary(slice);
+  }
+  const b64 = ctx.base64.encode(slice);
+  const content = encoding === "base64" ? b64 : ctx.base64.decodeText(b64);
+  return { file: info, encoding, content, bytes: bytes.byteLength, truncated };
 }
 
 /**
