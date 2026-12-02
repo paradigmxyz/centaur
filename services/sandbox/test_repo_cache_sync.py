@@ -219,6 +219,132 @@ class RepoCacheSyncTest(unittest.TestCase):
             self.assertEqual(git("-C", str(target), "rev-parse", "HEAD"), head)
             self.assertEqual(git("-C", str(target), "rev-parse", "v1"), head)
 
+    def test_stale_index_lock_blocks_sync_until_cleared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git_env = {
+                **os.environ,
+                "GIT_CONFIG_GLOBAL": str(root / "gitconfig"),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", *args],
+                    check=True,
+                    env=git_env,
+                    text=True,
+                    capture_output=True,
+                ).stdout.strip()
+
+            remote = root / "remotes" / "acme" / "docs.git"
+            git("init", "-q", "--bare", "-b", "main", str(remote))
+            git(
+                "config",
+                "--global",
+                f"url.file://{root / 'remotes'}/.insteadOf",
+                "https://github.com/",
+            )
+            work = root / "work"
+            git("clone", "-q", str(remote), str(work))
+            git("-C", str(work), "commit", "-q", "--allow-empty", "-m", "one")
+            git("-C", str(work), "push", "-q", "origin", "HEAD:main")
+
+            sync = repo_cache_sync.RepoCacheSync(
+                cache_dir=root / "cache",
+                repositories=["acme/docs"],
+                repository_refs={},
+                repository_visibilities={"acme/docs": "public"},
+                sync_interval_seconds=30,
+                github_token_file=root / "missing-token",
+            )
+            sync.git_env = git_env
+            sync.sync_repo("acme/docs")
+
+            # A sync killed mid-checkout leaves its index lock behind.
+            target = sync.repository_target("acme/docs")
+            (target / ".git" / "index.lock").touch()
+            git("-C", str(work), "commit", "-q", "--allow-empty", "-m", "two")
+            git("-C", str(work), "push", "-q", "origin", "HEAD:main")
+            head = git("-C", str(work), "rev-parse", "HEAD")
+
+            with self.assertRaises(RuntimeError) as failure:
+                sync.sync_repo("acme/docs")
+            self.assertIn("index.lock", str(failure.exception))
+
+            sync.clear_stale_git_locks()
+            sync.sync_repo("acme/docs")
+
+            self.assertEqual(git("-C", str(target), "rev-parse", "HEAD"), head)
+
+    def test_clear_stale_git_locks_removes_only_git_lock_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sync = repo_cache_sync.RepoCacheSync(
+                cache_dir=root / "cache",
+                repositories=["acme/docs", "acme/uncloned"],
+                repository_refs={},
+                repository_visibilities={"acme/docs": "public"},
+                sync_interval_seconds=30,
+                github_token_file=root / "missing-token",
+            )
+            git_dir = sync.repository_target("acme/docs") / ".git"
+            (git_dir / "refs" / "heads" / "feature").mkdir(parents=True)
+            stale = [
+                git_dir / "index.lock",
+                git_dir / "HEAD.lock",
+                git_dir / "packed-refs.lock",
+                git_dir / "refs" / "heads" / "feature" / "topic.lock",
+            ]
+            kept = [
+                git_dir / "HEAD",
+                git_dir / "index",
+                git_dir / "refs" / "heads" / "main",
+                sync.repository_target("acme/docs") / "notes.lock",
+            ]
+            for path in stale + kept:
+                path.write_text("x")
+
+            sync.clear_stale_git_locks()
+
+            self.assertEqual([path for path in stale if path.exists()], [])
+            self.assertEqual([path for path in kept if not path.exists()], [])
+
+    def test_run_forever_clears_stale_locks_before_first_sync(self) -> None:
+        calls: list[str] = []
+
+        class RecordingSync(repo_cache_sync.RepoCacheSync):
+            def configure_git(self) -> None:
+                calls.append("configure_git")
+
+            def clear_stale_git_locks(self) -> None:
+                calls.append("clear_stale_git_locks")
+
+            def sync_once(self) -> bool:
+                calls.append("sync_once")
+                raise RuntimeError("stop")
+
+        old_umask = os.umask(0o022)
+        try:
+            sync = RecordingSync(
+                cache_dir=Path("/tmp"),
+                repositories=["acme/centaur"],
+                repository_refs={},
+                repository_visibilities={},
+                sync_interval_seconds=30,
+                github_token_file=Path("/tmp/missing-token"),
+            )
+            with self.assertRaises(RuntimeError):
+                sync.run_forever()
+        finally:
+            os.umask(old_umask)
+
+        self.assertEqual(calls, ["configure_git", "clear_stale_git_locks", "sync_once"])
+
     def test_git_askpass_reads_token_written_after_env_is_built(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             token_file = Path(tmp) / "token"
