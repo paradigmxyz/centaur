@@ -15,7 +15,13 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ApiError, errorMessage, humanize } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-import { deliveryChannelLoader, type ScheduledTask, type ScheduledTaskInput, type SchedulePreset } from "../api";
+import {
+  deliveryChannelLoader,
+  type ReasoningLevel,
+  type ScheduledTask,
+  type ScheduledTaskInput,
+  type SchedulePreset,
+} from "../api";
 
 export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[] = [
   { value: "manual", label: "Manual only" },
@@ -24,6 +30,14 @@ export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[]
   { value: "mondays", label: "Mondays" },
   { value: "fridays", label: "Fridays" },
   { value: "custom", label: "Custom" },
+];
+
+// Select items cannot be empty, so the form keeps "default" for "no override".
+const DEFAULT_REASONING = "default";
+const REASONING_LEVELS: ReasoningLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+export const REASONING_OPTIONS: { value: ReasoningLevel | typeof DEFAULT_REASONING; label: string }[] = [
+  { value: DEFAULT_REASONING, label: "Default" },
+  ...REASONING_LEVELS.map((level) => ({ value: level, label: level })),
 ];
 
 // Cron weekday values, Sunday last.
@@ -39,7 +53,9 @@ export const CUSTOM_DAYS: [string, string][] = [
 
 // A delivery destination typed by hand must be a channel (the DM is its own mode).
 const CHANNEL_ID_PATTERN = /^[CDG][A-Z0-9]{8,}$/;
-const FIELDS = ["name", "prompt", "delivery_channel"] as const;
+const FIELDS = ["name", "prompt", "delivery_channel", "model", "reasoning"] as const;
+// Mirrors the server, which accepts the model ID shape Slack's --model flag does.
+const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 
 const schema = z
   .object({
@@ -51,6 +67,14 @@ const schema = z
     custom_days: z.array(z.string()),
     custom_time: z.string(),
     enabled: z.boolean(),
+    model: z
+      .string()
+      .trim()
+      .refine(
+        (model) => model === "" || MODEL_PATTERN.test(model),
+        "must be one model ID without spaces or a leading -",
+      ),
+    reasoning: z.enum([DEFAULT_REASONING, ...REASONING_LEVELS]),
   })
   // Rules the API would otherwise only report as a generic cron/channel error.
   .superRefine((values, ctx) => {
@@ -88,6 +112,8 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
       custom_days: task.custom_days,
       custom_time: task.custom_time,
       enabled: task.enabled,
+      model: task.model ?? "",
+      reasoning: task.reasoning ?? DEFAULT_REASONING,
     },
   });
   const [channelValid, setChannelValid] = useState(true);
@@ -103,6 +129,7 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
         ...values,
         delivery_channel: values.delivery_mode === "channel" ? values.delivery_channel : "",
         custom_days: values.schedule_preset === "custom" ? values.custom_days : [],
+        reasoning: values.reasoning === DEFAULT_REASONING ? "" : values.reasoning,
       });
     } catch (error) {
       setSaveError(error);
@@ -272,6 +299,24 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
           <p className="mt-2 text-xs text-destructive">Choose at least one day and a time.</p>
         )}
       </div>
+
+      <fieldset className="grid gap-4 sm:grid-cols-2">
+        <legend className="mb-3 block text-sm font-medium">Agent</legend>
+        <TextField
+          control={form.control}
+          name="model"
+          label="Model"
+          placeholder="Deployment default"
+          hint="A model ID the deployment's default harness serves. Runs with a model it doesn't serve fail. Leave blank for the default."
+        />
+        <SelectField
+          control={form.control}
+          name="reasoning"
+          label="Reasoning"
+          options={REASONING_OPTIONS}
+          hint="Some harnesses fail a run on a level the model doesn't support; Amp and Nanocode ignore it."
+        />
+      </fieldset>
 
       <div className="rounded-lg border bg-muted/30 px-4 py-3">
         <CheckboxField

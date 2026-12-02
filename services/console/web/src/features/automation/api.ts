@@ -9,6 +9,7 @@ export const workflowKeys = createQueryKeys("workflows");
 
 export type DeliveryMode = "dm" | "channel";
 export type SchedulePreset = "manual" | "daily" | "weekdays" | "mondays" | "fridays" | "custom";
+export type ReasoningLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 
 export interface ScheduledTask {
   id: string | null;
@@ -26,6 +27,8 @@ export interface ScheduledTask {
   custom_days: string[];
   custom_time: string;
   enabled: boolean;
+  model: string | null;
+  reasoning: ReasoningLevel | null;
   next_run_at: string | null;
   last_run_at: string | null;
   last_error: string | null;
@@ -42,6 +45,10 @@ export interface ScheduledTaskInput {
   custom_days: string[];
   custom_time: string;
   enabled: boolean;
+  /** Blank runs the deployment's default model. */
+  model: string;
+  /** Blank runs the harness's default reasoning level. */
+  reasoning: ReasoningLevel | "";
 }
 
 const tasksBase = "/api/v1/console/scheduled_tasks";

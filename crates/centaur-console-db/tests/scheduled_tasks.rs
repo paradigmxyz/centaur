@@ -650,3 +650,110 @@ async fn an_author_without_a_principal_cannot_run() {
     assert!(error.message.contains("no Console principal"), "{error:?}");
     assert!(starter.requests().is_empty());
 }
+
+#[tokio::test]
+async fn runs_a_task_with_its_model_and_reasoning_level() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let task = fixture.task(Owner::Author, &channel, None, None).await;
+    sqlx::query("UPDATE scheduled_tasks SET model = $2, reasoning = $3 WHERE id = $1")
+        .bind(task)
+        .bind("openai/gpt-5.2")
+        .bind("high")
+        .execute(&fixture.admin_pool)
+        .await
+        .unwrap();
+    let starter = Starter::ok();
+
+    let run = scheduled_tasks::run_now(
+        &fixture.pool,
+        task,
+        None,
+        at("2026-08-19T12:05:00Z"),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+
+    assert!(matches!(run, ManualRun::Started { .. }));
+    let input = &starter.requests()[0].input;
+    assert_eq!(input["model"], "openai/gpt-5.2");
+    assert_eq!(input["reasoning"], "high");
+}
+
+#[tokio::test]
+async fn task_writes_validate_and_clear_model_and_reasoning_level() {
+    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    // Provisioning the author's principal after a write needs a writable pool.
+    let pool = &fixture.admin_pool;
+    let owner = TaskOwner::Author(fixture.author);
+    let draft = |model: &str, reasoning: &str| TaskDraft {
+        name: Some(format!("Task {}", fixture.unique)),
+        prompt: Some("Summarize open incidents.".to_owned()),
+        delivery_channel: Some(Some(channel.clone())),
+        model: Some(Some(model.to_owned())),
+        reasoning: Some(Some(reasoning.to_owned())),
+        ..TaskDraft::default()
+    };
+
+    let invalid = create_task(pool, owner, draft("gpt 5", "extreme"))
+        .await
+        .unwrap();
+    assert!(invalid.task.is_none());
+    let attributes: Vec<&str> = invalid.errors.entries().map(|(name, _)| name).collect();
+    assert_eq!(attributes, ["model", "reasoning"]);
+
+    // Stored trimmed, with the reasoning level lowercased.
+    let created = create_task(pool, owner, draft(" openai/gpt-5.2 ", "HIGH"))
+        .await
+        .unwrap()
+        .task
+        .expect("valid task");
+    assert_eq!(created.model.as_deref(), Some("openai/gpt-5.2"));
+    assert_eq!(created.reasoning.as_deref(), Some("high"));
+
+    // An absent field keeps its value; null clears it.
+    let cleared_model = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            model: Some(None),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("updated task");
+    assert_eq!(cleared_model.model, None);
+    assert_eq!(cleared_model.reasoning.as_deref(), Some("high"));
+
+    // A blank value clears it too.
+    let cleared_reasoning = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            reasoning: Some(Some("  ".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("updated task");
+    assert_eq!(cleared_reasoning.reasoning, None);
+}

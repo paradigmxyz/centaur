@@ -404,6 +404,10 @@ struct ConsoleTaskData {
     custom_time: Option<String>,
     #[serde(default)]
     custom_days: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    reasoning: Option<Option<String>>,
 }
 
 async fn console_draft(
@@ -415,6 +419,8 @@ async fn console_draft(
         name: data.name.clone().map(|name| name.unwrap_or_default()),
         prompt: data.prompt.clone().map(|prompt| prompt.unwrap_or_default()),
         enabled: data.enabled,
+        model: data.model.clone(),
+        reasoning: data.reasoning.clone(),
         ..db::TaskDraft::default()
     };
     if let Some(preset) = &data.schedule_preset {
@@ -840,6 +846,10 @@ struct SandboxTaskData {
     cron_expression: Option<Option<String>>,
     #[serde(default)]
     enabled: Option<bool>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    reasoning: Option<Option<String>>,
     /// `data.owner`; `"me"` asks for a personal task. Left as a `Value` so a
     /// non-string owner is a 422, not a typed-request 400.
     #[serde(default)]
@@ -859,6 +869,8 @@ async fn sandbox_draft(
         enabled: data.enabled,
         delivery_channel: data.delivery_channel.clone(),
         cron_expression: data.cron_expression.clone(),
+        model: data.model.clone(),
+        reasoning: data.reasoning.clone(),
     };
     match (personal, owner) {
         (true, db::TaskOwner::Author(author_id)) => {
@@ -2858,6 +2870,21 @@ mod tests {
         for value in [json!({ "enabled": "true" }), json!({ "custom_days": "1" })] {
             assert!(serde_json::from_value::<ConsoleTaskData>(value).is_err());
         }
+    }
+
+    #[test]
+    fn task_model_and_reasoning_keep_absent_apart_from_null() {
+        // Absent keeps the stored value; null clears it back to the default.
+        let console: ConsoleTaskData =
+            serde_json::from_value(json!({ "model": null, "reasoning": "high" }))
+                .expect("typed data");
+        assert_eq!(console.model, Some(None));
+        assert_eq!(console.reasoning, Some(Some("high".to_owned())));
+        let sandbox: SandboxTaskData =
+            serde_json::from_value(json!({ "model": "openai/gpt-5.2" })).expect("typed data");
+        assert_eq!(sandbox.model, Some(Some("openai/gpt-5.2".to_owned())));
+        assert_eq!(sandbox.reasoning, None);
+        assert!(serde_json::from_value::<SandboxTaskData>(json!({ "reasoning": 3 })).is_err());
     }
 
     #[test]
