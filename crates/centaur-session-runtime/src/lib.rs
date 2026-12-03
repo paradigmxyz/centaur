@@ -452,6 +452,46 @@ pub struct SandboxWorkloadMode {
     pub harness: HarnessType,
 }
 
+/// How a caller selects a session's harness.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HarnessSelection {
+    /// Caller explicitly chose this harness; overrides any persona default.
+    Explicit(HarnessType),
+    /// Caller did not choose a harness: keep an existing session's harness,
+    /// else use the persona's default harness, else fall back to this default.
+    Default(HarnessType),
+}
+
+impl HarnessSelection {
+    pub fn from_request(
+        harness_type: Option<HarnessType>,
+        default_harness_type: Option<HarnessType>,
+    ) -> Self {
+        match harness_type {
+            Some(harness) => Self::Explicit(harness),
+            None => Self::Default(default_harness_type.unwrap_or(HarnessType::Codex)),
+        }
+    }
+
+    pub fn harness(&self) -> &HarnessType {
+        match self {
+            Self::Explicit(harness) | Self::Default(harness) => harness,
+        }
+    }
+}
+
+impl From<&HarnessType> for HarnessSelection {
+    fn from(harness: &HarnessType) -> Self {
+        Self::Explicit(harness.clone())
+    }
+}
+
+impl From<HarnessType> for HarnessSelection {
+    fn from(harness: HarnessType) -> Self {
+        Self::Explicit(harness)
+    }
+}
+
 /// What to do when a session already exists with a different harness.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HarnessConflictPolicy {
@@ -1096,14 +1136,14 @@ impl SessionRuntime {
     pub async fn create_or_get_session(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness: impl Into<HarnessSelection>,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
-            harness_type,
+            harness.into(),
             persona_id,
             metadata,
             on_harness_conflict,
@@ -1119,14 +1159,14 @@ impl SessionRuntime {
     pub async fn create_or_get_admitted_session(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness: impl Into<HarnessSelection>,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
-            harness_type,
+            harness.into(),
             persona_id,
             metadata,
             on_harness_conflict,
@@ -1142,7 +1182,7 @@ impl SessionRuntime {
     pub async fn create_or_get_session_with_principal(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness: impl Into<HarnessSelection>,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
@@ -1150,7 +1190,7 @@ impl SessionRuntime {
     ) -> Result<CreateOrGetSessionOutcome, SessionRuntimeError> {
         self.create_or_get_session_with_principal_admission(
             thread_key,
-            harness_type,
+            harness.into(),
             persona_id,
             metadata,
             on_harness_conflict,
@@ -1164,7 +1204,7 @@ impl SessionRuntime {
     async fn create_or_get_session_with_principal_admission(
         &self,
         thread_key: &ThreadKey,
-        harness_type: &HarnessType,
+        harness_selection: HarnessSelection,
         persona_id: Option<&str>,
         metadata: Option<Value>,
         on_harness_conflict: HarnessConflictPolicy,
@@ -1180,22 +1220,25 @@ impl SessionRuntime {
             Some(foreign_id) => Some(foreign_id.trim()),
             None => None,
         };
-        self.admit_harness(harness_type)?;
+        if let HarnessSelection::Explicit(requested) = &harness_selection {
+            self.admit_harness(requested)?;
+        }
+        let requested_harness = harness_selection.harness();
         let span = info_span!(
             "centaur.api_rs.session.create_or_get",
             component = COMPONENT_SESSION_RUNTIME,
             event = "session_create_or_get",
             "centaur.thread_key" = thread_key.as_str(),
-            "centaur.harness_type" = %harness_type,
+            "centaur.harness_type" = %requested_harness,
             thread_key = %thread_key,
-            harness_type = %harness_type,
+            harness_type = %requested_harness,
         );
         let result = async {
             info!(
                 component = COMPONENT_SESSION_RUNTIME,
                 event = "session_create_or_get_started",
                 thread_key = %thread_key,
-                harness_type = %harness_type,
+                harness_type = %requested_harness,
                 "creating or loading session"
             );
             let mut harness_switched = false;
@@ -1239,32 +1282,31 @@ impl SessionRuntime {
             if let Some(context) = persona_resolution.context.as_ref() {
                 add_persona_metadata(&mut session_metadata, context);
             }
-            // A persona-pinned harness replaces the requested one, so a switch
-            // request can only move the session onto the pin. A session from
-            // before the pin keeps its harness while requests still match it.
-            let requested_harness = harness_type;
+            // Precedence: explicit harness > existing session's harness >
+            // persona's default harness > caller's fallback default.
             let pinned_harness = persona_resolution
                 .persona_id
                 .as_deref()
                 .zip(self.personas.as_deref())
                 .and_then(|(persona_id, personas)| personas.harness_for(persona_id));
-            let harness_type = match pinned_harness {
-                Some(_) if existing_harness.as_ref() == Some(requested_harness) => {
-                    requested_harness
-                }
-                Some(pinned) => pinned,
-                None => requested_harness,
-            };
-            // A persona-pinned harness can also select nanocode.
+            let harness_type = resolve_session_harness(
+                &harness_selection,
+                existing_harness.as_ref(),
+                pinned_harness,
+            );
+            // A persona default or fallback harness can also select nanocode.
             self.admit_harness(harness_type)?;
-            if harness_type != requested_harness {
+            if existing_harness.is_none()
+                && pinned_harness == Some(harness_type)
+                && harness_type != requested_harness
+            {
                 info!(
                     component = COMPONENT_SESSION_RUNTIME,
                     event = "session_harness_pinned_by_persona",
                     thread_key = %thread_key,
                     requested_harness_type = %requested_harness,
                     harness_type = %harness_type,
-                    "persona-pinned harness replaced the requested harness"
+                    "persona default harness selected for new session"
                 );
             }
             match self
@@ -1344,7 +1386,7 @@ impl SessionRuntime {
                 component = COMPONENT_SESSION_RUNTIME,
                 event = "session_create_or_get_failed",
                 thread_key = %thread_key,
-                harness_type = %harness_type,
+                harness_type = %requested_harness,
                 %error,
                 "failed to create or load session"
             );
@@ -6187,6 +6229,19 @@ fn resolve_persona_selection(
     })
 }
 
+fn resolve_session_harness<'a>(
+    selection: &'a HarnessSelection,
+    existing_harness: Option<&'a HarnessType>,
+    pinned_harness: Option<&'a HarnessType>,
+) -> &'a HarnessType {
+    match selection {
+        HarnessSelection::Explicit(requested) => requested,
+        HarnessSelection::Default(fallback) => {
+            existing_harness.or(pinned_harness).unwrap_or(fallback)
+        }
+    }
+}
+
 fn upsert_spec_env(spec: &mut SandboxSpec, name: &str, value: String) {
     if let Some(existing) = spec.env.iter_mut().find(|env| env.name == name) {
         existing.value = value;
@@ -9036,6 +9091,51 @@ mod tests {
     }
 
     #[test]
+    fn session_harness_precedence_is_explicit_existing_persona_default() {
+        let pinned = HarnessType::ClaudeCode;
+        // Explicit always wins, on both new and existing sessions.
+        for requested in [HarnessType::Nanocode, HarnessType::Codex, HarnessType::Pi] {
+            let selection = HarnessSelection::Explicit(requested.clone());
+            assert_eq!(
+                resolve_session_harness(&selection, None, Some(&pinned)),
+                &requested
+            );
+            assert_eq!(
+                resolve_session_harness(&selection, Some(&HarnessType::ClaudeCode), Some(&pinned)),
+                &requested
+            );
+        }
+        // Default keeps an existing session's harness over persona default and fallback.
+        let default_codex = HarnessSelection::Default(HarnessType::Codex);
+        assert_eq!(
+            resolve_session_harness(&default_codex, Some(&HarnessType::Amp), Some(&pinned)),
+            &HarnessType::Amp
+        );
+        // Default uses persona's harness on a new session.
+        assert_eq!(
+            resolve_session_harness(&default_codex, None, Some(&pinned)),
+            &HarnessType::ClaudeCode
+        );
+        assert_eq!(
+            resolve_session_harness(
+                &HarnessSelection::Default(HarnessType::Nanocode),
+                None,
+                Some(&pinned)
+            ),
+            &HarnessType::ClaudeCode
+        );
+        assert_eq!(
+            resolve_session_harness(&default_codex, None, Some(&HarnessType::Nanocode)),
+            &HarnessType::Nanocode
+        );
+        // Default falls back when neither existing session nor persona sets a harness.
+        assert_eq!(
+            resolve_session_harness(&default_codex, None, None),
+            &HarnessType::Codex
+        );
+    }
+
+    #[test]
     fn legacy_mcp_tool_host_executions_are_recognized_by_metadata() {
         let now = OffsetDateTime::now_utc();
         let execution = |metadata: Value| SessionExecution {
@@ -11033,7 +11133,7 @@ mod adoption_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persona_pinned_harness_overrides_requested_harness() {
+    async fn persona_pinned_harness_applies_to_default_requests_and_yields_to_explicit_overrides() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -11046,30 +11146,100 @@ mod adoption_tests {
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
         let runtime = runtime_with_personas(&store, backend);
 
-        for policy in [
-            HarnessConflictPolicy::Reject,
-            HarnessConflictPolicy::Restart,
-        ] {
-            let outcome = runtime
-                .create_or_get_session(
-                    &thread_key,
-                    &HarnessType::Codex,
-                    Some("pinned"),
-                    Some(json!({})),
-                    policy,
-                )
-                .await
-                .expect("create or load pinned session");
+        let outcome = runtime
+            .create_or_get_session(
+                &thread_key,
+                HarnessSelection::Default(HarnessType::Codex),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create pinned session");
+        assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
+        assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
+        assert!(!outcome.harness_switched);
 
-            assert_eq!(outcome.session.harness_type, HarnessType::ClaudeCode);
-            assert_eq!(outcome.session.persona_id.as_deref(), Some("pinned"));
-            assert!(!outcome.harness_switched);
-        }
+        let switched = runtime
+            .create_or_get_session(
+                &thread_key,
+                HarnessSelection::Explicit(HarnessType::Codex),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("explicit override switches pinned session");
+        assert_eq!(switched.session.harness_type, HarnessType::Codex);
+        assert_eq!(switched.session.persona_id.as_deref(), Some("pinned"));
+        assert!(switched.harness_switched);
         reset_test_store(&store).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persona_pinned_harness_moves_earlier_session_only_on_switch() {
+    async fn nanocode_overrides_persona_pinned_harness_on_create_and_switch() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let runtime = runtime_with_personas(&store, backend).with_brain(Some(Arc::new(brain)));
+
+        let new_thread = ThreadKey::parse(format!(
+            "test:persona-pinned-nanocode-new-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        let created = runtime
+            .create_or_get_session(
+                &new_thread,
+                HarnessSelection::Explicit(HarnessType::Nanocode),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create nanocode session despite pinned persona");
+        assert_eq!(created.session.harness_type, HarnessType::Nanocode);
+        assert_eq!(created.session.persona_id.as_deref(), Some("pinned"));
+        assert!(!created.harness_switched);
+
+        let existing_thread = ThreadKey::parse(format!(
+            "test:persona-pinned-nanocode-switch-{}",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        let initial = runtime
+            .create_or_get_session(
+                &existing_thread,
+                HarnessSelection::Default(HarnessType::Codex),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create pinned session");
+        assert_eq!(initial.session.harness_type, HarnessType::ClaudeCode);
+
+        let switched = runtime
+            .create_or_get_session(
+                &existing_thread,
+                HarnessSelection::Explicit(HarnessType::Nanocode),
+                Some("pinned"),
+                Some(json!({})),
+                HarnessConflictPolicy::Restart,
+            )
+            .await
+            .expect("switch pinned session to nanocode");
+        assert_eq!(switched.session.harness_type, HarnessType::Nanocode);
+        assert!(switched.harness_switched);
+        reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn existing_session_keeps_harness_on_default_request_and_switches_on_explicit_override() {
         let Some(store) = test_store().await else {
             return;
         };
@@ -11096,10 +11266,10 @@ mod adoption_tests {
         let kept = runtime
             .create_or_get_session(
                 &thread_key,
-                &HarnessType::Codex,
+                HarnessSelection::Default(HarnessType::Codex),
                 None,
                 Some(json!({})),
-                HarnessConflictPolicy::Restart,
+                HarnessConflictPolicy::Reject,
             )
             .await
             .expect("load earlier session");
@@ -11109,14 +11279,14 @@ mod adoption_tests {
         let switched = runtime
             .create_or_get_session(
                 &thread_key,
-                &HarnessType::Amp,
+                HarnessSelection::Explicit(HarnessType::Amp),
                 None,
                 Some(json!({})),
                 HarnessConflictPolicy::Restart,
             )
             .await
             .expect("switch earlier session");
-        assert_eq!(switched.session.harness_type, HarnessType::ClaudeCode);
+        assert_eq!(switched.session.harness_type, HarnessType::Amp);
         assert!(switched.harness_switched);
         reset_test_store(&store).await;
     }

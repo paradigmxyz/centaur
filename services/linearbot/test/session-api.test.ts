@@ -104,9 +104,10 @@ describe("forwardToSessionApi overrides", () => {
     const { fetchFn, requests } = fakeApi();
     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage("hi")));
     const create = requests.find(isCreateRequest);
-    expect((create?.body as { harness_type?: string }).harness_type).toBe(
-      "codex",
-    );
+    expect((create?.body as { harness_type?: string }).harness_type).toBeUndefined();
+    expect(
+      (create?.body as { default_harness_type?: string }).default_harness_type,
+    ).toBe("codex");
     expect(
       (create?.body as { metadata: { platform: string } }).metadata.platform,
     ).toBe("linear");
@@ -235,11 +236,10 @@ describe("forwardToSessionApi overrides", () => {
     });
     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage("hi")));
     const creates = requests.filter(isCreateRequest);
-    expect(
-      creates.map(
-        (request) => (request.body as { harness_type: string }).harness_type,
-      ),
-    ).toEqual(["codex", "amp"]);
+    expect(creates.map((request) => request.body)).toEqual([
+      expect.objectContaining({ default_harness_type: "codex" }),
+      expect.objectContaining({ harness_type: "amp" }),
+    ]);
   });
 
   test("surfaces non-conflict create failures with a sanitized message", async () => {
@@ -290,9 +290,10 @@ describe("forwardToSessionApi harness restart", () => {
       forwardInput(apiMessage("hi")),
     );
     const create = requests.find(isCreateRequest);
-    expect((create?.body as { harness_type?: string }).harness_type).toBe(
-      "claudecode",
-    );
+    expect((create?.body as { harness_type?: string }).harness_type).toBeUndefined();
+    expect(
+      (create?.body as { default_harness_type?: string }).default_harness_type,
+    ).toBe("claudecode");
     // The default never forces a switch on a thread pinned to another harness.
     expect("on_harness_conflict" in (create?.body as object)).toBe(false);
   });

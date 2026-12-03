@@ -21,8 +21,8 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::{ChatDestination, ThreadKey};
 use centaur_session_runtime::{
-    ExecuteSessionInput, HarnessConflictPolicy, SandboxRuntime, SessionPrincipalRegistrar,
-    SessionRuntime, SessionRuntimeError,
+    ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SandboxRuntime,
+    SessionPrincipalRegistrar, SessionRuntime, SessionRuntimeError,
 };
 use centaur_session_sqlx::{PgSessionStore, SessionStoreError};
 use centaur_telemetry::{
@@ -601,7 +601,8 @@ async fn create_or_get_session(
     Json(request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
-    let harness_type = request.harness_type;
+    let harness =
+        HarnessSelection::from_request(request.harness_type, request.default_harness_type);
     let runtime = state.runtime()?;
     let on_harness_conflict = match request.on_harness_conflict {
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
@@ -626,7 +627,7 @@ async fn create_or_get_session(
             runtime
                 .create_or_get_session_with_principal(
                     &thread_key,
-                    &harness_type,
+                    harness,
                     request.persona_id.as_deref(),
                     Some(api_client_metadata(client.client_id(), request.metadata)),
                     on_harness_conflict,
@@ -644,7 +645,7 @@ async fn create_or_get_session(
             .await?
         {
             Some(admitted) => {
-                if harness_type != centaur_session_core::HarnessType::Nanocode {
+                if *harness.harness() != centaur_session_core::HarnessType::Nanocode {
                     return Err(ApiError::BadRequest(
                         "named Slack bots only support the nanocode harness".to_owned(),
                     ));
@@ -652,7 +653,7 @@ async fn create_or_get_session(
                 runtime
                     .create_or_get_session_with_principal(
                         &thread_key,
-                        &harness_type,
+                        HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
                         None,
                         request.metadata,
                         on_harness_conflict,
@@ -664,7 +665,7 @@ async fn create_or_get_session(
                 runtime
                     .create_or_get_admitted_session(
                         &thread_key,
-                        &harness_type,
+                        harness,
                         request.persona_id.as_deref(),
                         request.metadata,
                         on_harness_conflict,

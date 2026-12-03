@@ -42,15 +42,15 @@ export class CentaurSessionClient {
   constructor(private readonly options: CentaurSessionClientOptions) {}
 
   async createSession(threadId: string, message?: TeamsApiMessage): Promise<void> {
-    const harnessType = this.options.defaultHarnessType ?? 'codex';
-    const response = await this.postCreateSession(threadId, harnessType, message);
+    const defaultHarness = this.options.defaultHarnessType ?? 'codex';
+    const response = await this.postCreateSession(threadId, undefined, defaultHarness, message);
     if (response.ok) {
       return;
     }
     const body = await safeResponseText(response);
     const existingHarness = response.status === 409 ? existingHarnessFromConflict(body) : undefined;
-    if (existingHarness && existingHarness !== harnessType) {
-      const retry = await this.postCreateSession(threadId, existingHarness, message);
+    if (existingHarness && existingHarness !== defaultHarness) {
+      const retry = await this.postCreateSession(threadId, existingHarness, undefined, message);
       await ensureSessionResponseOk(retry, 'create session');
       return;
     }
@@ -63,9 +63,14 @@ export class CentaurSessionClient {
     });
   }
 
-  private async postCreateSession(threadId: string, harnessType: string, message?: TeamsApiMessage): Promise<Response> {
+  private async postCreateSession(
+    threadId: string,
+    harnessType: string | undefined,
+    defaultHarnessType: string | undefined,
+    message?: TeamsApiMessage,
+  ): Promise<Response> {
     const body: CreateSessionRequest = {
-      harness_type: harnessType,
+      ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
       metadata: {
         source: 'teamsbot',
         platform: 'msteams',

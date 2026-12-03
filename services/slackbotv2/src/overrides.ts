@@ -92,6 +92,8 @@ const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
   )
 
 const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
+// Harnesses that can run OpenAI and Claude model IDs directly.
+const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi'])
 const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
 const STRATEGY_REASONING_EFFORTS = new Set([
   'none',
@@ -278,9 +280,14 @@ export function validateStrategyOverrides(
   if (modelRaw) {
     const modelHarness = findConfiguredModel(modelRaw, provider) ? 'codex' : STRATEGY_MODEL_HARNESSES[modelRaw.toLowerCase()]
     if (!modelHarness) return {}
-    if (harnessType && harnessType !== modelHarness) return {}
-    model = modelRaw.toLowerCase()
-    harnessType = modelHarness
+    if (harnessType && MULTI_PROVIDER_HARNESSES.has(harnessType)) {
+      if (modelHarness !== 'codex' && modelHarness !== 'claudecode') return {}
+      model = modelRaw.toLowerCase()
+    } else {
+      if (harnessType && harnessType !== modelHarness) return {}
+      model = modelRaw.toLowerCase()
+      harnessType = modelHarness
+    }
   }
 
   const reasoningRaw = cleanString(raw.reasoning)
@@ -412,6 +419,10 @@ export function parseEnabledHarnesses(value: string | undefined): string[] | und
 export function isHarnessEnabled(harness: string, enabledHarnesses?: readonly string[]): boolean {
   if (!STRATEGY_HARNESSES.has(harness)) return false
   return enabledHarnesses === undefined || enabledHarnesses.includes(harness)
+}
+
+export function isMultiProviderHarness(harness: string): boolean {
+  return MULTI_PROVIDER_HARNESSES.has(harness)
 }
 
 function resolveConfiguredSelection(overrides: HarnessOverrides, explicit = false): HarnessOverrides {

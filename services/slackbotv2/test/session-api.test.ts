@@ -834,9 +834,10 @@ describe('forwardToSessionApi overrides', () => {
     })
     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage('hi')))
     const creates = requests.filter(request => request.url.endsWith('.000100'))
-    expect(creates.map(request => (request.body as { harness_type: string }).harness_type)).toEqual(
-      ['codex', 'amp']
-    )
+    expect(creates.map(request => request.body)).toEqual([
+      expect.objectContaining({ default_harness_type: 'codex' }),
+      expect.objectContaining({ harness_type: 'amp' })
+    ])
   })
 
   test('restarts an existing disabled harness instead of routing back to it on conflict', async () => {
@@ -858,7 +859,7 @@ describe('forwardToSessionApi overrides', () => {
     )
     const creates = requests.filter(request => request.url.endsWith('.000100'))
     expect(creates.map(request => request.body)).toEqual([
-      expect.objectContaining({ harness_type: 'codex' }),
+      expect.objectContaining({ default_harness_type: 'codex' }),
       expect.objectContaining({ harness_type: 'codex', on_harness_conflict: 'restart' })
     ])
     expect(requests.some(request => request.url.endsWith('/execute'))).toBe(true)

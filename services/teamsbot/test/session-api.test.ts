@@ -95,7 +95,10 @@ describe('session API serialization', () => {
 
     await client.createSession('thread-1', messageFixture());
 
-    expect(createBodies.map((body) => body.harness_type)).toEqual(['claudecode', 'codex']);
+    expect(createBodies).toEqual([
+      expect.objectContaining({ default_harness_type: 'claudecode' }),
+      expect.objectContaining({ harness_type: 'codex' }),
+    ]);
   });
 
   it('recovers the existing harness from a conflict error message', async () => {
@@ -117,7 +120,10 @@ describe('session API serialization', () => {
 
     await client.createSession('thread-1', messageFixture());
 
-    expect(createBodies.map((body) => body.harness_type)).toEqual(['codex', 'amp']);
+    expect(createBodies).toEqual([
+      expect.objectContaining({ default_harness_type: 'codex' }),
+      expect.objectContaining({ harness_type: 'amp' }),
+    ]);
   });
 
   it('sends downloaded Teams attachments with the harness mimeType field', () => {

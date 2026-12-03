@@ -87,7 +87,10 @@ export type SlackbotV2AppendSteering = {
 }
 
 export type SlackbotV2CreateSessionRequest = {
-  harness_type: string
+  /** Explicitly requested harness; omitted when falling back to existing/persona/default. */
+  harness_type?: string
+  /** Fallback harness for a new session when harness_type is omitted and the persona sets none. */
+  default_harness_type?: string
   metadata: JsonObject
   /** 'restart': switch the thread to harness_type if it's pinned to another harness. */
   on_harness_conflict?: 'reject' | 'restart'
@@ -422,8 +425,10 @@ export type ForwardSessionInput = {
   generativeUiNote?: string
   executionId?: string
   executeMessage?: SlackbotV2ApiMessage
-  /** Effective harness selected by sticky thread flags or channel defaults. */
+  /** Explicit harness selected by sticky thread flags or classifier. */
   harnessType?: string
+  /** Fallback harness (channel default, else deployment default) when harnessType is unset. */
+  defaultHarnessType?: string
   /** Harness persisted by api-rs. */
   metadataHarnessType?: string
   messages: SlackbotV2ApiMessage[]

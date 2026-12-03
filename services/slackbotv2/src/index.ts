@@ -98,6 +98,7 @@ import {
   extractMessageOverrides,
   extractPersonaOverride,
   isHarnessEnabled,
+  isMultiProviderHarness,
   namesRequestedSelection,
   validateStrategyOverrides,
   type HarnessOverrides
@@ -2176,10 +2177,15 @@ async function syncThreadMessageToSession(
   const selectedHarnessType =
     effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
     input.options.defaultHarnessType ?? 'codex'
-  const modelHarness = validateStrategyOverrides({
+  const rawModelHarness = validateStrategyOverrides({
     model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
       ? undefined : effectiveOverrides.model ?? channelDefault?.model
-  }).harnessType ?? selectedHarnessType
+  }).harnessType
+  const modelHarness =
+    isMultiProviderHarness(selectedHarnessType) &&
+    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode')
+      ? selectedHarnessType
+      : rawModelHarness ?? selectedHarnessType
   if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
     const fallbackHarness = input.options.defaultHarnessType ?? 'codex'
@@ -2197,7 +2203,11 @@ async function syncThreadMessageToSession(
       fallback_harness: fallbackHarness
     })
   }
-  const resolvedHarnessType = effectiveOverrides.harnessType ?? channelDefault?.harnessType
+  // Only explicit user/sticky selections override persona defaults or restart
+  // existing threads; a channel default harness rides default_harness_type.
+  const explicitHarnessType = effectiveOverrides.harnessType
+  const defaultHarnessType = channelDefault?.harnessType ?? input.options.defaultHarnessType
+  const effectiveHarnessType = explicitHarnessType ?? defaultHarnessType ?? 'codex'
   // A `null` sticky model/provider is a tombstone from a harness switch: honor
   // it, don't re-pair a stale channel default with the new harness. Only
   // `undefined` (never set) falls through to the channel default.
@@ -2225,7 +2235,7 @@ async function syncThreadMessageToSession(
         : overrides.personaId
           ? 'flag'
           : 'channel'
-  const effectiveHarnessType = resolvedHarnessType ?? input.options.defaultHarnessType ?? 'codex'
+
   // Without an explicit override or channel default the harness runs its
   // configured default (CLAUDE_MODEL/CODEX_MODEL, else the baked harness
   // config); show and record that instead of dropping the model entirely.
@@ -2358,7 +2368,8 @@ async function syncThreadMessageToSession(
     executeMessage: shouldStartExecution ? serializedMessage : undefined,
     // Sticky harness changes only apply when a message starts an execution;
     // restarting the thread out from under an active execution would kill it.
-    harnessType: shouldStartExecution ? resolvedHarnessType : undefined,
+    harnessType: shouldStartExecution ? explicitHarnessType : undefined,
+    defaultHarnessType: shouldStartExecution ? defaultHarnessType : undefined,
     metadataHarnessType: shouldStartExecution ? effectiveHarnessType : undefined,
     messages: messagesToAppend,
     model: shouldStartExecution ? resolvedModel : undefined,
