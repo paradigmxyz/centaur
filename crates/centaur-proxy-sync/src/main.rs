@@ -26,7 +26,7 @@ use centaur_console_db::oid;
 use chrono::Utc;
 use config::{build_config, config_hash};
 use database::load_proxy;
-use models::AppState;
+use models::{AppState, PgGatewayConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -153,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         api_hosts.push(console_host);
     }
+    let pg_gateway = configured_pg_gateway();
     let state = AppState {
         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
         pool,
@@ -170,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .map_err(|error| format!("invalid turn token public key: {error}"))?,
         api_hosts,
+        pg_gateway,
         sync_cache: Arc::new(SyncCache::default()),
         metrics: metrics_handle,
     };
@@ -331,6 +333,24 @@ fn configured_hosts(list_env: &str, url_env: &str) -> Vec<String> {
 
 fn host_from_url(value: &str) -> Option<String> {
     Url::parse(value).ok()?.host_str().map(str::to_owned)
+}
+
+fn configured_pg_gateway() -> Option<PgGatewayConfig> {
+    let raw_host = env::var("CENTAUR_PG_GATEWAY_HOST")
+        .ok()
+        .or_else(|| env::var("CENTAUR_PG_GATEWAY_URL").ok())?;
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = host_from_url(trimmed)
+        .unwrap_or_else(|| trimmed.to_owned())
+        .to_ascii_lowercase();
+    let auth_token = env::var("CENTAUR_PG_GATEWAY_AUTH_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())?;
+    Some(PgGatewayConfig { host, auth_token })
 }
 
 fn database_connect_options(

@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ApiError,
+    codemode::append_pg_gateway_secrets,
     models::{AppState, ProxyRecord},
     tokens::{append_codemode_sandbox_token, append_sandbox_token},
 };
@@ -45,13 +46,15 @@ async fn assemble_config(state: &AppState, proxy: &ProxyRecord) -> Result<Config
         slack_history_channel_ids: &proxy.slack_history_channel_ids,
         proxy_labels: &proxy.labels,
     };
-    Ok(centaur_console_db::build_config(
+    let mut config = centaur_console_db::build_config(
         &state.pool,
         SecretValues::Live(&state.encryption),
         &subject,
         proxy.requester_principal_id,
     )
-    .await?)
+    .await?;
+    append_pg_gateway_secrets(state.pg_gateway.as_ref(), &mut config);
+    Ok(config)
 }
 
 pub(crate) fn config_hash(proxy: &ProxyRecord, config: &Value) -> Result<String, ApiError> {

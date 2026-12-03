@@ -118,6 +118,15 @@ spec:
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_SYNC_TOKEN" "key" "sync-token") | indent 12 }}
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
 {{- end }}
+{{- if .Values.pgGateway.enabled }}
+            - name: CENTAUR_PG_GATEWAY_HOST
+              value: {{ include "centaur.componentName" (dict "root" . "component" "pg-gateway") | quote }}
+            - name: CENTAUR_PG_GATEWAY_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "pgGateway.existingSecretName is required when pgGateway.enabled=true" .Values.pgGateway.existingSecretName | quote }}
+                  key: {{ .Values.pgGateway.existingSecretKey | default "auth-token" | quote }}
+{{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.proxySync.port }}
