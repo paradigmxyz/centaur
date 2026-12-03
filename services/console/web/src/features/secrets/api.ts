@@ -17,11 +17,21 @@ export function isFormKind(kind: string): kind is FormKind {
   return (FORM_KINDS as readonly string[]).includes(kind);
 }
 
-export const KIND_RESOURCE: Record<FormKind, string> = {
+/** Secret kinds the console can delete. */
+export type DeletableKind = FormKind | "oauth_token";
+
+export const DELETABLE_KINDS: readonly DeletableKind[] = [...FORM_KINDS, "oauth_token"];
+
+export function isDeletableKind(kind: string): kind is DeletableKind {
+  return (DELETABLE_KINDS as readonly string[]).includes(kind);
+}
+
+export const KIND_RESOURCE: Record<DeletableKind, string> = {
   static: "/api/v1/console/static_secrets",
   pg_dsn: "/api/v1/console/pg_dsn_secrets",
   gcp_auth: "/api/v1/console/gcp_auth_secrets",
   gcp_id_token: "/api/v1/console/gcp_id_token_secrets",
+  oauth_token: "/api/v1/console/oauth_token_secrets",
 };
 
 export interface ManagedBy {
@@ -200,7 +210,7 @@ export async function saveSecret(queryClient: QueryClient, kind: FormKind, id: s
   return body;
 }
 
-export async function deleteSecret(queryClient: QueryClient, kind: FormKind, id: string) {
+export async function deleteSecret(queryClient: QueryClient, kind: DeletableKind, id: string) {
   await api.delete(`${KIND_RESOURCE[kind]}/${id}`);
   // Lists only: removing the detail query while its page is still mounted
   // would refetch the deleted record.

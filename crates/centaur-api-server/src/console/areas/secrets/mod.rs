@@ -169,6 +169,10 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
         .console_admin(
             "/secrets/{kind}/{secret_id}/role_grants/{id}",
             axum::routing::delete(console_delete_role_grant),
+        )
+        .console_admin(
+            "/oauth_token_secrets/{id}",
+            axum::routing::delete(console_destroy::<OauthToken>),
         );
     register_kinds!(routes, console_kind, [Static, PgDsn, GcpAuth, GcpIdToken])
 }
@@ -371,7 +375,7 @@ async fn console_update<K: EditableKind>(
     .await
 }
 
-async fn console_destroy<K: EditableKind>(
+async fn console_destroy<K: SecretRoutes>(
     State(state): State<AppState>,
     _user: ConsoleUser,
     delegated: Option<Extension<SandboxDelegated>>,

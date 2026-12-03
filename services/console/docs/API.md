@@ -1924,6 +1924,7 @@ the additions listed here. The additions exist only under `/api/v1/console`.
 | Console endpoints | Bearer resource | Console additions |
 |---|---|---|
 | `GET`/`POST`/`PUT`/`PATCH`/`DELETE` `/api/v1/console/{static,pg_dsn,gcp_auth,gcp_id_token}_secrets[/:id]` (show, create, update, destroy) | [Static](#static-secrets), [PG DSN](#pg-dsn-secrets), [GCP auth](#gcp-auth-secrets), [GCP ID token](#gcp-id-token-secrets) secrets | [Secret write semantics](#console-secret-writes) |
+| `DELETE` `/api/v1/console/oauth_token_secrets/:id` (destroy) | [OAuth token secrets](#oauth-token-secrets) | Console destroy only (refused for sandbox-delegated callers) |
 | `/api/v1/console/broker_credentials[/:id]` (index, show, create, update, destroy) | [Broker credentials](#broker-credentials) | [Broker credential fields](#console-broker-credentials) |
 | `/api/v1/console/oauth_apps[/:id]` (index, show, create, update, destroy), plus `credentials`, `provider_details`, `presets/:provider` | [OAuth apps](#oauth-apps) | [OAuth app fields and actions](#console-oauth-apps) |
 | `/api/v1/console/principals[/:id]` (index, show, create, update, destroy), `…/roles`, `…/grants`, `…/effective_grants`, `…/slack_channel_permissions` | [Principals](#principals), [role assignments](#role-assignments) | [Principal views and actions](#console-principals) |
