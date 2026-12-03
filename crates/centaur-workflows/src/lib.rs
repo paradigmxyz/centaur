@@ -16,7 +16,8 @@ use centaur_iron_control::{IronControlClient, IronControlError, PrincipalInput, 
 use centaur_sandbox_core::SandboxSpec;
 use centaur_session_core::{HarnessType, MessageRole, SessionMessageInput, ThreadKey};
 use centaur_session_runtime::{
-    ExecuteSessionInput, HarnessConflictPolicy, SESSION_OUTPUT_LINE_EVENT, SandboxRuntime,
+    ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SESSION_OUTPUT_LINE_EVENT,
+    SandboxRuntime,
     SessionRuntime,
 };
 use centaur_session_sqlx::PgSessionStore;
@@ -3281,7 +3282,10 @@ async fn run_python_agent_turn(
             )
         })
     });
-    let harness_type = parse_agent_harness(&args)?.unwrap_or_else(|| input.harness_type.clone());
+    let harness = match parse_agent_harness(&args)? {
+        Some(harness) => HarnessSelection::Explicit(harness),
+        None => HarnessSelection::Default(input.harness_type.clone()),
+    };
     let persona_id = args
         .get("persona_id")
         .or_else(|| args.get("persona"))
@@ -3350,7 +3354,7 @@ async fn run_python_agent_turn(
         session_runtime,
         AgentTurnRequest {
             thread_key,
-            harness_type,
+            harness,
             persona_id,
             principal_foreign_id,
             parts,
@@ -3922,7 +3926,7 @@ fn slack_post_result_from_response(channel: &str, response: Value) -> SlackPostR
 
 struct AgentTurnRequest {
     thread_key: String,
-    harness_type: HarnessType,
+    harness: HarnessSelection,
     persona_id: Option<String>,
     principal_foreign_id: Option<String>,
     parts: Vec<Value>,
@@ -3978,7 +3982,7 @@ async fn run_agent_session_turn(
 ) -> Result<AgentTurnResult, WorkflowRuntimeError> {
     let AgentTurnRequest {
         thread_key,
-        harness_type,
+        harness,
         persona_id,
         principal_foreign_id,
         parts,
@@ -4002,7 +4006,7 @@ async fn run_agent_session_turn(
     let session = session_runtime
         .create_or_get_session_with_principal(
             &thread_key,
-            &harness_type,
+            harness,
             persona_id.as_deref(),
             Some(session_metadata),
             HarnessConflictPolicy::Reject,

@@ -1158,8 +1158,9 @@ describe('slackbotv2', () => {
     expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([
       'codex',
       'codex',
-      'claudecode'
+      undefined
     ])
+    expect(codexApi.creates[2]!.body.default_harness_type).toBe('claudecode')
     expect(codexApi.creates[0]!.body.on_harness_conflict).toBe('restart')
     expect(codexApi.creates[2]!.body.on_harness_conflict).toBeUndefined()
     // The explicit flag bypasses the deployed LLM strategy. Only the two
@@ -1470,6 +1471,29 @@ describe('slackbotv2', () => {
     const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
     expect(inputLine.model).toBe('claude-opus-5-5')
     expect(executeBody.metadata.harness_type).toBe('nanocode')
+  })
+
+  it('omits harness_type on plain messages and explicit --persona overrides so persona defaults apply', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({
+      state: sharedState,
+      channelDefaults: { [CHANNEL_ID]: { harnessType: 'codex', personaId: 'default-p' } }
+    })
+
+    const runThread = async (text: string) => {
+      const parent = await postUserMessage(`Context for ${text}.`)
+      const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
+      expect(mention.response.status).toBe(200)
+      await mention.finished()
+    }
+
+    // Explicit --persona beats channel default harness so the persona's own harness can apply.
+    await runThread('--persona=invest review this')
+    expect(codexApi.creates[0]!.body.harness_type).toBeUndefined()
+    expect(codexApi.creates[0]!.body.default_harness_type).toBe('codex')
+    expect(codexApi.creates[0]!.body.persona_id).toBe('invest')
+    expect(codexApi.creates[0]!.body.on_harness_conflict).toBeUndefined()
   })
 
   it('materializes Slack event files on root mentions without fetching thread replies', async () => {
@@ -5641,7 +5665,8 @@ describe('proactive replies', () => {
 
       expect(await threadText(threadTs)).not.toContain('incompatible')
       expect(codexApi.executes).toHaveLength(2)
-      expect(codexApi.creates.at(-1)!.body.harness_type).toBe('codex')
+      expect(codexApi.creates.at(-1)!.body.harness_type).toBeUndefined()
+      expect(codexApi.creates.at(-1)!.body.default_harness_type).toBe('codex')
       expect(sessionMessageTexts(codexApi.appends.flatMap(append => append.body.messages)).join('\n'))
         .toContain('work here?')
     } finally {

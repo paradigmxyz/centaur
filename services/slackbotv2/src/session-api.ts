@@ -891,16 +891,20 @@ async function createSession(
   personaId?: string,
   message?: SlackbotV2ApiMessage
 ): Promise<CreateSessionOutcome> {
-  const requested = harnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
+  const defaultHarness = options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
+  const requested = harnessType ?? defaultHarness
   if (!isHarnessEnabled(requested, options.enabledHarnesses)) {
     throw new Error(`Harness ${requested} is not enabled for this deployment`)
   }
-  // A sticky --claude/--amp/--codex selection restarts a thread
-  // pinned to another harness; the implicit default never forces a switch.
+  // An explicit harness selection overrides persona defaults and restarts a
+  // thread pinned to another harness; omitting harness_type lets the API keep
+  // an existing session's harness, else use the persona's default, else fall
+  // back to default_harness_type.
   const response = await postCreateSession(
     options,
     threadId,
-    requested,
+    harnessType,
+    defaultHarness,
     personaId,
     message,
     harnessType ? 'restart' : undefined
@@ -926,6 +930,7 @@ async function createSession(
       options,
       threadId,
       existingEnabled ? existing : requested,
+      undefined,
       personaId,
       message,
       existingEnabled ? undefined : 'restart'
@@ -945,7 +950,8 @@ async function createSession(
 async function postCreateSession(
   options: SlackbotV2Options,
   threadId: string,
-  harnessType: string,
+  harnessType: string | undefined,
+  defaultHarnessType: string | undefined,
   personaId?: string,
   message?: SlackbotV2ApiMessage,
   onHarnessConflict?: 'reject' | 'restart'
@@ -960,7 +966,7 @@ async function postCreateSession(
       ? await resolveRequesterIdentity(options, message)
       : undefined
   const body: SlackbotV2CreateSessionRequest = {
-    harness_type: harnessType,
+    ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
     metadata: {
       source: 'slackbotv2',
       platform: 'slack',

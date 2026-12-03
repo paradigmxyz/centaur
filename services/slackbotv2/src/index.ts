@@ -2174,15 +2174,21 @@ async function syncThreadMessageToSession(
   // (unlike it) ridden on the input line to take effect. harness/model/provider
   // are sticky (effectiveOverrides); reasoning is per-turn.
   const channelDefault = resolveChannelDefault(input.options.channelDefaults, thread.id)
+  // An explicit --persona flag beats a channel's default harness so the
+  // requested persona's own default harness can apply.
+  const channelDefaultHarness = overrides.personaId ? undefined : channelDefault?.harnessType
   const selectedHarnessType =
-    effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
+    effectiveOverrides.harnessType ?? channelDefaultHarness ??
     input.options.defaultHarnessType ?? 'codex'
-  const modelHarness = isMultiProviderHarness(selectedHarnessType)
-    ? selectedHarnessType
-    : validateStrategyOverrides({
-        model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
-          ? undefined : effectiveOverrides.model ?? channelDefault?.model
-      }).harnessType ?? selectedHarnessType
+  const rawModelHarness = validateStrategyOverrides({
+    model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
+      ? undefined : effectiveOverrides.model ?? channelDefault?.model
+  }).harnessType
+  const modelHarness =
+    isMultiProviderHarness(selectedHarnessType) &&
+    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode')
+      ? selectedHarnessType
+      : rawModelHarness ?? selectedHarnessType
   if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||
     !isHarnessEnabled(modelHarness, input.options.enabledHarnesses)) {
     const fallbackHarness = input.options.defaultHarnessType ?? 'codex'
@@ -2200,7 +2206,7 @@ async function syncThreadMessageToSession(
       fallback_harness: fallbackHarness
     })
   }
-  const resolvedHarnessType = effectiveOverrides.harnessType ?? channelDefault?.harnessType
+  const resolvedHarnessType = effectiveOverrides.harnessType ?? channelDefaultHarness
   // A `null` sticky model/provider is a tombstone from a harness switch: honor
   // it, don't re-pair a stale channel default with the new harness. Only
   // `undefined` (never set) falls through to the channel default.

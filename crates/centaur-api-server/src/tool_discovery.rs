@@ -485,7 +485,8 @@ fn load_plugin_meta(
     })))
 }
 
-/// Parses `[tool.centaur] harness`: the harness every new session runs on.
+/// Parses `[tool.centaur] harness`: the default harness for new sessions when
+/// no explicit harness is requested.
 fn persona_harness(
     plugin_dir: &Path,
     tool_conf: &TomlValue,
