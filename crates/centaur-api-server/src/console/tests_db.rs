@@ -1913,6 +1913,7 @@ async fn console_session_db_workflow_force_start_uses_in_process_runtime() {
             std::collections::BTreeMap::new(),
         ),
         WorkflowPrincipalRegistrar::new(IronControlClient::new(fixture.pool.clone())),
+        None,
     )
     .await
     .expect("build the real workflow runtime");

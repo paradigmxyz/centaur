@@ -261,6 +261,7 @@ fn bot_principal_foreign_id(slug: &str) -> String {
 
 /// Resolve a bot path identifier (`bot_...` OID or slug).
 pub async fn find_bot_by_ident(pool: &PgPool, ident: &str) -> Result<Option<BotRow>> {
+    let ident = ident.trim();
     if let Some(id) = BotModel::decode_oid(ident) {
         return sqlx::query_as::<_, BotRow>(&format!(
             "SELECT {BOT_COLUMNS} FROM public.bots WHERE id = $1"
@@ -273,10 +274,32 @@ pub async fn find_bot_by_ident(pool: &PgPool, ident: &str) -> Result<Option<BotR
     sqlx::query_as::<_, BotRow>(&format!(
         "SELECT {BOT_COLUMNS} FROM public.bots WHERE slug = $1"
     ))
-    .bind(ident.trim())
+    .bind(ident)
     .fetch_optional(pool)
     .await
     .map_err(Into::into)
+}
+
+/// Resolve and decrypt the Slack bot token for an enabled bot identified by
+/// `bot_...` OID or slug.
+pub async fn resolve_bot_slack_token(pool: &PgPool, ident: &str) -> BotResult<String> {
+    let ident = ident.trim();
+    if ident.is_empty() {
+        return Err(BotError::BadRequest("bot_id must not be empty".to_owned()));
+    }
+    let row = find_bot_by_ident(pool, ident)
+        .await?
+        .ok_or_else(|| BotError::NotFound(format!("bot {ident:?} not found")))?;
+    if !row.enabled {
+        return Err(BotError::BadRequest(format!("bot {ident:?} is disabled")));
+    }
+    let token = encryption::decrypt(&row.slack_bot_token)?;
+    if token.trim().is_empty() {
+        return Err(BotError::Internal(format!(
+            "bot {ident:?} has an empty Slack bot token"
+        )));
+    }
+    Ok(token)
 }
 
 pub async fn list_bots(pool: &PgPool) -> Result<Vec<BotPayload>> {
