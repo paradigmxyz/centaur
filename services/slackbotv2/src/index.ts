@@ -36,7 +36,7 @@ import { conflateChatSdkStream } from './conflate'
 import {
   buildGenerativeUiCard,
   extractGenerativeUiBlocks,
-  generativeUiBlockAsCode,
+  GENERATIVE_UI_FAILED_NOTE,
   generativeUiNoteFingerprint,
   GenerativeUiSpecError,
   generativeUiTurnNote,
@@ -3159,19 +3159,18 @@ async function renderFallbackFinalAnswer(
       })
       return { lastEventId }
     }
-    // With generative UI on, a valid json-render block leaves the markdown and
-    // becomes a card posted after it; a rejected block stays in the markdown
-    // as code so nothing is lost.
+    // With generative UI on, json-render blocks always leave the markdown: a
+    // valid one becomes a card posted after it, a rejected one is dropped (the
+    // logs keep the reason) so a raw spec never reaches the reader.
     const generativeUi = generativeUiEnabled(options) && !source.plainTextOnly
       ? extractGenerativeUiBlocks(text)
       : undefined
-    let markdownText = text
+    let markdownText = generativeUi && generativeUi.blockCount > 0 ? generativeUi.markdown : text
     let card: CardElement | undefined
     let cardBlock: string | undefined
     if (generativeUi?.block !== undefined) {
       try {
         card = buildGenerativeUiCard(generativeUi.block, options.generativeUi?.limits)
-        markdownText = generativeUi.markdown
         cardBlock = generativeUi.block
       } catch (error) {
         recordGenerativeUiRejection(generativeUiFailure(error), generativeUi.block, options, trace)
@@ -3188,8 +3187,8 @@ async function renderFallbackFinalAnswer(
     let cardOnlyPosted = false
     if (card && cardBlock !== undefined && !markdownText.trim()) {
       // The answer was only a card: it takes the place of the markdown post.
-      // A Slack rejection or timeout falls back to the block as code below,
-      // so the answer is never lost.
+      // A Slack rejection or timeout falls back to a short note below, so the
+      // thread never ends on an empty reply.
       const onlyCard = card
       try {
         const sent = await withSlackApiTimeout(options, 'post generative ui card', () =>
@@ -3211,9 +3210,11 @@ async function renderFallbackFinalAnswer(
           options,
           trace
         )
-        markdownText = generativeUiBlockAsCode(cardBlock)
       }
       card = undefined
+    }
+    if (!cardOnlyPosted && generativeUi && generativeUi.blockCount > 0 && !markdownText.trim()) {
+      markdownText = GENERATIVE_UI_FAILED_NOTE
     }
     if (!cardOnlyPosted) {
       const fallbackMarkdown = truncateSlackText(
@@ -4071,8 +4072,9 @@ function generativeUiFailure(error: unknown): GenerativeUiFailure {
 
 /**
  * Posts the card for the json-render block captured while the answer
- * streamed, or the block as a code block when it cannot become a card. The
- * prose is already in Slack by now, so nothing here fails the render.
+ * streamed. A block that cannot become a card is dropped; only an answer with
+ * no prose gets a short note instead. The prose is already in Slack by now,
+ * so nothing here fails the render.
  */
 async function deliverGenerativeUiCard(
   thread: Thread,
@@ -4084,11 +4086,12 @@ async function deliverGenerativeUiCard(
   // Take the blocks so a second call for the same render posts nothing.
   const blocks = capture.blocks.splice(0)
   const block = blocks[0]!
+  const proseEmitted = capture.proseEmitted === true
   if (blocks.length > 1) {
-    // Only the first block left the stream; the others rendered as code.
-    await postRejectedGenerativeUiBlock(
+    await rejectGenerativeUiCard(
       thread,
       block,
+      proseEmitted,
       { reason: 'multiple_blocks', issues: [`${blocks.length} json-render blocks in one answer`] },
       options,
       trace
@@ -4099,19 +4102,23 @@ async function deliverGenerativeUiCard(
   try {
     card = buildGenerativeUiCard(block, options.generativeUi?.limits)
   } catch (error) {
-    await postRejectedGenerativeUiBlock(thread, block, generativeUiFailure(error), options, trace)
+    await rejectGenerativeUiCard(thread, block, proseEmitted, generativeUiFailure(error), options, trace)
     return
   }
-  await postGenerativeUiCard(thread, card, block, options, trace)
+  await postGenerativeUiCard(thread, card, block, options, trace, proseEmitted)
 }
 
-/** Posts a validated card; a Slack rejection falls back to the block as code. */
+/**
+ * Posts a validated card. A Slack rejection drops it, with a short note only
+ * when the answer has no prose (`proseEmitted` false).
+ */
 async function postGenerativeUiCard(
   thread: Thread,
   card: CardElement,
   block: string,
   options: SlackbotV2Options,
-  trace?: SlackbotV2Trace
+  trace?: SlackbotV2Trace,
+  proseEmitted = true
 ): Promise<string | undefined> {
   try {
     const sent = await withSlackApiTimeout(options, 'post generative ui card', () => thread.post(card))
@@ -4122,9 +4129,10 @@ async function postGenerativeUiCard(
     })
     return sent?.id
   } catch (error) {
-    await postRejectedGenerativeUiBlock(
+    await rejectGenerativeUiCard(
       thread,
       block,
+      proseEmitted,
       { reason: 'post_failed', issues: [errorMessage(error)] },
       options,
       trace
@@ -4154,23 +4162,19 @@ function recordGenerativeUiRejection(
   )
 }
 
-async function postRejectedGenerativeUiBlock(
+async function rejectGenerativeUiCard(
   thread: Thread,
   block: string,
+  proseEmitted: boolean,
   failure: GenerativeUiFailure,
   options: SlackbotV2Options,
   trace?: SlackbotV2Trace
 ): Promise<void> {
   recordGenerativeUiRejection(failure, block, options, trace)
+  if (proseEmitted) return
   try {
     await withSlackApiTimeout(options, 'post generative ui fallback', () =>
-      thread.post({
-        markdown: truncateSlackText(
-          generativeUiBlockAsCode(block),
-          SLACK_FALLBACK_MARKDOWN_MAX_CHARS,
-          'json-render block'
-        )
-      })
+      thread.post({ markdown: GENERATIVE_UI_FAILED_NOTE })
     )
   } catch (error) {
     traceLog(

@@ -36,9 +36,10 @@ needed, and other chat surfaces never see the note.
   prompt below, or one complete flat spec object: \`{"root": "...", "elements": {...}}\`.
 - slackbotv2 removes the block from the streamed answer and posts the card as
   a second message in the same thread. If the spec is invalid, exceeds the
-  limits, or Slack rejects it, the block is posted as a \`json\` code block
-  instead, so nothing is lost, and the \`slackbotv2_generative_ui_cards_total\`
-  metric records why.
+  limits, or Slack rejects it, the block is dropped (the raw spec is never
+  shown) and the \`slackbotv2_generative_ui_cards_total\` metric and the
+  \`slackbotv2_generative_ui_card_rejected\` log record why. An answer that was
+  only a card gets a one-line note instead.
 - Components: ${components}. Buttons that trigger actions are not available;
   use \`LinkButton\` for next steps.
 - Default limits per message: \`${limitsJson}\` (\`SLACKBOTV2_GENERATIVE_UI_LIMITS\`).
