@@ -223,7 +223,7 @@ ENTRYPOINT ["centaur-codemode"]
 CMD ["serve"]
 
 # ── Target: hand ─────────────────────────────────────────────────────────────
-FROM ubuntu:24.04 AS hand
+FROM ubuntu:26.04 AS hand
 ARG TARGETARCH
 ARG DEBIAN_FRONTEND=noninteractive
 RUN --mount=type=cache,id=hand-apt-cache-${TARGETARCH},target=/var/cache/apt,sharing=locked \
