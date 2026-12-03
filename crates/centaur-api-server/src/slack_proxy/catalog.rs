@@ -34,6 +34,13 @@ enum SlackFailure {
     Failed(String),
 }
 
+impl SlackFailure {
+    /// Whether Slack refused the call because the token lacks a scope.
+    fn is_missing_scope(&self) -> bool {
+        matches!(self, Self::Failed(message) if message.ends_with(": missing_scope"))
+    }
+}
+
 impl std::fmt::Display for SlackFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -66,6 +73,10 @@ const MEMBERSHIP_TTL_SECS: i64 = 24 * 60 * 60;
 const MEMBERSHIP_RETRY_SECS: i64 = 60 * 60;
 const MEMBERSHIP_BATCH_SIZE: i64 = 100;
 const PAGE_LIMIT: &str = "200";
+/// The conversation types the catalog lists, including group DMs.
+const CATALOG_TYPES: &str = "public_channel,private_channel,mpim";
+/// The fallback when the bot token lacks `mpim:read`.
+const CHANNEL_TYPES: &str = "public_channel,private_channel";
 
 const CATALOG_LOCK: i64 = 0x736c_6163_6b63_6174; // "slackcat"
 const MEMBERSHIP_LOCK: i64 = 0x736c_6163_6b6d_656d; // "slackmem"
@@ -149,16 +160,22 @@ async fn sync_channels(pool: &PgPool, config: &SlackFileProxyConfig) -> Result<u
         team_id: field("team_id")?,
         bot_user_id: field("user_id")?,
     };
-    let form = [
-        ("types", "public_channel,private_channel"),
-        ("exclude_archived", "false"),
-    ];
-    let mut channels: Vec<RemoteChannel> = pages(config, "conversations.list", "channels", &form)
-        .await
-        .map_err(|failure| ApiError::Internal(failure.to_string()))?
-        .iter()
-        .filter_map(parse_channel)
-        .collect();
+    let list = |types| {
+        let form = [("types", types), ("exclude_archived", "false")];
+        async move { pages(config, "conversations.list", "channels", &form).await }
+    };
+    // Group DMs the bot is in are conversations too: a channel principal (and
+    // its scheduled tasks) can belong to one. Listing them needs `mpim:read`;
+    // a bot without it still gets its channels, minus the group DMs.
+    let rows = match list(CATALOG_TYPES).await {
+        Err(failure) if failure.is_missing_scope() => {
+            warn!("Slack bot token lacks mpim:read; group DMs are left out of the channel catalog");
+            list(CHANNEL_TYPES).await
+        }
+        rows => rows,
+    }
+    .map_err(|failure| ApiError::Internal(failure.to_string()))?;
+    let mut channels: Vec<RemoteChannel> = rows.iter().filter_map(parse_channel).collect();
     channels.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
     slack_bot_channels::replace_catalog(pool, &identity, &channels).await?;
     Ok(channels.len())
@@ -305,15 +322,17 @@ mod tests {
         assert!(parse_channel(&json!({"id": "C4"})).is_none());
     }
 
-    /// The calls the fake answered, and whether Slack is having an outage.
-    type FakeSlackState = (Arc<Mutex<usize>>, Arc<Mutex<bool>>);
+    /// The calls the fake answered, whether Slack is having an outage, and
+    /// whether the token lacks `mpim:read`.
+    type FakeSlackState = (Arc<Mutex<usize>>, Arc<Mutex<bool>>, Arc<Mutex<bool>>);
 
-    /// A Slack double: two pages of channels, members for C1, an error for
-    /// every other channel, and a count of the calls it answered. While
-    /// `outage` is set, `conversations.members` answers Slack's transient
-    /// `internal_error`.
+    /// A Slack double: two pages of conversations (a group DM among them when
+    /// asked for `mpim`), members for C1, an error for every other channel,
+    /// and a count of the calls it answered. While `outage` is set,
+    /// `conversations.members` answers Slack's transient `internal_error`;
+    /// while `no_mpim_scope` is set, listing group DMs answers `missing_scope`.
     async fn fake_slack(
-        State((calls, outage)): State<FakeSlackState>,
+        State((calls, outage, no_mpim_scope)): State<FakeSlackState>,
         Path(method): Path<String>,
         Form(form): Form<HashMap<String, String>>,
     ) -> Response {
@@ -321,17 +340,32 @@ mod tests {
         if method == "conversations.members" && *outage.lock().unwrap() {
             return Json(json!({"ok": false, "error": "internal_error"})).into_response();
         }
+        let mpim = form
+            .get("types")
+            .is_some_and(|types| types.split(',').any(|kind| kind == "mpim"));
+        if method == "conversations.list" && mpim && *no_mpim_scope.lock().unwrap() {
+            return Json(json!({"ok": false, "error": "missing_scope"})).into_response();
+        }
         let body = match method.as_str() {
             "auth.test" => json!({"ok": true, "team_id": "T1", "user_id": "UBOT"}),
-            "conversations.list" if !form.contains_key("cursor") => json!({
-                "ok": true,
-                "channels": [
-                    {"id": "C2", "name": "zeta"},
-                    {"id": "C4", "name": "malformed"},
-                    {"id": "D9", "name": "direct"}
-                ],
-                "response_metadata": {"next_cursor": "page2"}
-            }),
+            "conversations.list" if !form.contains_key("cursor") => {
+                let mut channels = vec![
+                    json!({"id": "C2", "name": "zeta"}),
+                    json!({"id": "C4", "name": "malformed"}),
+                    json!({"id": "D9", "name": "direct"}),
+                ];
+                if mpim {
+                    channels.push(json!({
+                        "id": "C5", "name": "mpdm-a--b--c-1",
+                        "is_private": true, "is_mpim": true
+                    }));
+                }
+                json!({
+                    "ok": true,
+                    "channels": channels,
+                    "response_metadata": {"next_cursor": "page2"}
+                })
+            }
             "conversations.list" => json!({
                 "ok": true,
                 "channels": [
@@ -396,9 +430,10 @@ mod tests {
 
         let calls = Arc::new(Mutex::new(0));
         let outage = Arc::new(Mutex::new(false));
+        let no_mpim_scope = Arc::new(Mutex::new(false));
         let app = Router::new()
             .route("/api/{method}", post(fake_slack))
-            .with_state((calls.clone(), outage.clone()));
+            .with_state((calls.clone(), outage.clone(), no_mpim_scope.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -443,6 +478,13 @@ mod tests {
                     &[],
                     Some("Slack conversations.members returned no members array")
                 ),
+                row(
+                    "C5",
+                    "mpdm-a--b--c-1",
+                    [true, false, true],
+                    &[],
+                    Some(refused)
+                ),
                 row("CGONE", "gone", [false, false, false], &[], None),
             ]
         );
@@ -475,6 +517,25 @@ mod tests {
             after,
             (vec!["U2".to_owned(), "UBOT".to_owned()], None, true)
         );
+
+        // A token without `mpim:read` still refreshes its channels; only the
+        // group DM drops out of the catalog.
+        *outage.lock().unwrap() = false;
+        *no_mpim_scope.lock().unwrap() = true;
+        sqlx::query(
+            "UPDATE slack_bot_channels SET last_seen_at = last_seen_at - interval '2 hours'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        refresh(&pool, &config).await;
+        let active: Vec<String> = sqlx::query_scalar(
+            "SELECT channel_id FROM slack_bot_channels WHERE active ORDER BY channel_id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(active, ["C1", "C2", "C4"]);
 
         pool.close().await;
         admin
