@@ -300,6 +300,7 @@ codemode:
     affinity: {}
     tolerations: []
     resources: {}
+    extraEnv: {}
     ironProxy:
       replicaCount: 1
       nodeSelector: {}
