@@ -28,6 +28,7 @@ import {
 } from '../src/index'
 import { clearRequesterIdentityCacheForTests, NON_SLACK_FILE_URL_ERROR } from '../src/session-api'
 import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
+import { GENERATIVE_UI_FAILED_NOTE } from '../src/generative-ui'
 import type { ProactivityRules } from '../src/proactivity-rules'
 import { createOpenAiMessageOverridesStrategy } from '../src/message-overrides-strategy'
 import { buildProactiveMuteBlock, modelDisplayName } from '../src/response-context'
@@ -6270,7 +6271,7 @@ describe('generative UI cards', () => {
     expect(hasLog(logs, 'slackbotv2_generative_ui_card_rejected')).toBe(false)
   })
 
-  it('posts a rejected spec as a code block, logs the issues and counts the failure', async () => {
+  it('drops a rejected spec without posting it, logs the issues and counts the failure', async () => {
     bot = createTestBot({ generativeUi: { enabled: true }, logger: captureLogger(capturedLogs) })
     const { parentTs, logs } = await runFinalAnswer('two tables please', answerWithBlock(TWO_TABLES_SPEC))
 
@@ -6278,12 +6279,9 @@ describe('generative UI cards', () => {
     expect(markdown).toContain(PROSE_BEFORE)
     expect(markdown).not.toContain('GENUI_INVALID')
     expect(cardMessages(await threadMessages(parentTs))).toHaveLength(0)
-    const fallbackPosts = slackApi.calls.filter(call => call.method === 'chat.postMessage')
-    expect(fallbackPosts).toHaveLength(1)
-    const posted = stringField(fallbackPosts[0]!.body.markdown_text)
-    expect(posted).toStartWith('```json\n')
-    expect(posted).toContain('GENUI_INVALID')
-    expect(posted).toEndWith('\n```')
+    expect(slackApi.calls.filter(call => call.method === 'chat.postMessage')).toHaveLength(0)
+    const texts = await threadTexts(parentTs)
+    expect(texts.some(text => text.includes('GENUI_INVALID'))).toBe(false)
     expect(metricValue('invalid_spec')).toBe(1)
     expect(metricValue('rendered')).toBe(0)
     const rejected = logData(logs, 'slackbotv2_generative_ui_card_rejected')
@@ -6367,7 +6365,7 @@ describe('generative UI cards', () => {
     expect(metricValue('rendered')).toBe(1)
   })
 
-  it('keeps a card-only answer as code when Slack rejects the card in the fallback', async () => {
+  it('posts a short note for a card-only answer when Slack rejects the card in the fallback', async () => {
     bot = createTestBot({ generativeUi: { enabled: true }, logger: captureLogger(capturedLogs) })
     const block = `\`\`\`json-render\n${JSON.stringify(CARD_SPEC)}\n\`\`\``
     // A diverging draft sends the card-only answer through the fallback, whose
@@ -6378,11 +6376,9 @@ describe('generative UI cards', () => {
     expect(hasLog(logs, 'slackbotv2_render_fallback_complete')).toBe(true)
     expect(cardMessages(await threadMessages(parentTs))).toHaveLength(0)
     const updates = slackApi.calls.filter(call => call.method === 'chat.update')
-    // The rejected card edit, then the edit with the block as code.
+    // The rejected card edit, then the edit with the note; never the raw spec.
     expect(updates).toHaveLength(2)
-    const posted = stringField(updates[1]!.body.markdown_text)
-    expect(posted).toStartWith('```json\n')
-    expect(posted).toContain('GENUI_CARD_TITLE')
+    expect(stringField(updates[1]!.body.markdown_text)).toBe(GENERATIVE_UI_FAILED_NOTE)
     const texts = await threadTexts(parentTs)
     expect(texts.some(text => text.includes('GENUI_DRAFT'))).toBe(false)
     expect(metricValue('post_failed')).toBe(1)
