@@ -2112,3 +2112,100 @@ async fn console_session_db_responses_have_exactly_one_data_envelope() {
     );
     assert!(permissions["data"].get("data").is_none(), "{permissions}");
 }
+
+#[tokio::test]
+async fn console_can_delete_oauth_token_secret() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let sandbox_jwt = SandboxJwtConfig::new(
+        JWT_SECRET,
+        crate::auth::SANDBOX_TOKEN_AUDIENCE,
+        crate::auth::SANDBOX_TOKEN_ISSUER,
+    )
+    .unwrap();
+    let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
+        .with_console_db(fixture.pool.clone())
+        .with_console_write_db(fixture.pool.clone())
+        .with_console_session(
+            ConsoleSessionConfig::from_settings(
+                Some(SESSION_SECRET),
+                Some("https://console.example.test"),
+            )
+            .unwrap()
+            .unwrap()
+            .with_sandbox_jwt(sandbox_jwt),
+        );
+    let app = build_router_with_app_state(state);
+
+    let response = login(&app, &fixture.admin_email, PASSWORD).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let session = cookie(&response).expect("admin signs in");
+
+    let secret_id: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_token_secrets \
+         (name, foreign_id, \"grant\", token_endpoint, scopes, labels, created_by_id, created_at, updated_at) \
+         VALUES ($1, $2, 'client_credentials', 'https://auth.example.test/token', '[]'::jsonb, '{}'::jsonb, $3, now(), now()) \
+         RETURNING id",
+    )
+    .bind("Legacy OAuth token")
+    .bind(fixture.name("oauth-token"))
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    let secret_oid = oid("ots", secret_id);
+
+    // Sandbox-delegated admin callers cannot delete oauth_token secrets.
+    let principal = fixture
+        .principal("slack_dm", Some("T-delete-oauth"), fixture.admin)
+        .await;
+    let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let sandbox = sandbox_token(
+        JWT_SECRET,
+        &sandbox_claims(
+            &oid("prx", proxy_id),
+            &sandbox_name,
+            &oid("prn", principal),
+            now,
+        ),
+    );
+    let response = send(
+        &app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/console/oauth_token_secrets/{secret_oid}"),
+            &[("authorization", &format!("Bearer {sandbox}"))],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // Console admin session can delete the oauth_token secret.
+    let response = send(
+        &app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/console/oauth_token_secrets/{secret_oid}"),
+            &[origin(), ("cookie", session.as_str())],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+    // Deleting again returns 404.
+    let response = send(
+        &app,
+        request(
+            Method::DELETE,
+            &format!("/api/v1/console/oauth_token_secrets/{secret_oid}"),
+            &[origin(), ("cookie", session.as_str())],
+            Body::empty(),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
