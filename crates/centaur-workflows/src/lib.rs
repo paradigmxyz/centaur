@@ -3,7 +3,7 @@ use std::{
     env,
     future::Future,
     str::FromStr,
-    sync::{Arc, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
 
@@ -3737,6 +3737,13 @@ fn run_time_now_tool() -> ToolResult {
     }
 }
 
+/// Shared by `ctx.call_tool` and Slack calls, so they reuse pooled connections
+/// instead of opening one per request.
+fn http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(reqwest::Client::new)
+}
+
 async fn call_python_workflow_tool(message: &Value) -> Result<Value, WorkflowRuntimeError> {
     let tool = message
         .get("tool")
@@ -3767,7 +3774,7 @@ async fn call_python_workflow_tool(message: &Value) -> Result<Value, WorkflowRun
     let base_url = base_url.trim_end_matches('/');
     let url = format!("{base_url}/tools/{tool}/{method}");
     let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
-    let request = reqwest::Client::new().post(&url).json(&args);
+    let request = http_client().post(&url).json(&args);
     let response = request.send().await?;
     let status = response.status();
     let body: Value = response.json().await.unwrap_or_else(|_| json!({}));
@@ -3889,7 +3896,7 @@ async fn send_slack_request(
             )
         })?;
     let base = env::var("SLACK_API_URL").unwrap_or_else(|_| "https://slack.com/api/".into());
-    let response: Value = reqwest::Client::new()
+    let response: Value = http_client()
         .post(format!("{}/{method}", base.trim_end_matches('/')))
         .timeout(Duration::from_secs(15))
         .bearer_auth(token)
