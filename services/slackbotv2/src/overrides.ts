@@ -92,8 +92,8 @@ const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
   )
 
 const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
-// Harnesses that can run models from multiple providers (OpenAI, Anthropic, etc.).
-const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi', 'omp'])
+// Harnesses that can run OpenAI and Claude model IDs directly.
+const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi'])
 const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
 const STRATEGY_REASONING_EFFORTS = new Set([
   'none',

@@ -425,8 +425,10 @@ export type ForwardSessionInput = {
   generativeUiNote?: string
   executionId?: string
   executeMessage?: SlackbotV2ApiMessage
-  /** Effective harness selected by sticky thread flags or channel defaults. */
+  /** Explicit harness selected by sticky thread flags or classifier. */
   harnessType?: string
+  /** Fallback harness (channel default, else deployment default) when harnessType is unset. */
+  defaultHarnessType?: string
   /** Harness persisted by api-rs. */
   metadataHarnessType?: string
   messages: SlackbotV2ApiMessage[]

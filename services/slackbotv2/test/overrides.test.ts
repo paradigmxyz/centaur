@@ -540,7 +540,7 @@ describe('validateStrategyOverrides', () => {
       provider: undefined,
       reasoning: 'high'
     })
-    for (const harness of ['nanocode', 'pi', 'omp']) {
+    for (const harness of ['nanocode', 'pi']) {
       expect(validateStrategyOverrides({ harness, model: 'claude-opus-5-5' })).toEqual({
         harnessType: harness,
         model: 'claude-opus-5-5',

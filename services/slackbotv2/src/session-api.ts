@@ -542,6 +542,7 @@ export async function forwardToSessionApi(
       options,
       input.threadId,
       input.harnessType,
+      input.defaultHarnessType,
       input.personaId,
       sessionRequesterMessage(input)
     ),
@@ -888,10 +889,11 @@ async function createSession(
   options: SlackbotV2Options,
   threadId: string,
   harnessType?: string,
+  defaultHarnessType?: string,
   personaId?: string,
   message?: SlackbotV2ApiMessage
 ): Promise<CreateSessionOutcome> {
-  const defaultHarness = options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
+  const defaultHarness = defaultHarnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE
   const requested = harnessType ?? defaultHarness
   if (!isHarnessEnabled(requested, options.enabledHarnesses)) {
     throw new Error(`Harness ${requested} is not enabled for this deployment`)

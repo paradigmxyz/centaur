@@ -1392,10 +1392,11 @@ describe('slackbotv2', () => {
     expect(mention.response.status).toBe(200)
     await mention.finished()
 
-    // No explicit flags, but the channel default selects the harness and rides
-    // the model/reasoning onto the input line (unlike the deployment/baked
-    // default) and is recorded in execution metadata.
-    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual(['claudecode'])
+    // No explicit flags: the channel default rides default_harness_type
+    // (not an explicit override) and carries model/reasoning onto the input
+    // line and execution metadata.
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([undefined])
+    expect(codexApi.creates.map(create => create.body.default_harness_type)).toEqual(['claudecode'])
     expect(codexApi.executes).toHaveLength(1)
     const executeBody = codexApi.executes[0]!.body
     const inputLine = JSON.parse(executeBody.input_lines.at(-1)!) as Record<string, unknown>
@@ -1481,19 +1482,28 @@ describe('slackbotv2', () => {
       channelDefaults: { [CHANNEL_ID]: { harnessType: 'codex', personaId: 'default-p' } }
     })
 
-    const runThread = async (text: string) => {
-      const parent = await postUserMessage(`Context for ${text}.`)
+    const parent = await postUserMessage('Context for persona thread.')
+    const runMention = async (text: string) => {
       const mention = await sendMessage(`<@${BOT_USER_ID}> ${text}`, { threadTs: parent.ts })
       expect(mention.response.status).toBe(200)
       await mention.finished()
     }
 
-    // Explicit --persona beats channel default harness so the persona's own harness can apply.
-    await runThread('--persona=invest review this')
-    expect(codexApi.creates[0]!.body.harness_type).toBeUndefined()
-    expect(codexApi.creates[0]!.body.default_harness_type).toBe('codex')
+    // Both Turn 1 (--persona) and Turn 2 (plain reply) omit harness_type and
+    // send channelDefault.harnessType as default_harness_type, so the persona's
+    // harness applies on Turn 1 and is preserved (never restarted) on Turn 2.
+    await runMention('--persona=invest review this')
+    await runMention('follow up without flags')
+    expect(codexApi.creates.map(create => create.body.harness_type)).toEqual([undefined, undefined])
+    expect(codexApi.creates.map(create => create.body.default_harness_type)).toEqual([
+      'codex',
+      'codex'
+    ])
+    expect(codexApi.creates.map(create => create.body.on_harness_conflict)).toEqual([
+      undefined,
+      undefined
+    ])
     expect(codexApi.creates[0]!.body.persona_id).toBe('invest')
-    expect(codexApi.creates[0]!.body.on_harness_conflict).toBeUndefined()
   })
 
   it('materializes Slack event files on root mentions without fetching thread replies', async () => {

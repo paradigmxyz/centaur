@@ -1296,14 +1296,17 @@ impl SessionRuntime {
             );
             // A persona default or fallback harness can also select nanocode.
             self.admit_harness(harness_type)?;
-            if harness_type != requested_harness {
+            if existing_harness.is_none()
+                && pinned_harness == Some(harness_type)
+                && harness_type != requested_harness
+            {
                 info!(
                     component = COMPONENT_SESSION_RUNTIME,
                     event = "session_harness_pinned_by_persona",
                     thread_key = %thread_key,
                     requested_harness_type = %requested_harness,
                     harness_type = %harness_type,
-                    "session harness resolved from existing session or persona default"
+                    "persona default harness selected for new session"
                 );
             }
             match self
@@ -6233,9 +6236,9 @@ fn resolve_session_harness<'a>(
 ) -> &'a HarnessType {
     match selection {
         HarnessSelection::Explicit(requested) => requested,
-        HarnessSelection::Default(fallback) => existing_harness
-            .or(pinned_harness)
-            .unwrap_or(fallback),
+        HarnessSelection::Default(fallback) => {
+            existing_harness.or(pinned_harness).unwrap_or(fallback)
+        }
     }
 }
 

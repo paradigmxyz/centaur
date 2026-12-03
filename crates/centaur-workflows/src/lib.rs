@@ -17,8 +17,7 @@ use centaur_sandbox_core::SandboxSpec;
 use centaur_session_core::{HarnessType, MessageRole, SessionMessageInput, ThreadKey};
 use centaur_session_runtime::{
     ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SESSION_OUTPUT_LINE_EVENT,
-    SandboxRuntime,
-    SessionRuntime,
+    SandboxRuntime, SessionRuntime,
 };
 use centaur_session_sqlx::PgSessionStore;
 use chrono::{DateTime, Utc};

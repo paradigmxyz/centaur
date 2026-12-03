@@ -2174,11 +2174,8 @@ async function syncThreadMessageToSession(
   // (unlike it) ridden on the input line to take effect. harness/model/provider
   // are sticky (effectiveOverrides); reasoning is per-turn.
   const channelDefault = resolveChannelDefault(input.options.channelDefaults, thread.id)
-  // An explicit --persona flag beats a channel's default harness so the
-  // requested persona's own default harness can apply.
-  const channelDefaultHarness = overrides.personaId ? undefined : channelDefault?.harnessType
   const selectedHarnessType =
-    effectiveOverrides.harnessType ?? channelDefaultHarness ??
+    effectiveOverrides.harnessType ?? channelDefault?.harnessType ??
     input.options.defaultHarnessType ?? 'codex'
   const rawModelHarness = validateStrategyOverrides({
     model: stickyOverrideRaw(state, stickyOverridesUpdate, 'model') === null
@@ -2206,7 +2203,11 @@ async function syncThreadMessageToSession(
       fallback_harness: fallbackHarness
     })
   }
-  const resolvedHarnessType = effectiveOverrides.harnessType ?? channelDefaultHarness
+  // Only explicit user/sticky selections override persona defaults or restart
+  // existing threads; a channel default harness rides default_harness_type.
+  const explicitHarnessType = effectiveOverrides.harnessType
+  const defaultHarnessType = channelDefault?.harnessType ?? input.options.defaultHarnessType
+  const effectiveHarnessType = explicitHarnessType ?? defaultHarnessType ?? 'codex'
   // A `null` sticky model/provider is a tombstone from a harness switch: honor
   // it, don't re-pair a stale channel default with the new harness. Only
   // `undefined` (never set) falls through to the channel default.
@@ -2234,7 +2235,7 @@ async function syncThreadMessageToSession(
         : overrides.personaId
           ? 'flag'
           : 'channel'
-  const effectiveHarnessType = resolvedHarnessType ?? input.options.defaultHarnessType ?? 'codex'
+
   // Without an explicit override or channel default the harness runs its
   // configured default (CLAUDE_MODEL/CODEX_MODEL, else the baked harness
   // config); show and record that instead of dropping the model entirely.
@@ -2367,7 +2368,8 @@ async function syncThreadMessageToSession(
     executeMessage: shouldStartExecution ? serializedMessage : undefined,
     // Sticky harness changes only apply when a message starts an execution;
     // restarting the thread out from under an active execution would kill it.
-    harnessType: shouldStartExecution ? resolvedHarnessType : undefined,
+    harnessType: shouldStartExecution ? explicitHarnessType : undefined,
+    defaultHarnessType: shouldStartExecution ? defaultHarnessType : undefined,
     metadataHarnessType: shouldStartExecution ? effectiveHarnessType : undefined,
     messages: messagesToAppend,
     model: shouldStartExecution ? resolvedModel : undefined,
