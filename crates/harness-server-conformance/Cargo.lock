@@ -1655,6 +1655,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "reqwest 0.13.5",
+ "rustls",
  "serde",
  "serde_json",
  "shell-words",
