@@ -796,35 +796,262 @@ impl InboxHost for Host {
                 });
             }
             let prev_forwarded = self.last_forwarded_seq.fetch_max(seq, Ordering::AcqRel);
-            if seq <= prev_forwarded {
-                return Ok(());
-            }
-            if let Some(tx) = &self.activity_events {
-                for event in events {
-                    if event.seq <= prev_forwarded {
+            for event in events {
+                // Live-only telemetry events (`model.call.completed`,
+                // `model.attempt.*`) arrive with `seq == 0`; durable events
+                // (including `model.call.failed`) arrive with `seq > 0`.
+                let is_live_telemetry = event.seq == 0;
+                let is_new_durable = event.seq > prev_forwarded;
+                if !is_live_telemetry && !is_new_durable {
+                    continue;
+                }
+                let needs_activity = is_new_durable && self.activity_events.is_some();
+                let maybe_model_telemetry = has_model_telemetry(event.event.get());
+                if !needs_activity && !maybe_model_telemetry {
+                    continue;
+                }
+                let expanded = match event.expanded(&self.session_id) {
+                    Ok(expanded) => expanded,
+                    Err(error) => {
+                        warn!(%error, session_id = %self.session_id, "failed to expand event");
                         continue;
                     }
-                    let expanded = match event.expanded(&self.session_id) {
-                        Ok(expanded) => expanded,
-                        Err(error) => {
-                            warn!(%error, session_id = %self.session_id, "failed to expand event for activity summary");
-                            continue;
-                        }
-                    };
-                    let body: Value =
-                        serde_json::from_str(expanded.event.get()).unwrap_or_default();
-                    if let Some(input) = ActivityInput::from_logged(
+                };
+                let body: Value = serde_json::from_str(expanded.event.get()).unwrap_or_default();
+                if maybe_model_telemetry {
+                    log_model_telemetry(&self.session_id, expanded.request_id.as_deref(), &body);
+                }
+                if needs_activity
+                    && let Some(tx) = &self.activity_events
+                    && let Some(input) = ActivityInput::from_logged(
                         &self.session_id,
                         expanded.seq,
                         expanded.request_id.as_deref(),
                         &body,
-                    ) {
-                        let _ = tx.try_send(input);
-                    }
+                    )
+                {
+                    let _ = tx.try_send(input);
                 }
             }
             Ok(())
         })
+    }
+}
+
+fn has_model_telemetry(raw: &str) -> bool {
+    raw.contains("\"model.call.") || raw.contains("\"model.attempt.")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ModelTelemetry<'a> {
+    CallCompleted {
+        call_index: Option<u64>,
+        model: Option<&'a str>,
+        status: Option<&'a str>,
+        attempt: Option<u64>,
+        retries: Option<u64>,
+        duration_ms: Option<u64>,
+        ttft_ms: Option<u64>,
+        ttfo_ms: Option<u64>,
+        tool_calls: Option<u64>,
+        input_tokens: Option<u64>,
+        cached_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
+    },
+    CallFailed {
+        call_index: Option<u64>,
+        model: Option<&'a str>,
+        duration_ms: Option<u64>,
+        error: Option<&'a str>,
+    },
+    AttemptRetrying {
+        call_index: Option<u64>,
+        attempt: Option<u64>,
+        next_attempt: Option<u64>,
+        max_attempts: Option<u64>,
+        delay_ms: Option<u64>,
+        error_class: Option<&'a str>,
+        server_requested_delay: Option<bool>,
+        error: Option<&'a str>,
+    },
+    AttemptFailed {
+        call_index: Option<u64>,
+        attempt: Option<u64>,
+        max_attempts: Option<u64>,
+        duration_ms: Option<u64>,
+        error_class: Option<&'a str>,
+        retryable: Option<bool>,
+        error: Option<&'a str>,
+    },
+}
+
+fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
+    if body["source"] != "agent" {
+        return None;
+    }
+    let event = &body["event"];
+    let payload = &event["payload"];
+    let ns_to_ms = |key: &str| payload[key].as_u64().map(|ns| ns / 1_000_000);
+    let call_index = payload["call_index"]
+        .as_u64()
+        .or_else(|| payload["model_call_index"].as_u64());
+    match event["type"].as_str()? {
+        "model.call.completed" => {
+            let attempt = payload["attempt"].as_u64();
+            let usage = &payload["usage"];
+            Some(ModelTelemetry::CallCompleted {
+                call_index,
+                model: payload["model"].as_str(),
+                status: payload["status"].as_str(),
+                attempt,
+                retries: attempt.map(|a| a.saturating_sub(1)),
+                duration_ms: ns_to_ms("duration_ns"),
+                ttft_ms: ns_to_ms("time_to_first_event_ns"),
+                ttfo_ms: ns_to_ms("time_to_first_output_ns"),
+                tool_calls: payload["tool_calls"].as_u64(),
+                input_tokens: usage["input_tokens"].as_u64(),
+                cached_tokens: usage
+                    .pointer("/input_tokens_details/cached_tokens")
+                    .and_then(Value::as_u64),
+                cache_write_tokens: usage
+                    .pointer("/input_tokens_details/cache_write_tokens")
+                    .and_then(Value::as_u64),
+                output_tokens: usage["output_tokens"].as_u64(),
+                reasoning_tokens: usage
+                    .pointer("/output_tokens_details/reasoning_tokens")
+                    .and_then(Value::as_u64),
+            })
+        }
+        "model.call.failed" => Some(ModelTelemetry::CallFailed {
+            call_index,
+            model: payload["model"].as_str(),
+            duration_ms: ns_to_ms("duration_ns"),
+            error: payload["error"].as_str(),
+        }),
+        "model.attempt.retrying" => Some(ModelTelemetry::AttemptRetrying {
+            call_index,
+            attempt: payload["attempt"].as_u64(),
+            next_attempt: payload["next_attempt"].as_u64(),
+            max_attempts: payload["max_attempts"].as_u64(),
+            delay_ms: ns_to_ms("delay_ns"),
+            error_class: payload["error_class"].as_str(),
+            server_requested_delay: payload["server_requested_delay"].as_bool(),
+            error: payload["error"].as_str(),
+        }),
+        "model.attempt.failed" => Some(ModelTelemetry::AttemptFailed {
+            call_index,
+            attempt: payload["attempt"].as_u64(),
+            max_attempts: payload["max_attempts"].as_u64(),
+            duration_ms: ns_to_ms("duration_ns"),
+            error_class: payload["error_class"].as_str(),
+            retryable: payload["retryable"].as_bool(),
+            error: payload["error"].as_str(),
+        }),
+        _ => None,
+    }
+}
+
+fn log_model_telemetry(session_id: &str, request_id: Option<&str>, body: &Value) {
+    let Some(telemetry) = parse_model_telemetry(body) else {
+        return;
+    };
+    let request_id = request_id.or_else(|| body["request_id"].as_str());
+    match telemetry {
+        ModelTelemetry::CallCompleted {
+            call_index,
+            model,
+            status,
+            attempt,
+            retries,
+            duration_ms,
+            ttft_ms,
+            ttfo_ms,
+            tool_calls,
+            input_tokens,
+            cached_tokens,
+            cache_write_tokens,
+            output_tokens,
+            reasoning_tokens,
+        } => {
+            info!(
+                session_id,
+                request_id,
+                call_index,
+                model,
+                status,
+                attempt,
+                retries,
+                duration_ms,
+                ttft_ms,
+                ttfo_ms,
+                tool_calls,
+                input_tokens,
+                cached_tokens,
+                cache_write_tokens,
+                output_tokens,
+                reasoning_tokens,
+                "nanocode model call completed"
+            );
+        }
+        ModelTelemetry::CallFailed {
+            call_index,
+            model,
+            duration_ms,
+            error,
+        } => {
+            warn!(
+                session_id,
+                request_id, call_index, model, duration_ms, error, "nanocode model call failed"
+            );
+        }
+        ModelTelemetry::AttemptRetrying {
+            call_index,
+            attempt,
+            next_attempt,
+            max_attempts,
+            delay_ms,
+            error_class,
+            server_requested_delay,
+            error,
+        } => {
+            warn!(
+                session_id,
+                request_id,
+                call_index,
+                attempt,
+                next_attempt,
+                max_attempts,
+                delay_ms,
+                error_class,
+                server_requested_delay,
+                error,
+                "nanocode model attempt retrying"
+            );
+        }
+        ModelTelemetry::AttemptFailed {
+            call_index,
+            attempt,
+            max_attempts,
+            duration_ms,
+            error_class,
+            retryable,
+            error,
+        } => {
+            warn!(
+                session_id,
+                request_id,
+                call_index,
+                attempt,
+                max_attempts,
+                duration_ms,
+                error_class,
+                retryable,
+                error,
+                "nanocode model attempt failed"
+            );
+        }
     }
 }
 
@@ -1099,5 +1326,120 @@ mod tests {
 
         assert!(parse_model("").is_err());
         assert!(parse_model("antigravity/").is_err());
+    }
+
+    #[test]
+    fn parse_model_telemetry_extracts_completed_failed_and_retries() {
+        let completed = json!({
+            "source": "agent",
+            "event": {
+                "type": "model.call.completed",
+                "payload": {
+                    "call_index": 2,
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "attempt": 3,
+                    "duration_ns": 12_345_000_000_u64,
+                    "time_to_first_event_ns": 1_500_000_000_u64,
+                    "time_to_first_output_ns": 4_200_000_000_u64,
+                    "tool_calls": 1,
+                    "usage": {
+                        "input_tokens": 50_000,
+                        "input_tokens_details": {
+                            "cached_tokens": 42_000,
+                            "cache_write_tokens": 1_000
+                        },
+                        "output_tokens": 900,
+                        "output_tokens_details": {
+                            "reasoning_tokens": 600
+                        }
+                    }
+                }
+            }
+        });
+        assert!(has_model_telemetry(&completed.to_string()));
+        assert_eq!(
+            parse_model_telemetry(&completed),
+            Some(ModelTelemetry::CallCompleted {
+                call_index: Some(2),
+                model: Some("gpt-5.4"),
+                status: Some("completed"),
+                attempt: Some(3),
+                retries: Some(2),
+                duration_ms: Some(12_345),
+                ttft_ms: Some(1_500),
+                ttfo_ms: Some(4_200),
+                tool_calls: Some(1),
+                input_tokens: Some(50_000),
+                cached_tokens: Some(42_000),
+                cache_write_tokens: Some(1_000),
+                output_tokens: Some(900),
+                reasoning_tokens: Some(600),
+            })
+        );
+
+        let retrying = json!({
+            "source": "agent",
+            "event": {
+                "type": "model.attempt.retrying",
+                "payload": {
+                    "model_call_index": 2,
+                    "attempt": 1,
+                    "next_attempt": 2,
+                    "max_attempts": 5,
+                    "delay_ns": 2_500_000_000_u64,
+                    "error_class": "rate_limit",
+                    "server_requested_delay": true,
+                    "error": "429 Too Many Requests"
+                }
+            }
+        });
+        assert!(has_model_telemetry(&retrying.to_string()));
+        assert_eq!(
+            parse_model_telemetry(&retrying),
+            Some(ModelTelemetry::AttemptRetrying {
+                call_index: Some(2),
+                attempt: Some(1),
+                next_attempt: Some(2),
+                max_attempts: Some(5),
+                delay_ms: Some(2_500),
+                error_class: Some("rate_limit"),
+                server_requested_delay: Some(true),
+                error: Some("429 Too Many Requests"),
+            })
+        );
+
+        let failed = json!({
+            "source": "agent",
+            "event": {
+                "type": "model.call.failed",
+                "payload": {
+                    "call_index": 3,
+                    "model": "claude-sonnet-4-6",
+                    "duration_ns": 5_000_000_000_u64,
+                    "error": "upstream 503"
+                }
+            }
+        });
+        assert!(has_model_telemetry(&failed.to_string()));
+        assert_eq!(
+            parse_model_telemetry(&failed),
+            Some(ModelTelemetry::CallFailed {
+                call_index: Some(3),
+                model: Some("claude-sonnet-4-6"),
+                duration_ms: Some(5_000),
+                error: Some("upstream 503"),
+            })
+        );
+
+        let delta = json!({
+            "source": "agent",
+            "event": {
+                "type": "assistant.delta",
+                "payload": { "text": "hello" }
+            }
+        });
+        assert!(!has_model_telemetry(&delta.to_string()));
+        assert_eq!(parse_model_telemetry(&delta), None);
     }
 }
