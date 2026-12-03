@@ -15,6 +15,7 @@ mod registry;
 mod session;
 mod util;
 
+pub use centaur_console_db::linked_requester::LinkedRequesterAttribution;
 pub use client::IronControlClient;
 pub use error::{IronControlError, Result};
 pub use models::{

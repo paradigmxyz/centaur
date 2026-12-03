@@ -19,7 +19,9 @@ use std::{
 
 pub use centaur_codemode_protocol::token::TurnTokenSigner;
 use centaur_codemode_protocol::token::{HANDS_AUDIENCE, ToolPolicy, TurnGrant};
-use centaur_iron_control::{IronControlError, Principal, SessionRegistrar};
+use centaur_iron_control::{
+    IronControlError, LinkedRequesterAttribution, Principal, SessionRegistrar,
+};
 use centaur_sandbox_core::{
     Mount, ObservedSandbox, RepoCacheAccess, ResourceRequirements, SANDBOX_AGENT_HOME,
     SandboxBackend, SandboxCapabilities as BackendSandboxCapabilities, SandboxError, SandboxFile,
@@ -140,6 +142,17 @@ pub trait SessionPrincipalRegistrar: Send + Sync {
     ) -> Result<Option<Principal>, IronControlError>;
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError>;
+
+    /// Who to credit for a turn whose requester is a linked account (for
+    /// Linear, the person who delegated or commented). Registrars without a
+    /// Console have no linked accounts to credit.
+    async fn linked_requester_attribution(
+        &self,
+        _thread_key: &str,
+        _metadata: Option<&Value>,
+    ) -> Result<Option<LinkedRequesterAttribution>, IronControlError> {
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -164,6 +177,14 @@ impl SessionPrincipalRegistrar for SessionRegistrar {
 
     async fn get_principal(&self, principal: &str) -> Result<Principal, IronControlError> {
         SessionRegistrar::get_principal(self, principal).await
+    }
+
+    async fn linked_requester_attribution(
+        &self,
+        thread_key: &str,
+        metadata: Option<&Value>,
+    ) -> Result<Option<LinkedRequesterAttribution>, IronControlError> {
+        SessionRegistrar::linked_requester_attribution(self, thread_key, metadata).await
     }
 }
 
@@ -2133,6 +2154,16 @@ impl SessionRuntime {
                     return Err(error);
                 }
             };
+            let input_lines = match requester_principal_id {
+                Some(_) => match self
+                    .linked_requester_context(thread_key, requester_metadata.as_ref())
+                    .await
+                {
+                    Some(note) => input_lines_with_user_note(input_lines, &note),
+                    None => input_lines,
+                },
+                None => input_lines,
+            };
             let desired_capabilities = match self
                 .resolve_sandbox_capabilities(session.iron_control_principal.as_deref())
                 .await
@@ -3806,6 +3837,34 @@ impl SessionRuntime {
             .execution_for_idempotency_key(thread_key, idempotency_key)
             .await?
             .is_some())
+    }
+
+    /// The `# Requester Context` note for a turn whose bound requester is a
+    /// linked account, so the agent credits that person in PR bodies the way
+    /// Slack turns credit their requester. `None` for any other requester, and
+    /// when the lookup fails: missing credit must never fail the turn.
+    async fn linked_requester_context(
+        &self,
+        thread_key: &ThreadKey,
+        metadata: Option<&Value>,
+    ) -> Option<String> {
+        match self
+            .iron_control
+            .linked_requester_attribution(thread_key.as_str(), metadata)
+            .await
+        {
+            Ok(attribution) => attribution.map(|attribution| linked_requester_note(&attribution)),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_requester_attribution_failed",
+                    thread_key = %thread_key,
+                    %error,
+                    "failed to look up the linked requester's attribution"
+                );
+                None
+            }
+        }
     }
 
     /// Resolve and upsert the principal of the human requesting this turn from
@@ -7526,6 +7585,66 @@ fn input_line_with_session_context(
     }
     merge_session_context(map, session_context_for_thread(thread_key));
     serde_json::to_string(&value).unwrap_or_else(|_| line.to_owned())
+}
+
+/// The requester note for a Linear turn run as the linked Console user. It
+/// mirrors slackbotv2's `# Requester Context` block, so the system prompt's
+/// rule to copy its `Prompted by:` line applies to Linear turns too.
+fn linked_requester_note(attribution: &LinkedRequesterAttribution) -> String {
+    let mut lines = vec![
+        "# Requester Context".to_owned(),
+        String::new(),
+        "The Linear user who prompted this turn linked their account in Console. \
+         This turn runs with their credentials."
+            .to_owned(),
+        format!("- Name: {}", attribution.name),
+    ];
+    match attribution.github_login.as_deref() {
+        Some(login) => lines.extend([
+            format!("- GitHub handle: @{login}"),
+            "- GitHub handle source: the requester's Console GitHub connection".to_owned(),
+            "- GitHub handle verified: yes".to_owned(),
+            String::new(),
+            "## GitHub PR Attribution".to_owned(),
+            String::new(),
+            format!(
+                "- If you create a GitHub PR for this Linear request, the PR body MUST contain \
+                 this standalone line: `Prompted by: @{login}`"
+            ),
+            format!("- Assign the PR to the requester when possible: `{login}`"),
+        ]),
+        None => lines.extend([
+            "- GitHub handle: unavailable".to_owned(),
+            "- GitHub handle verified: no".to_owned(),
+            String::new(),
+            "## GitHub PR Attribution".to_owned(),
+            String::new(),
+            format!(
+                "- If you create a GitHub PR for this Linear request, the PR body MUST contain \
+                 this standalone line: `Prompted by: {}`",
+                attribution.name
+            ),
+            "- Do not infer a GitHub username from the requester's name or email.".to_owned(),
+        ]),
+    }
+    lines.join("\n")
+}
+
+/// Prepend `note` to every user turn in `lines`; other lines pass through.
+fn input_lines_with_user_note(lines: Vec<String>, note: &str) -> Vec<String> {
+    lines
+        .into_iter()
+        .map(|line| {
+            let Ok(mut value) = serde_json::from_str::<Value>(&line) else {
+                return line;
+            };
+            let Value::Object(map) = &mut value else {
+                return line;
+            };
+            prepend_user_note(map, note.to_owned());
+            serde_json::to_string(&value).unwrap_or(line)
+        })
+        .collect()
 }
 
 /// Prepend a terse note to a user turn's content.
@@ -13362,7 +13481,7 @@ mod adoption_tests {
         let thread_key = ThreadKey::parse(format!("linear:issue-{unique}:c:comment-1")).unwrap();
 
         let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
-        let (io, _stdout, _stdin) = mock_io();
+        let (io, _stdout, stdin) = mock_io();
         backend.push_io(io).await;
         let runtime = runtime_with_registrar(&store, backend.clone(), registrar);
         runtime
@@ -13407,8 +13526,147 @@ mod adoption_tests {
                 .all(|event| event.event_type != "session.requester_unresolved"),
             "a resolved requester records no unresolved event"
         );
+        // The turn credits the linked user by name: they have no GitHub
+        // connection, so no handle is offered.
+        let note = first_input_text(stdin).await;
+        assert!(note.starts_with("# Requester Context"), "{note}");
+        assert!(note.contains("`Prompted by: Linked`"), "{note}");
+        assert!(note.contains("GitHub handle verified: no"), "{note}");
         unlink_linear_account(&console, &unique).await;
         reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn linked_linear_requester_with_github_is_credited_by_handle() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let Some((registrar, console)) = console_registrar().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let subject = format!("lin-user-{unique}");
+        let email = link_linear_account(&console, &unique, &subject).await;
+        // The GitHub consent flow stores the login as a `github_login` label.
+        let user: i64 = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(&email)
+            .fetch_one(&console)
+            .await
+            .unwrap();
+        let github: i64 = sqlx::query_scalar(
+            "INSERT INTO oauth_apps (slug, provider, client_id, created_by_id, created_at, \
+                                     updated_at) \
+             VALUES ($1, 'github', 'client', $2, now(), now()) RETURNING id",
+        )
+        .bind(format!("runtime-linked-{unique}-github"))
+        .bind(user)
+        .fetch_one(&console)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO broker_credentials (oauth_app_id, created_by_id, provider_subject, labels, \
+                                             token_endpoint, created_at, updated_at) \
+             VALUES ($1, $2, 'gh-1', '{\"github_login\": \"ada-gh\"}', \
+                     'https://example.invalid/token', now(), now())",
+        )
+        .bind(github)
+        .bind(user)
+        .execute(&console)
+        .await
+        .unwrap();
+        let thread_key = ThreadKey::parse(format!("linear:issue-{unique}")).unwrap();
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, _stdout, stdin) = mock_io();
+        backend.push_io(io).await;
+        let runtime = runtime_with_registrar(&store, backend.clone(), registrar);
+        runtime
+            .create_or_get_session(
+                &thread_key,
+                &HarnessType::Codex,
+                None,
+                None,
+                HarnessConflictPolicy::Reject,
+            )
+            .await
+            .expect("create session");
+        let execution = execute_with_metadata(
+            &runtime,
+            &thread_key,
+            json!({"linear_user_id": subject, "linear_user_name": "Ada"}),
+        )
+        .await;
+        store
+            .complete_execution(&execution.execution_id)
+            .await
+            .expect("complete execution");
+
+        let note = first_input_text(stdin).await;
+        assert!(note.contains("`Prompted by: @ada-gh`"), "{note}");
+        assert!(note.contains("GitHub handle verified: yes"), "{note}");
+        unlink_linear_account(&console, &unique).await;
+        reset_test_store(&store).await;
+    }
+
+    /// The `# Requester Context` part of the first line the runtime wrote to
+    /// the sandbox, or that line's whole content when there is none.
+    async fn first_input_text(stdin: DuplexStream) -> String {
+        use tokio::io::AsyncBufReadExt;
+        let mut lines = tokio::io::BufReader::new(stdin).lines();
+        let line = timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("input line written")
+            .expect("read input line")
+            .expect("input line present");
+        let line: Value = serde_json::from_str(&line).unwrap();
+        let content = &line["message"]["content"];
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .find(|text| text.starts_with("# Requester Context"))
+            .map(str::to_owned)
+            .unwrap_or_else(|| content.to_string())
+    }
+
+    #[test]
+    fn linked_requester_note_names_the_handle_or_falls_back_to_the_name() {
+        let with_handle = linked_requester_note(&LinkedRequesterAttribution {
+            name: "Keith Lyons".to_owned(),
+            github_login: Some("keith-gh".to_owned()),
+        });
+        assert!(with_handle.starts_with("# Requester Context\n"));
+        assert!(with_handle.contains("- Name: Keith Lyons"));
+        assert!(with_handle.contains("standalone line: `Prompted by: @keith-gh`"));
+        assert!(with_handle.contains("`keith-gh`"));
+
+        let name_only = linked_requester_note(&LinkedRequesterAttribution {
+            name: "Keith Lyons".to_owned(),
+            github_login: None,
+        });
+        assert!(name_only.contains("standalone line: `Prompted by: Keith Lyons`"));
+        assert!(name_only.contains("Do not infer a GitHub username"));
+        assert!(!name_only.contains('@'));
+    }
+
+    #[test]
+    fn input_lines_with_user_note_prepends_to_user_turns_only() {
+        let lines = input_lines_with_user_note(
+            vec![
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#
+                    .to_owned(),
+                r#"{"type":"control"}"#.to_owned(),
+                "raw".to_owned(),
+            ],
+            "# Requester Context",
+        );
+        let user: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(user["message"]["content"][0]["text"], "# Requester Context");
+        assert_eq!(user["message"]["content"][1]["text"], "hi");
+        assert_eq!(lines[1], r#"{"type":"control"}"#);
+        assert_eq!(lines[2], "raw");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -143,6 +143,21 @@ impl IronControlClient {
         self.get_principal(&linked.foreign_id).await.map(Some)
     }
 
+    /// Who to credit for a turn the linked ``provider`` account ``subject``
+    /// triggered: the linked Console user's name and GitHub login. ``None``
+    /// when no unique eligible user linked it.
+    pub async fn linked_requester_attribution(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<crate::LinkedRequesterAttribution>> {
+        centaur_console_db::linked_requester::linked_requester_attribution(
+            &self.pool, provider, subject,
+        )
+        .await
+        .map_err(IronControlError::ConsoleDb)
+    }
+
     /// Assign a role (by OID) to a principal (by OID).
     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
         let id = decode_oid(PRINCIPAL_OID_PREFIX, principal_id)

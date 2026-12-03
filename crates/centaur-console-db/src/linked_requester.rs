@@ -76,3 +76,55 @@ pub async fn resolve_linked_requester(
         None => Ok(None),
     }
 }
+
+/// Who to credit for a turn a linked requester triggered: the linked Console
+/// user's name, and their GitHub login when it is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedRequesterAttribution {
+    /// The Console user's name, or their email when the name is blank.
+    pub name: String,
+    /// The GitHub login of the user's own GitHub connection, when exactly one
+    /// login is on record.
+    pub github_login: Option<String>,
+}
+
+/// The attribution for the Console user who linked `provider` account
+/// `subject`, or `None` when no unique eligible user did (the same rule as
+/// [`find_linked_requester`]).
+///
+/// The GitHub login comes from the `github_login` label GitHub's consent flow
+/// stores on the user's live GitHub credentials. Shared apps are skipped, since
+/// they hold an account the whole organization uses. Zero logins, or several
+/// different ones, leave it unknown rather than guessing.
+pub async fn linked_requester_attribution(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+) -> Result<Option<LinkedRequesterAttribution>> {
+    let Some(user) = find_linked_requester(pool, provider, subject).await? else {
+        return Ok(None);
+    };
+    let logins: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT btrim(bc.labels->>'github_login') FROM broker_credentials bc \
+         JOIN oauth_apps oa ON oa.id = bc.oauth_app_id \
+         WHERE bc.created_by_id = $1 AND bc.dead = false \
+           AND oa.provider = 'github' AND oa.enabled = true AND oa.shared = false \
+           AND btrim(coalesce(bc.labels->>'github_login', '')) <> '' \
+         LIMIT 2",
+    )
+    .bind(user.id)
+    .fetch_all(pool)
+    .await?;
+    let github_login = match logins.as_slice() {
+        [login] => Some(login.clone()),
+        _ => None,
+    };
+    let name = user
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&user.email)
+        .to_owned();
+    Ok(Some(LinkedRequesterAttribution { name, github_login }))
+}

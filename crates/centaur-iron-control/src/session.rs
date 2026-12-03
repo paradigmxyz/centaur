@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
+use centaur_console_db::linked_requester::LinkedRequesterAttribution;
+
 use crate::IronControlClient;
 use crate::error::{IronControlError, Result};
 use crate::models::{Principal, PrincipalInput, SlackChannelPermissionInput};
@@ -185,6 +187,28 @@ impl SessionRegistrar {
                     PrincipalWrite::Reject => Ok(None),
                 }
             }
+        }
+    }
+
+    /// Who to credit for this turn's work, when its requester is a linked
+    /// account (for Linear, the person who delegated or commented). ``None``
+    /// for every other requester, and when the account is not linked: Slack
+    /// turns carry their own attribution from the Slack profile.
+    pub async fn linked_requester_attribution(
+        &self,
+        thread_key: &str,
+        metadata: Option<&Value>,
+    ) -> Result<Option<LinkedRequesterAttribution>> {
+        let Some(metadata) = metadata else {
+            return Ok(None);
+        };
+        match requester_plan(thread_key, metadata) {
+            Some(RequesterPlan::ResolveLinked { provider, subject }) => {
+                self.client
+                    .linked_requester_attribution(provider, &subject)
+                    .await
+            }
+            _ => Ok(None),
         }
     }
 

@@ -6,7 +6,10 @@
 //! uses its own provider subject and removes the rows it created.
 
 use centaur_console_db::Error;
-use centaur_console_db::linked_requester::{find_linked_requester, resolve_linked_requester};
+use centaur_console_db::linked_requester::{
+    LinkedRequesterAttribution, find_linked_requester, linked_requester_attribution,
+    resolve_linked_requester,
+};
 use sqlx::PgPool;
 
 mod common;
@@ -84,6 +87,31 @@ impl Fixture {
         .execute(&self.pool)
         .await
         .unwrap();
+    }
+
+    /// A GitHub credential carrying the `github_login` label the GitHub
+    /// consent flow stores.
+    async fn github_credential(&self, app: i64, user: i64, login: &str, dead: bool) {
+        sqlx::query(
+            "INSERT INTO broker_credentials (oauth_app_id, created_by_id, provider_subject, dead, \
+                                             labels, token_endpoint, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, jsonb_build_object('github_login', $5::text), \
+                     'https://example.invalid/token', now(), now())",
+        )
+        .bind(app)
+        .bind(user)
+        .bind(format!("gh-{login}-{}", self.unique))
+        .bind(dead)
+        .bind(login)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn attribution(&self) -> Option<LinkedRequesterAttribution> {
+        linked_requester_attribution(&self.pool, "linear", &self.subject)
+            .await
+            .expect("attribution lookup")
     }
 
     async fn resolved_email(&self) -> Option<String> {
@@ -406,4 +434,100 @@ async fn a_database_failure_surfaces_as_an_error() {
         .await
         .expect_err("the failure also surfaces from the provisioning wrapper");
     assert!(matches!(error, Error::Database(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn attribution_credits_the_linked_user_and_their_github_login() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let ada = fixture.user("ada", "active").await;
+    let linear = fixture.linear_app("main", ada).await;
+    fixture
+        .credential(linear, ada, &fixture.subject, false)
+        .await;
+
+    // Linked but without a GitHub connection: the name alone.
+    assert_eq!(
+        fixture.attribution().await,
+        Some(LinkedRequesterAttribution {
+            name: format!("Linked ada {}", fixture.unique),
+            github_login: None,
+        })
+    );
+
+    let github = fixture
+        .app("github", "github", ada, (true, false, false))
+        .await;
+    fixture
+        .github_credential(github, ada, "ada-gh", false)
+        .await;
+    assert_eq!(
+        fixture.attribution().await.and_then(|a| a.github_login),
+        Some("ada-gh".to_owned())
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn attribution_never_guesses_a_github_login() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let ada = fixture.user("ada", "active").await;
+    let other = fixture.user("other", "active").await;
+    let linear = fixture.linear_app("main", ada).await;
+    fixture
+        .credential(linear, ada, &fixture.subject, false)
+        .await;
+
+    // Dead credentials, shared or disabled apps, and other users' connections
+    // never name Ada's login.
+    let github = fixture
+        .app("github", "github", ada, (true, false, false))
+        .await;
+    let shared = fixture
+        .app("github-shared", "github", ada, (true, true, false))
+        .await;
+    let disabled = fixture
+        .app("github-off", "github", ada, (false, false, false))
+        .await;
+    fixture
+        .github_credential(github, ada, "ada-dead", true)
+        .await;
+    fixture
+        .github_credential(shared, ada, "org-bot", false)
+        .await;
+    fixture
+        .github_credential(disabled, ada, "ada-off", false)
+        .await;
+    fixture
+        .github_credential(github, other, "other-gh", false)
+        .await;
+    assert_eq!(
+        fixture.attribution().await.and_then(|a| a.github_login),
+        None
+    );
+
+    // Two different live logins are ambiguous.
+    fixture
+        .github_credential(github, ada, "ada-one", false)
+        .await;
+    fixture
+        .github_credential(github, ada, "ada-two", false)
+        .await;
+    assert_eq!(
+        fixture.attribution().await.and_then(|a| a.github_login),
+        None
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
+async fn attribution_is_none_when_the_account_is_unlinked() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    assert_eq!(fixture.attribution().await, None);
+    fixture.cleanup().await;
 }
