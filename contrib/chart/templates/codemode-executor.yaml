@@ -88,6 +88,10 @@ spec:
             # Verifies the turn token on every request. The executor holds no
             # credential, signing key, or sync token.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
+{{- range $name, $value := $executor.extraEnv }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+{{- end }}
           ports:
             - name: http
               containerPort: 8790
