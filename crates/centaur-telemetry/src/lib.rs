@@ -137,10 +137,14 @@ pub enum TelemetryError {
 
 impl TelemetryConfig {
     pub fn from_env() -> Self {
+        Self::from_env_with_service_name(DEFAULT_SERVICE_NAME)
+    }
+
+    pub fn from_env_with_service_name(default_service_name: &str) -> Self {
         let service_name = env::var("OTEL_SERVICE_NAME")
             .ok()
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_owned());
+            .unwrap_or_else(|| default_service_name.to_owned());
         let environment = first_nonempty_env(&["CENTAUR_ENVIRONMENT", "DEPLOY_ENV", "ENVIRONMENT"])
             .unwrap_or_else(|| "local".to_owned());
         let rust_log = env::var("RUST_LOG")
