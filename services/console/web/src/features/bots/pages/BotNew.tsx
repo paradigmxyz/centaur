@@ -15,7 +15,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
-import { createBot } from "../api";
+import { createBot, type BotThinkingLevel } from "../api";
+import { BotModelFields } from "../bot-model-fields";
 
 function slugify(value: string): string {
   return value
@@ -45,6 +46,8 @@ function BotNew() {
   const [slugTouched, setSlugTouched] = useState(false);
   const [description, setDescription] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
+  const [model, setModel] = useState<string | null>(null);
+  const [thinkingLevel, setThinkingLevel] = useState<BotThinkingLevel | null>(null);
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
   const [slackAppId, setSlackAppId] = useState("");
@@ -72,6 +75,8 @@ function BotNew() {
         slug: slug || slugify(name),
         description: description.trim() || null,
         system_prompt: systemPrompt.trim() || null,
+        model,
+        thinking_level: thinkingLevel,
         access_mode: accessMode,
         allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
         slack_app_id: slackAppId.trim(),
@@ -163,6 +168,14 @@ function BotNew() {
                 onChange={(e) => setSystemPrompt(e.target.value)}
               />
             </div>
+
+            <BotModelFields
+              idPrefix="bot"
+              model={model}
+              thinkingLevel={thinkingLevel}
+              onModelChange={setModel}
+              onThinkingLevelChange={setThinkingLevel}
+            />
           </div>
         </Card>
 

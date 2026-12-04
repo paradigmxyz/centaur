@@ -38,6 +38,24 @@ const columns: Column<Bot>[] = [
     ),
   },
   {
+    id: "model",
+    header: "Model",
+    className: "whitespace-nowrap",
+    cell: (bot) =>
+      bot.model || bot.thinking_level ? (
+        <div className="flex items-center gap-1.5">
+          {bot.model && <span className="font-mono text-xs">{bot.model}</span>}
+          {bot.thinking_level && (
+            <Badge variant="outline" className="font-mono text-[11px]">
+              {bot.thinking_level}
+            </Badge>
+          )}
+        </div>
+      ) : (
+        <span className="text-xs text-muted-foreground">Default</span>
+      ),
+  },
+  {
     id: "access",
     header: "Invokable by",
     cell: (bot) =>

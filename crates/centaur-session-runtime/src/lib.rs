@@ -58,8 +58,8 @@ use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
 use tracing::{Instrument, Span, debug, error, info, info_span, warn};
 
 pub use brain::{
-    BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill, SystemPromptSource,
-    ThreadStatus, TurnInterrupt, TurnSubmitted,
+    BotBrainConfig, BrainByteStream, BrainClient, BrainError, BrainEventStream, PromptSkill,
+    SystemPromptSource, ThreadStatus, TurnInterrupt, TurnSubmitted,
 };
 pub use cleanup::SessionSandboxCleanupConfig;
 pub use codemode::CodemodeEndpoint;
@@ -2273,15 +2273,22 @@ impl SessionRuntime {
             )));
         }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
+        let bot_config = self.brain_bot_config(thread_key).await?;
         let line = folded.into_iter().next().expect("exactly one input line");
-        let lines = match self.persona_model(session) {
-            Some(model) => input_lines_with_persona_model(vec![line], model),
-            None => vec![line],
-        };
+        let pinned_model = bot_config
+            .as_ref()
+            .and_then(|b| b.model.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| self.persona_model(session));
+        let pinned_thinking = bot_config
+            .as_ref()
+            .and_then(|b| b.thinking_level.as_deref())
+            .filter(|t| !t.trim().is_empty());
+        let line = input_line_with_pins(line, pinned_model, pinned_thinking);
         let line = input_line_with_session_context(
             thread_key,
             &SessionTraceContext::for_execution(None, None, Some(&request_id)),
-            &lines[0],
+            &line,
         );
         let input_line = brain_input_line(&line)?;
         let grant = self
@@ -2289,7 +2296,11 @@ impl SessionRuntime {
             .await;
         let hands_token = self.brain_hands_token(thread_key, session, &request_id);
         let system_prompt = self
-            .brain_system_prompt(thread_key, grant.as_ref().map(|(_, grant)| grant))
+            .brain_system_prompt(
+                thread_key,
+                grant.as_ref().map(|(_, grant)| grant),
+                bot_config.as_ref().and_then(|b| b.system_prompt.as_deref()),
+            )
             .await?;
         let submitted = brain
             .submit_turn(
@@ -2318,15 +2329,32 @@ impl SessionRuntime {
         ))
     }
 
+    async fn brain_bot_config(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Option<BotBrainConfig>, SessionRuntimeError> {
+        let Some(slug) = thread_key.slack_bot_slug() else {
+            return Ok(None);
+        };
+        let Some(source) = self.system_prompts.as_ref() else {
+            return Ok(None);
+        };
+        source.bot_config(slug).await.map_err(|error| {
+            SessionRuntimeError::SystemPrompt(format!(
+                "failed to load config for bot {slug:?}: {error}"
+            ))
+        })
+    }
+
     /// The custom system prompt for one `nanocode` turn, or `None` when there
     /// is no source and nothing is set. It is, separated by rules: the listed
     /// Console skills (see [`Self::brain_prompt_skills`]), the deployment-wide
-    /// prompt, and for named bot sessions the bot's prompt. Failing to load a
-    /// bot's prompt fails the turn rather than running without its instructions.
+    /// prompt, and for named bot sessions the bot's prompt.
     async fn brain_system_prompt(
         &self,
         thread_key: &ThreadKey,
         grant: Option<&TurnGrant>,
+        bot_prompt: Option<&str>,
     ) -> Result<Option<String>, SessionRuntimeError> {
         let Some(source) = self.system_prompts.as_ref() else {
             return Ok(None);
@@ -2344,19 +2372,10 @@ impl SessionRuntime {
                 None
             }
         };
-        let bot_prompt = if let Some(slug) = thread_key.slack_bot_slug() {
-            source
-                .bot_system_prompt(slug)
-                .await
-                .map_err(|error| {
-                    SessionRuntimeError::SystemPrompt(format!(
-                        "failed to load system prompt for bot {slug:?}: {error}"
-                    ))
-                })?
-                .filter(|p| !p.trim().is_empty())
-        } else {
-            None
-        };
+        let bot_prompt = bot_prompt
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned);
         let skills = match grant {
             Some(grant) => self.brain_prompt_skills(thread_key, source, grant).await,
             None => None,
@@ -6976,26 +6995,41 @@ fn finish_execution_trace_span(span: &Span, status: &str) {
 fn input_lines_with_persona_model(input_lines: Vec<String>, model: &str) -> Vec<String> {
     input_lines
         .into_iter()
-        .map(|line| {
-            let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
-                return line;
-            };
-            if map.get("type").and_then(Value::as_str) != Some("user") {
-                return line;
-            }
-            let replaces_model = map
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .is_some_and(|requested| !requested.is_empty() && requested != model);
-            if replaces_model {
-                map.remove("reasoning");
-            }
-            map.insert("model".to_owned(), json!(model));
-            map.remove("provider");
-            Value::Object(map).to_string()
-        })
+        .map(|line| input_line_with_pins(line, Some(model), None))
         .collect()
+}
+
+/// Pins a user turn's model and/or thinking level (reasoning effort).
+fn input_line_with_pins(
+    line: String,
+    pinned_model: Option<&str>,
+    pinned_thinking: Option<&str>,
+) -> String {
+    if pinned_model.is_none() && pinned_thinking.is_none() {
+        return line;
+    }
+    let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
+        return line;
+    };
+    if map.get("type").and_then(Value::as_str) != Some("user") {
+        return line;
+    }
+    if let Some(model) = pinned_model {
+        let replaces_model = map
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|requested| !requested.is_empty() && requested != model);
+        if replaces_model {
+            map.remove("reasoning");
+        }
+        map.insert("model".to_owned(), json!(model));
+        map.remove("provider");
+    }
+    if let Some(thinking) = pinned_thinking {
+        map.insert("reasoning".to_owned(), json!(thinking));
+    }
+    Value::Object(map).to_string()
 }
 
 fn input_lines_with_session_context(
@@ -8376,8 +8410,12 @@ mod tests {
                 Ok(Some("Org rules.".to_owned()))
             }
 
-            async fn bot_system_prompt(&self, bot_slug: &str) -> Result<Option<String>, String> {
-                Ok((bot_slug == "ea").then(|| "You are the EA bot.".to_owned()))
+            async fn bot_config(&self, bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
+                Ok((bot_slug == "ea").then(|| BotBrainConfig {
+                    system_prompt: Some("You are the EA bot.".to_owned()),
+                    model: Some("claude-opus-5-5".to_owned()),
+                    thinking_level: Some("high".to_owned()),
+                }))
             }
         }
 
@@ -8385,9 +8423,25 @@ mod tests {
         let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
         let thread_key = ThreadKey::try_from("slack:bot:ea:C123:1700.1".to_owned()).unwrap();
         let session = nanocode_test_session(&thread_key);
+        let input = ExecuteSessionInput {
+            idempotency_key: None,
+            metadata: None,
+            input_lines: vec![
+                json!({
+                    "type": "user",
+                    "model": "gpt-5.4",
+                    "provider": "openai",
+                    "reasoning": "low",
+                    "message": { "role": "user", "content": [{ "type": "text", "text": "hi" }] }
+                })
+                .to_string(),
+            ],
+            idle_timeout_ms: None,
+            max_duration_ms: None,
+        };
         nanocode_test_runtime(&brain)
             .with_system_prompt_source(Some(Arc::new(BotPrompts)))
-            .submit_brain_turn(&brain, &thread_key, &session, nanocode_turn_input(None))
+            .submit_brain_turn(&brain, &thread_key, &session, input)
             .await
             .expect("submit bot turn");
         let turns = fake_brain.recorded_turns();
@@ -8395,6 +8449,12 @@ mod tests {
             turns[0].body.get("system_prompt"),
             Some(&json!("Org rules.\n\n---\n\nYou are the EA bot."))
         );
+        assert_eq!(
+            turns[0].body["input_line"]["model"],
+            json!("claude-opus-5-5")
+        );
+        assert_eq!(turns[0].body["input_line"]["reasoning"], json!("high"));
+        assert!(turns[0].body["input_line"].get("provider").is_none());
     }
 
     #[test]

@@ -17,7 +17,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
-import { deleteBot, updateBot, useBot } from "../api";
+import { deleteBot, updateBot, useBot, type BotThinkingLevel } from "../api";
+import { BotModelFields } from "../bot-model-fields";
 
 export default function BotDetailPage() {
   const { id = "" } = useParams();
@@ -41,6 +42,8 @@ function BotDetail() {
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description ?? "");
   const [systemPrompt, setSystemPrompt] = useState(bot.system_prompt ?? "");
+  const [model, setModel] = useState<string | null>(bot.model);
+  const [thinkingLevel, setThinkingLevel] = useState<BotThinkingLevel | null>(bot.thinking_level);
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">(bot.access_mode);
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>(
     bot.allowed_roles.map((r) => r.id),
@@ -69,6 +72,8 @@ function BotDetail() {
         name,
         description: description.trim() || null,
         system_prompt: systemPrompt.trim() || null,
+        model,
+        thinking_level: thinkingLevel,
         access_mode: accessMode,
         allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
         enabled,
@@ -246,6 +251,14 @@ function BotDetail() {
                 onChange={(e) => setSystemPrompt(e.target.value)}
               />
             </div>
+
+            <BotModelFields
+              idPrefix="edit-bot"
+              model={model}
+              thinkingLevel={thinkingLevel}
+              onModelChange={setModel}
+              onThinkingLevelChange={setThinkingLevel}
+            />
 
             <div className="space-y-2">
               <Label>Invokable by</Label>

@@ -313,14 +313,16 @@ struct SubmitTurn<'a> {
 }
 
 /// Where `nanocode` turns get the deployment's custom system prompt (and any
-/// bot-specific prompt for named Slack bots).
+/// bot-specific prompt, pinned model, and pinned thinking level for named Slack
+/// bots).
 #[async_trait::async_trait]
 pub trait SystemPromptSource: Send + Sync {
     /// The custom system prompt, or `None` when none is set.
     async fn system_prompt(&self) -> Result<Option<String>, String>;
 
-    /// Optional bot-specific prompt, composed after the deployment prompt.
-    async fn bot_system_prompt(&self, _bot_slug: &str) -> Result<Option<String>, String> {
+    /// Optional bot-specific runtime config (prompt, pinned model, pinned
+    /// thinking level) for named Slack bots.
+    async fn bot_config(&self, _bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
         Ok(None)
     }
 
@@ -329,6 +331,14 @@ pub trait SystemPromptSource: Send + Sync {
     async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {
         Ok(Vec::new())
     }
+}
+
+/// Runtime overrides configured for a named Slack bot in Console.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BotBrainConfig {
+    pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
 }
 
 /// A Console skill listed in a `nanocode` thread's system prompt.

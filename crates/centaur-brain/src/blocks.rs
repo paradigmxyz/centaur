@@ -22,6 +22,7 @@ pub enum Input {
 #[derive(Debug)]
 pub struct UserTurn {
     pub model: Option<String>,
+    pub reasoning: Option<String>,
     pub prompt: Prompt,
     pub goal_text: String,
 }
@@ -59,6 +60,7 @@ pub fn parse(line: &str) -> Result<Input, String> {
             let (prompt, goal_text) = prompt(&value, thread_key.as_deref());
             Ok(Input::User(UserTurn {
                 model: string(&value, "model"),
+                reasoning: string(&value, "reasoning"),
                 prompt,
                 goal_text,
             }))
@@ -408,6 +410,7 @@ mod tests {
             panic!("not a user turn")
         };
         assert_eq!(turn.model.as_deref(), Some("luna"));
+        assert_eq!(turn.reasoning.as_deref(), Some("high"));
         assert_eq!(turn.goal_text, "hi\nthere");
         assert!(matches!(turn.prompt.instruction, PromptInput::Text(t) if t == "hi\nthere"));
     }
