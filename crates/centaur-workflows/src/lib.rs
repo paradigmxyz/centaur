@@ -2470,8 +2470,13 @@ async fn run_centaur_workflow(
             let bot_id = feedback_bot_id.clone();
             let resolver = feedback_resolver.clone();
             async move {
-                send_slack_request("chat.update", message, bot_id.as_deref(), resolver.as_deref())
-                    .await
+                send_slack_request(
+                    "chat.update",
+                    message,
+                    bot_id.as_deref(),
+                    resolver.as_deref(),
+                )
+                .await
             }
         },
         |feedback| {
@@ -5664,7 +5669,10 @@ mod tests {
 
     #[test]
     fn parse_optional_bot_id_validates_values() {
-        assert_eq!(parse_optional_bot_id(None, "ctx.post_to_slack").unwrap(), None);
+        assert_eq!(
+            parse_optional_bot_id(None, "ctx.post_to_slack").unwrap(),
+            None
+        );
         assert_eq!(
             parse_optional_bot_id(Some(&Value::Null), "ctx.post_to_slack").unwrap(),
             None
@@ -5723,11 +5731,16 @@ mod tests {
 
         #[async_trait::async_trait]
         impl SlackBotTokenResolver for FakeResolver {
-            async fn resolve_bot_token(&self, bot_id: &str) -> Result<String, WorkflowRuntimeError> {
+            async fn resolve_bot_token(
+                &self,
+                bot_id: &str,
+            ) -> Result<String, WorkflowRuntimeError> {
                 if bot_id == "deploy-bot" {
                     Ok("xoxb-deploy-bot".to_owned())
                 } else {
-                    Err(WorkflowRuntimeError::NotFound(format!("bot {bot_id:?} not found")))
+                    Err(WorkflowRuntimeError::NotFound(format!(
+                        "bot {bot_id:?} not found"
+                    )))
                 }
             }
         }
