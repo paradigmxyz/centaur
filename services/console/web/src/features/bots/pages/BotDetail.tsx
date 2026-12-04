@@ -13,27 +13,12 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
-import {
-  BOT_MODELS,
-  BOT_THINKING_LEVELS,
-  deleteBot,
-  updateBot,
-  useBot,
-  type BotThinkingLevel,
-} from "../api";
-
-const DEFAULT_OPTION = "__default__";
+import { deleteBot, updateBot, useBot, type BotThinkingLevel } from "../api";
+import { BotModelFields } from "../bot-model-fields";
 
 export default function BotDetailPage() {
   const { id = "" } = useParams();
@@ -57,12 +42,8 @@ function BotDetail() {
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description ?? "");
   const [systemPrompt, setSystemPrompt] = useState(bot.system_prompt ?? "");
-  const [model, setModel] = useState<string>(bot.model ?? DEFAULT_OPTION);
-  const [thinkingLevel, setThinkingLevel] = useState<string>(
-    bot.thinking_level ?? DEFAULT_OPTION,
-  );
-  const hasCustomModel =
-    bot.model !== null && !BOT_MODELS.some((option) => option.value === bot.model);
+  const [model, setModel] = useState<string | null>(bot.model);
+  const [thinkingLevel, setThinkingLevel] = useState<BotThinkingLevel | null>(bot.thinking_level);
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">(bot.access_mode);
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>(
     bot.allowed_roles.map((r) => r.id),
@@ -91,9 +72,8 @@ function BotDetail() {
         name,
         description: description.trim() || null,
         system_prompt: systemPrompt.trim() || null,
-        model: model === DEFAULT_OPTION ? null : model,
-        thinking_level:
-          thinkingLevel === DEFAULT_OPTION ? null : (thinkingLevel as BotThinkingLevel),
+        model,
+        thinking_level: thinkingLevel,
         access_mode: accessMode,
         allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
         enabled,
@@ -272,54 +252,13 @@ function BotDetail() {
               />
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="edit-bot-model">Pinned model</Label>
-                <Select value={model} onValueChange={setModel}>
-                  <SelectTrigger id="edit-bot-model" className="w-full">
-                    <SelectValue placeholder="Default (brain default)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={DEFAULT_OPTION}>Default (brain default)</SelectItem>
-                    {hasCustomModel && bot.model && (
-                      <SelectItem value={bot.model}>
-                        <span className="font-mono">{bot.model}</span>
-                      </SelectItem>
-                    )}
-                    {BOT_MODELS.map((option) => (
-                      <SelectItem key={option.value} value={option.value}>
-                        <span>{option.label}</span>
-                        <span className="font-mono text-xs text-muted-foreground">
-                          {option.value}
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">
-                  Overrides caller model flags for new threads.
-                </p>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="edit-bot-thinking">Pinned thinking level</Label>
-                <Select value={thinkingLevel} onValueChange={setThinkingLevel}>
-                  <SelectTrigger id="edit-bot-thinking" className="w-full">
-                    <SelectValue placeholder="Default (brain default)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={DEFAULT_OPTION}>Default (brain default)</SelectItem>
-                    {BOT_THINKING_LEVELS.map((level) => (
-                      <SelectItem key={level.value} value={level.value}>
-                        {level.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">
-                  Overrides caller thinking level for new threads.
-                </p>
-              </div>
-            </div>
+            <BotModelFields
+              idPrefix="edit-bot"
+              model={model}
+              thinkingLevel={thinkingLevel}
+              onModelChange={setModel}
+              onThinkingLevelChange={setThinkingLevel}
+            />
 
             <div className="space-y-2">
               <Label>Invokable by</Label>

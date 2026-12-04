@@ -21,16 +21,10 @@ export const BOT_MODELS = [
   { value: "claude-opus-5-5", label: "Claude Opus 5.5" },
   { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
   { value: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
-  { value: "claude-fable-5-2", label: "Claude Fable 5.2" },
-  { value: "claude-opus-4-6", label: "Claude Opus 4.6" },
-  { value: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
-  { value: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
   { value: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
   { value: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
   { value: "gpt-6-luna", label: "GPT-6 Luna" },
   { value: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
-  { value: "gpt-5.4", label: "GPT-5.4" },
-  { value: "gpt-5.4-mini", label: "GPT-5.4 Mini" },
   { value: "gemini-4-neon", label: "Gemini 4 Neon" },
 ] as const;
 

@@ -11,20 +11,12 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
-import { BOT_MODELS, BOT_THINKING_LEVELS, createBot, type BotThinkingLevel } from "../api";
-
-const DEFAULT_OPTION = "__default__";
+import { createBot, type BotThinkingLevel } from "../api";
+import { BotModelFields } from "../bot-model-fields";
 
 function slugify(value: string): string {
   return value
@@ -54,8 +46,8 @@ function BotNew() {
   const [slugTouched, setSlugTouched] = useState(false);
   const [description, setDescription] = useState("");
   const [systemPrompt, setSystemPrompt] = useState("");
-  const [model, setModel] = useState<string>(DEFAULT_OPTION);
-  const [thinkingLevel, setThinkingLevel] = useState<string>(DEFAULT_OPTION);
+  const [model, setModel] = useState<string | null>(null);
+  const [thinkingLevel, setThinkingLevel] = useState<BotThinkingLevel | null>(null);
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
   const [slackAppId, setSlackAppId] = useState("");
@@ -83,9 +75,8 @@ function BotNew() {
         slug: slug || slugify(name),
         description: description.trim() || null,
         system_prompt: systemPrompt.trim() || null,
-        model: model === DEFAULT_OPTION ? null : model,
-        thinking_level:
-          thinkingLevel === DEFAULT_OPTION ? null : (thinkingLevel as BotThinkingLevel),
+        model,
+        thinking_level: thinkingLevel,
         access_mode: accessMode,
         allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
         slack_app_id: slackAppId.trim(),
@@ -178,49 +169,13 @@ function BotNew() {
               />
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label htmlFor="bot-model">Pinned model</Label>
-                <Select value={model} onValueChange={setModel}>
-                  <SelectTrigger id="bot-model" className="w-full">
-                    <SelectValue placeholder="Default (brain default)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={DEFAULT_OPTION}>Default (brain default)</SelectItem>
-                    {BOT_MODELS.map((option) => (
-                      <SelectItem key={option.value} value={option.value}>
-                        <span>{option.label}</span>
-                        <span className="font-mono text-xs text-muted-foreground">
-                          {option.value}
-                        </span>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">
-                  Overrides caller model flags for new threads.
-                </p>
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="bot-thinking">Pinned thinking level</Label>
-                <Select value={thinkingLevel} onValueChange={setThinkingLevel}>
-                  <SelectTrigger id="bot-thinking" className="w-full">
-                    <SelectValue placeholder="Default (brain default)" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={DEFAULT_OPTION}>Default (brain default)</SelectItem>
-                    {BOT_THINKING_LEVELS.map((level) => (
-                      <SelectItem key={level.value} value={level.value}>
-                        {level.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground">
-                  Overrides caller thinking level for new threads.
-                </p>
-              </div>
-            </div>
+            <BotModelFields
+              idPrefix="bot"
+              model={model}
+              thinkingLevel={thinkingLevel}
+              onModelChange={setModel}
+              onThinkingLevelChange={setThinkingLevel}
+            />
           </div>
         </Card>
 
