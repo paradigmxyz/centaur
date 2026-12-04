@@ -678,7 +678,8 @@ async fn create_or_get_session(
             }
         },
     };
-    let persona_model = bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
+    let persona_model =
+        bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
     Ok(Json(CreateSessionResponse {
         session: outcome.session,
         harness_switched: outcome.harness_switched,

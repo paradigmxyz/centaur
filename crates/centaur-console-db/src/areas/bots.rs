@@ -16,7 +16,8 @@ use crate::validation::rules::matches;
 use crate::{FieldErrors, Result};
 
 pub const BOT_ACCESS_MODES: &[&str] = &["everyone", "roles"];
-pub const BOT_THINKING_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max", "ultra"];
+pub const BOT_THINKING_LEVELS: &[&str] =
+    &["none", "low", "medium", "high", "xhigh", "max", "ultra"];
 pub const BOT_SLUG_PATTERN: &str = r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
 pub const BOT_SYSTEM_PROMPT_MAX_BYTES: usize = 32 * 1024;
 pub const BOT_MODEL_MAX_CHARS: usize = 128;
