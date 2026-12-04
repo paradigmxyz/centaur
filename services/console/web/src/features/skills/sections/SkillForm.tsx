@@ -5,7 +5,7 @@ import { Link } from "react-router";
 import { z } from "zod";
 
 import { ErrorAlert } from "@/components/alerts";
-import { CheckboxField, FieldShell, fieldId, SelectField, TextField } from "@/components/form/fields";
+import { CheckboxField, FieldShell, fieldId, TextField } from "@/components/form/fields";
 import { applyApiErrors } from "@/components/form/form-errors";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -18,7 +18,6 @@ import {
   type Skill,
   type SkillInput,
   type SkillUser,
-  type SkillVisibility,
 } from "../api";
 import { validationMessages } from "./helpers";
 
@@ -27,7 +26,6 @@ const schema = z.object({
   description: z.string().trim().min(1, "can't be blank").max(1024, "is too long (maximum is 1024 characters)"),
   instructions: z.string().trim().min(1, "can't be blank"),
   listed_in_prompt: z.boolean(),
-  visibility: z.enum(["private", "shared"]),
   editor_ids: z.array(z.string()),
   reader_ids: z.array(z.string()),
 });
@@ -43,21 +41,15 @@ function skillFormValues(skill: Skill): SkillFormValues {
     description: skill.description,
     instructions: skill.instructions,
     listed_in_prompt: skill.listed_in_prompt,
-    visibility: skill.visibility,
     editor_ids: skill.editors.map((editor) => editor.id),
     reader_ids: (skill.readers ?? []).map((reader) => reader.id),
   };
 }
 
-const VISIBILITY_OPTIONS: { value: SkillVisibility; label: string }[] = [
-  { value: "private", label: "Private: owner, readers, and editors" },
-  { value: "shared", label: "Public: everyone" },
-];
-
 interface SkillFormProps {
   /** The skill being edited; undefined for New. */
   skill?: Skill;
-  /** Whether the caller may manage access: visibility, readers, and editors (owner, or anyone creating a skill). */
+  /** Whether the caller may manage readers and editors (owner, or anyone creating a skill). */
   canManageEditors: boolean;
   /** Called with the request body; throw the ApiError to show it on the form. */
   onSubmit: (input: SkillInput) => Promise<void>;
@@ -74,7 +66,6 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
           description: "",
           instructions: NEW_SKILL_INSTRUCTIONS,
           listed_in_prompt: false,
-          visibility: "shared",
           editor_ids: [],
           reader_ids: [],
         },
@@ -91,7 +82,6 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
     };
     if (skill) input.lock_version = skill.lock_version;
     if (canManageEditors) {
-      input.visibility = values.visibility;
       input.editor_ids = values.editor_ids;
       input.reader_ids = values.reader_ids;
     }
@@ -144,13 +134,6 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
 
       {canManageEditors ? (
         <>
-          <SelectField
-            control={form.control}
-            name="visibility"
-            label="Visibility"
-            className="max-w-xl"
-            options={VISIBILITY_OPTIONS}
-          />
           <Controller
             control={form.control}
             name="reader_ids"

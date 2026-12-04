@@ -46,8 +46,6 @@ export interface SkillInput {
   instructions: string;
   listed_in_prompt: boolean;
   lock_version?: number;
-  /** Only owners may send it; the server ignores it otherwise. */
-  visibility?: SkillVisibility;
   /** Omit to keep the current editors (only owners may send it). */
   editor_ids?: string[];
   /** Omit to keep the current readers (only owners may send it). */

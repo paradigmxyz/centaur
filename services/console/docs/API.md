@@ -2395,15 +2395,15 @@ admin-only.
 Any active user. Visibility matches the agent catalog:
 every public skill plus the skills the caller owns, edits, or holds a read grant
 on; any other skill is a `404`. Owners and editors can update content. Only the
-owner can manage visibility, readers, editors, share, or archive; an admin can also make any public skill private
+owner can manage readers, editors, share, or archive; an admin can also make any public skill private
 (moderation).
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/console/skills` | List. `tab=directory` (default, active public skills) or `tab=mine` (skills the caller owns or edits, plus private skills it may read). Optional `q` does a full-text search within the tab. Ordered by `updated_at` desc. No pagination. |
 | `GET` | `/api/v1/console/skills/:id` | Read a visible skill by `skl_...` OID. |
-| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, optional `data.listed_in_prompt` (default `false`), and optional `data.visibility` (`private` or `shared`, default `shared`), `data.reader_ids`, and `data.editor_ids` (user OIDs). Returns `201`. |
-| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill, including `data.listed_in_prompt` (omitted keeps it). Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. For owners, `data.visibility` changes visibility and `data.reader_ids` and `data.editor_ids` replace the reader and editor lists (all ignored for editors; omitted keeps them). |
+| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, optional `data.listed_in_prompt` (default `false`), and optional `data.reader_ids` and `data.editor_ids` (user OIDs). New skills are public. Returns `201`. |
+| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill, including `data.listed_in_prompt` (omitted keeps it). Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. For owners, `data.reader_ids` and `data.editor_ids` replace the reader and editor lists (ignored for editors; omitted keeps them). |
 | `DELETE` | `/api/v1/console/skills/:id` | Archive an owned skill. Returns `204`. The name becomes reusable. |
 | `POST` | `/api/v1/console/skills/:id/share` | Make an owned skill public. |
 | `POST` | `/api/v1/console/skills/:id/unshare` | Make an owned skill private. An admin can do this to any public skill. |

@@ -55,16 +55,14 @@ function renderEdit(current: Skill) {
 }
 
 describe("skill access", () => {
-  it("sends the owner's visibility, readers, and editors", async () => {
+  it("sends the owner's readers and editors", async () => {
     const api = renderEdit(skill());
     const save = await screen.findByRole("button", { name: "Save skill" });
     expect(screen.getByText("Readers", { selector: "p" })).toBeTruthy();
-    expect(screen.getByText("Visibility")).toBeTruthy();
     await userEvent.click(save);
     await waitFor(() => expect(api.calls("PATCH /api/v1/console/skills/skl_demo")).toHaveLength(1));
     expect(api.calls("PATCH /api/v1/console/skills/skl_demo")[0]?.body).toMatchObject({
       data: {
-        visibility: "private",
         reader_ids: ["usr_reader"],
         editor_ids: ["usr_editor"],
         lock_version: 3,
@@ -79,10 +77,9 @@ describe("skill access", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Save skill" }));
     await waitFor(() => expect(api.calls("PATCH /api/v1/console/skills/skl_demo")).toHaveLength(1));
     const body = api.calls("PATCH /api/v1/console/skills/skl_demo")[0]?.body as { data: Record<string, unknown> };
-    expect(body.data).not.toHaveProperty("visibility");
     expect(body.data).not.toHaveProperty("reader_ids");
     expect(body.data).not.toHaveProperty("editor_ids");
-    expect(screen.queryByText("Visibility")).toBeNull();
+    expect(screen.queryByText("Readers", { selector: "p" })).toBeNull();
   });
 
   it("lists readers on the owner's detail page only", async () => {

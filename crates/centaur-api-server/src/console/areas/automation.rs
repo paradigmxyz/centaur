@@ -1808,9 +1808,9 @@ fn skill_detail<'a>(
 }
 
 /// The writable skill fields (`name`, `description`, `instructions`,
-/// `listed_in_prompt`, `lock_version`) plus `visibility` and the owner's
-/// `editor_ids` and `reader_ids`. Each handler reads only the fields it
-/// permits.
+/// `listed_in_prompt`, `lock_version`) plus the sandbox create action's
+/// `visibility` and the owner's `editor_ids` and `reader_ids`. Each handler
+/// reads only the fields it permits.
 #[derive(Debug, Default, serde::Deserialize)]
 struct SkillData {
     #[serde(default)]
@@ -1835,8 +1835,8 @@ struct SkillData {
     reader_ids: Option<Vec<String>>,
 }
 
-/// A skill write's `data` attributes. `visibility` is read only when the
-/// action permits it: on create, and on an owner's Console update.
+/// A skill write's `data` attributes. Only the sandbox's create action permits
+/// `visibility`; every other action leaves it alone.
 fn skill_draft(data: &SkillData, lock_version: bool, visibility: bool) -> db::SkillDraft {
     let mut draft = db::SkillDraft {
         name: data.name.clone(),
@@ -1955,7 +1955,7 @@ async fn skills_create(
     ConsoleData(data): ConsoleData<SkillData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let draft = skill_draft(&data, false, true);
+    let draft = skill_draft(&data, false, false);
     let editor_oids = data.editor_ids.clone().unwrap_or_default();
     let reader_oids = data.reader_ids.clone().unwrap_or_default();
     match db::create_skill(&pool, user.id, draft, &editor_oids, &reader_oids).await {
@@ -1977,11 +1977,9 @@ async fn skills_update(
     let Some(skill) = skill else {
         return Ok(record_not_found(SkillModel::not_found()));
     };
-    // Only the owner manages visibility, editors, and readers; an editor's
-    // write keeps them.
-    let owner = skill.user_id == user.id;
-    let draft = skill_draft(&data, true, owner);
-    let (editor_oids, reader_oids) = if owner {
+    let draft = skill_draft(&data, true, false);
+    // Only the owner manages editors and readers; an editor's write keeps them.
+    let (editor_oids, reader_oids) = if skill.user_id == user.id {
         (data.editor_ids.clone(), data.reader_ids.clone())
     } else {
         (None, None)
