@@ -192,38 +192,6 @@ def remove_editor(
     print(json.dumps({"data": result}, indent=2, default=str))
 
 
-@app.command("readers")
-def readers(
-    identifier: str = typer.Argument(..., help="OID of an owned skill"),
-) -> None:
-    """List the users granted read access to an owned skill."""
-    with get_client() as client:
-        result = client.list_readers(identifier)
-    print(json.dumps({"data": result}, indent=2, default=str))
-
-
-@app.command("add-reader")
-def add_reader(
-    identifier: str = typer.Argument(..., help="OID of an owned skill"),
-    user: str = typer.Argument(..., help="Exact Console user email or usr_ OID"),
-) -> None:
-    """Grant a Console user read access to an owned skill."""
-    with get_client() as client:
-        result = client.add_reader(identifier, user)
-    print(json.dumps({"data": result}, indent=2, default=str))
-
-
-@app.command("remove-reader")
-def remove_reader(
-    identifier: str = typer.Argument(..., help="OID of an owned skill"),
-    user: str = typer.Argument(..., help="Exact Console user email or usr_ OID"),
-) -> None:
-    """Revoke a Console user's read access to an owned skill."""
-    with get_client() as client:
-        result = client.remove_reader(identifier, user)
-    print(json.dumps({"data": result}, indent=2, default=str))
-
-
 def _resolve_instructions(
     instructions: str | None,
     instructions_file: Path | None,

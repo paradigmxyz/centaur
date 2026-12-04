@@ -206,8 +206,7 @@ def test_delete_archives_skill_by_oid():
     assert result is None
 
 
-@pytest.mark.parametrize("access", ["editors", "readers"])
-def test_list_add_and_remove_access_use_access_endpoint(access):
+def test_list_add_and_remove_editors_use_editor_endpoint():
     requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -216,7 +215,7 @@ def test_list_add_and_remove_access_use_access_endpoint(access):
             {
                 "data": {
                     "id": "skl_123",
-                    access: [
+                    "editors": [
                         {
                             "id": "usr_456",
                             "email": "editor@example.com",
@@ -230,23 +229,20 @@ def test_list_add_and_remove_access_use_access_endpoint(access):
         )
 
     client = make_client(handler)
-    kind = access.removesuffix("s")
-    listed = getattr(client, f"list_{access}")("skl_123")
-    added = getattr(client, f"add_{kind}")("skl_123", " editor@example.com ")
-    removed = getattr(client, f"remove_{kind}")("skl_123", "usr_456")
+    listed = client.list_editors("skl_123")
+    added = client.add_editor("skl_123", " editor@example.com ")
+    removed = client.remove_editor("skl_123", "usr_456")
 
-    assert listed[access][0]["id"] == "usr_456"
+    assert listed["editors"][0]["id"] == "usr_456"
     assert added["lock_version"] == 3
     assert removed["id"] == "skl_123"
     assert [request.method for request in requests] == ["GET", "POST", "DELETE"]
-    assert all(
-        request.url.path == f"{SANDBOX_SKILLS_PATH}/skl_123/{access}" for request in requests
-    )
+    assert all(request.url.path == f"{SANDBOX_SKILLS_PATH}/skl_123/editors" for request in requests)
     assert json.loads(requests[1].content) == {"data": {"user": "editor@example.com"}}
     assert json.loads(requests[2].content) == {"data": {"user": "usr_456"}}
 
 
-@pytest.mark.parametrize("method", ["add_editor", "remove_editor", "add_reader", "remove_reader"])
+@pytest.mark.parametrize("method", ["add_editor", "remove_editor"])
 def test_editor_mutations_require_a_user(method):
     client = make_client(lambda _request: json_response({}))
 
@@ -632,35 +628,3 @@ def test_cli_lists_adds_and_removes_editors(monkeypatch, capsys):
 
     remove_editor("skl_123", "usr_456")
     assert json.loads(capsys.readouterr().out)["data"]["editors"] == []
-
-
-def test_cli_lists_adds_and_removes_readers(monkeypatch):
-    class StubClient:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return None
-
-        def list_readers(self, identifier):
-            assert identifier == "skl_123"
-            return {"id": identifier, "readers": []}
-
-        def add_reader(self, identifier, user):
-            assert (identifier, user) == ("skl_123", "reader@example.com")
-            return {"id": identifier, "readers": [{"id": "usr_456"}]}
-
-        def remove_reader(self, identifier, user):
-            assert (identifier, user) == ("skl_123", "reader@example.com")
-            return {"id": identifier, "readers": []}
-
-    monkeypatch.setattr("cli.get_client", StubClient)
-    runner = CliRunner()
-    for args, readers in [
-        (["readers", "skl_123"], []),
-        (["add-reader", "skl_123", "reader@example.com"], [{"id": "usr_456"}]),
-        (["remove-reader", "skl_123", "reader@example.com"], []),
-    ]:
-        result = runner.invoke(app, args)
-        assert result.exit_code == 0, result.output
-        assert json.loads(result.output)["data"]["readers"] == readers

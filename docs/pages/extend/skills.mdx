@@ -123,14 +123,10 @@ without deleting its stored record.
 
 ## Control User Access
 
-Owners grant access to a skill they own by exact Console user email or `usr_`
-OID. Create the skill with `--visibility private` first so it is never public:
-
-```bash
-centaur-skills add-reader skl_example teammate@example.com
-centaur-skills readers skl_example
-centaur-skills remove-reader skl_example teammate@example.com
-```
+Owners choose readers and editors on the Console skill form. From a sandbox,
+the `centaur_skills` connector's `add_reader`, `list_readers`, and
+`remove_reader` take a skill OID and an exact Console user email or `usr_` OID.
+Create the skill private first so it is never public.
 
 Grants apply to sandboxes whose principal is linked to that Console user; a
 shared channel principal does not inherit the requester's grants. Reader and
