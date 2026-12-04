@@ -6,7 +6,7 @@ use centaur_api_server::{
     spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
     warm_slack_public_channel_cache,
 };
-use centaur_session_runtime::{PromptSkill, SessionRuntime, SystemPromptSource};
+use centaur_session_runtime::{BotBrainConfig, PromptSkill, SessionRuntime, SystemPromptSource};
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{TelemetryConfig, init_telemetry};
 use centaur_workflows::WorkflowRuntime;
@@ -169,10 +169,16 @@ impl SystemPromptSource for ConsoleSystemPrompt {
             .map_err(|error| error.to_string())
     }
 
-    async fn bot_system_prompt(&self, bot_slug: &str) -> Result<Option<String>, String> {
+    async fn bot_config(&self, bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
         centaur_console_db::areas::bots::find_bot_runtime_by_slug(&self.0, bot_slug)
             .await
-            .map(|bot| bot.and_then(|b| b.system_prompt))
+            .map(|bot| {
+                bot.map(|b| BotBrainConfig {
+                    system_prompt: b.system_prompt,
+                    model: b.model,
+                    thinking_level: b.thinking_level,
+                })
+            })
             .map_err(|error| error.to_string())
     }
 

@@ -16,10 +16,13 @@ use crate::validation::rules::matches;
 use crate::{FieldErrors, Result};
 
 pub const BOT_ACCESS_MODES: &[&str] = &["everyone", "roles"];
+pub const BOT_THINKING_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max", "ultra"];
 pub const BOT_SLUG_PATTERN: &str = r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
 pub const BOT_SYSTEM_PROMPT_MAX_BYTES: usize = 32 * 1024;
+pub const BOT_MODEL_MAX_CHARS: usize = 128;
 
 const BOT_COLUMNS: &str = "id, slug, name, description, principal_id, system_prompt, \
+    model, thinking_level, \
     access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, \
     enabled, created_by_id, created_at, updated_at";
 
@@ -72,6 +75,8 @@ pub struct BotRow {
     pub description: Option<String>,
     pub principal_id: i64,
     pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
     pub access_mode: String,
     pub slack_app_id: String,
     pub slack_bot_user_id: String,
@@ -100,6 +105,8 @@ pub struct BotPayload {
     pub principal_foreign_id: String,
     pub principal_name: Option<String>,
     pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
     pub access_mode: String,
     pub allowed_roles: Vec<BotRoleRef>,
     pub slack_app_id: String,
@@ -136,6 +143,8 @@ pub struct BotSessionRuntime {
     pub principal_oid: String,
     pub principal_foreign_id: String,
     pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
     pub access_mode: String,
     pub allowed_role_ids: Vec<i64>,
     pub enabled: bool,
@@ -168,6 +177,8 @@ pub struct CreateBotInput {
     pub name: String,
     pub description: Option<String>,
     pub system_prompt: Option<String>,
+    pub model: Option<String>,
+    pub thinking_level: Option<String>,
     pub access_mode: String,
     pub allowed_role_ids: Vec<i64>,
     pub slack_app_id: String,
@@ -182,6 +193,8 @@ pub struct UpdateBotInput {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
     pub system_prompt: Option<Option<String>>,
+    pub model: Option<Option<String>>,
+    pub thinking_level: Option<Option<String>>,
     pub access_mode: Option<String>,
     pub allowed_role_ids: Option<Vec<i64>>,
     pub slack_app_id: Option<String>,
@@ -249,6 +262,33 @@ fn validate_system_prompt(prompt: Option<&str>, errors: &mut FieldErrors) {
     }
 }
 
+fn validate_model(model: Option<&str>, errors: &mut FieldErrors) {
+    let Some(model) = model else {
+        return;
+    };
+    if model.chars().count() > BOT_MODEL_MAX_CHARS {
+        errors.add(
+            "model",
+            format!("is too long (maximum is {BOT_MODEL_MAX_CHARS} characters)"),
+        );
+        return;
+    }
+    if model.chars().any(|c| c.is_whitespace() || c.is_control())
+        || model.starts_with('/')
+        || model.ends_with('/')
+    {
+        errors.add("model", "must be a valid model identifier");
+    }
+}
+
+fn validate_thinking_level(level: Option<&str>, errors: &mut FieldErrors) {
+    if let Some(level) = level
+        && !BOT_THINKING_LEVELS.contains(&level)
+    {
+        errors.add("thinking_level", "is not included in the list");
+    }
+}
+
 fn validate_required_field(field: &'static str, value: &str, errors: &mut FieldErrors) {
     if value.trim().is_empty() {
         errors.add(field, "can't be blank");
@@ -307,6 +347,8 @@ pub async fn create_bot(
     let name = input.name.trim().to_owned();
     let description = clean_optional(input.description);
     let system_prompt = clean_optional(input.system_prompt);
+    let model = clean_optional(input.model);
+    let thinking_level = clean_optional(input.thinking_level).map(|s| s.to_ascii_lowercase());
     let access_mode = input.access_mode.trim().to_owned();
     let slack_app_id = input.slack_app_id.trim().to_owned();
     let slack_bot_user_id = input.slack_bot_user_id.trim().to_owned();
@@ -318,6 +360,8 @@ pub async fn create_bot(
     validate_name(&name, &mut errors);
     validate_access_mode(&access_mode, &mut errors);
     validate_system_prompt(system_prompt.as_deref(), &mut errors);
+    validate_model(model.as_deref(), &mut errors);
+    validate_thinking_level(thinking_level.as_deref(), &mut errors);
     validate_required_field("slack_app_id", &slack_app_id, &mut errors);
     validate_required_field("slack_bot_user_id", &slack_bot_user_id, &mut errors);
     validate_required_field("slack_bot_token", &slack_bot_token, &mut errors);
@@ -367,10 +411,10 @@ pub async fn create_bot(
         })?;
     let row = sqlx::query_as::<_, BotRow>(&format!(
         "INSERT INTO public.bots (
-            slug, name, description, principal_id, system_prompt, access_mode,
-            slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
+            slug, name, description, principal_id, system_prompt, model, thinking_level,
+            access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
             enabled, created_by_id, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          RETURNING {BOT_COLUMNS}"
     ))
     .bind(&slug)
@@ -378,6 +422,8 @@ pub async fn create_bot(
     .bind(&description)
     .bind(principal.id)
     .bind(&system_prompt)
+    .bind(&model)
+    .bind(&thinking_level)
     .bind(&access_mode)
     .bind(&slack_app_id)
     .bind(&slack_bot_user_id)
@@ -424,6 +470,22 @@ pub async fn update_bot(
             cleaned
         }
         None => existing.system_prompt.clone(),
+    };
+    let model = match input.model {
+        Some(value) => {
+            let cleaned = clean_optional(value);
+            validate_model(cleaned.as_deref(), &mut errors);
+            cleaned
+        }
+        None => existing.model.clone(),
+    };
+    let thinking_level = match input.thinking_level {
+        Some(value) => {
+            let cleaned = clean_optional(value).map(|s| s.to_ascii_lowercase());
+            validate_thinking_level(cleaned.as_deref(), &mut errors);
+            cleaned
+        }
+        None => existing.thinking_level.clone(),
     };
     let access_mode = match input.access_mode {
         Some(mode) => {
@@ -476,18 +538,22 @@ pub async fn update_bot(
          SET name = $1,
              description = $2,
              system_prompt = $3,
-             access_mode = $4,
-             slack_app_id = $5,
-             slack_bot_user_id = $6,
-             slack_bot_token = $7,
-             slack_signing_secret = $8,
-             enabled = $9,
-             updated_at = $10
-         WHERE id = $11",
+             model = $4,
+             thinking_level = $5,
+             access_mode = $6,
+             slack_app_id = $7,
+             slack_bot_user_id = $8,
+             slack_bot_token = $9,
+             slack_signing_secret = $10,
+             enabled = $11,
+             updated_at = $12
+         WHERE id = $13",
     )
     .bind(&name)
     .bind(&description)
     .bind(&system_prompt)
+    .bind(&model)
+    .bind(&thinking_level)
     .bind(&access_mode)
     .bind(&slack_app_id)
     .bind(&slack_bot_user_id)
@@ -602,6 +668,8 @@ pub async fn find_bot_runtime_by_slug(
         principal_oid: PrincipalModel::oid(row.principal_id),
         principal_foreign_id,
         system_prompt: row.system_prompt,
+        model: row.model,
+        thinking_level: row.thinking_level,
         access_mode: row.access_mode,
         allowed_role_ids,
         enabled: row.enabled,
@@ -769,6 +837,8 @@ async fn hydrate_payloads(pool: &PgPool, rows: Vec<BotRow>) -> Result<Vec<BotPay
                 principal_foreign_id,
                 principal_name,
                 system_prompt: row.system_prompt,
+                model: row.model,
+                thinking_level: row.thinking_level,
                 access_mode: row.access_mode,
                 allowed_roles: roles_by_bot.remove(&row.id).unwrap_or_default(),
                 slack_app_id: row.slack_app_id,
@@ -808,5 +878,24 @@ mod tests {
         };
         assert!(channel_only.is_allowed("roles", &[10, 20]));
         assert!(!channel_only.is_allowed("roles", &[30]));
+    }
+
+    #[test]
+    fn validates_optional_model_and_thinking_level() {
+        let mut errors = FieldErrors::new();
+        validate_model(None, &mut errors);
+        validate_model(Some("claude-opus-5-5"), &mut errors);
+        validate_model(Some("google/gemini-4-neon"), &mut errors);
+        for level in BOT_THINKING_LEVELS {
+            validate_thinking_level(Some(level), &mut errors);
+        }
+        validate_thinking_level(None, &mut errors);
+        assert!(errors.is_empty());
+
+        let mut invalid = FieldErrors::new();
+        validate_model(Some("bad model"), &mut invalid);
+        validate_model(Some("google/"), &mut invalid);
+        validate_thinking_level(Some("turbo"), &mut invalid);
+        assert!(!invalid.is_empty());
     }
 }

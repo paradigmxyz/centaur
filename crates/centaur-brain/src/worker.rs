@@ -15,11 +15,13 @@ use std::{
 
 use nanocode::{
     ClaudeClient, ClaudeHarness, CodexHarness, HostFuture, ModelSelection, Nanocode, OpenAi,
-    Thinking, Tools,
+    ServiceTier, Thinking, Tools,
     antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::Prompt,
     claude::ClaudeEnvironment,
-    durability::{Error as DurabilityError, SessionRecord, StoreError, StoreFuture},
+    durability::{
+        Error as DurabilityError, InitialSettings, SessionRecord, StoreError, StoreFuture,
+    },
     scope::{
         self, Checkpoints, Committed, Fence, Leases, Listing, Manifest, Resident, Route,
         ScopeError, Wiring, Written,
@@ -233,9 +235,13 @@ struct Brain {
 enum Open {
     /// Only a thread whose nanocode session exists: reads never create one.
     Existing,
-    /// Create the session if it is new, with this model. Only a submitted
-    /// turn creates a session, so it starts with the turn's model.
-    Create(Option<ModelSelection>),
+    /// Create the session if it is new, with this model and thinking level.
+    /// Only a submitted turn creates a session, so it starts with the turn's
+    /// model and thinking level.
+    Create {
+        model: Option<ModelSelection>,
+        thinking: Option<Thinking>,
+    },
 }
 
 /// One Centaur thread: a nanocode session and its durable inbox.
@@ -353,8 +359,14 @@ impl Brain {
             .model
             .as_deref()
             .and_then(|model| parse_model(model).ok());
+        let thinking = turn
+            .reasoning
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<Thinking>().ok());
         let thread = self
-            .thread(thread_ref, Open::Create(model))
+            .thread(thread_ref, Open::Create { model, thinking })
             .await
             .map_err(|error| SubmitError::Internal(error.to_string()))?
             .ok_or_else(|| {
@@ -446,9 +458,18 @@ impl Brain {
         };
         let parts = open_turnlog(&self.thread_logs, session_id, &policy).await?;
         let existing = parts.store.summary(session_id).await?;
-        let session_model = match (open, existing) {
-            (_, Some(summary)) => summary.record.model,
-            (Open::Create(model), None) => model.unwrap_or_else(|| self.default_model.clone()),
+        let (session_model, session_thinking) = match (open, existing) {
+            (_, Some(summary)) => {
+                let thinking = summary
+                    .record
+                    .initial
+                    .map_or(self.thinking, |initial| initial.thinking);
+                (summary.record.model, thinking)
+            }
+            (Open::Create { model, thinking }, None) => (
+                model.unwrap_or_else(|| self.default_model.clone()),
+                thinking.unwrap_or(self.thinking),
+            ),
             (Open::Existing, None) => return Ok(None),
         };
         // Direct function tools. By default nanocode offers only its own code
@@ -488,7 +509,7 @@ impl Brain {
             .tools(tools)
             .without_cua()
             .runner_management(false)
-            .thinking(self.thinking)
+            .thinking(session_thinking)
             .durability(parts.store.clone())
             .without_subagents();
         if session_model.backend.as_str() == antigravity::FAMILY {
@@ -506,7 +527,11 @@ impl Brain {
             session_id: session_id.to_owned(),
             activity_events: self.activity_events.clone(),
         });
-        let record = SessionRecord::root(session_id, session_model, None);
+        let mut record = SessionRecord::root(session_id, session_model, None);
+        record.initial = Some(InitialSettings {
+            thinking: session_thinking,
+            service_tier: ServiceTier::default(),
+        });
         let (inbox, pump) = TurnInbox::open(
             (*runtime).clone(),
             &parts.store,

@@ -44,6 +44,10 @@ struct CreateBotBody {
     description: Option<String>,
     #[serde(default)]
     system_prompt: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    thinking_level: Option<String>,
     #[serde(default = "default_access_mode")]
     access_mode: String,
     #[serde(default)]
@@ -72,6 +76,10 @@ struct UpdateBotBody {
     description: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     system_prompt: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    thinking_level: Option<Option<String>>,
     #[serde(default)]
     access_mode: Option<String>,
     #[serde(default)]
@@ -163,6 +171,8 @@ async fn create_handler(
             name: body.name,
             description: body.description,
             system_prompt: body.system_prompt,
+            model: body.model,
+            thinking_level: body.thinking_level,
             access_mode: body.access_mode,
             allowed_role_ids,
             slack_app_id: body.slack_app_id,
@@ -195,6 +205,8 @@ async fn update_handler(
             name: body.name,
             description: body.description,
             system_prompt: body.system_prompt,
+            model: body.model,
+            thinking_level: body.thinking_level,
             access_mode: body.access_mode,
             allowed_role_ids,
             slack_app_id: body.slack_app_id,

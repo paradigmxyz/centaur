@@ -1208,7 +1208,7 @@ mod tests {
                 thread,
                 json!({
                     "request_id": "exe_1",
-                    "input_line": {"type": "user", "model": "terra", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    "input_line": {"type": "user", "model": "terra", "reasoning": "high", "message": {"content": [{"type": "text", "text": "hi"}]}},
                     "tool_token": token,
                     "system_prompt": "Answer like a pirate.",
                 }),
@@ -1219,6 +1219,7 @@ mod tests {
         let bodies = bodies.lock().unwrap();
         let last = bodies.last().unwrap();
         assert_eq!(last["model"], "gpt-6.1-terra", "the turn's model");
+        assert_eq!(last["reasoning"]["effort"], "high", "the turn's thinking level");
         let instructions = developer_texts(last)
             .into_iter()
             .find(|text| text.contains(&crate::prompt::base(false)))

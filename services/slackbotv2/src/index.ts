@@ -2617,11 +2617,12 @@ async function syncThreadMessageToSession(
         }
         const harnessType = outcome.harnessType ?? effectiveHarnessType
         forwardInput.metadataHarnessType = harnessType
-        // A persona-pinned model overrides any model or provider selection.
+        // A persona- or bot-pinned model/thinking level overrides any selection.
         const personaModel = outcome.personaModel
+        const pinnedThinkingLevel = outcome.pinnedThinkingLevel
         let model = effectiveModel
         let reasoning = effectiveReasoning
-        if (harnessType !== effectiveHarnessType || personaModel) {
+        if (harnessType !== effectiveHarnessType || personaModel || pinnedThinkingLevel) {
           model =
             personaModel ??
             resolvedModel ??
@@ -2629,12 +2630,15 @@ async function syncThreadMessageToSession(
           // Validate the raw request: resolvedReasoning was filtered against
           // the model expected before the session resolved.
           const provider = personaModel ? undefined : resolvedProvider
-          const modelReasoning = reasoningForModel(harnessType, model, requestedReasoning, provider)
-          reasoning = harnessType === 'codex' && findConfiguredModel(model, provider)
-            ? modelReasoning
-            : effectiveReasoningForHarness(
-              harnessType, modelReasoning, input.options.harnessDefaultReasoning
-            )
+          const modelReasoning = pinnedThinkingLevel
+            ? undefined
+            : reasoningForModel(harnessType, model, requestedReasoning, provider)
+          reasoning = pinnedThinkingLevel
+            ?? (harnessType === 'codex' && findConfiguredModel(model, provider)
+              ? modelReasoning
+              : effectiveReasoningForHarness(
+                harnessType, modelReasoning, input.options.harnessDefaultReasoning
+              ))
           forwardInput.metadataModel = model
           forwardInput.reasoning = modelReasoning
           if (personaModel) {
@@ -2645,6 +2649,7 @@ async function syncThreadMessageToSession(
           }
           traceLog(input.options, 'slackbotv2_session_harness_resolved', trace, {
             persona_model: personaModel,
+            pinned_thinking_level: pinnedThinkingLevel,
             requested_harness_type: effectiveHarnessType,
             resolved_harness_type: harnessType
           })

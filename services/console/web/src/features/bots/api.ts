@@ -5,6 +5,35 @@ import { createQueryKeys } from "@/lib/query-keys";
 
 export const botKeys = createQueryKeys("bots");
 
+export const BOT_THINKING_LEVELS = [
+  { value: "none", label: "None" },
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "X-High" },
+  { value: "max", label: "Max" },
+  { value: "ultra", label: "Ultra" },
+] as const;
+
+export type BotThinkingLevel = (typeof BOT_THINKING_LEVELS)[number]["value"];
+
+export const BOT_MODELS = [
+  { value: "claude-opus-5-5", label: "Claude Opus 5.5" },
+  { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+  { value: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
+  { value: "claude-fable-5-2", label: "Claude Fable 5.2" },
+  { value: "claude-opus-4-6", label: "Claude Opus 4.6" },
+  { value: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+  { value: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
+  { value: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
+  { value: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
+  { value: "gpt-6-luna", label: "GPT-6 Luna" },
+  { value: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+  { value: "gpt-5.4", label: "GPT-5.4" },
+  { value: "gpt-5.4-mini", label: "GPT-5.4 Mini" },
+  { value: "gemini-4-neon", label: "Gemini 4 Neon" },
+] as const;
+
 export interface BotRoleRef {
   id: string;
   foreign_id: string | null;
@@ -20,6 +49,8 @@ export interface Bot {
   principal_foreign_id: string;
   principal_name: string | null;
   system_prompt: string | null;
+  model: string | null;
+  thinking_level: BotThinkingLevel | null;
   access_mode: "everyone" | "roles";
   allowed_roles: BotRoleRef[];
   slack_app_id: string;
@@ -34,6 +65,8 @@ export interface CreateBotPayload {
   name: string;
   description?: string | null;
   system_prompt?: string | null;
+  model?: string | null;
+  thinking_level?: BotThinkingLevel | null;
   access_mode: "everyone" | "roles";
   allowed_role_ids: string[];
   slack_app_id: string;
@@ -47,6 +80,8 @@ export interface UpdateBotPayload {
   name?: string;
   description?: string | null;
   system_prompt?: string | null;
+  model?: string | null;
+  thinking_level?: BotThinkingLevel | null;
   access_mode?: "everyone" | "roles";
   allowed_role_ids?: string[];
   slack_app_id?: string;
