@@ -19,13 +19,15 @@ path = "src/main.rs"
 anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a", default-features = false }
 nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
 nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 

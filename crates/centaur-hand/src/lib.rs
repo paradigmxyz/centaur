@@ -5,6 +5,8 @@
 //!
 //! - `POST /tools/{name}` on `CENTAUR_HAND_LISTEN` (`0.0.0.0:7070`),
 //!   authenticated with `Authorization: Bearer <token>`;
+//! - `GET /files?path=...` and `PUT /files?path=...` on the same listener,
+//!   streaming files out of or into the workspace;
 //! - `GET /healthz` on `CENTAUR_HAND_HEALTH_LISTEN` (`0.0.0.0:7071`), bound
 //!   only once the tool listener is serving.
 //!
@@ -15,7 +17,7 @@ use std::{
     collections::HashMap,
     future::Future,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
         Arc,
@@ -28,23 +30,33 @@ use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path as AxumPath, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{
+        HeaderValue, StatusCode,
+        header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE},
+    },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::StreamExt;
 use nanocode::tools::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, WorkspaceTools,
     contract::{DEFAULT_TOOL_OUTPUT_TOKENS, ToolOutputBody, ToolOutputContent},
 };
+use serde::Deserialize;
 use serde_json::{Map, Value, json, value::RawValue};
 use subtle::ConstantTimeEq;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 /// Cap on a single `POST /tools/{name}` request body.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Cap on a single `PUT /files` upload. Matches `centaur-codemode::files::MAX_FILE_BYTES`.
+const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Streaming buffer size for `GET /files`.
+const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 /// Fixed session id passed to standalone workspace tools so every call sees
 /// the same process sessions.
 const HAND_SESSION_ID: &str = "centaur-hand";
@@ -69,6 +81,8 @@ struct RegisteredTool {
 
 struct AppState {
     token: String,
+    workspace_given: PathBuf,
+    workspace_root: PathBuf,
     tools: HashMap<String, RegisteredTool>,
     /// nanocode's workspace tools use `nanocode_platform` timers and tasks,
     /// which require a `nanocode_executor` runtime.
@@ -136,6 +150,15 @@ pub async fn start(config: Config) -> Result<RunningHand> {
     let token = read_token(&config.token_file)?;
     std::fs::create_dir_all(&config.workspace)
         .with_context(|| format!("create workspace {}", config.workspace.display()))?;
+    let workspace_root = config
+        .workspace
+        .canonicalize()
+        .with_context(|| format!("resolve workspace {}", config.workspace.display()))?;
+    let workspace_given = if config.workspace.is_absolute() {
+        config.workspace.clone()
+    } else {
+        workspace_root.clone()
+    };
 
     choose_shell();
     let nanocode = nanocode_executor::Builder::new_multi_thread()
@@ -154,6 +177,8 @@ pub async fn start(config: Config) -> Result<RunningHand> {
     let tools = register_tools(executor.tools());
     let state = Arc::new(AppState {
         token,
+        workspace_given,
+        workspace_root,
         tools,
         nanocode,
         calls: AtomicU64::new(0),
@@ -199,6 +224,7 @@ pub async fn start(config: Config) -> Result<RunningHand> {
 fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/tools/{name}", post(call_tool))
+        .route("/files", get(get_file).put(put_file))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth))
         .with_state(state)
 }
@@ -399,4 +425,282 @@ async fn serve_health(listener: TcpListener) {
     if let Err(error) = axum::serve(listener, app).await {
         warn!(%error, "health server stopped");
     }
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
+}
+
+/// Convert a relative or workspace-absolute path into a relative path with
+/// only normal components (no `.`, `..`, or escapes outside the workspace).
+fn workspace_relative(
+    state: &AppState,
+    raw: &str,
+) -> std::result::Result<PathBuf, (StatusCode, String)> {
+    let candidate = Path::new(raw);
+    let relative = if candidate.is_absolute() {
+        candidate
+            .strip_prefix(&state.workspace_root)
+            .or_else(|_| candidate.strip_prefix(&state.workspace_given))
+            .map_err(|_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    "path is outside the workspace".to_owned(),
+                )
+            })?
+    } else {
+        candidate
+    };
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "path must name a file inside the workspace, without `.` or `..` segments".to_owned(),
+        ));
+    }
+    Ok(relative.to_owned())
+}
+
+async fn get_file(State(state): State<Arc<AppState>>, Query(query): Query<FileQuery>) -> Response {
+    let relative = match workspace_relative(&state, &query.path) {
+        Ok(path) => path,
+        Err((status, message)) => return json_error(status, message),
+    };
+    let full = match tokio::fs::canonicalize(state.workspace_root.join(&relative)).await {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return json_error(StatusCode::NOT_FOUND, "file not found");
+        }
+        Err(error) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format!("cannot resolve path: {error}"),
+            );
+        }
+    };
+    if !full.starts_with(&state.workspace_root) {
+        return json_error(StatusCode::FORBIDDEN, "path resolves outside the workspace");
+    }
+    let file = match tokio::fs::File::open(&full).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return json_error(StatusCode::NOT_FOUND, "file not found");
+        }
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to open file: {error}"),
+            );
+        }
+    };
+    let metadata = match file.metadata().await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to stat file: {error}"),
+            );
+        }
+    };
+    if !metadata.is_file() {
+        return json_error(StatusCode::BAD_REQUEST, "path is not a regular file");
+    }
+
+    let stream = ReaderStream::with_capacity(file, FILE_STREAM_CHUNK_BYTES);
+    let mut response = Response::new(Body::from_stream(stream));
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(len) = HeaderValue::from_str(&metadata.len().to_string()) {
+        headers.insert(CONTENT_LENGTH, len);
+    }
+    response
+}
+
+/// Create `relative` under `workspace_root` one component at a time, refusing
+/// any component that resolves outside the workspace.
+async fn ensure_workspace_dir(
+    state: &AppState,
+    relative: &Path,
+) -> std::result::Result<PathBuf, (StatusCode, String)> {
+    let mut current = state.workspace_root.clone();
+    for component in relative.components() {
+        let next = current.join(component);
+        match tokio::fs::symlink_metadata(&next).await {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match tokio::fs::create_dir(&next).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => {
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("failed to create directory: {error}"),
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to inspect directory: {error}"),
+                ));
+            }
+        }
+        current = tokio::fs::canonicalize(&next).await.map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to resolve directory: {error}"),
+            )
+        })?;
+        if !current.starts_with(&state.workspace_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "path resolves outside the workspace".to_owned(),
+            ));
+        }
+        let is_dir = tokio::fs::metadata(&current)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir());
+        if !is_dir {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "path component is not a directory".to_owned(),
+            ));
+        }
+    }
+    Ok(current)
+}
+
+/// Removes an unfinished temporary file if the upload is aborted or fails.
+struct TempFile {
+    path: Option<PathBuf>,
+}
+
+impl TempFile {
+    fn keep(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn put_file(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<FileQuery>,
+    body: Body,
+) -> Response {
+    let relative = match workspace_relative(&state, &query.path) {
+        Ok(path) => path,
+        Err((status, message)) => return json_error(status, message),
+    };
+    let parent =
+        match ensure_workspace_dir(&state, relative.parent().unwrap_or(Path::new(""))).await {
+            Ok(dir) => dir,
+            Err((status, message)) => return json_error(status, message),
+        };
+    let Some(name) = relative.file_name() else {
+        return json_error(StatusCode::BAD_REQUEST, "path has no file name");
+    };
+    let target = parent.join(name);
+    if tokio::fs::metadata(&target)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        return json_error(StatusCode::BAD_REQUEST, "path is a directory");
+    }
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let temp_path = parent.join(format!(
+        ".{}.{}-{}.part",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .await
+    {
+        Ok(file) => file,
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create temporary file: {error}"),
+            );
+        }
+    };
+    let mut guard = TempFile {
+        path: Some(temp_path.clone()),
+    };
+
+    let mut written: u64 = 0;
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("failed reading request body: {error}"),
+                );
+            }
+        };
+        written = written.saturating_add(bytes.len() as u64);
+        if written > MAX_FILE_BYTES {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("file exceeds {MAX_FILE_BYTES} bytes"),
+            );
+        }
+        if let Err(error) = file.write_all(&bytes).await {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed writing file: {error}"),
+            );
+        }
+    }
+    if let Err(error) = file.flush().await {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed flushing file: {error}"),
+        );
+    }
+    if let Err(error) = file.sync_all().await {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed syncing file: {error}"),
+        );
+    }
+    drop(file);
+    if let Err(error) = tokio::fs::rename(&temp_path, &target).await {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed moving file into place: {error}"),
+        );
+    }
+    guard.keep();
+
+    Json(json!({
+        "path": relative.to_string_lossy(),
+        "bytes": written,
+    }))
+    .into_response()
 }

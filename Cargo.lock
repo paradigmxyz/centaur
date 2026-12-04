@@ -753,6 +753,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "futures-util",
  "nanocode",
  "nanocode-executor",
  "nanocode-home",
@@ -762,6 +763,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

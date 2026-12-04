@@ -12,6 +12,8 @@ its own.
 | Route | Auth | Answer |
 |---|---|---|
 | `POST /tools/{name}` on `:7070` | `Authorization: Bearer <hand token>` | The tool's answer for its JSON input (at most 4 MiB): `{success, output}`, and for `exec_command` and `write_stdin` also `exit_code` once the command exits or a numeric `session_id` while it runs; `404` for an unknown tool, `400` for bad JSON |
+| `GET /files?path=<path>` on `:7070` | `Authorization: Bearer <hand token>` | Streams a regular file from the workspace as `application/octet-stream` with `Content-Length`; `404` if missing, `403` on symlink escape, `400` for invalid path or non-regular file |
+| `PUT /files?path=<path>` on `:7070` | `Authorization: Bearer <hand token>` | Streams an upload (at most 100 MiB) atomically into the workspace and returns `{path, bytes}`; `413` if oversized, `403` on symlink escape, `400` for invalid path or directory target |
 | `GET /healthz` on `:7071` | none | `ok`, once the tool server is serving |
 
 Process state (`exec_command` sessions polled by `write_stdin`) lives in the

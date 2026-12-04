@@ -297,3 +297,188 @@ async fn client_disconnect_kills_only_that_calls_process() {
     }
     assert!(survived, "unrelated background session did not survive");
 }
+
+#[tokio::test]
+async fn files_endpoint_streams_and_enforces_workspace_containment() {
+    let fixture = Fixture::start().await;
+    let file_url = |path: &str| {
+        reqwest::Url::parse_with_params(&format!("{}/files", fixture.base_url()), &[("path", path)])
+            .unwrap()
+    };
+
+    // Both GET and PUT require the hand bearer token.
+    assert_eq!(
+        fixture
+            .client
+            .get(file_url("a.txt"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        fixture
+            .client
+            .put(file_url("a.txt"))
+            .bearer_auth("wrong-token")
+            .body("hi")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // PUT creates nested directories atomically and GET streams exact bytes back.
+    let payload: Vec<u8> = (0u8..=255).cycle().take(12 * 1024 * 1024).collect();
+    let put = fixture
+        .client
+        .put(file_url("out/nested/blob.bin"))
+        .bearer_auth(&fixture.token)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 200);
+    let put_json: Value = put.json().await.unwrap();
+    assert_eq!(put_json["path"], "out/nested/blob.bin");
+    assert_eq!(put_json["bytes"], payload.len() as u64);
+
+    let get = fixture
+        .client
+        .get(file_url("out/nested/blob.bin"))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get.status(), 200);
+    assert_eq!(
+        get.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        get.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some(payload.len().to_string().as_str())
+    );
+    assert_eq!(get.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // Workspace-absolute paths inside the workspace also work.
+    let abs = fixture.workspace.join("out/nested/blob.bin");
+    let get_abs = fixture
+        .client
+        .get(file_url(abs.to_str().unwrap()))
+        .bearer_auth(&fixture.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_abs.status(), 200);
+
+    // Missing file -> 404.
+    assert_eq!(
+        fixture
+            .client
+            .get(file_url("does/not/exist"))
+            .bearer_auth(&fixture.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    // Directory -> 400 for both GET and PUT.
+    assert_eq!(
+        fixture
+            .client
+            .get(file_url("out"))
+            .bearer_auth(&fixture.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        fixture
+            .client
+            .put(file_url("out"))
+            .bearer_auth(&fixture.token)
+            .body("nope")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+
+    // Invalid paths and escapes -> 400.
+    for bad in [
+        "",
+        "../escape",
+        "out/../../escape",
+        "/etc/hostname",
+        "./out/a",
+    ] {
+        assert_eq!(
+            fixture
+                .client
+                .get(file_url(bad))
+                .bearer_auth(&fixture.token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400,
+            "GET {bad:?}"
+        );
+        assert_eq!(
+            fixture
+                .client
+                .put(file_url(bad))
+                .bearer_auth(&fixture.token)
+                .body("x")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400,
+            "PUT {bad:?}"
+        );
+    }
+
+    // Symlink escaping the workspace -> 403 on GET; PUT over symlink replaces
+    // the link itself without touching the outside target.
+    let outside = fixture._dir.path().join("outside-secret");
+    std::fs::write(&outside, "secret").unwrap();
+    std::os::unix::fs::symlink(&outside, fixture.workspace.join("link")).unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .get(file_url("link"))
+            .bearer_auth(&fixture.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    let replace = fixture
+        .client
+        .put(file_url("link"))
+        .bearer_auth(&fixture.token)
+        .body("safe")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replace.status(), 200);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+    assert_eq!(
+        std::fs::read_to_string(fixture.workspace.join("link")).unwrap(),
+        "safe"
+    );
+}
