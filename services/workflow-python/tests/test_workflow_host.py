@@ -91,6 +91,8 @@ class RequestRpc(FakeRpc):
             }
         if message_type == "ctx.post_to_slack":
             return {"channel": payload["channel"], "ts": "1710000000.000100"}
+        if message_type == "ctx.update_slack":
+            return {"ok": True, "channel": payload["message"]["channel"], "ts": payload["message"]["ts"]}
         if message_type == "ctx.sleep":
             return {"slept": True}
         if message_type == "ctx.event.wait":
@@ -472,6 +474,56 @@ class WorkflowHostTests(unittest.TestCase):
                 }
             ],
         )
+
+    def test_slack_methods_forward_optional_bot_id(self) -> None:
+        host = load_workflow_host()
+        rpc = RequestRpc()
+        ctx = host.WorkflowContext(
+            rpc,
+            run_id="run-123",
+            task_id="task-456",
+            workflow_name="sample",
+        )
+
+        asyncio.run(ctx.post_to_slack("C12345678", "hello", bot_id="deploy-bot"))
+        asyncio.run(
+            ctx.update_slack("C12345678", "1710000000.000100", "updated", bot_id="bot_abc")
+        )
+        asyncio.run(
+            ctx.slack_buttons(
+                "approve",
+                channel="C12345678",
+                text="Ship?",
+                workflow="deploy",
+                buttons={"yes": "Yes"},
+                bot_id="deploy-bot",
+            )
+        )
+
+        self.assertEqual(
+            rpc.requests[0],
+            {
+                "type": "ctx.post_to_slack",
+                "channel": "C12345678",
+                "text": "hello",
+                "args": {"bot_id": "deploy-bot"},
+            },
+        )
+        self.assertEqual(
+            rpc.requests[1],
+            {
+                "type": "ctx.update_slack",
+                "bot_id": "bot_abc",
+                "message": {
+                    "channel": "C12345678",
+                    "ts": "1710000000.000100",
+                    "text": "updated",
+                },
+            },
+        )
+        post_buttons = [req for req in rpc.requests[2:] if req["type"] == "ctx.post_to_slack"]
+        self.assertEqual(len(post_buttons), 1)
+        self.assertEqual(post_buttons[0]["args"]["bot_id"], "deploy-bot")
 
     def test_create_pool_retries_transient_connection_failure(self) -> None:
         host = load_workflow_host()

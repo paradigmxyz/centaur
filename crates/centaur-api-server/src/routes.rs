@@ -1298,9 +1298,10 @@ async fn invoke_workflow_button(
 ) -> Result<Json<Value>, ApiError> {
     let feedback =
         centaur_workflows::slack_button_feedback::ButtonFeedback::from_invocation(&request);
-    let request = state.auth.verify_workflow_button(request)?;
+    let verified = state.auth.verify_workflow_button(request)?;
+    let feedback = feedback.map(|feedback| feedback.with_bot_id(verified.bot_id));
     let run = workflow_runtime(&state)?
-        .create_button_run(request, feedback)
+        .create_button_run(verified.request, feedback)
         .await?;
     Ok(Json(serde_json::to_value(run)?))
 }

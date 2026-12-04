@@ -9,7 +9,7 @@ use centaur_api_server::{
 use centaur_session_runtime::{BotBrainConfig, PromptSkill, SessionRuntime, SystemPromptSource};
 use centaur_session_sqlx::PgSessionStore;
 use centaur_telemetry::{TelemetryConfig, init_telemetry};
-use centaur_workflows::WorkflowRuntime;
+use centaur_workflows::{SlackBotTokenResolver, WorkflowRuntime, WorkflowRuntimeError};
 use clap::Parser;
 use thiserror::Error;
 use tokio::net::TcpListener;
@@ -202,6 +202,42 @@ impl SystemPromptSource for ConsoleSystemPrompt {
     }
 }
 
+/// Resolves named Console Slack bots (`bot_...` OID or slug) to decrypted
+/// Slack bot tokens for workflow Slack posting/updating.
+struct ConsoleSlackBotTokenResolver(sqlx::PgPool);
+
+#[async_trait::async_trait]
+impl SlackBotTokenResolver for ConsoleSlackBotTokenResolver {
+    async fn resolve_bot_token(&self, bot_id: &str) -> Result<String, WorkflowRuntimeError> {
+        centaur_console_db::areas::bots::resolve_bot_slack_token(&self.0, bot_id)
+            .await
+            .map_err(|error| match error {
+                centaur_console_db::areas::bots::BotError::NotFound(message) => {
+                    WorkflowRuntimeError::NotFound(message)
+                }
+                centaur_console_db::areas::bots::BotError::BadRequest(message) => {
+                    WorkflowRuntimeError::BadRequest(message)
+                }
+                centaur_console_db::areas::bots::BotError::Validation(errors) => {
+                    WorkflowRuntimeError::BadRequest(format!("{errors:?}"))
+                }
+                centaur_console_db::areas::bots::BotError::Database(error) => {
+                    WorkflowRuntimeError::Internal(format!(
+                        "failed to load Slack bot {bot_id:?}: {error}"
+                    ))
+                }
+                centaur_console_db::areas::bots::BotError::Encryption(error) => {
+                    WorkflowRuntimeError::Internal(format!(
+                        "failed to decrypt Slack bot token for {bot_id:?}: {error}"
+                    ))
+                }
+                centaur_console_db::areas::bots::BotError::Internal(message) => {
+                    WorkflowRuntimeError::Internal(message)
+                }
+            })
+    }
+}
+
 async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), ServerError> {
     let store = PgSessionStore::connect(&args.server.database_url).await?;
     if args.server.run_migrations {
@@ -254,12 +290,17 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let workflow_host_sandbox = args
         .workflow_host_sandbox_runtime(&iron_control.workflow_host_principal)
         .await?;
+    let slack_bot_token_resolver = args.console_db().map(|pool| {
+        std::sync::Arc::new(ConsoleSlackBotTokenResolver(pool))
+            as std::sync::Arc<dyn SlackBotTokenResolver>
+    });
     let workflows = WorkflowRuntime::new(
         store,
         runtime.clone(),
         workflow_host_sandbox,
         args.workflow_discovery_client()?,
         iron_control.workflow_principal_registrar,
+        slack_bot_token_resolver,
     )
     .await?;
     // Console stores scheduled tasks; api-rs runs them.

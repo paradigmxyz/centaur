@@ -113,6 +113,10 @@ async def handler(inp: dict, ctx: WorkflowContext) -> dict:
 for that message and require the app installation to grant
 `chat:write.customize`. Omitting them preserves the app's default identity.
 
+`ctx.post_to_slack`, `ctx.update_slack`, and `ctx.slack_buttons` also accept an
+optional `bot_id` (a Console bot `bot_...` ID or slug) to send or update the
+message using that configured Slack bot's token instead of the default bot.
+
 ### Make agent turns explicit
 
 Use `ctx.agent_turn(...)` when the workflow needs an agent sandbox:

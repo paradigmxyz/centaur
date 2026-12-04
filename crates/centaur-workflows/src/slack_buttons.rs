@@ -21,8 +21,15 @@ struct Claims {
     group_id: String,
     action: String,
     channel_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bot_id: Option<String>,
     #[serde(flatten)]
     target: Target,
+}
+
+pub struct VerifiedButton {
+    pub request: CreateWorkflowRunRequest,
+    pub bot_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -44,8 +51,27 @@ fn button_mac(secret: &[u8]) -> Hmac<Sha256> {
 /// Called only on messages posted through the owning workflow's context RPC.
 /// Agent tools and the Slack HTTP proxy do not pass through this function.
 pub fn sign_message(message: &mut Value, secret: &[u8]) -> Result<(), WorkflowRuntimeError> {
+    sign_message_for_bot(message, secret, None)
+}
+
+/// Sign workflow buttons in `message`, binding an optional `bot_id` into the
+/// authenticated claims so button feedback updates use the same Slack bot.
+pub fn sign_message_for_bot(
+    message: &mut Value,
+    secret: &[u8],
+    bot_id: Option<&str>,
+) -> Result<(), WorkflowRuntimeError> {
     let channel = message["channel"].as_str().unwrap_or_default().to_owned();
-    fn visit(value: &mut Value, channel: &str, secret: &[u8]) -> Result<(), WorkflowRuntimeError> {
+    let bot_id = bot_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    fn visit(
+        value: &mut Value,
+        channel: &str,
+        secret: &[u8],
+        bot_id: Option<&str>,
+    ) -> Result<(), WorkflowRuntimeError> {
         if value["type"] == "button"
             && let Some(action_id) = value["action_id"]
                 .as_str()
@@ -69,6 +95,7 @@ pub fn sign_message(message: &mut Value, secret: &[u8]) -> Result<(), WorkflowRu
                 group_id: group.into(),
                 action: action.into(),
                 channel_id: channel.into(),
+                bot_id: bot_id.map(ToOwned::to_owned),
                 target,
             };
             let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
@@ -89,12 +116,12 @@ pub fn sign_message(message: &mut Value, secret: &[u8]) -> Result<(), WorkflowRu
         match value {
             Value::Array(values) => {
                 for value in values {
-                    visit(value, channel, secret)?;
+                    visit(value, channel, secret, bot_id)?;
                 }
             }
             Value::Object(values) => {
                 for value in values.values_mut() {
-                    visit(value, channel, secret)?;
+                    visit(value, channel, secret, bot_id)?;
                 }
             }
             _ => {}
@@ -102,15 +129,12 @@ pub fn sign_message(message: &mut Value, secret: &[u8]) -> Result<(), WorkflowRu
         Ok(())
     }
     if let Some(blocks) = message.get_mut("blocks") {
-        visit(blocks, &channel, secret)?;
+        visit(blocks, &channel, secret, bot_id.as_deref())?;
     }
     Ok(())
 }
 
-pub fn verify(
-    invocation: Invocation,
-    secret: &[u8],
-) -> Result<CreateWorkflowRunRequest, &'static str> {
+pub fn verify(invocation: Invocation, secret: &[u8]) -> Result<VerifiedButton, &'static str> {
     if secret.is_empty() || invocation.button.len() > 2000 || !invocation.button.starts_with("v1.")
     {
         return Err(INVALID);
@@ -133,12 +157,15 @@ pub fn verify(
     }
     let mut input = claims.target.input;
     input.insert("click".into(), invocation.click);
-    Ok(CreateWorkflowRunRequest {
-        workflow_name: claims.target.workflow_name,
-        input: Value::Object(input),
-        idempotency_key: Some(invocation.idempotency_key),
-        harness_type: None,
-        max_attempts: None,
+    Ok(VerifiedButton {
+        request: CreateWorkflowRunRequest {
+            workflow_name: claims.target.workflow_name,
+            input: Value::Object(input),
+            idempotency_key: Some(invocation.idempotency_key),
+            harness_type: None,
+            max_attempts: None,
+        },
+        bot_id: claims.bot_id,
     })
 }
 
@@ -170,7 +197,9 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let run = verify(invocation(token.clone()), b"test-secret").unwrap();
+        let verified = verify(invocation(token.clone()), b"test-secret").unwrap();
+        let run = verified.request;
+        assert_eq!(verified.bot_id, None);
         assert_eq!(run.workflow_name, "review");
         assert_eq!(run.input["release_id"], "r1");
         assert_eq!(run.input["click"]["user_id"], "U1");
@@ -226,5 +255,28 @@ mod tests {
         let mut plain = json!({"channel": "#general", "text": "hello"});
         sign_message(&mut plain, b"").unwrap();
         assert_eq!(plain, json!({"channel": "#general", "text": "hello"}));
+    }
+
+    #[test]
+    fn signing_binds_optional_bot_id() {
+        let mut posted = message();
+        sign_message_for_bot(&mut posted, b"test-secret", Some("deploy-bot")).unwrap();
+        let token = posted["blocks"][0]["elements"][0]["value"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let verified = verify(invocation(token.clone()), b"test-secret").unwrap();
+        assert_eq!(verified.bot_id.as_deref(), Some("deploy-bot"));
+
+        let parts: Vec<_> = token.split('.').collect();
+        let mut tampered: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+        tampered["bot_id"] = json!("other-bot");
+        let forged = format!(
+            "v1.{}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&tampered).unwrap()),
+            parts[2]
+        );
+        assert!(verify(invocation(forged), b"test-secret").is_err());
     }
 }
