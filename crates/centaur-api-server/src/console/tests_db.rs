@@ -125,7 +125,7 @@ impl Fixture {
              VALUES ($1, 'Example', $2, '{}', 'U12345678', $3, $4, $5, now(), now()) \
              RETURNING id",
         )
-        .bind(format!("{}-{kind}", self.name("principal")))
+        .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
         .bind(kind)
         .bind(team_id)
         .bind(console_user_id)
@@ -136,7 +136,7 @@ impl Fixture {
     }
 
     async fn proxy(&self, principal_id: i64) -> (i64, String) {
-        let name = self.name("sandbox");
+        let name = format!("{}-{}", self.name("sandbox"), unique());
         let id = sqlx::query_scalar(
             "INSERT INTO proxies \
                 (name, bearer_token_hash, principal_id, principal_assigned_at, created_at, updated_at) \
@@ -182,7 +182,15 @@ fn app(fixture: &Fixture) -> Router {
                 Some("https://console.example.test"),
             )
             .unwrap()
-            .unwrap(),
+            .unwrap()
+            .with_sandbox_jwt(
+                SandboxJwtConfig::new(
+                    JWT_SECRET,
+                    crate::auth::SANDBOX_TOKEN_AUDIENCE,
+                    crate::auth::SANDBOX_TOKEN_ISSUER,
+                )
+                .unwrap(),
+            ),
         );
     build_router_with_app_state(state)
 }
@@ -2209,4 +2217,283 @@ async fn console_can_delete_oauth_token_secret() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Skill read grants
+// ---------------------------------------------------------------------------
+
+/// A non-admin Console user who can sign in with [`PASSWORD`], and the bearer
+/// header of a sandbox linked to them.
+struct SkillUser {
+    id: i64,
+    email: String,
+    sandbox: String,
+}
+
+impl Fixture {
+    async fn skill_user(&self, label: &str) -> SkillUser {
+        let email = format!("{label}-{}@example.com", self.unique);
+        let password = hash(PASSWORD, 4).unwrap();
+        let id = insert_user(&self.pool, &email, "active", false, Some(&password)).await;
+        let principal = self.principal("slack_dm", None, id).await;
+        let (proxy, name) = self.proxy(principal).await;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let token = sandbox_token(
+            JWT_SECRET,
+            &sandbox_claims(&oid("prx", proxy), &name, &oid("prn", principal), now),
+        );
+        SkillUser {
+            id,
+            email,
+            sandbox: format!("Bearer {token}"),
+        }
+    }
+}
+
+impl SkillUser {
+    fn oid(&self) -> String {
+        oid("usr", self.id)
+    }
+}
+
+/// A JSON request with `auth` as either a sandbox bearer or a session cookie,
+/// returning the status and the body (`Null` when empty).
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    auth: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (name, extra) = if auth.starts_with("Bearer ") {
+        ("authorization", None)
+    } else {
+        ("cookie", Some(origin()))
+    };
+    let mut headers = vec![(name, auth), ("content-type", "application/json")];
+    headers.extend(extra);
+    let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+    let response = send(app, request(method, uri, &headers, body)).await;
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Send each `(auth, method, uri, body)` request in order and check its status.
+async fn expect_statuses(
+    app: &Router,
+    steps: Vec<(&str, Method, &str, Option<Value>, StatusCode)>,
+) {
+    for (auth, method, uri, body, expected) in steps {
+        let (status, _) = call(app, method.clone(), uri, auth, body).await;
+        assert_eq!(status, expected, "{method} {uri}");
+    }
+}
+
+async fn session_cookie(app: &Router, email: &str) -> String {
+    let response = login(app, email, PASSWORD).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    cookie(&response).expect("sign-in sets a session cookie")
+}
+
+/// The `id` of each row in a JSON array.
+fn ids(rows: &Value) -> Vec<String> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn user_data(user: &str) -> Option<Value> {
+    Some(json!({ "data": { "user": user } }))
+}
+
+#[tokio::test]
+async fn console_session_db_sandbox_skill_readers_are_owner_managed_and_read_only() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&fixture);
+    let (owner, reader, editor) = (
+        fixture.skill_user("owner").await,
+        fixture.skill_user("reader").await,
+        fixture.skill_user("editor").await,
+    );
+    let (o, r, e) = (&*owner.sandbox, &*reader.sandbox, &*editor.sandbox);
+    let name = fixture.name("readers");
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        o,
+        Some(json!({ "data": {
+            "name": name,
+            "description": format!("Private {} guidance", fixture.unique),
+            "instructions": "Keep private.",
+            "visibility": "private",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let skill = created["data"]["id"].as_str().unwrap().to_owned();
+    let version = created["data"]["lock_version"].as_i64().unwrap();
+    let path = format!("/api/v1/sandbox/skills/{skill}");
+    let (readers, editors) = (format!("{path}/readers"), format!("{path}/editors"));
+    assert_eq!(
+        call(&app, Method::GET, &path, r, None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Granting is idempotent and accepts an email in any case.
+    for _ in 0..2 {
+        let grant = user_data(&reader.email.to_uppercase());
+        let (status, body) = call(&app, Method::POST, &readers, o, grant).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&body["data"]["readers"]), vec![reader.oid()]);
+        assert_eq!(body["data"]["lock_version"].as_i64(), Some(version + 1));
+    }
+    let search = format!("/api/v1/sandbox/skills/search?q={}", fixture.unique);
+    let (_, found) = call(&app, Method::GET, &search, r, None).await;
+    assert_eq!(ids(&found["data"]), vec![skill.clone()]);
+
+    use {Method as M, StatusCode as S};
+    let (by_name, share) = (
+        format!("/api/v1/sandbox/skills/{name}"),
+        format!("{path}/share"),
+    );
+    let edit = Some(json!({ "data": { "instructions": "Changed" } }));
+    let (owner_ref, reader_ref) = (user_data(&owner.oid()), user_data(&reader.oid()));
+    let editor_ref = user_data(&editor.oid());
+    expect_statuses(
+        &app,
+        vec![
+            (
+                o,
+                M::POST,
+                &readers,
+                owner_ref.clone(),
+                S::UNPROCESSABLE_ENTITY,
+            ),
+            // The reader reads the skill by OID and name...
+            (r, M::GET, &path, None, S::OK),
+            (r, M::GET, &by_name, None, S::OK),
+            // ...but cannot edit, archive, share, or manage access.
+            (r, M::PATCH, &path, edit, S::NOT_FOUND),
+            (r, M::DELETE, &path, None, S::NOT_FOUND),
+            (r, M::POST, &share, None, S::NOT_FOUND),
+            (r, M::GET, &readers, None, S::NOT_FOUND),
+            (r, M::DELETE, &readers, reader_ref, S::NOT_FOUND),
+            (r, M::POST, &editors, editor_ref.clone(), S::NOT_FOUND),
+            // Editors cannot grant reads either.
+            (o, M::POST, &editors, editor_ref, S::OK),
+            (e, M::POST, &readers, owner_ref, S::NOT_FOUND),
+        ],
+    )
+    .await;
+
+    // A disabled user cannot be granted access, but their grant can be revoked.
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
+        .bind(reader.id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (status, _) = call(&app, Method::POST, &readers, o, user_data(&reader.oid())).await;
+    assert_eq!(status, S::NOT_FOUND);
+    let (status, body) = call(&app, Method::DELETE, &readers, o, user_data(&reader.oid())).await;
+    assert_eq!(status, S::OK);
+    assert!(ids(&body["data"]["readers"]).is_empty());
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(reader.id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&app, Method::GET, &path, r, None).await.0,
+        S::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn console_session_db_console_skill_readers_round_trip_through_the_form() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&fixture);
+    let (owner, reader, editor) = (
+        fixture.skill_user("owner").await,
+        fixture.skill_user("reader").await,
+        fixture.skill_user("editor").await,
+    );
+    let (disabled, _) = fixture.user("disabled", "disabled", false).await;
+    let o = &*session_cookie(&app, &owner.email).await;
+    let r = &*session_cookie(&app, &reader.email).await;
+    let e = &*session_cookie(&app, &editor.email).await;
+
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/console/skills",
+        o,
+        Some(json!({ "data": {
+            "name": fixture.name("selective"),
+            "description": "Selective guidance",
+            "instructions": "Instructions",
+            "reader_ids": [reader.oid()],
+            "editor_ids": [editor.oid()],
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(ids(&created["data"]["readers"]), vec![reader.oid()]);
+    let skill = created["data"]["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/v1/console/skills/{skill}");
+
+    use {Method as M, StatusCode as S};
+    let unshare = format!("{path}/unshare");
+    let clear = || Some(json!({ "data": { "reader_ids": [] } }));
+    let edit = Some(json!({ "data": { "instructions": "Changed" } }));
+    let unavailable = Some(json!({ "data": { "reader_ids": [oid("usr", disabled)] } }));
+    expect_statuses(
+        &app,
+        vec![
+            (o, M::POST, &unshare, None, S::OK),
+            (r, M::PATCH, &path, edit, S::NOT_FOUND),
+            // An editor's save keeps the readers (checked below).
+            (e, M::PATCH, &path, clear(), S::OK),
+            (o, M::PATCH, &path, unavailable, S::UNPROCESSABLE_ENTITY),
+        ],
+    )
+    .await;
+
+    // The reader finds it under My Skills and views it read-only, without the
+    // reader list; the owner still sees the reader.
+    let (_, listed) = call(
+        &app,
+        Method::GET,
+        "/api/v1/console/skills?tab=mine",
+        r,
+        None,
+    )
+    .await;
+    assert!(ids(&listed["data"]).contains(&skill));
+    let (status, viewed) = call(&app, Method::GET, &path, r, None).await;
+    assert_eq!(status, S::OK);
+    assert_eq!(viewed["data"]["viewer"]["can_edit"], false);
+    assert!(viewed["data"].get("readers").is_none());
+    let (_, current) = call(&app, Method::GET, &path, o, None).await;
+    assert_eq!(ids(&current["data"]["readers"]), vec![reader.oid()]);
+
+    // Clearing the readers revokes access immediately.
+    let (status, saved) = call(&app, Method::PATCH, &path, o, clear()).await;
+    assert_eq!(status, S::OK);
+    assert!(ids(&saved["data"]["readers"]).is_empty());
+    assert_eq!(
+        call(&app, Method::GET, &path, r, None).await.0,
+        S::NOT_FOUND
+    );
 }

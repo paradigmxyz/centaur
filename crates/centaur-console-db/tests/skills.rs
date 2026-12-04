@@ -6,7 +6,7 @@
 
 use centaur_console_db::areas::automation::{
     SKILL_MAX_DESCRIPTION_CHARS, Skill, SkillDraft, SkillWriteError, add_skill_editor,
-    archive_skill, create_skill, prompt_skills, update_skill,
+    add_skill_reader, archive_skill, create_skill, prompt_skills, update_skill,
 };
 use sqlx::PgPool;
 
@@ -49,7 +49,7 @@ async fn skill(pool: &PgPool, owner: i64, name: &str, visibility: &str, listed: 
         listed_in_prompt: Some(listed),
         ..SkillDraft::default()
     };
-    create_skill(pool, owner, draft, &[])
+    create_skill(pool, owner, draft, &[], &[])
         .await
         .unwrap_or_else(|error| panic!("create {name}: {error:?}"))
 }
@@ -78,6 +78,7 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
             ..SkillDraft::default()
         },
         &[],
+        &[],
     )
     .await
     .unwrap();
@@ -86,6 +87,8 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
     skill(&pool, owner, &name("mine"), "private", true).await;
     let edited = skill(&pool, other, &name("edited"), "private", true).await;
     add_skill_editor(&pool, edited.id, owner).await.unwrap();
+    let read = skill(&pool, other, &name("read"), "private", true).await;
+    add_skill_reader(&pool, read.id, owner).await.unwrap();
     skill(&pool, other, &name("theirs"), "private", true).await;
     let archived = skill(&pool, owner, &name("archived"), "shared", true).await;
     archive_skill(&pool, archived.id).await.unwrap();
@@ -101,7 +104,7 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
     };
     assert_eq!(
         listed(linked).await,
-        [name("edited"), name("mine"), name("shared")]
+        [name("edited"), name("mine"), name("read"), name("shared")]
     );
     // Without an active linked user, only shared skills.
     assert_eq!(listed(unlinked).await, [name("shared")]);
@@ -118,6 +121,7 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
             ..SkillDraft::default()
         },
         None,
+        None,
     )
     .await
     .unwrap();
@@ -129,6 +133,7 @@ async fn prompts_list_the_listed_skills_the_principal_may_read() {
             description: Some("Use it differently.".to_owned()),
             ..SkillDraft::default()
         },
+        None,
         None,
     )
     .await
@@ -150,11 +155,17 @@ async fn skill_descriptions_are_bounded() {
         content: Some("# Instructions".to_owned()),
         ..SkillDraft::default()
     };
-    create_skill(&pool, owner, draft(SKILL_MAX_DESCRIPTION_CHARS), &[])
+    create_skill(&pool, owner, draft(SKILL_MAX_DESCRIPTION_CHARS), &[], &[])
         .await
         .unwrap();
-    let error = create_skill(&pool, owner, draft(SKILL_MAX_DESCRIPTION_CHARS + 1), &[])
-        .await
-        .unwrap_err();
+    let error = create_skill(
+        &pool,
+        owner,
+        draft(SKILL_MAX_DESCRIPTION_CHARS + 1),
+        &[],
+        &[],
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(error, SkillWriteError::Invalid(_)), "{error:?}");
 }
