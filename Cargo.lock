@@ -754,6 +754,7 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "libc",
  "nanocode",
  "nanocode-executor",
  "nanocode-home",

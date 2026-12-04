@@ -271,6 +271,7 @@ impl Engine {
         }
         let hand_http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {
@@ -1248,10 +1249,9 @@ impl Cell {
                 reqwest::StatusCode::UNAUTHORIZED => {
                     Err(ExecError::new("hand authentication failed"))
                 }
-                reqwest::StatusCode::NOT_FOUND => Err(ExecError::new(format!(
-                    "{LABEL}: file not found: {}",
-                    args.hand_path
-                ))),
+                reqwest::StatusCode::NOT_FOUND => {
+                    Err(ExecError::new(format!("{LABEL}: file not found")))
+                }
                 _ => {
                     let raw = out.error_body.unwrap_or_default();
                     let detail = serde_json::from_str::<Json>(&raw)

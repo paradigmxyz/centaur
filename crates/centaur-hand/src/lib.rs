@@ -15,8 +15,14 @@
 
 use std::{
     collections::HashMap,
+    ffi::{CStr, CString},
     future::Future,
+    io::Read,
     net::SocketAddr,
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
@@ -24,6 +30,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -39,7 +46,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use nanocode::tools::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, WorkspaceTools,
     contract::{DEFAULT_TOOL_OUTPUT_TOKENS, ToolOutputBody, ToolOutputContent},
@@ -47,16 +54,29 @@ use nanocode::tools::{
 use serde::Deserialize;
 use serde_json::{Map, Value, json, value::RawValue};
 use subtle::ConstantTimeEq;
-use tokio::{io::AsyncWriteExt, net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    io::AsyncWriteExt,
+    net::TcpListener,
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
+    task::JoinHandle,
+    time::Instant,
+};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 /// Cap on a single `POST /tools/{name}` request body.
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-/// Cap on a single `PUT /files` upload. Matches `centaur-codemode::files::MAX_FILE_BYTES`.
+/// Cap on a single `GET /files` or `PUT /files` transfer. Matches
+/// `centaur-codemode::files::MAX_FILE_BYTES`.
 const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Streaming buffer size for `GET /files`.
 const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+/// Concurrent `/files` transfers allowed per hand daemon.
+const MAX_CONCURRENT_FILE_TRANSFERS: usize = 16;
+/// Overall deadline for one `/files` transfer.
+const FILE_TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Idle timeout between incoming chunks on `PUT /files`.
+const FILE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fixed session id passed to standalone workspace tools so every call sees
 /// the same process sessions.
 const HAND_SESSION_ID: &str = "centaur-hand";
@@ -83,6 +103,10 @@ struct AppState {
     token: String,
     workspace_given: PathBuf,
     workspace_root: PathBuf,
+    /// Pinned directory descriptor for `workspace_root`; every `/files`
+    /// operation traverses from this FD with `O_NOFOLLOW`.
+    workspace_fd: OwnedFd,
+    file_transfers: Arc<Semaphore>,
     tools: HashMap<String, RegisteredTool>,
     /// nanocode's workspace tools use `nanocode_platform` timers and tasks,
     /// which require a `nanocode_executor` runtime.
@@ -159,6 +183,7 @@ pub async fn start(config: Config) -> Result<RunningHand> {
     } else {
         workspace_root.clone()
     };
+    let workspace_fd = open_workspace_root(&workspace_root)?;
 
     choose_shell();
     let nanocode = nanocode_executor::Builder::new_multi_thread()
@@ -179,6 +204,8 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         token,
         workspace_given,
         workspace_root,
+        workspace_fd,
+        file_transfers: Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_TRANSFERS)),
         tools,
         nanocode,
         calls: AtomicU64::new(0),
@@ -436,12 +463,69 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-/// Convert a relative or workspace-absolute path into a relative path with
-/// only normal components (no `.`, `..`, or escapes outside the workspace).
+fn cstring_component(os: &std::ffi::OsStr) -> std::result::Result<CString, (StatusCode, String)> {
+    CString::new(os.as_bytes()).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "path contains an interior NUL byte".to_owned(),
+        )
+    })
+}
+
+fn open_workspace_root(path: &Path) -> Result<OwnedFd> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("workspace path contains NUL: {}", path.display()))?;
+    // SAFETY: `cpath` is a valid NUL-terminated path; `O_DIRECTORY | O_CLOEXEC`
+    // opens the canonical workspace root directory without creating a file.
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open workspace root {}", path.display()));
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by us.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn dup_fd(fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+    // SAFETY: `fd` is a valid open file descriptor.
+    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup` is a newly duplicated descriptor owned by us.
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+}
+
+fn map_open_error(error: std::io::Error, context: &str) -> (StatusCode, String) {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => (StatusCode::NOT_FOUND, "file not found".to_owned()),
+        Some(libc::ELOOP) => (
+            StatusCode::FORBIDDEN,
+            "path traverses a symbolic link".to_owned(),
+        ),
+        Some(libc::ENOTDIR) => (
+            StatusCode::BAD_REQUEST,
+            "path component is not a directory".to_owned(),
+        ),
+        Some(libc::EISDIR) => (StatusCode::BAD_REQUEST, "path is a directory".to_owned()),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{context}: {error}"),
+        ),
+    }
+}
+
+/// Convert a relative or workspace-absolute path into its validated normal
+/// components (no `.`, `..`, or escapes outside the workspace).
 fn workspace_relative(
     state: &AppState,
     raw: &str,
-) -> std::result::Result<PathBuf, (StatusCode, String)> {
+) -> std::result::Result<(PathBuf, Vec<CString>, CString), (StatusCode, String)> {
     let candidate = Path::new(raw);
     let relative = if candidate.is_absolute() {
         candidate
@@ -456,147 +540,302 @@ fn workspace_relative(
     } else {
         candidate
     };
-    if relative.as_os_str().is_empty()
-        || !relative
-            .components()
-            .all(|component| matches!(component, Component::Normal(_)))
-    {
+    let mut parts = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => parts.push(cstring_component(part)?),
+            _ => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "path must name a file inside the workspace, without `.` or `..` segments"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    let Some(file_name) = parts.pop() else {
         return Err((
             StatusCode::BAD_REQUEST,
             "path must name a file inside the workspace, without `.` or `..` segments".to_owned(),
         ));
+    };
+    Ok((relative.to_owned(), parts, file_name))
+}
+
+/// Traverse `parents` from `workspace_fd` using `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+/// When `create` is true, missing directories are created with `mkdirat` before
+/// opening them with `O_NOFOLLOW`.
+fn walk_parent_dir(
+    workspace_fd: BorrowedFd<'_>,
+    parents: &[CString],
+    create: bool,
+) -> std::result::Result<OwnedFd, (StatusCode, String)> {
+    let mut current = dup_fd(workspace_fd).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to duplicate workspace descriptor: {error}"),
+        )
+    })?;
+    for part in parents {
+        if create {
+            // SAFETY: `current` is an open directory FD and `part` is NUL-terminated.
+            let rc = unsafe { libc::mkdirat(current.as_raw_fd(), part.as_ptr(), 0o755) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(map_open_error(err, "failed to create directory"));
+                }
+            }
+        }
+        // SAFETY: `current` is an open directory FD and `part` is NUL-terminated.
+        // `O_DIRECTORY | O_NOFOLLOW` atomically refuses symlinks and non-dirs.
+        let next = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            let err = std::io::Error::last_os_error();
+            // On Linux, `openat` with `O_DIRECTORY | O_NOFOLLOW` on a symlink
+            // may return `ELOOP` or `ENOTDIR`; disambiguate via `fstatat`.
+            if err.raw_os_error() == Some(libc::ENOTDIR) && is_symlink_at(&current, part) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "path traverses a symbolic link".to_owned(),
+                ));
+            }
+            return Err(map_open_error(err, "failed to open directory"));
+        }
+        // SAFETY: `next` is a newly opened directory descriptor owned by us.
+        current = unsafe { OwnedFd::from_raw_fd(next) };
     }
-    Ok(relative.to_owned())
+    Ok(current)
+}
+
+fn is_symlink_at(dir: &OwnedFd, name: &CStr) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open directory FD, `name` is NUL-terminated, `stat` is valid.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    rc == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
+}
+
+fn is_dir_at(dir: &OwnedFd, name: &CStr) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` is an open directory FD, `name` is NUL-terminated, `stat` is valid.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    rc == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR
+}
+
+/// Open a regular file for reading relative to `parent_fd` without following
+/// symlinks and without blocking on FIFOs.
+fn open_regular_file_at(
+    parent_fd: &OwnedFd,
+    name: &CStr,
+) -> std::result::Result<(std::fs::File, u64), (StatusCode, String)> {
+    // SAFETY: `parent_fd` is an open directory FD and `name` is NUL-terminated.
+    // `O_NONBLOCK` prevents blocking if `name` is a FIFO; `O_NOFOLLOW` refuses symlinks.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(map_open_error(
+            std::io::Error::last_os_error(),
+            "failed to open file",
+        ));
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by us.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to stat file: {error}"),
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "path is not a regular file".to_owned(),
+        ));
+    }
+    let len = metadata.len();
+    if len > MAX_FILE_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("file exceeds {MAX_FILE_BYTES} bytes"),
+        ));
+    }
+    // Clear `O_NONBLOCK` now that we have verified it is a regular file.
+    // SAFETY: `file` is a valid open descriptor.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags >= 0 {
+        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
+    }
+    Ok((file, len))
+}
+
+fn random_temp_name() -> std::result::Result<CString, (StatusCode, String)> {
+    let mut bytes = [0u8; 16];
+    let mut urandom = std::fs::File::open("/dev/urandom").map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read randomness: {error}"),
+        )
+    })?;
+    urandom.read_exact(&mut bytes).map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to read randomness: {error}"),
+        )
+    })?;
+    let mut name = String::with_capacity(42);
+    name.push_str(".tmp-");
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut name, "{byte:02x}");
+    }
+    name.push_str(".part");
+    CString::new(name).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to build temporary file name".to_owned(),
+        )
+    })
+}
+
+fn create_temp_file_at(
+    parent_fd: &OwnedFd,
+    temp_name: &CStr,
+) -> std::result::Result<std::fs::File, (StatusCode, String)> {
+    // SAFETY: `parent_fd` is an open directory FD and `temp_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            temp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "failed to create temporary file: {}",
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by us.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// Streams a `ReaderStream` while holding the transfer concurrency permit and
+/// enforcing an overall transfer deadline.
+struct BoundedFileStream {
+    inner: ReaderStream<tokio::fs::File>,
+    deadline: Instant,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Stream for BoundedFileStream {
+    type Item = std::io::Result<axum::body::Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        if Instant::now() >= self.deadline {
+            return Poll::Ready(Some(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "file transfer timed out",
+            ))));
+        }
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
 }
 
 async fn get_file(State(state): State<Arc<AppState>>, Query(query): Query<FileQuery>) -> Response {
-    let relative = match workspace_relative(&state, &query.path) {
-        Ok(path) => path,
+    let Ok(permit) = state.file_transfers.clone().try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent file transfers",
+        );
+    };
+    let (_, parents, file_name) = match workspace_relative(&state, &query.path) {
+        Ok(parsed) => parsed,
         Err((status, message)) => return json_error(status, message),
     };
-    let full = match tokio::fs::canonicalize(state.workspace_root.join(&relative)).await {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return json_error(StatusCode::NOT_FOUND, "file not found");
-        }
-        Err(error) => {
-            return json_error(
-                StatusCode::BAD_REQUEST,
-                format!("cannot resolve path: {error}"),
-            );
-        }
-    };
-    if !full.starts_with(&state.workspace_root) {
-        return json_error(StatusCode::FORBIDDEN, "path resolves outside the workspace");
-    }
-    let file = match tokio::fs::File::open(&full).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return json_error(StatusCode::NOT_FOUND, "file not found");
-        }
+    let state_for_open = Arc::clone(&state);
+    let opened = tokio::task::spawn_blocking(move || {
+        let parent_fd = walk_parent_dir(state_for_open.workspace_fd.as_fd(), &parents, false)?;
+        open_regular_file_at(&parent_fd, &file_name)
+    })
+    .await;
+    let (file, len) = match opened {
+        Ok(Ok(result)) => result,
+        Ok(Err((status, message))) => return json_error(status, message),
         Err(error) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to open file: {error}"),
+                format!("file open task failed: {error}"),
             );
         }
     };
-    let metadata = match file.metadata().await {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to stat file: {error}"),
-            );
-        }
-    };
-    if !metadata.is_file() {
-        return json_error(StatusCode::BAD_REQUEST, "path is not a regular file");
-    }
 
-    let stream = ReaderStream::with_capacity(file, FILE_STREAM_CHUNK_BYTES);
+    let stream = BoundedFileStream {
+        inner: ReaderStream::with_capacity(
+            tokio::fs::File::from_std(file),
+            FILE_STREAM_CHUNK_BYTES,
+        ),
+        deadline: Instant::now() + FILE_TRANSFER_TIMEOUT,
+        _permit: permit,
+    };
     let mut response = Response::new(Body::from_stream(stream));
     let headers = response.headers_mut();
     headers.insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
-    if let Ok(len) = HeaderValue::from_str(&metadata.len().to_string()) {
-        headers.insert(CONTENT_LENGTH, len);
+    if let Ok(len_header) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(CONTENT_LENGTH, len_header);
     }
     response
 }
 
-/// Create `relative` under `workspace_root` one component at a time, refusing
-/// any component that resolves outside the workspace.
-async fn ensure_workspace_dir(
-    state: &AppState,
-    relative: &Path,
-) -> std::result::Result<PathBuf, (StatusCode, String)> {
-    let mut current = state.workspace_root.clone();
-    for component in relative.components() {
-        let next = current.join(component);
-        match tokio::fs::symlink_metadata(&next).await {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match tokio::fs::create_dir(&next).await {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(error) => {
-                        return Err((
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("failed to create directory: {error}"),
-                        ));
-                    }
-                }
-            }
-            Err(error) => {
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to inspect directory: {error}"),
-                ));
-            }
-        }
-        current = tokio::fs::canonicalize(&next).await.map_err(|error| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to resolve directory: {error}"),
-            )
-        })?;
-        if !current.starts_with(&state.workspace_root) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "path resolves outside the workspace".to_owned(),
-            ));
-        }
-        let is_dir = tokio::fs::metadata(&current)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir());
-        if !is_dir {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "path component is not a directory".to_owned(),
-            ));
-        }
-    }
-    Ok(current)
+/// Removes an unfinished temporary file anchored to the verified parent
+/// directory descriptor if the upload is aborted or fails.
+struct TempFileGuard {
+    parent_fd: Arc<OwnedFd>,
+    name: Option<CString>,
 }
 
-/// Removes an unfinished temporary file if the upload is aborted or fails.
-struct TempFile {
-    path: Option<PathBuf>,
-}
-
-impl TempFile {
+impl TempFileGuard {
     fn keep(&mut self) {
-        self.path = None;
+        self.name = None;
     }
 }
 
-impl Drop for TempFile {
+impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(name) = self.name.take() {
+            // SAFETY: `parent_fd` is an open directory FD and `name` is NUL-terminated.
+            let _ = unsafe { libc::unlinkat(self.parent_fd.as_raw_fd(), name.as_ptr(), 0) };
         }
     }
 }
@@ -606,54 +845,60 @@ async fn put_file(
     Query(query): Query<FileQuery>,
     body: Body,
 ) -> Response {
-    let relative = match workspace_relative(&state, &query.path) {
-        Ok(path) => path,
+    let Ok(_permit) = state.file_transfers.clone().try_acquire_owned() else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent file transfers",
+        );
+    };
+    let (relative, parents, target_name) = match workspace_relative(&state, &query.path) {
+        Ok(parsed) => parsed,
         Err((status, message)) => return json_error(status, message),
     };
-    let parent =
-        match ensure_workspace_dir(&state, relative.parent().unwrap_or(Path::new(""))).await {
-            Ok(dir) => dir,
-            Err((status, message)) => return json_error(status, message),
-        };
-    let Some(name) = relative.file_name() else {
-        return json_error(StatusCode::BAD_REQUEST, "path has no file name");
-    };
-    let target = parent.join(name);
-    if tokio::fs::metadata(&target)
-        .await
-        .is_ok_and(|metadata| metadata.is_dir())
-    {
-        return json_error(StatusCode::BAD_REQUEST, "path is a directory");
-    }
 
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let temp_path = parent.join(format!(
-        ".{}.{}-{}.part",
-        name.to_string_lossy(),
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
-        .await
-    {
-        Ok(file) => file,
+    let state_for_open = Arc::clone(&state);
+    let target_check = target_name.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        let parent_fd = walk_parent_dir(state_for_open.workspace_fd.as_fd(), &parents, true)?;
+        if is_dir_at(&parent_fd, &target_check) {
+            return Err((StatusCode::BAD_REQUEST, "path is a directory".to_owned()));
+        }
+        let temp_name = random_temp_name()?;
+        let file = create_temp_file_at(&parent_fd, &temp_name)?;
+        Ok((Arc::new(parent_fd), temp_name, file))
+    })
+    .await;
+    let (parent_fd, temp_name, std_file) = match prepared {
+        Ok(Ok(result)) => result,
+        Ok(Err((status, message))) => return json_error(status, message),
         Err(error) => {
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to create temporary file: {error}"),
+                format!("file create task failed: {error}"),
             );
         }
     };
-    let mut guard = TempFile {
-        path: Some(temp_path.clone()),
+
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut guard = TempFileGuard {
+        parent_fd: Arc::clone(&parent_fd),
+        name: Some(temp_name.clone()),
     };
 
+    let overall_deadline = Instant::now() + FILE_TRANSFER_TIMEOUT;
     let mut written: u64 = 0;
     let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let chunk_deadline = (Instant::now() + FILE_CHUNK_IDLE_TIMEOUT).min(overall_deadline);
+        let next = match tokio::time::timeout_at(chunk_deadline, stream.next()).await {
+            Ok(item) => item,
+            Err(_) => {
+                return json_error(StatusCode::REQUEST_TIMEOUT, "file upload timed out");
+            }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let bytes = match chunk {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -690,11 +935,40 @@ async fn put_file(
         );
     }
     drop(file);
-    if let Err(error) = tokio::fs::rename(&temp_path, &target).await {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed moving file into place: {error}"),
-        );
+
+    let rename_parent = Arc::clone(&parent_fd);
+    let rename_result = tokio::task::spawn_blocking(move || {
+        // SAFETY: `rename_parent` is the verified open directory FD; both names
+        // are NUL-terminated single path components with no `/`.
+        let rc = unsafe {
+            libc::renameat(
+                rename_parent.as_raw_fd(),
+                temp_name.as_ptr(),
+                rename_parent.as_raw_fd(),
+                target_name.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+    .await;
+    match rename_result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed moving file into place: {error}"),
+            );
+        }
+        Err(error) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("file rename task failed: {error}"),
+            );
+        }
     }
     guard.keep();
 

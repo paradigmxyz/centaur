@@ -20,6 +20,7 @@ anyhow.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+libc = "0.2"
 nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a", default-features = false }
 nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
 nanocode-home = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }

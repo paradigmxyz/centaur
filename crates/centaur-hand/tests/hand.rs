@@ -481,4 +481,53 @@ async fn files_endpoint_streams_and_enforces_workspace_containment() {
         std::fs::read_to_string(fixture.workspace.join("link")).unwrap(),
         "safe"
     );
+
+    // Symlink in parent directory -> 403 for both GET and PUT without touching outside dir.
+    let outside_dir = fixture._dir.path().join("outside-dir");
+    std::fs::create_dir(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("data.txt"), "private").unwrap();
+    std::os::unix::fs::symlink(&outside_dir, fixture.workspace.join("dirlink")).unwrap();
+    assert_eq!(
+        fixture
+            .client
+            .get(file_url("dirlink/data.txt"))
+            .bearer_auth(&fixture.token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        fixture
+            .client
+            .put(file_url("dirlink/new.txt"))
+            .bearer_auth(&fixture.token)
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert!(!outside_dir.join("new.txt").exists());
+
+    // FIFO inside workspace -> 400 immediately without blocking for a writer.
+    let fifo_status = std::process::Command::new("mkfifo")
+        .arg(fixture.workspace.join("pipe"))
+        .status()
+        .unwrap();
+    assert!(fifo_status.success());
+    let fifo_resp = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture
+            .client
+            .get(file_url("pipe"))
+            .bearer_auth(&fixture.token)
+            .send(),
+    )
+    .await
+    .expect("GET on FIFO must not block")
+    .unwrap();
+    assert_eq!(fifo_resp.status(), 400);
 }
