@@ -9,6 +9,7 @@ repository.workspace = true
 active-record-encryption = { path = "../active-record-encryption" }
 base64.workspace = true
 bcrypt = "0.19"
+centaur-session-core.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 garde.workspace = true

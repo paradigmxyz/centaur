@@ -5,6 +5,7 @@ pub(crate) mod admin;
 pub(crate) mod auth_pages;
 pub(crate) mod automation;
 pub(crate) mod bots;
+pub(crate) mod model_catalog;
 pub(crate) mod oauth;
 pub(crate) mod principals;
 pub(crate) mod secrets;
@@ -20,6 +21,7 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = oauth::console(routes);
     let routes = admin::console(routes);
     let routes = automation::console(routes);
+    let routes = model_catalog::console(routes);
     auth_pages::console(routes)
 }
 

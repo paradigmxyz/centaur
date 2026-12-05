@@ -46,6 +46,21 @@ importers:
         specifier: ^5.1.1
         version: 5.1.1(@opentelemetry/api@1.9.1)(@types/node@26.6.6)(jsdom@31.0.1)(vite@8.3.8(@types/node@26.6.6)(jiti@2.7.0)(yaml@2.9.1))
 
+  packages/model-catalog:
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.6
+        version: 26.6.6
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+      vite:
+        specifier: ^8.3.8
+        version: 8.3.8(@types/node@26.6.6)(jiti@2.7.0)(yaml@2.9.1)
+      vitest:
+        specifier: ^5.1.1
+        version: 5.1.1(@opentelemetry/api@1.9.1)(@types/node@26.6.6)(jsdom@31.0.1)(vite@8.3.8(@types/node@26.6.6)(jiti@2.7.0)(yaml@2.9.1))
+
   packages/rendering:
     dependencies:
       '@centaur/harness-events':
@@ -234,6 +249,9 @@ importers:
       '@centaur/harness-events':
         specifier: workspace:*
         version: link:../../packages/harness-events
+      '@centaur/model-catalog':
+        specifier: workspace:*
+        version: link:../../packages/model-catalog
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
@@ -283,6 +301,9 @@ importers:
       '@centaur/harness-events':
         specifier: workspace:*
         version: link:../../packages/harness-events
+      '@centaur/model-catalog':
+        specifier: workspace:*
+        version: link:../../packages/model-catalog
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
@@ -329,6 +350,9 @@ importers:
       '@centaur/harness-events':
         specifier: workspace:*
         version: link:../../packages/harness-events
+      '@centaur/model-catalog':
+        specifier: workspace:*
+        version: link:../../packages/model-catalog
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
