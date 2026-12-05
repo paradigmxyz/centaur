@@ -60,7 +60,9 @@ pub const INSTRUCTIONS: &str = r#"[Hands]
 |- `tools.hand.write_stdin({ session_id, chars, yield_time_ms })` writes to or polls a running command; empty `chars` only polls.
 |- `tools.hand.apply_patch({ input })` applies a patch in the `*** Begin Patch` format.
 |- `tools.hand.job_start({ cmd, workdir })`, `tools.hand.job_wait({ session_id })`, and `tools.hand.job_kill({ session_id })` manage background jobs.
-|Each returns `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
+|- `tools.hand.pull_file({ hand_path, path })` streams a file from the hand's workspace into this cell's temporary files directory (returns `{ path, bytes }`) so connectors like `slack.upload_file` can upload it in the same cell.
+|- `tools.hand.push_file({ path, hand_path })` streams a file from this cell's temporary files directory (e.g. from `slack.download_file`) into the hand's workspace (returns `{ path, bytes }`).
+|Tool calls return `{ success, output }`. A command also reports `exit_code` once it exits, or a numeric `session_id` while it still runs.
 |Commands start in `/home/agent/workspace`, which is writable and persists: clone repositories and keep work there, not under `/`.
 |After checking out, read `~/AGENTS.md` on the hand once: it describes this hand's image, such as what is installed and how to use it. You are not root; if the task needs something the image lacks, install it under `$HOME` when that is quick, otherwise tell the user.
 |A cell may run for 10 minutes and one hand call for 5. For builds, tests, installs, and anything else that may take more than a minute, pass `yield_time_ms` (at most 30000), then, while the result has a `session_id`, poll it with `write_stdin({ session_id, chars: "", yield_time_ms: 30000 })` in the same or later cells until it reports `exit_code`. Never block one call for minutes.

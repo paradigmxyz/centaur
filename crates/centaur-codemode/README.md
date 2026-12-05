@@ -91,11 +91,13 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
   connectors can chain within one cell without persisting or sharing files
   across cells or principals.
 - When `ExecRequest.hand` (`{url, token}`) is present, the cell gets a built-in
-  `tools.hand.<name>(args)` namespace implemented in the Rust host. Each call
-  POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
+  `tools.hand.<name>(args)` namespace implemented in the Rust host. Each tool
+  call POSTs directly to `{url}/tools/{name}` with `Authorization: Bearer <token>`
   (bypassing the egress iron-proxy, because each hand pod has its own sidecar)
-  and returns the hand's `{success, output}`. Without `hand`, `tools.hand` does
-  not exist.
+  and returns the hand's `{success, output}`. `tools.hand.pull_file({hand_path, path})`
+  and `tools.hand.push_file({path, hand_path})` stream files directly between
+  the hand's `/files` endpoint and the cell's ephemeral `ctx.files` directory
+  without entering QuickJS. Without `hand`, `tools.hand` does not exist.
 
 ## Packaging
 

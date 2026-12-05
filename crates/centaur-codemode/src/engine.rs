@@ -271,6 +271,7 @@ impl Engine {
         }
         let hand_http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()?;
         Ok(Self {
@@ -1089,7 +1090,8 @@ impl Cell {
 
     /// Forward `tools.hand.<name>(args)` to the cell's hand, directly: the
     /// hand has its own credential sidecar, so this skips the egress proxy.
-    /// The answer is the hand's `{success, output}`.
+    /// `pull_file` and `push_file` stream files between the hand's workspace
+    /// and the cell's `Files` directory; other calls hit `POST /tools/{name}`.
     async fn call_hand(
         &self,
         function: &str,
@@ -1102,6 +1104,12 @@ impl Cell {
                 "unknown or unavailable tool {label:?}"
             )));
         };
+        if function == "pull_file" {
+            return self.hand_pull_file(hand, args, id).await;
+        }
+        if function == "push_file" {
+            return self.hand_push_file(hand, args, id).await;
+        }
         let valid_name = !function.is_empty()
             && function
                 .bytes()
@@ -1148,11 +1156,7 @@ impl Cell {
                     return Err(ExecError::new("hand authentication failed"));
                 }
                 status if !status.is_success() => {
-                    let detail = serde_json::from_slice::<Json>(&body)
-                        .ok()
-                        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
-                        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-                    let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
+                    let detail = hand_error_detail(&String::from_utf8_lossy(&body));
                     return Err(ExecError::new(format!("{label}: HTTP {status}: {detail}")));
                 }
                 _ => {}
@@ -1173,6 +1177,158 @@ impl Cell {
         }
     }
 
+    /// Stream a file from the hand's workspace into the cell's `Files` dir.
+    async fn hand_pull_file(
+        &self,
+        hand: &HandTarget,
+        args: String,
+        id: usize,
+    ) -> Result<String, ExecError> {
+        const LABEL: &str = "hand.pull_file";
+        let args: HandFileArgs = serde_json::from_str(&args).map_err(|error| {
+            ExecError::new(format!("{LABEL} expects {{ hand_path, path }}: {error}"))
+        })?;
+        let Some(files) = self.files.clone() else {
+            return Err(ExecError::new(format!(
+                "{LABEL} requires the files capability (--files-dir)"
+            )));
+        };
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecError::new("cell is shutting down"))?;
+        let started = Instant::now();
+        let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
+        let (url, request_url) = hand_file_url(hand, &args.hand_path, LABEL)?;
+        let call = async {
+            let response = self
+                .hand_http
+                .get(request_url)
+                .bearer_auth(&hand.token)
+                .send()
+                .await
+                .map_err(|error| {
+                    let message = transport(error);
+                    self.record_request(id, "GET", &url, started, Err(&message));
+                    ExecError::new(format!("{LABEL}: {message}"))
+                })?;
+            let status = response.status();
+            self.record_request(id, "GET", &url, started, Ok(status.as_u16()));
+            let out = match download(&files, &args.path, response).await {
+                Ok(out) => out,
+                Err(message) => {
+                    let err = eyre::eyre!("{message}");
+                    self.record_file(id, "download", &args.path, Err(&err));
+                    return Err(ExecError::new(format!("{LABEL}: {message}")));
+                }
+            };
+            if let Some(info) = out.file {
+                self.record_file(id, "download", &args.path, Ok(&info));
+                return Ok(serde_json::json!({
+                    "path": info.path.to_string_lossy(),
+                    "bytes": info.bytes,
+                })
+                .to_string());
+            }
+            match status {
+                reqwest::StatusCode::UNAUTHORIZED => {
+                    Err(ExecError::new("hand authentication failed"))
+                }
+                reqwest::StatusCode::NOT_FOUND => {
+                    Err(ExecError::new(format!("{LABEL}: file not found")))
+                }
+                _ => {
+                    let detail = hand_error_detail(out.error_body.as_deref().unwrap_or_default());
+                    Err(ExecError::new(format!("{LABEL}: HTTP {status}: {detail}")))
+                }
+            }
+        };
+        tokio::select! {
+            result = call => result,
+            () = tokio::time::sleep_until(deadline.into()) => {
+                let message = format!("{LABEL} timed out after {}s", started.elapsed().as_secs());
+                self.record_request(id, "GET", &url, started, Err(&message));
+                Err(ExecError::new(message))
+            }
+        }
+    }
+
+    /// Stream a file from the cell's `Files` dir into the hand's workspace.
+    async fn hand_push_file(
+        &self,
+        hand: &HandTarget,
+        args: String,
+        id: usize,
+    ) -> Result<String, ExecError> {
+        const LABEL: &str = "hand.push_file";
+        let args: HandFileArgs = serde_json::from_str(&args).map_err(|error| {
+            ExecError::new(format!("{LABEL} expects {{ path, hand_path }}: {error}"))
+        })?;
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecError::new("cell is shutting down"))?;
+        let started = Instant::now();
+        let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
+        let (url, request_url) = hand_file_url(hand, &args.hand_path, LABEL)?;
+        let call = async {
+            let (len, body) = self
+                .request_body(id, Some(vec![BodyPart::File(args.path)]))
+                .await
+                .map_err(|error| ExecError::new(format!("{LABEL}: {error}")))?
+                .expect("file body part produces a body");
+            let mut response = self
+                .hand_http
+                .put(request_url)
+                .bearer_auth(&hand.token)
+                .header("content-type", "application/octet-stream")
+                .header("content-length", len)
+                .body(body)
+                .send()
+                .await
+                .map_err(|error| {
+                    let message = transport(error);
+                    self.record_request(id, "PUT", &url, started, Err(&message));
+                    ExecError::new(format!("{LABEL}: {message}"))
+                })?;
+            let status = response.status();
+            self.record_request(id, "PUT", &url, started, Ok(status.as_u16()));
+            let body = body_within(&mut response, MAX_RESULT_BYTES)
+                .await
+                .map_err(|error| ExecError::new(format!("{LABEL}: {error}")))?
+                .ok_or_else(|| {
+                    ExecError::new(format!("{LABEL} response exceeds {MAX_RESULT_BYTES} bytes"))
+                })?;
+            match status {
+                reqwest::StatusCode::UNAUTHORIZED => {
+                    return Err(ExecError::new("hand authentication failed"));
+                }
+                status if !status.is_success() => {
+                    let detail = hand_error_detail(&String::from_utf8_lossy(&body));
+                    return Err(ExecError::new(format!("{LABEL}: HTTP {status}: {detail}")));
+                }
+                _ => {}
+            }
+            let text = String::from_utf8(body)
+                .ok()
+                .filter(|text| serde_json::from_str::<Json>(text).is_ok())
+                .ok_or_else(|| ExecError::new(format!("{LABEL}: the hand's answer is not JSON")))?;
+            Ok(text)
+        };
+        tokio::select! {
+            result = call => result,
+            () = tokio::time::sleep_until(deadline.into()) => {
+                let message = format!("{LABEL} timed out after {}s", started.elapsed().as_secs());
+                self.record_request(id, "PUT", &url, started, Err(&message));
+                Err(ExecError::new(message))
+            }
+        }
+    }
+
     /// Give a request of up to `timeout_ms` (bounded by `MAX_REQUEST_TIMEOUT`)
     /// room to finish by pushing back the call's and the cell's deadlines.
     /// Returns the timeout to set on the request, or `None` for the default.
@@ -1186,6 +1342,31 @@ impl Cell {
         self.deadline.extend(until);
         Some(timeout)
     }
+}
+
+#[derive(Deserialize)]
+struct HandFileArgs {
+    hand_path: String,
+    path: String,
+}
+
+fn hand_file_url(
+    hand: &HandTarget,
+    hand_path: &str,
+    label: &str,
+) -> Result<(String, reqwest::Url), ExecError> {
+    let url = format!("{}/files", hand.url.trim_end_matches('/'));
+    let request_url = reqwest::Url::parse_with_params(&url, &[("path", hand_path)])
+        .map_err(|error| ExecError::new(format!("{label}: invalid hand URL: {error}")))?;
+    Ok((url, request_url))
+}
+
+fn hand_error_detail(raw: &str) -> String {
+    let detail = serde_json::from_str::<Json>(raw)
+        .ok()
+        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| raw.to_owned());
+    truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES)
 }
 
 /// One fresh QuickJS runtime: a cell, or one connector call.
@@ -3401,6 +3582,189 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         tokio::time::timeout(Duration::from_secs(5), dropped.notified())
             .await
             .expect("hand server handler dropped on cell cancellation");
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hand_pull_and_push_file_stream_via_cell_files() {
+        use axum::{
+            Json as AxumJson, Router,
+            body::Body,
+            extract::Query,
+            http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+            response::IntoResponse,
+            routing::get,
+        };
+
+        #[derive(Deserialize)]
+        struct PathQuery {
+            path: String,
+        }
+
+        let store: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> = Arc::default();
+        // 12 MiB payload proves pull_file streams past the 10 MiB MAX_RESULT_BYTES cap.
+        let large_bytes = vec![0xABu8; 12 * 1024 * 1024];
+        store
+            .lock()
+            .unwrap()
+            .insert("artifact.bin".to_owned(), large_bytes.clone());
+
+        let expected_token = "hand-file-token";
+        let get_store = store.clone();
+        let put_store = store.clone();
+        let app = Router::new().route(
+            "/files",
+            get(
+                move |Query(q): Query<PathQuery>, headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != format!("Bearer {expected_token}") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            AxumJson(serde_json::json!({"error": "unauthorized"})),
+                        )
+                            .into_response();
+                    }
+                    let Some(bytes) = get_store.lock().unwrap().get(&q.path).cloned() else {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            AxumJson(serde_json::json!({"error": "file not found"})),
+                        )
+                            .into_response();
+                    };
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/octet-stream")],
+                        Body::from(bytes),
+                    )
+                        .into_response()
+                },
+            )
+            .put(
+                move |Query(q): Query<PathQuery>, headers: HeaderMap, body: Body| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if auth != format!("Bearer {expected_token}") {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            AxumJson(serde_json::json!({"error": "unauthorized"})),
+                        )
+                            .into_response();
+                    }
+                    let bytes = axum::body::to_bytes(body, 20 * 1024 * 1024).await.unwrap();
+                    let len = bytes.len() as u64;
+                    put_store
+                        .lock()
+                        .unwrap()
+                        .insert(q.path.clone(), bytes.to_vec());
+                    (
+                        StatusCode::OK,
+                        AxumJson(serde_json::json!({ "path": q.path, "bytes": len })),
+                    )
+                        .into_response()
+                },
+            ),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hand = HandTarget {
+            url: format!("http://{addr}"),
+            token: expected_token.to_owned(),
+        };
+
+        // Without files capability, pull_file and push_file fail clearly.
+        let (_dir_no_files, engine_no_files) = engine_with_files(false);
+        let no_files = engine_no_files
+            .exec(ExecRequest {
+                code: "return await tools.hand.pull_file({ hand_path: 'artifact.bin', path: 'a.bin' });"
+                    .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: Some(hand.clone()),
+                files: None,
+            })
+            .await;
+        assert!(!no_files.ok);
+        assert!(no_files.error.unwrap().message.contains("files capability"));
+
+        // With ephemeral per-cell files, pull_file streams 12 MiB off the hand
+        // and push_file streams it back to a new path on the hand.
+        let (_dir, engine) = engine_with_files(false);
+        let scratch = tempfile::tempdir().unwrap();
+        let cell_files = Files::new_ephemeral(scratch.path(), None).unwrap();
+        let response = engine
+            .exec(ExecRequest {
+                code: r#"
+                    const pulled = await tools.hand.pull_file({ hand_path: "artifact.bin", path: "dl/artifact.bin" });
+                    const pushed = await tools.hand.push_file({ path: pulled.path, hand_path: "copy/artifact.bin" });
+                    let missingErr = null;
+                    try { await tools.hand.pull_file({ hand_path: "nope.bin", path: "dl/nope.bin" }); } catch (e) { missingErr = e.message; }
+                    return { pulled, pushed, missingErr };
+                "#
+                .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: Some(hand),
+                files: Some(cell_files),
+            })
+            .await;
+
+        assert!(response.ok, "{response:?}");
+        let result = response.result.unwrap();
+        assert_eq!(result["pulled"]["path"], "dl/artifact.bin");
+        assert_eq!(result["pulled"]["bytes"], 12 * 1024 * 1024);
+        assert_eq!(result["pushed"]["path"], "copy/artifact.bin");
+        assert_eq!(result["pushed"]["bytes"], 12 * 1024 * 1024);
+        assert!(
+            result["missingErr"]
+                .as_str()
+                .unwrap()
+                .contains("file not found"),
+            "{result}"
+        );
+        // Verify the round-tripped 12 MiB payload matches byte-for-byte.
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get("copy/artifact.bin")
+                .unwrap()
+                .as_slice(),
+            large_bytes.as_slice()
+        );
+        // Verify recorded requests omit query strings and file ops are recorded.
+        assert_eq!(response.calls[0].tool, "hand.pull_file");
+        assert_eq!(response.calls[0].requests[0].method, "GET");
+        assert_eq!(
+            response.calls[0].requests[0].url,
+            format!("http://{addr}/files")
+        );
+        assert_eq!(response.calls[0].files[0].op, "download");
+        assert_eq!(response.calls[0].files[0].bytes, Some(12 * 1024 * 1024));
+        assert_eq!(response.calls[1].tool, "hand.push_file");
+        assert_eq!(response.calls[1].requests[0].method, "PUT");
+        assert_eq!(
+            response.calls[1].requests[0].url,
+            format!("http://{addr}/files")
+        );
+        assert_eq!(response.calls[1].files[0].op, "upload");
+        assert_eq!(response.calls[1].files[0].bytes, Some(12 * 1024 * 1024));
+
         server.abort();
     }
 }
