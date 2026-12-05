@@ -530,4 +530,20 @@ async fn files_endpoint_streams_and_enforces_workspace_containment() {
     .expect("GET on FIFO must not block")
     .unwrap();
     assert_eq!(fifo_resp.status(), 400);
+
+    // PUT advertising Content-Length > 100 MiB is rejected upfront without creating parent dirs.
+    let oversized_len = (100u64 * 1024 * 1024 + 1).to_string();
+    let oversized_resp = fixture
+        .client
+        .put(file_url("never-created/big.bin"))
+        .bearer_auth(&fixture.token)
+        .header("content-length", oversized_len)
+        .body(reqwest::Body::wrap_stream(futures_util::stream::pending::<
+            Result<Vec<u8>, std::io::Error>,
+        >()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized_resp.status(), 413);
+    assert!(!fixture.workspace.join("never-created").exists());
 }

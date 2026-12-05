@@ -39,7 +39,7 @@ use axum::{
     body::Body,
     extract::{Path as AxumPath, Query, Request, State},
     http::{
-        HeaderValue, StatusCode,
+        HeaderMap, HeaderValue, StatusCode,
         header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE},
     },
     middleware::{self, Next},
@@ -843,8 +843,20 @@ impl Drop for TempFileGuard {
 async fn put_file(
     State(state): State<Arc<AppState>>,
     Query(query): Query<FileQuery>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if let Some(len) = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        && len > MAX_FILE_BYTES
+    {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("file exceeds {MAX_FILE_BYTES} bytes"),
+        );
+    }
     let Ok(_permit) = state.file_transfers.clone().try_acquire_owned() else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
