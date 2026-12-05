@@ -405,6 +405,8 @@ struct ConsoleTaskData {
     #[serde(default)]
     custom_days: Option<Vec<String>>,
     #[serde(default, deserialize_with = "nullable_field")]
+    harness: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
     model: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable_field")]
     reasoning: Option<Option<String>>,
@@ -419,6 +421,7 @@ async fn console_draft(
         name: data.name.clone().map(|name| name.unwrap_or_default()),
         prompt: data.prompt.clone().map(|prompt| prompt.unwrap_or_default()),
         enabled: data.enabled,
+        harness: data.harness.clone(),
         model: data.model.clone(),
         reasoning: data.reasoning.clone(),
         ..db::TaskDraft::default()
@@ -847,6 +850,8 @@ struct SandboxTaskData {
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "nullable_field")]
+    harness: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
     model: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable_field")]
     reasoning: Option<Option<String>>,
@@ -869,6 +874,7 @@ async fn sandbox_draft(
         enabled: data.enabled,
         delivery_channel: data.delivery_channel.clone(),
         cron_expression: data.cron_expression.clone(),
+        harness: data.harness.clone(),
         model: data.model.clone(),
         reasoning: data.reasoning.clone(),
     };
@@ -2875,16 +2881,21 @@ mod tests {
     #[test]
     fn task_model_and_reasoning_keep_absent_apart_from_null() {
         // Absent keeps the stored value; null clears it back to the default.
-        let console: ConsoleTaskData =
-            serde_json::from_value(json!({ "model": null, "reasoning": "high" }))
-                .expect("typed data");
+        let console: ConsoleTaskData = serde_json::from_value(
+            json!({ "harness": "codex", "model": null, "reasoning": "high" }),
+        )
+        .expect("typed data");
+        assert_eq!(console.harness, Some(Some("codex".to_owned())));
         assert_eq!(console.model, Some(None));
         assert_eq!(console.reasoning, Some(Some("high".to_owned())));
         let sandbox: SandboxTaskData =
-            serde_json::from_value(json!({ "model": "openai/gpt-5.2" })).expect("typed data");
+            serde_json::from_value(json!({ "harness": null, "model": "openai/gpt-5.2" }))
+                .expect("typed data");
+        assert_eq!(sandbox.harness, Some(None));
         assert_eq!(sandbox.model, Some(Some("openai/gpt-5.2".to_owned())));
         assert_eq!(sandbox.reasoning, None);
         assert!(serde_json::from_value::<SandboxTaskData>(json!({ "reasoning": 3 })).is_err());
+        assert!(serde_json::from_value::<SandboxTaskData>(json!({ "harness": 3 })).is_err());
     }
 
     #[test]

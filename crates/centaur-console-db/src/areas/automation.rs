@@ -52,6 +52,17 @@ const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
+/// The harness wire values accepted by `ctx.agent_turn`
+/// (`centaur_session_core::HarnessType`).
+const HARNESS_TYPES: [&str; 7] = [
+    "codex",
+    "amp",
+    "claudecode",
+    "nanocode",
+    "hermes",
+    "pi",
+    "omp",
+];
 /// The canonical reasoning levels of Slack's `-rsn` flag
 /// (services/slackbotv2/src/overrides.ts).
 const REASONING_LEVELS: [&str; 8] = [
@@ -59,8 +70,8 @@ const REASONING_LEVELS: [&str; 8] = [
 ];
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
-     cron_expression, timezone, enabled, model, reasoning, next_run_at, last_enqueued_at, \
-     last_run_id, last_run_at, last_error, created_at, updated_at";
+     cron_expression, timezone, enabled, harness, model, reasoning, next_run_at, \
+     last_enqueued_at, last_run_id, last_run_at, last_error, created_at, updated_at";
 
 /// A `scheduled_tasks` row. Timestamps are naive UTC.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -74,6 +85,8 @@ pub struct ScheduledTask {
     pub cron_expression: Option<String>,
     pub timezone: Option<String>,
     pub enabled: bool,
+    /// The harness the task's agent turn requests; `None` runs the default.
+    pub harness: Option<String>,
     /// The model the task's agent turn requests; `None` runs the default.
     pub model: Option<String>,
     /// The reasoning level the task's agent turn requests; `None` runs the
@@ -235,6 +248,7 @@ pub struct ConsoleTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub harness: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -284,6 +298,7 @@ impl ConsoleTaskPayload {
             custom_days: task.custom_schedule_days(),
             custom_time: task.custom_schedule_time(),
             enabled: task.enabled,
+            harness: task.harness.clone(),
             model: task.model.clone(),
             reasoning: task.reasoning.clone(),
             next_run_at: task.next_run_at,
@@ -324,6 +339,7 @@ pub fn new_task_payload(user_oid: &str, direct_message: Option<&str>) -> NewTask
         custom_days,
         custom_time,
         enabled: true,
+        harness: None,
         model: None,
         reasoning: None,
         next_run_at: None,
@@ -355,6 +371,7 @@ pub struct NewTaskPayload {
     pub custom_days: Vec<String>,
     pub custom_time: String,
     pub enabled: bool,
+    pub harness: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -434,6 +451,7 @@ pub struct SandboxTaskPayload {
     pub timezone: Option<String>,
     pub schedule_label: String,
     pub enabled: bool,
+    pub harness: Option<String>,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
@@ -461,6 +479,7 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             timezone: task.timezone.clone(),
             schedule_label: schedule_label(task.cron_expression.as_deref()),
             enabled: task.enabled,
+            harness: task.harness.clone(),
             model: task.model.clone(),
             reasoning: task.reasoning.clone(),
             next_run_at: task.next_run_at,
@@ -697,6 +716,7 @@ pub struct TaskDraft {
     pub enabled: Option<bool>,
     pub delivery_channel: Option<Option<String>>,
     pub cron_expression: Option<Option<String>>,
+    pub harness: Option<Option<String>>,
     pub model: Option<Option<String>>,
     pub reasoning: Option<Option<String>>,
 }
@@ -1121,7 +1141,12 @@ async fn save_task(
             .map(|cron| cron.trim().to_owned())
             .filter(|cron| !cron.is_empty());
     }
-    // A blank model or reasoning level clears it, back to the harness default.
+    // A blank harness, model, or reasoning level clears it, back to the default.
+    if let Some(harness) = draft.harness {
+        candidate.harness = harness
+            .map(|harness| harness.trim().to_ascii_lowercase())
+            .filter(|harness| !harness.is_empty());
+    }
     if let Some(model) = draft.model {
         candidate.model = model
             .map(|model| model.trim().to_owned())
@@ -1199,6 +1224,7 @@ async fn save_task(
                 || existing.cron_expression != candidate.cron_expression
                 || existing.timezone != candidate.timezone
                 || existing.enabled != candidate.enabled
+                || existing.harness != candidate.harness
                 || existing.model != candidate.model
                 || existing.reasoning != candidate.reasoning
                 || existing.next_run_at != candidate.next_run_at
@@ -1224,6 +1250,7 @@ async fn save_task(
                         "cron_expression",
                         "timezone",
                         "enabled",
+                        "harness",
                         "model",
                         "reasoning",
                         "next_run_at",
@@ -1237,6 +1264,7 @@ async fn save_task(
                 .bind(&candidate.cron_expression)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
+                .bind(&candidate.harness)
                 .bind(&candidate.model)
                 .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
@@ -1261,6 +1289,7 @@ async fn save_task(
                     "cron_expression",
                     "timezone",
                     "enabled",
+                    "harness",
                     "model",
                     "reasoning",
                     "next_run_at",
@@ -1276,6 +1305,7 @@ async fn save_task(
                 .bind(&candidate.cron_expression)
                 .bind(&candidate.timezone)
                 .bind(candidate.enabled)
+                .bind(&candidate.harness)
                 .bind(&candidate.model)
                 .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
@@ -1320,6 +1350,9 @@ struct Candidate {
     timezone: Option<String>,
     #[garde(skip)]
     enabled: bool,
+    // One of `HarnessType`'s lowercase wire values.
+    #[garde(custom(task_rules::harness_included))]
+    harness: Option<String>,
     // The model ID shape Slack's `--model` flag accepts
     // (services/slackbotv2/src/overrides.ts).
     #[garde(pattern(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$"))]
@@ -1341,6 +1374,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: task.cron_expression,
                 timezone: task.timezone,
                 enabled: task.enabled,
+                harness: task.harness,
                 model: task.model,
                 reasoning: task.reasoning,
                 next_run_at: task.next_run_at,
@@ -1352,6 +1386,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 cron_expression: None,
                 timezone: None,
                 enabled: true,
+                harness: None,
                 model: None,
                 reasoning: None,
                 next_run_at: None,
@@ -1362,8 +1397,18 @@ impl From<Option<ScheduledTask>> for Candidate {
 
 /// The field rules garde has no built-in for.
 mod task_rules {
-    use super::{REASONING_LEVELS, SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
+    use super::{HARNESS_TYPES, REASONING_LEVELS, SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
     use crate::validation::rules::INCLUSION_MESSAGE;
+
+    /// The harness is one of [`HARNESS_TYPES`].
+    pub(super) fn harness_included(value: &Option<String>, _: &()) -> garde::Result {
+        match value.as_deref() {
+            Some(harness) if !HARNESS_TYPES.contains(&harness) => {
+                Err(garde::Error::new(INCLUSION_MESSAGE))
+            }
+            _ => Ok(()),
+        }
+    }
 
     /// The reasoning level is one of [`REASONING_LEVELS`].
     pub(super) fn reasoning_included(value: &Option<String>, _: &()) -> garde::Result {
@@ -3551,6 +3596,7 @@ mod tests {
             cron_expression: Some("0 9 * * *".to_owned()),
             timezone: Some(DEFAULT_TIMEZONE.to_owned()),
             enabled: true,
+            harness: None,
             model: None,
             reasoning: None,
             next_run_at: None,
@@ -3563,8 +3609,14 @@ mod tests {
         let mut without_schedule = candidate();
         without_schedule.cron_expression = None;
         assert!(without_schedule.validate_fields().is_ok());
+        for harness in HARNESS_TYPES {
+            let mut with_harness = candidate();
+            with_harness.harness = Some(harness.to_owned());
+            assert!(with_harness.validate_fields().is_ok(), "{harness}");
+        }
         for level in REASONING_LEVELS {
             let mut with_overrides = candidate();
+            with_overrides.harness = Some("omp".to_owned());
             with_overrides.model = Some("openai/gpt-5.2".to_owned());
             with_overrides.reasoning = Some(level.to_owned());
             assert!(with_overrides.validate_fields().is_ok(), "{level}");
@@ -3573,7 +3625,7 @@ mod tests {
 
     #[test]
     fn invalid_task_candidates_are_rejected() {
-        let cases: [fn(&mut Candidate); 12] = [
+        let cases: [fn(&mut Candidate); 13] = [
             |candidate| candidate.name = Some(String::new()),
             |candidate| candidate.name = None,
             |candidate| candidate.prompt = String::new(),
@@ -3583,6 +3635,7 @@ mod tests {
             |candidate| candidate.cron_expression = Some("every day".to_owned()),
             |candidate| candidate.name = Some("n".repeat(101)),
             |candidate| candidate.prompt = "p".repeat(65537),
+            |candidate| candidate.harness = Some("unknown".to_owned()),
             |candidate| candidate.model = Some("gpt 5".to_owned()),
             |candidate| candidate.model = Some("-gpt-5".to_owned()),
             |candidate| candidate.reasoning = Some("extreme".to_owned()),

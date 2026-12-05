@@ -660,13 +660,16 @@ async fn runs_a_task_with_its_model_and_reasoning_level() {
     let channel = fixture.slack_id('C');
     fixture.bot_channel(&channel, false, &[]).await;
     let task = fixture.task(Owner::Author, &channel, None, None).await;
-    sqlx::query("UPDATE scheduled_tasks SET model = $2, reasoning = $3 WHERE id = $1")
-        .bind(task)
-        .bind("openai/gpt-5.2")
-        .bind("high")
-        .execute(&fixture.admin_pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE scheduled_tasks SET harness = $2, model = $3, reasoning = $4 WHERE id = $1",
+    )
+    .bind(task)
+    .bind("omp")
+    .bind("openai/gpt-5.2")
+    .bind("high")
+    .execute(&fixture.admin_pool)
+    .await
+    .unwrap();
     let starter = Starter::ok();
 
     let run = scheduled_tasks::run_now(
@@ -681,6 +684,7 @@ async fn runs_a_task_with_its_model_and_reasoning_level() {
 
     assert!(matches!(run, ManualRun::Started { .. }));
     let input = &starter.requests()[0].input;
+    assert_eq!(input["harness"], "omp");
     assert_eq!(input["model"], "openai/gpt-5.2");
     assert_eq!(input["reasoning"], "high");
 }
@@ -699,28 +703,30 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     // Provisioning the author's principal after a write needs a writable pool.
     let pool = &fixture.admin_pool;
     let owner = TaskOwner::Author(fixture.author);
-    let draft = |model: &str, reasoning: &str| TaskDraft {
+    let draft = |harness: &str, model: &str, reasoning: &str| TaskDraft {
         name: Some(format!("Task {}", fixture.unique)),
         prompt: Some("Summarize open incidents.".to_owned()),
         delivery_channel: Some(Some(channel.clone())),
+        harness: Some(Some(harness.to_owned())),
         model: Some(Some(model.to_owned())),
         reasoning: Some(Some(reasoning.to_owned())),
         ..TaskDraft::default()
     };
 
-    let invalid = create_task(pool, owner, draft("gpt 5", "extreme"))
+    let invalid = create_task(pool, owner, draft("unknown", "gpt 5", "extreme"))
         .await
         .unwrap();
     assert!(invalid.task.is_none());
     let attributes: Vec<&str> = invalid.errors.entries().map(|(name, _)| name).collect();
-    assert_eq!(attributes, ["model", "reasoning"]);
+    assert_eq!(attributes, ["harness", "model", "reasoning"]);
 
-    // Stored trimmed, with the reasoning level lowercased.
-    let created = create_task(pool, owner, draft(" openai/gpt-5.2 ", "HIGH"))
+    // Stored trimmed, with harness and reasoning level lowercased.
+    let created = create_task(pool, owner, draft(" OMP ", " openai/gpt-5.2 ", "HIGH"))
         .await
         .unwrap()
         .task
         .expect("valid task");
+    assert_eq!(created.harness.as_deref(), Some("omp"));
     assert_eq!(created.model.as_deref(), Some("openai/gpt-5.2"));
     assert_eq!(created.reasoning.as_deref(), Some("high"));
 
@@ -738,15 +744,17 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     .unwrap()
     .and_then(|write| write.task)
     .expect("updated task");
+    assert_eq!(cleared_model.harness.as_deref(), Some("omp"));
     assert_eq!(cleared_model.model, None);
     assert_eq!(cleared_model.reasoning.as_deref(), Some("high"));
 
     // A blank value clears it too.
-    let cleared_reasoning = update_task(
+    let cleared_rest = update_task(
         pool,
         owner,
         created.id,
         TaskDraft {
+            harness: Some(Some(" ".to_owned())),
             reasoning: Some(Some("  ".to_owned())),
             ..TaskDraft::default()
         },
@@ -755,5 +763,6 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     .unwrap()
     .and_then(|write| write.task)
     .expect("updated task");
-    assert_eq!(cleared_reasoning.reasoning, None);
+    assert_eq!(cleared_rest.harness, None);
+    assert_eq!(cleared_rest.reasoning, None);
 }

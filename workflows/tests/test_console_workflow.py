@@ -106,7 +106,8 @@ def test_handler_runs_one_scoped_agent_turn_and_delivers_its_text():
         "absurd-workflow-agent-turn:absurd-workflow:task-456:1:user"
     )
     assert "thread_key" not in kwargs
-    # An unset model or reasoning level keeps the harness default.
+    # An unset harness, model, or reasoning level keeps the default.
+    assert "harness" not in kwargs
     assert "model" not in kwargs
     assert "reasoning" not in kwargs
     assert kwargs["metadata"] == {
@@ -137,6 +138,7 @@ def test_handler_requests_the_task_model_and_reasoning_level():
                 "principal": "console-user-author",
                 "channel": "C0123456789",
                 "scheduled_task_id": "tsk_123",
+                "harness": "omp",
                 "model": "openai/gpt-5.2",
                 "reasoning": "high",
             },
@@ -145,6 +147,7 @@ def test_handler_requests_the_task_model_and_reasoning_level():
     )
 
     _, kwargs = context.agent_calls[0]
+    assert kwargs["harness"] == "omp"
     assert kwargs["model"] == "openai/gpt-5.2"
     assert kwargs["reasoning"] == "high"
 

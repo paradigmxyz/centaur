@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 
 import {
   deliveryChannelLoader,
+  type HarnessType,
   type ReasoningLevel,
   type ScheduledTask,
   type ScheduledTaskInput,
@@ -33,10 +34,25 @@ export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[]
 ];
 
 // Select items cannot be empty, so the form keeps "default" for "no override".
-const DEFAULT_REASONING = "default";
+const DEFAULT_SELECT = "default";
+const HARNESS_TYPES: HarnessType[] = ["codex", "claudecode", "amp", "nanocode", "hermes", "pi", "omp"];
+const HARNESS_LABELS: Record<HarnessType, string> = {
+  codex: "Codex",
+  claudecode: "Claude Code",
+  amp: "Amp",
+  nanocode: "Nanocode",
+  hermes: "Hermes",
+  pi: "Pi",
+  omp: "OMP",
+};
+export const HARNESS_OPTIONS: { value: HarnessType | typeof DEFAULT_SELECT; label: string }[] = [
+  { value: DEFAULT_SELECT, label: "Default" },
+  ...HARNESS_TYPES.map((harness) => ({ value: harness, label: HARNESS_LABELS[harness] })),
+];
+
 const REASONING_LEVELS: ReasoningLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-export const REASONING_OPTIONS: { value: ReasoningLevel | typeof DEFAULT_REASONING; label: string }[] = [
-  { value: DEFAULT_REASONING, label: "Default" },
+export const REASONING_OPTIONS: { value: ReasoningLevel | typeof DEFAULT_SELECT; label: string }[] = [
+  { value: DEFAULT_SELECT, label: "Default" },
   ...REASONING_LEVELS.map((level) => ({ value: level, label: level })),
 ];
 
@@ -53,7 +69,7 @@ export const CUSTOM_DAYS: [string, string][] = [
 
 // A delivery destination typed by hand must be a channel (the DM is its own mode).
 const CHANNEL_ID_PATTERN = /^[CDG][A-Z0-9]{8,}$/;
-const FIELDS = ["name", "prompt", "delivery_channel", "model", "reasoning"] as const;
+const FIELDS = ["name", "prompt", "delivery_channel", "harness", "model", "reasoning"] as const;
 // Mirrors the server, which accepts the model ID shape Slack's --model flag does.
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 
@@ -67,6 +83,7 @@ const schema = z
     custom_days: z.array(z.string()),
     custom_time: z.string(),
     enabled: z.boolean(),
+    harness: z.enum([DEFAULT_SELECT, ...HARNESS_TYPES]),
     model: z
       .string()
       .trim()
@@ -74,7 +91,7 @@ const schema = z
         (model) => model === "" || MODEL_PATTERN.test(model),
         "must be one model ID without spaces or a leading -",
       ),
-    reasoning: z.enum([DEFAULT_REASONING, ...REASONING_LEVELS]),
+    reasoning: z.enum([DEFAULT_SELECT, ...REASONING_LEVELS]),
   })
   // Rules the API would otherwise only report as a generic cron/channel error.
   .superRefine((values, ctx) => {
@@ -112,8 +129,9 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
       custom_days: task.custom_days,
       custom_time: task.custom_time,
       enabled: task.enabled,
+      harness: task.harness ?? DEFAULT_SELECT,
       model: task.model ?? "",
-      reasoning: task.reasoning ?? DEFAULT_REASONING,
+      reasoning: task.reasoning ?? DEFAULT_SELECT,
     },
   });
   const [channelValid, setChannelValid] = useState(true);
@@ -129,7 +147,8 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
         ...values,
         delivery_channel: values.delivery_mode === "channel" ? values.delivery_channel : "",
         custom_days: values.schedule_preset === "custom" ? values.custom_days : [],
-        reasoning: values.reasoning === DEFAULT_REASONING ? "" : values.reasoning,
+        harness: values.harness === DEFAULT_SELECT ? "" : values.harness,
+        reasoning: values.reasoning === DEFAULT_SELECT ? "" : values.reasoning,
       });
     } catch (error) {
       setSaveError(error);
@@ -300,14 +319,21 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
         )}
       </div>
 
-      <fieldset className="grid gap-4 sm:grid-cols-2">
+      <fieldset className="grid gap-4 sm:grid-cols-3">
         <legend className="mb-3 block text-sm font-medium">Agent</legend>
+        <SelectField
+          control={form.control}
+          name="harness"
+          label="Harness"
+          options={HARNESS_OPTIONS}
+          hint="Leave on Default to use the deployment's default harness."
+        />
         <TextField
           control={form.control}
           name="model"
           label="Model"
-          placeholder="Deployment default"
-          hint="A model ID the deployment's default harness serves. Runs with a model it doesn't serve fail. Leave blank for the default."
+          placeholder="Harness default"
+          hint="A model ID the selected harness serves. Runs with a model it doesn't serve fail. Leave blank for the default."
         />
         <SelectField
           control={form.control}
