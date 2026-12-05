@@ -94,6 +94,10 @@ ARG CODEX_VERSION=0.172.0
 ARG PI_CODING_AGENT_VERSION=1.6.1
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
+# The pinned Hermes checkout pins certifi 2026.5.20, which still trusts the
+# emSign roots removed in 2026.10.18 (CVE-2026-144304). Override it until the
+# Hermes pin moves to a release that ships a fixed certifi.
+ARG HERMES_CERTIFI_VERSION=2026.11.20
 ARG NUSHELL_VERSION=0.117.0
 ARG KUBECTL_VERSION=v1.37.3
 ARG KACHE_VERSION=v0.28.1
@@ -175,6 +179,8 @@ RUN git init /opt/hermes-agent \
     && git -C /opt/hermes-agent checkout --detach FETCH_HEAD \
     && python3 -m venv /opt/hermes \
     && /opt/hermes/bin/pip install --no-cache-dir --editable /opt/hermes-agent \
+    && /opt/hermes/bin/pip install --no-cache-dir "certifi==${HERMES_CERTIFI_VERSION}" \
+    && /opt/hermes/bin/python3 -c "import certifi, sys; sys.exit(certifi.__version__ != '${HERMES_CERTIFI_VERSION}')" \
     && rm -rf /opt/hermes-agent/.git \
     && ln -s /opt/hermes/bin/hermes /usr/local/bin/hermes \
     && hermes version
