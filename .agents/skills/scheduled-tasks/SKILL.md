@@ -11,13 +11,15 @@ Manage recurring or ad-hoc agent work with the `centaur_console` connector in Co
 const cc = tools.centaur_console;
 await cc.scheduled_tasks();                                   // tasks owned by this user or channel
 await cc.scheduled_task({ task_id: "tsk_..." });
-await cc.create_scheduled_task({ name, prompt, cron_expression, delivery_channel, enabled });
-await cc.update_scheduled_task({ task_id, name, prompt, cron_expression, delivery_channel, enabled });
+await cc.create_scheduled_task({ name, prompt, cron_expression, delivery_channel, enabled, harness, model, reasoning });
+await cc.update_scheduled_task({ task_id, name, prompt, cron_expression, delivery_channel, enabled, harness, model, reasoning });
 await cc.delete_scheduled_task({ task_id });
 await cc.run_scheduled_task({ task_id });                     // queue an immediate run
 ```
 
 Only `name` and `prompt` are required to create a task; omitted fields on update are kept.
+
+Omit `harness`, `model`, and `reasoning` unless the user names them; each run then uses the deployment defaults. Pass `harness` (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, `omp`) only when the user asks for a specific harness. Pass `model` only when the user gives an exact model ID: tasks run on the task's harness (or the deployment default when unset), not this session's, and a model that harness does not serve makes every run fail without posting. Pass `reasoning` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`) only when the user names a level (Amp and Nanocode ignore it); asking the task to think hard does not select one. Pass `""` to `update_scheduled_task` to go back to the default.
 
 ## Ownership and delivery
 

@@ -73,6 +73,12 @@ export interface ScheduledTask {
   timezone: string;
   schedule_label: string;
   enabled: boolean;
+  /** Harness the run's agent turn requests; null runs the deployment default. */
+  harness?: string | null;
+  /** Model the run's agent turn requests; null runs the harness default. */
+  model?: string | null;
+  /** Reasoning level the run's agent turn requests; null runs the harness default. */
+  reasoning?: string | null;
   next_run_at?: string | null;
   last_enqueued_at?: string | null;
   last_run_id?: string | null;
@@ -394,7 +400,10 @@ export async function scheduled_task(
  * defaults to true. Pass `owner: "me"` in a Slack channel thread to create the task for the person
  * who sent the current message instead of the channel: it runs with their permissions and always
  * delivers to their DM (any other `delivery_channel` is refused). It cannot target anyone else, and
- * such tasks are listed and managed from that person's DM, not the channel.
+ * such tasks are listed and managed from that person's DM, not the channel. Set `harness` (codex,
+ * amp, claudecode, nanocode, hermes, pi, omp), `model` (an exact model ID the selected harness
+ * serves), or `reasoning` (none, minimal, low, medium, high, xhigh, max, ultra) only when the user
+ * names them; omitted, each run uses the deployment defaults.
  */
 export async function create_scheduled_task(
   args: {
@@ -404,6 +413,9 @@ export async function create_scheduled_task(
     delivery_channel?: string;
     enabled?: boolean;
     owner?: "me";
+    harness?: string;
+    model?: string;
+    reasoning?: string;
   },
   ctx: Ctx,
 ): Promise<{ task: ScheduledTask }> {
@@ -415,6 +427,9 @@ export async function create_scheduled_task(
   };
   if (args.delivery_channel !== undefined) data.delivery_channel = args.delivery_channel;
   if (args.owner !== undefined) data.owner = args.owner;
+  if (args.harness !== undefined) data.harness = args.harness;
+  if (args.model !== undefined) data.model = args.model;
+  if (args.reasoning !== undefined) data.reasoning = args.reasoning;
   return {
     task: dataObject(
       await request(ctx, SCHEDULED_TASKS_PATH, {
@@ -429,7 +444,8 @@ export async function create_scheduled_task(
 
 /**
  * Update selected fields of an owned scheduled task; omitted fields are kept. Pass
- * `cron_expression: ""` to remove the schedule and leave a manual task. Channel tasks always keep
+ * `cron_expression: ""` to remove the schedule and leave a manual task, and `harness: ""`,
+ * `model: ""`, or `reasoning: ""` to go back to the deployment default. Channel tasks always keep
  * delivering to their channel.
  */
 export async function update_scheduled_task(
@@ -440,11 +456,23 @@ export async function update_scheduled_task(
     cron_expression?: string;
     delivery_channel?: string;
     enabled?: boolean;
+    harness?: string;
+    model?: string;
+    reasoning?: string;
   },
   ctx: Ctx,
 ): Promise<{ task: ScheduledTask }> {
   const data: Record<string, unknown> = {};
-  for (const key of ["name", "prompt", "cron_expression", "delivery_channel", "enabled"] as const) {
+  for (const key of [
+    "name",
+    "prompt",
+    "cron_expression",
+    "delivery_channel",
+    "enabled",
+    "harness",
+    "model",
+    "reasoning",
+  ] as const) {
     const value = args[key];
     if (value !== undefined) data[key] = value;
   }
