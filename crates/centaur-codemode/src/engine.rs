@@ -1156,11 +1156,7 @@ impl Cell {
                     return Err(ExecError::new("hand authentication failed"));
                 }
                 status if !status.is_success() => {
-                    let detail = serde_json::from_slice::<Json>(&body)
-                        .ok()
-                        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
-                        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-                    let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
+                    let detail = hand_error_detail(&String::from_utf8_lossy(&body));
                     return Err(ExecError::new(format!("{label}: HTTP {status}: {detail}")));
                 }
                 _ => {}
@@ -1188,14 +1184,8 @@ impl Cell {
         args: String,
         id: usize,
     ) -> Result<String, ExecError> {
-        #[derive(Deserialize)]
-        struct Args {
-            hand_path: String,
-            path: String,
-        }
-
         const LABEL: &str = "hand.pull_file";
-        let args: Args = serde_json::from_str(&args).map_err(|error| {
+        let args: HandFileArgs = serde_json::from_str(&args).map_err(|error| {
             ExecError::new(format!("{LABEL} expects {{ hand_path, path }}: {error}"))
         })?;
         let Some(files) = self.files.clone() else {
@@ -1211,10 +1201,7 @@ impl Cell {
             .map_err(|_| ExecError::new("cell is shutting down"))?;
         let started = Instant::now();
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
-        let url = format!("{}/files", hand.url.trim_end_matches('/'));
-        let request_url =
-            reqwest::Url::parse_with_params(&url, &[("path", args.hand_path.as_str())])
-                .map_err(|error| ExecError::new(format!("{LABEL}: invalid hand URL: {error}")))?;
+        let (url, request_url) = hand_file_url(hand, &args.hand_path, LABEL)?;
         let call = async {
             let response = self
                 .hand_http
@@ -1253,12 +1240,7 @@ impl Cell {
                     Err(ExecError::new(format!("{LABEL}: file not found")))
                 }
                 _ => {
-                    let raw = out.error_body.unwrap_or_default();
-                    let detail = serde_json::from_str::<Json>(&raw)
-                        .ok()
-                        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
-                        .unwrap_or(raw);
-                    let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
+                    let detail = hand_error_detail(out.error_body.as_deref().unwrap_or_default());
                     Err(ExecError::new(format!("{LABEL}: HTTP {status}: {detail}")))
                 }
             }
@@ -1280,21 +1262,10 @@ impl Cell {
         args: String,
         id: usize,
     ) -> Result<String, ExecError> {
-        #[derive(Deserialize)]
-        struct Args {
-            path: String,
-            hand_path: String,
-        }
-
         const LABEL: &str = "hand.push_file";
-        let args: Args = serde_json::from_str(&args).map_err(|error| {
+        let args: HandFileArgs = serde_json::from_str(&args).map_err(|error| {
             ExecError::new(format!("{LABEL} expects {{ path, hand_path }}: {error}"))
         })?;
-        if self.files.is_none() {
-            return Err(ExecError::new(format!(
-                "{LABEL} requires the files capability (--files-dir)"
-            )));
-        }
         let _permit = self
             .permits
             .clone()
@@ -1303,10 +1274,7 @@ impl Cell {
             .map_err(|_| ExecError::new("cell is shutting down"))?;
         let started = Instant::now();
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
-        let url = format!("{}/files", hand.url.trim_end_matches('/'));
-        let request_url =
-            reqwest::Url::parse_with_params(&url, &[("path", args.hand_path.as_str())])
-                .map_err(|error| ExecError::new(format!("{LABEL}: invalid hand URL: {error}")))?;
+        let (url, request_url) = hand_file_url(hand, &args.hand_path, LABEL)?;
         let call = async {
             let (len, body) = self
                 .request_body(id, Some(vec![BodyPart::File(args.path)]))
@@ -1340,11 +1308,7 @@ impl Cell {
                     return Err(ExecError::new("hand authentication failed"));
                 }
                 status if !status.is_success() => {
-                    let detail = serde_json::from_slice::<Json>(&body)
-                        .ok()
-                        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
-                        .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
-                    let detail = truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES);
+                    let detail = hand_error_detail(&String::from_utf8_lossy(&body));
                     return Err(ExecError::new(format!("{LABEL}: HTTP {status}: {detail}")));
                 }
                 _ => {}
@@ -1378,6 +1342,31 @@ impl Cell {
         self.deadline.extend(until);
         Some(timeout)
     }
+}
+
+#[derive(Deserialize)]
+struct HandFileArgs {
+    hand_path: String,
+    path: String,
+}
+
+fn hand_file_url(
+    hand: &HandTarget,
+    hand_path: &str,
+    label: &str,
+) -> Result<(String, reqwest::Url), ExecError> {
+    let url = format!("{}/files", hand.url.trim_end_matches('/'));
+    let request_url = reqwest::Url::parse_with_params(&url, &[("path", hand_path)])
+        .map_err(|error| ExecError::new(format!("{label}: invalid hand URL: {error}")))?;
+    Ok((url, request_url))
+}
+
+fn hand_error_detail(raw: &str) -> String {
+    let detail = serde_json::from_str::<Json>(raw)
+        .ok()
+        .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| raw.to_owned());
+    truncate(detail.trim().to_owned(), MAX_CALL_ERROR_BYTES)
 }
 
 /// One fresh QuickJS runtime: a cell, or one connector call.

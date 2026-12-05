@@ -463,15 +463,6 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-fn cstring_component(os: &std::ffi::OsStr) -> std::result::Result<CString, (StatusCode, String)> {
-    CString::new(os.as_bytes()).map_err(|_| {
-        (
-            StatusCode::BAD_REQUEST,
-            "path contains an interior NUL byte".to_owned(),
-        )
-    })
-}
-
 fn open_workspace_root(path: &Path) -> Result<OwnedFd> {
     let cpath = CString::new(path.as_os_str().as_bytes())
         .with_context(|| format!("workspace path contains NUL: {}", path.display()))?;
@@ -489,16 +480,6 @@ fn open_workspace_root(path: &Path) -> Result<OwnedFd> {
     }
     // SAFETY: `fd` is a newly opened descriptor owned by us.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
-fn dup_fd(fd: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
-    // SAFETY: `fd` is a valid open file descriptor.
-    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if dup < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `dup` is a newly duplicated descriptor owned by us.
-    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
 }
 
 fn map_open_error(error: std::io::Error, context: &str) -> (StatusCode, String) {
@@ -543,7 +524,15 @@ fn workspace_relative(
     let mut parts = Vec::new();
     for component in relative.components() {
         match component {
-            Component::Normal(part) => parts.push(cstring_component(part)?),
+            Component::Normal(part) => {
+                let cpart = CString::new(part.as_bytes()).map_err(|_| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "path contains an interior NUL byte".to_owned(),
+                    )
+                })?;
+                parts.push(cpart);
+            }
             _ => {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -570,7 +559,7 @@ fn walk_parent_dir(
     parents: &[CString],
     create: bool,
 ) -> std::result::Result<OwnedFd, (StatusCode, String)> {
-    let mut current = dup_fd(workspace_fd).map_err(|error| {
+    let mut current = workspace_fd.try_clone_to_owned().map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to duplicate workspace descriptor: {error}"),
@@ -598,9 +587,9 @@ fn walk_parent_dir(
         };
         if next < 0 {
             let err = std::io::Error::last_os_error();
-            // On Linux, `openat` with `O_DIRECTORY | O_NOFOLLOW` on a symlink
-            // may return `ELOOP` or `ENOTDIR`; disambiguate via `fstatat`.
-            if err.raw_os_error() == Some(libc::ENOTDIR) && is_symlink_at(&current, part) {
+            if err.raw_os_error() == Some(libc::ENOTDIR)
+                && fstatat_file_type(&current, part) == Some(libc::S_IFLNK)
+            {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "path traverses a symbolic link".to_owned(),
@@ -614,7 +603,7 @@ fn walk_parent_dir(
     Ok(current)
 }
 
-fn is_symlink_at(dir: &OwnedFd, name: &CStr) -> bool {
+fn fstatat_file_type(dir: &OwnedFd, name: &CStr) -> Option<libc::mode_t> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir` is an open directory FD, `name` is NUL-terminated, `stat` is valid.
     let rc = unsafe {
@@ -625,21 +614,7 @@ fn is_symlink_at(dir: &OwnedFd, name: &CStr) -> bool {
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
-    rc == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK
-}
-
-fn is_dir_at(dir: &OwnedFd, name: &CStr) -> bool {
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir` is an open directory FD, `name` is NUL-terminated, `stat` is valid.
-    let rc = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &mut stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    rc == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFDIR
+    (rc == 0).then_some(stat.st_mode & libc::S_IFMT)
 }
 
 /// Open a regular file for reading relative to `parent_fd` without following
@@ -684,29 +659,19 @@ fn open_regular_file_at(
             format!("file exceeds {MAX_FILE_BYTES} bytes"),
         ));
     }
-    // Clear `O_NONBLOCK` now that we have verified it is a regular file.
-    // SAFETY: `file` is a valid open descriptor.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    if flags >= 0 {
-        let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) };
-    }
     Ok((file, len))
 }
 
 fn random_temp_name() -> std::result::Result<CString, (StatusCode, String)> {
     let mut bytes = [0u8; 16];
-    let mut urandom = std::fs::File::open("/dev/urandom").map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to read randomness: {error}"),
-        )
-    })?;
-    urandom.read_exact(&mut bytes).map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to read randomness: {error}"),
-        )
-    })?;
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read randomness: {error}"),
+            )
+        })?;
     let mut name = String::with_capacity(42);
     name.push_str(".tmp-");
     for byte in bytes {
@@ -714,12 +679,7 @@ fn random_temp_name() -> std::result::Result<CString, (StatusCode, String)> {
         let _ = write!(&mut name, "{byte:02x}");
     }
     name.push_str(".part");
-    CString::new(name).map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "failed to build temporary file name".to_owned(),
-        )
-    })
+    Ok(CString::new(name).expect("hex temp name contains no NUL"))
 }
 
 fn create_temp_file_at(
@@ -872,7 +832,7 @@ async fn put_file(
     let target_check = target_name.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let parent_fd = walk_parent_dir(state_for_open.workspace_fd.as_fd(), &parents, true)?;
-        if is_dir_at(&parent_fd, &target_check) {
+        if fstatat_file_type(&parent_fd, &target_check) == Some(libc::S_IFDIR) {
             return Err((StatusCode::BAD_REQUEST, "path is a directory".to_owned()));
         }
         let temp_name = random_temp_name()?;
@@ -933,12 +893,6 @@ async fn put_file(
                 format!("failed writing file: {error}"),
             );
         }
-    }
-    if let Err(error) = file.flush().await {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed flushing file: {error}"),
-        );
     }
     if let Err(error) = file.sync_all().await {
         return json_error(
