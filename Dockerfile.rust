@@ -7,7 +7,7 @@
 # once per service. Build a single service with:
 #   docker build --target <service> -f Dockerfile.rust .
 #
-# Targets: api-rs, company-context, proxy-sync, codemode, token-broker, brain, hand.
+# Targets: api-rs, company-context, proxy-sync, codemode, token-broker, brain, hand, pg-gateway.
 
 # ── Shared Rust toolchain + sccache ──────────────────────────────────────────
 FROM rust:1-bookworm AS rust-base
@@ -72,7 +72,8 @@ RUN --mount=type=cache,id=rust-cargo-registry-${TARGETARCH},target=/usr/local/ca
       -p centaur-codemode \
       -p centaur-token-broker \
       -p centaur-brain \
-      -p centaur-hand && \
+      -p centaur-hand \
+      -p centaur-pg-gateway && \
     cp \
       "${out_dir}/centaur-api-server" \
       "${out_dir}/centaur-company-context" \
@@ -81,6 +82,7 @@ RUN --mount=type=cache,id=rust-cargo-registry-${TARGETARCH},target=/usr/local/ca
       "${out_dir}/centaur-token-broker" \
       "${out_dir}/centaur-brain" \
       "${out_dir}/centaur-hand" \
+      "${out_dir}/centaur-pg-gateway" \
       /usr/local/bin/ && \
     sccache --show-stats
 
@@ -189,6 +191,13 @@ COPY --from=rust-builder /usr/local/bin/centaur-proxy-sync /usr/local/bin/centau
 USER 65532:65532
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/centaur-proxy-sync"]
+
+# ── Target: pg-gateway ───────────────────────────────────────────────────────
+FROM debian-base AS pg-gateway
+COPY --from=rust-builder /usr/local/bin/centaur-pg-gateway /usr/local/bin/centaur-pg-gateway
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/centaur-pg-gateway"]
 
 # ── Target: token-broker ─────────────────────────────────────────────────────
 FROM debian-base AS token-broker

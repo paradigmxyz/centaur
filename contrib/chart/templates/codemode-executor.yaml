@@ -83,6 +83,10 @@ spec:
             - name: CHART_RENDERER_URL
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "chart-renderer")) .Values.chartRenderer.port | quote }}
 {{- end }}
+{{- if .Values.pgGateway.enabled }}
+            - name: CENTAUR_PG_GATEWAY_URL
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "pg-gateway")) .Values.pgGateway.port | quote }}
+{{- end }}
             - name: HOME
               value: /tmp
             # Verifies the turn token on every request. The executor holds no
@@ -366,6 +370,15 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.chartRenderer.port }}
+{{- end }}
+{{- if .Values.pgGateway.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "pg-gateway") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.pgGateway.port }}
 {{- end }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
     - to:
