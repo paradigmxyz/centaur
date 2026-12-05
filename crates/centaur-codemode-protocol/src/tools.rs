@@ -10,6 +10,11 @@ pub const SEARCH: &str = "centaur_catalog_search";
 pub const LOAD: &str = "centaur_catalog_load";
 pub const EXECUTE: &str = "centaur_execute";
 
+/// Default output token budget for rendered Code Mode tool results, matching
+/// nanocode's `DEFAULT_MAX_OUTPUT_TOKENS`.
+pub const MAX_OUTPUT_TOKENS: usize = 10_000;
+const APPROX_BYTES_PER_TOKEN: usize = 4;
+
 /// Guidance for the model, given as MCP server instructions or as developer
 /// instructions in the brain.
 pub const INSTRUCTIONS: &str = concat!(
@@ -24,9 +29,10 @@ pub const INSTRUCTIONS: &str = concat!(
     "`await tools.<connector>.<function>(args)`, run independent calls together with ",
     "`Promise.all` or `Promise.allSettled` in one cell instead of several tool calls, ",
     "and `return` the JSON-serializable value you want back. `console.log` output is ",
-    "returned with the result. A cell has no `fetch`, no module imports, no file access ",
-    "and no state between calls, and is limited to 10 minutes, 1000 calls and 8 concurrent ",
-    "calls."
+    "returned with the result. Large outputs are truncated to ~10,000 tokens, so filter ",
+    "and project data in JavaScript before returning. A cell has no `fetch`, no module ",
+    "imports, no file access and no state between calls, and is limited to 10 minutes, ",
+    "1000 calls and 8 concurrent calls."
 );
 
 /// One tool: its name, description and JSON Schema for its arguments.
@@ -100,9 +106,10 @@ pub fn specs() -> Vec<ToolSpec> {
                 "an async function: call connectors as `await tools.<connector>.<function>(args)`, ",
                 "run independent calls together with `Promise.all` or `Promise.allSettled` in the ",
                 "same cell instead of several tool calls, and `return` a JSON-serializable value, ",
-                "which becomes the result. `console.log` output is returned too. There is no ",
-                "`fetch`, no module imports, no file access and no state between cells. A cell is ",
-                "limited to 10 minutes, 1000 calls and 8 concurrent calls."
+                "which becomes the result. `console.log` output is returned too. Large outputs are ",
+                "truncated to ~10,000 tokens, so filter and project data in JavaScript before ",
+                "returning. There is no `fetch`, no module imports, no file access and no state ",
+                "between cells. A cell is limited to 10 minutes, 1000 calls and 8 concurrent calls."
             ),
             input_schema: json!({
                 "type": "object",
@@ -140,13 +147,67 @@ impl Rendered {
     }
 }
 
+/// Truncate `text` from the middle when it exceeds `max_tokens` (~4 bytes per
+/// token), matching nanocode's tool-output truncation format.
+///
+/// Returns `(output, truncated)`.
+#[must_use]
+pub fn limit_output(text: String, max_tokens: usize) -> (String, bool) {
+    let byte_budget = max_tokens.saturating_mul(APPROX_BYTES_PER_TOKEN);
+    if text.len() <= byte_budget {
+        return (text, false);
+    }
+
+    let original_token_count = approx_tokens(text.len());
+    let total_lines = text.lines().count();
+    let truncated = truncate_middle(&text, byte_budget);
+    (
+        format!(
+            "Warning: truncated output (original token count: {original_token_count})\n\
+             Total output lines: {total_lines}\n\n\
+             {truncated}"
+        ),
+        true,
+    )
+}
+
+fn truncate_middle(text: &str, byte_budget: usize) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    if byte_budget == 0 {
+        return truncation_marker(text.len());
+    }
+    if text.len() <= byte_budget {
+        return text.to_owned();
+    }
+    let left_budget = byte_budget / 2;
+    let right_budget = byte_budget.saturating_sub(left_budget);
+    let prefix_end = text.floor_char_boundary(left_budget);
+    let suffix_start = text
+        .ceil_char_boundary(text.len().saturating_sub(right_budget))
+        .max(prefix_end);
+    let marker = truncation_marker(suffix_start.saturating_sub(prefix_end));
+    format!("{}{marker}{}", &text[..prefix_end], &text[suffix_start..])
+}
+
+fn truncation_marker(removed_bytes: usize) -> String {
+    format!("…{} tokens truncated…", approx_tokens(removed_bytes))
+}
+
+const fn approx_tokens(bytes: usize) -> usize {
+    bytes.div_ceil(APPROX_BYTES_PER_TOKEN)
+}
+
 /// A search response (`{results, catalog_revision}`), shown as pretty JSON.
 #[must_use]
 pub fn render_search(body: Value) -> Rendered {
+    let raw = serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string());
+    let (text, truncated) = limit_output(raw, MAX_OUTPUT_TOKENS);
     Rendered {
-        text: serde_json::to_string_pretty(&body).unwrap_or_else(|_| body.to_string()),
+        text,
         is_error: false,
-        structured: Some(body),
+        structured: (!truncated).then_some(body),
     }
 }
 
@@ -154,12 +215,13 @@ pub fn render_search(body: Value) -> Rendered {
 /// declarations.
 #[must_use]
 pub fn render_load(body: &Value) -> Rendered {
-    let text = ["description", "brief"]
+    let raw = ["description", "brief"]
         .iter()
         .filter_map(|field| body.get(field).and_then(Value::as_str).map(str::trim))
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let (text, _) = limit_output(raw, MAX_OUTPUT_TOKENS);
     Rendered {
         text,
         is_error: false,
@@ -180,22 +242,25 @@ pub fn render_unknown_tool(tool: &str) -> Rendered {
 pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
     let response: ExecOutcome = serde_json::from_value(body)?;
     if response.ok {
-        let mut text = match response.result.as_ref() {
+        let mut raw = match response.result.as_ref() {
             Some(result) => serde_json::to_string_pretty(result)?,
             None => "null".to_owned(),
         };
-        append_logs(&mut text, &response.logs);
+        append_logs(&mut raw, &response.logs);
+        let (text, truncated) = limit_output(raw, MAX_OUTPUT_TOKENS);
         return Ok(Rendered {
             text,
             is_error: false,
-            structured: Some(json!({
-                "result": response.result,
-                "logs": response.logs,
-            })),
+            structured: (!truncated).then(|| {
+                json!({
+                    "result": response.result,
+                    "logs": response.logs,
+                })
+            }),
         });
     }
     let failure = response.error.unwrap_or_default();
-    let mut text = if failure.message.is_empty() {
+    let mut raw = if failure.message.is_empty() {
         "Code Mode cell failed".to_owned()
     } else {
         failure.message
@@ -207,9 +272,10 @@ pub fn render_exec(body: Value) -> Result<Rendered, serde_json::Error> {
     .into_iter()
     .flatten()
     {
-        text.push_str(&format!("\n\n{extra}"));
+        raw.push_str(&format!("\n\n{extra}"));
     }
-    append_logs(&mut text, &response.logs);
+    append_logs(&mut raw, &response.logs);
+    let (text, _) = limit_output(raw, MAX_OUTPUT_TOKENS);
     Ok(Rendered::error(text))
 }
 
@@ -271,5 +337,91 @@ mod tests {
     fn renders_loads() {
         let rendered = render_load(&json!({"description": "Slack", "brief": "declare ..."}));
         assert_eq!(rendered.text, "Slack\n\ndeclare ...");
+    }
+
+    #[test]
+    fn limit_output_leaves_within_budget_untouched() {
+        let exact = "a".repeat(10 * APPROX_BYTES_PER_TOKEN);
+        let (out, truncated) = limit_output(exact.clone(), 10);
+        assert!(!truncated);
+        assert_eq!(out, exact);
+    }
+
+    #[test]
+    fn limit_output_truncates_middle_with_nanocode_format() {
+        let input = format!("HEAD\n{}\nTAIL", "x".repeat(400));
+        let (out, truncated) = limit_output(input.clone(), 10);
+        assert!(truncated);
+        assert!(out.starts_with("Warning: truncated output (original token count: 103)\n"));
+        assert!(out.contains("Total output lines: 3\n\n"));
+        assert!(out.contains("HEAD\n"));
+        assert!(out.contains("…93 tokens truncated…"));
+        assert!(out.ends_with("\nTAIL"));
+    }
+
+    #[test]
+    fn limit_output_respects_utf8_boundaries() {
+        let input = "🦀".repeat(50); // 200 bytes
+        let (out, truncated) = limit_output(input, 5); // 20-byte budget
+        assert!(truncated);
+        assert!(out.contains("tokens truncated…"));
+        assert!(out.ends_with("🦀🦀"));
+    }
+
+    #[test]
+    fn render_exec_truncates_huge_output_and_drops_structured() {
+        let huge = "a".repeat(MAX_OUTPUT_TOKENS * APPROX_BYTES_PER_TOKEN + 4_000);
+        let rendered = render_exec(json!({
+            "ok": true,
+            "result": huge,
+            "logs": ["tail-log"],
+        }))
+        .unwrap();
+        assert!(!rendered.is_error);
+        assert!(rendered.structured.is_none());
+        assert!(
+            rendered
+                .text
+                .starts_with("Warning: truncated output (original token count: ")
+        );
+        assert!(rendered.text.contains("tokens truncated…"));
+        assert!(rendered.text.ends_with("tail-log"));
+    }
+
+    #[test]
+    fn render_exec_truncates_huge_error_output() {
+        let huge = "e".repeat(MAX_OUTPUT_TOKENS * APPROX_BYTES_PER_TOKEN + 4_000);
+        let rendered = render_exec(json!({
+            "ok": false,
+            "error": {"message": huge},
+            "logs": ["end-marker"],
+        }))
+        .unwrap();
+        assert!(rendered.is_error);
+        assert!(rendered.structured.is_none());
+        assert!(
+            rendered
+                .text
+                .starts_with("Warning: truncated output (original token count: ")
+        );
+        assert!(rendered.text.ends_with("end-marker"));
+    }
+
+    #[test]
+    fn render_search_and_load_truncate_huge_output() {
+        let huge = "s".repeat(MAX_OUTPUT_TOKENS * APPROX_BYTES_PER_TOKEN + 4_000);
+        let search = render_search(json!({"results": [huge], "catalog_revision": 1}));
+        assert!(search.structured.is_none());
+        assert!(
+            search
+                .text
+                .starts_with("Warning: truncated output (original token count: ")
+        );
+
+        let load = render_load(&json!({"description": "Desc", "brief": huge}));
+        assert!(
+            load.text
+                .starts_with("Warning: truncated output (original token count: ")
+        );
     }
 }
