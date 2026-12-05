@@ -62,7 +62,7 @@ RUN apt-get update \
        | tar -xz --strip-components=1 -C /usr/local/bin uv-x86_64-unknown-linux-gnu/uv
 USER agent
 RUN printf '%s\n' '' '## Python' \
-    '- Python 3.12 and uv are installed. Use `uv venv` and `uv pip install`; system pip refuses installs.' \
+    '- Python 3.14 and uv are installed. Use `uv venv` and `uv pip install`; system pip refuses installs.' \
     >> /home/agent/AGENTS.md
 ```
 
