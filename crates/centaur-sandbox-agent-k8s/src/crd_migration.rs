@@ -447,6 +447,7 @@ fn storage_rewrite_patch(object: &DynamicObject, now: &str) -> Value {
 /// once that version is gone.
 async fn rewrite_owner_references(client: &Client, namespace: &str) -> Result<()> {
     for resource in [
+        ApiResource::erase::<Deployment>(&()),
         ApiResource::erase::<Pod>(&()),
         ApiResource::erase::<Service>(&()),
         ApiResource::erase::<ConfigMap>(&()),

@@ -354,7 +354,7 @@ export const cluster = {
   async sandboxResources(sandboxId: string): Promise<string[]> {
     const out = await kubectl(
       {},
-      'get', 'sandboxes.agents.x-k8s.io,pods,services,networkpolicies',
+      'get', 'sandboxes.agents.x-k8s.io,deployments,pods,services,networkpolicies',
       '-l', `centaur.ai/sandbox-id=${sandboxId}`, '-o', 'name'
     )
     return out.split('\n').filter(Boolean)
