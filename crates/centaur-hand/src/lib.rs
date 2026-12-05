@@ -15,14 +15,11 @@
 
 use std::{
     collections::HashMap,
-    ffi::{CStr, CString},
+    ffi::OsString,
     future::Future,
     io::Read,
     net::SocketAddr,
-    os::{
-        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
@@ -50,6 +47,10 @@ use futures_util::{Stream, StreamExt};
 use nanocode::tools::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, WorkspaceTools,
     contract::{DEFAULT_TOOL_OUTPUT_TOKENS, ToolOutputBody, ToolOutputContent},
+};
+use rustix::{
+    fs::{self as rfs, AtFlags, FileType, Mode, OFlags},
+    io::Errno,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json, value::RawValue};
@@ -464,36 +465,27 @@ fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
 }
 
 fn open_workspace_root(path: &Path) -> Result<OwnedFd> {
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .with_context(|| format!("workspace path contains NUL: {}", path.display()))?;
-    // SAFETY: `cpath` is a valid NUL-terminated path; `O_DIRECTORY | O_CLOEXEC`
-    // opens the canonical workspace root directory without creating a file.
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error())
-            .with_context(|| format!("open workspace root {}", path.display()));
-    }
-    // SAFETY: `fd` is a newly opened descriptor owned by us.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    rfs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("open workspace root {}", path.display()))
 }
 
-fn map_open_error(error: std::io::Error, context: &str) -> (StatusCode, String) {
-    match error.raw_os_error() {
-        Some(libc::ENOENT) => (StatusCode::NOT_FOUND, "file not found".to_owned()),
-        Some(libc::ELOOP) => (
+fn map_fs_error(error: Errno, context: &str) -> (StatusCode, String) {
+    match error {
+        Errno::NOENT => (StatusCode::NOT_FOUND, "file not found".to_owned()),
+        Errno::LOOP => (
             StatusCode::FORBIDDEN,
             "path traverses a symbolic link".to_owned(),
         ),
-        Some(libc::ENOTDIR) => (
+        Errno::NOTDIR => (
             StatusCode::BAD_REQUEST,
             "path component is not a directory".to_owned(),
         ),
-        Some(libc::EISDIR) => (StatusCode::BAD_REQUEST, "path is a directory".to_owned()),
+        Errno::ISDIR => (StatusCode::BAD_REQUEST, "path is a directory".to_owned()),
+        Errno::INVAL => (StatusCode::BAD_REQUEST, format!("{context}: {error}")),
         _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{context}: {error}"),
@@ -506,7 +498,7 @@ fn map_open_error(error: std::io::Error, context: &str) -> (StatusCode, String) 
 fn workspace_relative(
     state: &AppState,
     raw: &str,
-) -> std::result::Result<(PathBuf, Vec<CString>, CString), (StatusCode, String)> {
+) -> std::result::Result<(PathBuf, Vec<OsString>, OsString), (StatusCode, String)> {
     let candidate = Path::new(raw);
     let relative = if candidate.is_absolute() {
         candidate
@@ -524,15 +516,7 @@ fn workspace_relative(
     let mut parts = Vec::new();
     for component in relative.components() {
         match component {
-            Component::Normal(part) => {
-                let cpart = CString::new(part.as_bytes()).map_err(|_| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        "path contains an interior NUL byte".to_owned(),
-                    )
-                })?;
-                parts.push(cpart);
-            }
+            Component::Normal(part) => parts.push(part.to_owned()),
             _ => {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -551,12 +535,11 @@ fn workspace_relative(
     Ok((relative.to_owned(), parts, file_name))
 }
 
-/// Traverse `parents` from `workspace_fd` using `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
-/// When `create` is true, missing directories are created with `mkdirat` before
-/// opening them with `O_NOFOLLOW`.
+/// Traverse `parents` from `workspace_fd` using `openat(..., DIRECTORY | NOFOLLOW)`.
+/// When `create` is true, missing directories are created with `mkdirat` first.
 fn walk_parent_dir(
     workspace_fd: BorrowedFd<'_>,
-    parents: &[CString],
+    parents: &[OsString],
     create: bool,
 ) -> std::result::Result<OwnedFd, (StatusCode, String)> {
     let mut current = workspace_fd.try_clone_to_owned().map_err(|error| {
@@ -565,81 +548,46 @@ fn walk_parent_dir(
             format!("failed to duplicate workspace descriptor: {error}"),
         )
     })?;
+    let dir_mode = Mode::RWXU | Mode::RGRP | Mode::XGRP | Mode::ROTH | Mode::XOTH;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     for part in parents {
-        if create {
-            // SAFETY: `current` is an open directory FD and `part` is NUL-terminated.
-            let rc = unsafe { libc::mkdirat(current.as_raw_fd(), part.as_ptr(), 0o755) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() != Some(libc::EEXIST) {
-                    return Err(map_open_error(err, "failed to create directory"));
-                }
-            }
+        if create
+            && let Err(err) = rfs::mkdirat(&current, part, dir_mode)
+            && err != Errno::EXIST
+        {
+            return Err(map_fs_error(err, "failed to create directory"));
         }
-        // SAFETY: `current` is an open directory FD and `part` is NUL-terminated.
-        // `O_DIRECTORY | O_NOFOLLOW` atomically refuses symlinks and non-dirs.
-        let next = unsafe {
-            libc::openat(
-                current.as_raw_fd(),
-                part.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::ENOTDIR)
-                && fstatat_file_type(&current, part) == Some(libc::S_IFLNK)
+        current = match rfs::openat(&current, part, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOTDIR)
+                if rfs::statat(&current, part, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Symlink) =>
             {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "path traverses a symbolic link".to_owned(),
                 ));
             }
-            return Err(map_open_error(err, "failed to open directory"));
-        }
-        // SAFETY: `next` is a newly opened directory descriptor owned by us.
-        current = unsafe { OwnedFd::from_raw_fd(next) };
+            Err(err) => return Err(map_fs_error(err, "failed to open directory")),
+        };
     }
     Ok(current)
-}
-
-fn fstatat_file_type(dir: &OwnedFd, name: &CStr) -> Option<libc::mode_t> {
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir` is an open directory FD, `name` is NUL-terminated, `stat` is valid.
-    let rc = unsafe {
-        libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &mut stat,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    (rc == 0).then_some(stat.st_mode & libc::S_IFMT)
 }
 
 /// Open a regular file for reading relative to `parent_fd` without following
 /// symlinks and without blocking on FIFOs.
 fn open_regular_file_at(
     parent_fd: &OwnedFd,
-    name: &CStr,
+    name: &OsString,
 ) -> std::result::Result<(std::fs::File, u64), (StatusCode, String)> {
-    // SAFETY: `parent_fd` is an open directory FD and `name` is NUL-terminated.
-    // `O_NONBLOCK` prevents blocking if `name` is a FIFO; `O_NOFOLLOW` refuses symlinks.
-    let fd = unsafe {
-        libc::openat(
-            parent_fd.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(map_open_error(
-            std::io::Error::last_os_error(),
-            "failed to open file",
-        ));
-    }
-    // SAFETY: `fd` is a newly opened descriptor owned by us.
-    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let fd = rfs::openat(
+        parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| map_fs_error(err, "failed to open file"))?;
+    let file = std::fs::File::from(fd);
     let metadata = file.metadata().map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -662,7 +610,7 @@ fn open_regular_file_at(
     Ok((file, len))
 }
 
-fn random_temp_name() -> std::result::Result<CString, (StatusCode, String)> {
+fn random_temp_name() -> std::result::Result<String, (StatusCode, String)> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -679,33 +627,26 @@ fn random_temp_name() -> std::result::Result<CString, (StatusCode, String)> {
         let _ = write!(&mut name, "{byte:02x}");
     }
     name.push_str(".part");
-    Ok(CString::new(name).expect("hex temp name contains no NUL"))
+    Ok(name)
 }
 
 fn create_temp_file_at(
     parent_fd: &OwnedFd,
-    temp_name: &CStr,
+    temp_name: &str,
 ) -> std::result::Result<std::fs::File, (StatusCode, String)> {
-    // SAFETY: `parent_fd` is an open directory FD and `temp_name` is NUL-terminated.
-    let fd = unsafe {
-        libc::openat(
-            parent_fd.as_raw_fd(),
-            temp_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if fd < 0 {
-        return Err((
+    let fd = rfs::openat(
+        parent_fd,
+        temp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+    .map_err(|err| {
+        (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!(
-                "failed to create temporary file: {}",
-                std::io::Error::last_os_error()
-            ),
-        ));
-    }
-    // SAFETY: `fd` is a newly opened descriptor owned by us.
-    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+            format!("failed to create temporary file: {err}"),
+        )
+    })?;
+    Ok(std::fs::File::from(fd))
 }
 
 /// Streams a `ReaderStream` while holding the transfer concurrency permit and
@@ -782,7 +723,7 @@ async fn get_file(State(state): State<Arc<AppState>>, Query(query): Query<FileQu
 /// directory descriptor if the upload is aborted or fails.
 struct TempFileGuard {
     parent_fd: Arc<OwnedFd>,
-    name: Option<CString>,
+    name: Option<String>,
 }
 
 impl TempFileGuard {
@@ -794,8 +735,7 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(name) = self.name.take() {
-            // SAFETY: `parent_fd` is an open directory FD and `name` is NUL-terminated.
-            let _ = unsafe { libc::unlinkat(self.parent_fd.as_raw_fd(), name.as_ptr(), 0) };
+            let _ = rfs::unlinkat(&self.parent_fd, &name, AtFlags::empty());
         }
     }
 }
@@ -832,7 +772,9 @@ async fn put_file(
     let target_check = target_name.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let parent_fd = walk_parent_dir(state_for_open.workspace_fd.as_fd(), &parents, true)?;
-        if fstatat_file_type(&parent_fd, &target_check) == Some(libc::S_IFDIR) {
+        if rfs::statat(&parent_fd, &target_check, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)
+        {
             return Err((StatusCode::BAD_REQUEST, "path is a directory".to_owned()));
         }
         let temp_name = random_temp_name()?;
@@ -904,21 +846,7 @@ async fn put_file(
 
     let rename_parent = Arc::clone(&parent_fd);
     let rename_result = tokio::task::spawn_blocking(move || {
-        // SAFETY: `rename_parent` is the verified open directory FD; both names
-        // are NUL-terminated single path components with no `/`.
-        let rc = unsafe {
-            libc::renameat(
-                rename_parent.as_raw_fd(),
-                temp_name.as_ptr(),
-                rename_parent.as_raw_fd(),
-                target_name.as_ptr(),
-            )
-        };
-        if rc < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
+        rfs::renameat(&rename_parent, &temp_name, &rename_parent, &target_name)
     })
     .await;
     match rename_result {
