@@ -153,6 +153,11 @@ pub enum ChatDestination {
         kind: GithubThreadKind,
         review_comment_id: Option<u64>,
     },
+    /// A Lark/Feishu conversation thread (`lark:<chat_id>[:<root_id>]`).
+    Lark {
+        chat_id: String,
+        root_id: Option<String>,
+    },
 }
 
 /// Whether a GitHub thread maps to an issue or a pull request.
@@ -173,13 +178,14 @@ impl GithubThreadKind {
 
 impl ChatDestination {
     /// The platform identifier surfaced to the agent (`slack` / `discord` /
-    /// `linear` / `github`).
+    /// `linear` / `github` / `lark`).
     pub fn platform(&self) -> &'static str {
         match self {
             Self::Slack { .. } => "slack",
             Self::Discord { .. } => "discord",
             Self::Linear { .. } => "linear",
             Self::Github { .. } => "github",
+            Self::Lark { .. } => "lark",
         }
     }
 
@@ -255,6 +261,17 @@ impl ChatDestination {
                     "[chat surface: GitHub · {subject} {owner}/{repo}#{number}{review_comment}. \
                      Centaur posts your reply as a comment on this GitHub thread automatically — do not repost it with `gh`. \
                      GitHub replies are markdown comments with no file-upload surface; share artifacts inline or as a link.]"
+                )
+            }
+            Self::Lark { chat_id, root_id } => {
+                let root = root_id
+                    .as_deref()
+                    .map(|id| format!(" · thread {id}"))
+                    .unwrap_or_default();
+                format!(
+                    "[chat surface: Lark · chat {chat_id}{root}. \
+                     Centaur delivers your reply to this Lark thread automatically. \
+                     Lark replies are markdown messages with no built-in upload connector; share artifacts inline or as a link.]"
                 )
             }
         }
@@ -335,6 +352,20 @@ impl ThreadKey {
                 agent_session_id: agent_session_id
                     .filter(|s| !s.is_empty())
                     .map(ToOwned::to_owned),
+            });
+        }
+        if let Some(rest) = key.strip_prefix("lark:") {
+            let segments = rest.split(':').map(str::trim).collect::<Vec<_>>();
+            let (chat_id, root_id) = match segments.as_slice() {
+                [chat_id] if !chat_id.is_empty() => (*chat_id, None),
+                [chat_id, root_id] if !chat_id.is_empty() => {
+                    (*chat_id, (!root_id.is_empty()).then_some(*root_id))
+                }
+                _ => return None,
+            };
+            return Some(ChatDestination::Lark {
+                chat_id: chat_id.to_owned(),
+                root_id: root_id.map(ToOwned::to_owned),
             });
         }
         let parts = key.split(':').collect::<Vec<_>>();
@@ -864,6 +895,50 @@ mod tests {
             .unwrap()
             .context_line();
         assert!(github_issue.contains("issue 0xSplits/centaur#12"));
+
+        let lark = ThreadKey::parse("lark:oc_group_1:om_root_1")
+            .unwrap()
+            .chat_destination()
+            .unwrap()
+            .context_line();
+        assert!(lark.contains("Lark"));
+        assert!(lark.contains("oc_group_1"));
+        assert!(lark.contains("thread om_root_1"));
+    }
+
+    // Validates Lark thread-key parsing for group threads, openDM placeholders, and rejection of malformed keys.
+    #[test]
+    fn chat_destination_parses_lark_keys_and_rejects_malformed_shapes() {
+        assert_eq!(
+            ThreadKey::parse("lark:oc_group_1:om_root_1")
+                .unwrap()
+                .chat_destination(),
+            Some(ChatDestination::Lark {
+                chat_id: "oc_group_1".to_owned(),
+                root_id: Some("om_root_1".to_owned()),
+            })
+        );
+        assert_eq!(
+            ThreadKey::parse("lark:ou_alice:")
+                .unwrap()
+                .chat_destination(),
+            Some(ChatDestination::Lark {
+                chat_id: "ou_alice".to_owned(),
+                root_id: None,
+            })
+        );
+        assert!(
+            ThreadKey::parse("lark::om_root_1")
+                .unwrap()
+                .chat_destination()
+                .is_none()
+        );
+        assert!(
+            ThreadKey::parse("lark:oc_1:om_1:extra")
+                .unwrap()
+                .chat_destination()
+                .is_none()
+        );
     }
 
     #[test]

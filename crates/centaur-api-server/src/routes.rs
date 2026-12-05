@@ -58,9 +58,9 @@ use crate::{
         AppendMessagesRequest, AppendMessagesResponse, CreateSessionRequest, CreateSessionResponse,
         DiscordThreadContext, EmitWorkflowEventRequest, EventsQuery, ExecuteSessionRequest,
         ExecuteSessionResponse, GithubThreadContext, InterruptSessionExecutionRequest,
-        InterruptSessionExecutionResponse, LinearThreadContext, ListWorkflowRunsQuery,
-        OnHarnessConflict, SessionContextResponse, SessionSseEvent, SlackThreadContext,
-        stream_error_sse,
+        InterruptSessionExecutionResponse, LarkThreadContext, LinearThreadContext,
+        ListWorkflowRunsQuery, OnHarnessConflict, SessionContextResponse, SessionSseEvent,
+        SlackThreadContext, stream_error_sse,
     },
 };
 
@@ -704,7 +704,7 @@ async fn get_session_context(
         .map(ChatDestination::platform)
         .unwrap_or("unknown")
         .to_owned();
-    let (slack, discord, linear, github) = match destination {
+    let (slack, discord, linear, github, lark) = match destination {
         Some(ChatDestination::Slack {
             channel_id,
             thread_ts,
@@ -713,6 +713,7 @@ async fn get_session_context(
                 channel_id,
                 thread_ts,
             }),
+            None,
             None,
             None,
             None,
@@ -730,6 +731,7 @@ async fn get_session_context(
             }),
             None,
             None,
+            None,
         ),
         Some(ChatDestination::Linear {
             issue_id,
@@ -743,6 +745,7 @@ async fn get_session_context(
                 comment_id,
                 agent_session_id,
             }),
+            None,
             None,
         ),
         Some(ChatDestination::Github {
@@ -762,8 +765,16 @@ async fn get_session_context(
                 kind: kind.as_str().to_owned(),
                 review_comment_id,
             }),
+            None,
         ),
-        None => (None, None, None, None),
+        Some(ChatDestination::Lark { chat_id, root_id }) => (
+            None,
+            None,
+            None,
+            None,
+            Some(LarkThreadContext { chat_id, root_id }),
+        ),
+        None => (None, None, None, None, None),
     };
     let title = match runtime.session_title(&thread_key).await {
         Ok(title) => title,
@@ -784,6 +795,7 @@ async fn get_session_context(
         discord,
         linear,
         github,
+        lark,
     }))
 }
 

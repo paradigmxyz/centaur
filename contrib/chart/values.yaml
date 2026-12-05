@@ -1145,6 +1145,29 @@ discordbot:
   extraEnv: {}
   resources: {}
 
+# Lark / Feishu chat ingress — forwards to the api-rs control plane (:8080) over an
+# outbound WebSocket long connection. Off by default; needs a Lark/Feishu self-built app
+# and explicit chat/DM allowlists. Always exactly one replica (singleton WS connection).
+larkbot:
+  enabled: false
+  image:
+    repository: centaur-larkbot
+    tag: latest
+    pullPolicy: Always
+  # Open-platform domain: "lark" (open.larksuite.com), "feishu" (open.feishu.cn), or an https:// origin.
+  domain: lark
+  userName: centaur
+  # Comma/space-separated Lark group chat IDs (oc_*). Fail-closed when empty.
+  chatAllowlist: ""
+  # Comma/space-separated Lark user open IDs (ou_*) permitted to DM the bot. Fail-closed when empty.
+  dmAllowlist: ""
+  # Optional sender open IDs allowed inside allowlisted group chats; empty admits all group members.
+  userAllowlist: ""
+  streamAnswers: true
+  downloadAttachments: true
+  extraEnv: {}
+  resources: {}
+
 # Microsoft Teams chat ingress. Forwards Teams Bot Framework activities to the
 # api-rs control plane (:8080) and renders session events back to Teams. Off by
 # default; needs a Teams app registration and Bot Framework endpoint routing.

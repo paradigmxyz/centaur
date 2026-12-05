@@ -7191,6 +7191,14 @@ fn session_context_for_thread(thread_key: &ThreadKey) -> Option<serde_json::Map<
             }
             ("github", github)
         }
+        ChatDestination::Lark { chat_id, root_id } => {
+            let mut lark = serde_json::Map::new();
+            lark.insert("chat_id".to_owned(), Value::String(chat_id));
+            if let Some(root_id) = root_id {
+                lark.insert("root_id".to_owned(), Value::String(root_id));
+            }
+            ("lark", lark)
+        }
     };
     context.insert(platform_key.to_owned(), Value::Object(block));
     Some(context)
@@ -10283,6 +10291,32 @@ mod tests {
         let note = content[0]["text"].as_str().unwrap();
         assert!(note.contains("Discord"));
         assert!(note.contains("222"));
+        assert_eq!(content[1]["text"], "hi");
+    }
+
+    // Validates Lark turns attach structured `session_context.lark` metadata and prepend the Lark chat-surface note.
+    #[test]
+    fn input_line_with_session_context_adds_lark_thread_context_and_surface_note() {
+        let thread_key = ThreadKey::parse("lark:oc_group_1:om_root_1").unwrap();
+        let trace = SessionTraceContext::new(None, None);
+
+        let line = input_line_with_session_context(
+            &thread_key,
+            &trace,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
+        );
+        let value: Value = serde_json::from_str(&line).unwrap();
+
+        assert_eq!(value["session_context"]["platform"], "lark");
+        assert_eq!(value["session_context"]["lark"]["chat_id"], "oc_group_1");
+        assert_eq!(value["session_context"]["lark"]["root_id"], "om_root_1");
+        assert!(value["session_context"].get("slack").is_none());
+
+        let content = value["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        let note = content[0]["text"].as_str().unwrap();
+        assert!(note.contains("Lark"));
+        assert!(note.contains("oc_group_1"));
         assert_eq!(content[1]["text"], "hi");
     }
 
