@@ -13,7 +13,7 @@ import { Hono, type Context } from "hono";
 import pg from "pg";
 import {
   authorAssociationFromRaw,
-  isCommentAuthorAllowed,
+  resolveCommentAuthorAllowed,
 } from "./authorization";
 import { handleBodyMention } from "./body-mention";
 import { backgroundWaitUntil, requestContext, waitUntil } from "./context";
@@ -240,7 +240,26 @@ async function handleMessage(
   // write-capable sandbox and posts its transcript back, so an untrusted
   // commenter must not be able to steer it (or read its tool output). Gates both
   // mentions (execute) and follow-up context (append). Fails closed.
-  if (!isCommentAuthorAllowed(message.raw, options)) {
+  const authorAllowed = await resolveCommentAuthorAllowed(
+    message.raw,
+    options,
+    async (lookup) => {
+      const params = {
+        owner: lookup.owner,
+        repo: lookup.repo,
+        comment_id: lookup.commentId,
+      };
+      if (lookup.kind === "review") {
+        const { data } =
+          await input.prManagerCtx.octokit.rest.pulls.getReviewComment(params);
+        return data;
+      }
+      const { data } =
+        await input.prManagerCtx.octokit.rest.issues.getComment(params);
+      return data;
+    },
+  );
+  if (!authorAllowed) {
     traceLog(options, "githubbot_unauthorized_author_skipped", undefined, {
       association: authorAssociationFromRaw(message.raw) ?? "unknown",
       message_id: message.id,
