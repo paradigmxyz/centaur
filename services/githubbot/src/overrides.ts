@@ -13,6 +13,12 @@
  * (fable/opus/sonnet/haiku) which expands to the full id.
  */
 
+import {
+  CLAUDE_MODEL_ALIASES,
+  HARNESS_FLAGS,
+  MODEL_SHORTCUTS,
+} from "@centaur/model-catalog";
+
 export type MessageOverrides = {
   cleanedText: string;
   harnessType?: string;
@@ -24,32 +30,6 @@ export type StickyProviderResolution = {
   provider?: string;
   update?: string | null;
 };
-
-// Flag name -> HarnessType wire value (serde lowercase of the Rust enum).
-const HARNESS_FLAGS: Record<string, string> = {
-  amp: "amp",
-  claude: "claudecode",
-  "claude-code": "claudecode",
-  claudecode: "claudecode",
-  codex: "codex",
-};
-
-// Claude model aliases, usable both as bare flags (--opus) and as --model
-// values (--model opus). Bare-flag form also implies the claude-code harness.
-const CLAUDE_MODEL_ALIASES: Record<string, string> = {
-  fable: "claude-fable-5-2",
-  haiku: "claude-haiku-5-5",
-  opus: "claude-opus-5-5",
-  sonnet: "claude-sonnet-5-5",
-};
-
-const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
-  Object.fromEntries(
-    Object.entries(CLAUDE_MODEL_ALIASES).map(([alias, model]) => [
-      alias,
-      { harnessType: "claudecode", model },
-    ]),
-  );
 
 const MODEL_FLAG_PATTERN = /(?:^|\s)--model[=\s]+([A-Za-z0-9._/-]+)(?=\s|$)/i;
 const PROVIDER_FLAG_PATTERN =

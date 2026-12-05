@@ -727,6 +727,7 @@ dependencies = [
  "active-record-encryption",
  "base64 0.23.1",
  "bcrypt",
+ "centaur-session-core",
  "chrono",
  "chrono-tz",
  "garde",
@@ -2333,6 +2334,7 @@ version = "0.1.0"
 dependencies = [
  "allocative",
  "base64 0.23.1",
+ "centaur-session-core",
  "clap",
  "image",
  "libc",

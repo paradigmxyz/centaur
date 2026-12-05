@@ -18,6 +18,7 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
     pnpm install --filter linearbot --prod --frozen-lockfile
 
 COPY services/linearbot/ services/linearbot/
+COPY harness/catalog.json harness/catalog.json
 WORKDIR /repo/services/linearbot
 
 EXPOSE 3001

@@ -27,61 +27,6 @@ use crate::{
 const TOOLS: &str = "read,bash,edit,write,codemode";
 /// Thinking level for turns without a per-turn override.
 const DEFAULT_THINKING_LEVEL: &str = "medium";
-/// Models Centaur supports on Pi: the Claude and GPT models the chat ingresses
-/// offer, plus Gemini models. Each needs its provider's `api_key` credential.
-/// Gemini models missing from Pi's bundled catalog are declared in the
-/// sandbox's `~/.pi/agent/models.json` (see `services/sandbox/entrypoint.sh`).
-const MODELS: &[(&str, &str)] = &[
-    ("anthropic", "claude-fable-5"),
-    ("anthropic", "claude-fable-5-1"),
-    ("anthropic", "claude-fable-5-2"),
-    ("anthropic", "claude-haiku-4-5"),
-    ("anthropic", "claude-haiku-5-5"),
-    ("anthropic", "claude-opus-4-7"),
-    ("anthropic", "claude-opus-4-8"),
-    ("anthropic", "claude-opus-5"),
-    ("anthropic", "claude-opus-5-5"),
-    ("anthropic", "claude-sonnet-4-6"),
-    ("anthropic", "claude-sonnet-5"),
-    ("anthropic", "claude-sonnet-5-5"),
-    ("google", "gemini-2.5-flash"),
-    ("google", "gemini-2.5-flash-lite"),
-    ("google", "gemini-2.5-pro"),
-    ("google", "gemini-3-flash-preview"),
-    ("google", "gemini-3.1-flash-lite"),
-    ("google", "gemini-3.1-flash-lite-preview"),
-    ("google", "gemini-3.1-pro-preview"),
-    ("google", "gemini-3.1-pro-preview-customtools"),
-    ("google", "gemini-3.5-flash"),
-    ("google", "gemini-3.5-flash-lite"),
-    ("google", "gemini-3.6-flash"),
-    ("google", "gemini-3.7-flash"),
-    ("google", "gemini-3.8-flash"),
-    ("google", "gemini-4-argon"),
-    ("google", "gemini-4-carbon"),
-    ("google", "gemini-4-hydrogen"),
-    ("google", "gemini-4-neon"),
-    ("google", "gemini-flash-latest"),
-    ("google", "gemini-flash-lite-latest"),
-    ("google", "gemini-pro-latest"),
-    ("openai", "gpt-5.4"),
-    ("openai", "gpt-5.4-mini"),
-    ("openai", "gpt-5.4-nano"),
-    ("openai", "gpt-5.4-pro"),
-    ("openai", "gpt-5.5"),
-    ("openai", "gpt-5.5-pro"),
-    ("openai", "gpt-5.6-luna"),
-    ("openai", "gpt-5.6-sol"),
-    ("openai", "gpt-5.6-terra"),
-    ("openai", "gpt-6-astra"),
-    ("openai", "gpt-6-luna"),
-    ("openai", "gpt-6-sol"),
-    ("openai", "gpt-6.1-sol"),
-    ("openai", "gpt-6.1-terra"),
-    ("openai", "gpt-6.2-astra"),
-    ("openai", "gpt-6.2-sol"),
-];
-const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Default)]
 pub struct PiHarness;
@@ -268,12 +213,12 @@ pub(crate) fn session_id(state: &ThreadState) -> String {
     )
 }
 
-/// Accepts `provider/id` or a bare `id` from [`MODELS`]. Pi itself also
-/// fuzzy-matches, which would make a typo silently run some other model.
+/// Accepts `provider/id` or a bare `id` from the canonical catalog's Pi models.
+/// Pi itself also fuzzy-matches, which would make a typo silently run some other model.
 fn check_model(model: &str) -> std::result::Result<(), String> {
-    if MODELS
-        .iter()
-        .any(|(provider, id)| model == *id || model == format!("{provider}/{id}"))
+    if centaur_session_core::catalog::catalog()
+        .pi_models()
+        .any(|(provider, id)| model == id || model == format!("{provider}/{id}"))
     {
         return Ok(());
     }
@@ -299,12 +244,7 @@ pub(crate) fn message_text(input: &[UserInput]) -> String {
 }
 
 pub(crate) fn thinking_level(requested: &str) -> Option<&'static str> {
-    let level = requested.trim().to_ascii_lowercase();
-    let level = if level == "none" { "off" } else { &level };
-    THINKING_LEVELS
-        .iter()
-        .copied()
-        .find(|candidate| *candidate == level)
+    centaur_session_core::catalog::catalog().wire_reasoning_for_harness("pi", requested)
 }
 
 impl HarnessServer for PiHarness {

@@ -7,7 +7,9 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-import { BOT_MODELS, BOT_THINKING_LEVELS, type BotThinkingLevel } from "./api";
+import { useModelCatalog } from "@/lib/model-catalog";
+
+import type { BotThinkingLevel } from "./api";
 
 const DEFAULT_OPTION = "__default__";
 
@@ -24,8 +26,14 @@ export function BotModelFields({
   onModelChange: (model: string | null) => void;
   onThinkingLevelChange: (level: BotThinkingLevel | null) => void;
 }) {
+  const { data: catalog } = useModelCatalog();
+  const botModels = (catalog?.models ?? []).filter((m) => m.botRecommended);
+  // `bots.thinking_level` excludes `minimal` (migration 0005).
+  const thinkingLevels = (catalog?.reasoningLevels ?? []).filter((r) => r.id !== "minimal");
   const hasCustomModel =
-    model !== null && !BOT_MODELS.some((option) => option.value === model);
+    model !== null && !botModels.some((option) => option.id === model);
+  const hasCustomThinking =
+    thinkingLevel !== null && !thinkingLevels.some((level) => level.id === thinkingLevel);
 
   return (
     <div className="grid gap-4 sm:grid-cols-2">
@@ -45,10 +53,10 @@ export function BotModelFields({
                 <span className="font-mono">{model}</span>
               </SelectItem>
             )}
-            {BOT_MODELS.map((option) => (
-              <SelectItem key={option.value} value={option.value}>
-                <span>{option.label}</span>
-                <span className="font-mono text-xs text-muted-foreground">{option.value}</span>
+            {botModels.map((option) => (
+              <SelectItem key={`${option.provider}/${option.id}`} value={option.id}>
+                <span>{option.displayName}</span>
+                <span className="font-mono text-xs text-muted-foreground">{option.id}</span>
               </SelectItem>
             ))}
           </SelectContent>
@@ -72,9 +80,12 @@ export function BotModelFields({
           </SelectTrigger>
           <SelectContent>
             <SelectItem value={DEFAULT_OPTION}>Default (brain default)</SelectItem>
-            {BOT_THINKING_LEVELS.map((level) => (
-              <SelectItem key={level.value} value={level.value}>
-                {level.label}
+            {hasCustomThinking && (
+              <SelectItem value={thinkingLevel}>{thinkingLevel}</SelectItem>
+            )}
+            {thinkingLevels.map((level) => (
+              <SelectItem key={level.id} value={level.id}>
+                {level.displayName}
               </SelectItem>
             ))}
           </SelectContent>

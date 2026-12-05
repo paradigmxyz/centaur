@@ -18,6 +18,7 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store,sharing=locked \
     pnpm install --filter githubbot --prod --frozen-lockfile
 
 COPY services/githubbot/ services/githubbot/
+COPY harness/catalog.json harness/catalog.json
 WORKDIR /repo/services/githubbot
 
 EXPOSE 3001
