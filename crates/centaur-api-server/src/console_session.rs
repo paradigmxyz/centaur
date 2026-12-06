@@ -173,6 +173,24 @@ async fn console_me(
     let admin = user.admin;
     let active = user.status == ConsoleUserStatus::Active;
     let api_clients_enabled = crate::console::api_clients_enabled();
+    let bots = if admin {
+        true
+    } else if active {
+        match state.console_session_db() {
+            Ok(pool) => {
+                match centaur_console_db::areas::bots::is_any_bot_editor(&pool, user.id).await {
+                    Ok(is_editor) => is_editor,
+                    Err(error) => {
+                        tracing::warn!(error = %error, user_id = user.id, "failed to check bot editor membership");
+                        false
+                    }
+                }
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     let body = json!({
         "data": {
             "user": {
@@ -191,6 +209,7 @@ async fn console_me(
             "nav": {
                 "control": admin,
                 "principals": admin,
+                "bots": bots,
                 "roles": admin,
                 "secrets": admin,
                 "credentials": admin,

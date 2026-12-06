@@ -454,6 +454,16 @@ pub async fn is_bot_editor(pool: &PgPool, bot_id: i64, user_id: i64) -> Result<b
     Ok(exists)
 }
 
+/// Whether `user_id` is listed as an editor of at least one bot.
+pub async fn is_any_bot_editor(pool: &PgPool, user_id: i64) -> Result<bool> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.bot_editors WHERE user_id = $1)")
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(exists)
+}
+
 pub async fn show_bot(pool: &PgPool, ident: &str) -> BotResult<BotPayload> {
     let row = find_bot_by_ident(pool, ident)
         .await?

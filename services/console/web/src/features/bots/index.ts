@@ -1,3 +1,5 @@
+import { Bot } from "lucide-react";
+
 import type { FeatureModule } from "@/app/types";
 
 const bots: FeatureModule = {
@@ -8,7 +10,18 @@ const bots: FeatureModule = {
     { path: "/console/bots/:id", lazy: () => import("./pages/BotDetail").then((m) => ({ Component: m.default })) },
   ],
   controlTabs: [
-    { id: "bots", label: "Bots", to: "/console/bots", order: 15, visible: (me) => me.acting_admin },
+    { id: "bots", label: "Bots", to: "/console/bots", order: 15, visible: (me) => me.acting_admin && me.nav.bots },
+  ],
+  nav: [
+    {
+      id: "bots",
+      label: "Bots",
+      to: "/console/bots",
+      icon: Bot,
+      placement: "group",
+      order: 35,
+      visible: (me) => !me.acting_admin && me.nav.bots,
+    },
   ],
 };
 
