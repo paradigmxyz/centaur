@@ -80,7 +80,7 @@ function PrincipalDetail() {
         </div>
       </div>
 
-      <DefaultBotSection principal={principal} />
+      <DefaultBotSection key={principal.default_bot_id ?? "none"} principal={principal} />
       <SlackPermissionsSection principal={principal} />
       <SandboxAccessSection principal={principal} />
       <RolesSection principal={principal} />

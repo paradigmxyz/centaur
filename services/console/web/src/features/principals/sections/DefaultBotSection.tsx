@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 
@@ -23,22 +23,21 @@ export function DefaultBotSection({ principal }: SectionProps) {
   const [selected, setSelected] = useState<string>(principal.default_bot_id ?? NONE_VALUE);
   const [saving, setSaving] = useState(false);
 
-  useEffect(() => {
-    setSelected(principal.default_bot_id ?? NONE_VALUE);
-  }, [principal.default_bot_id]);
-
   if (principal.kind === "bot") {
     return null;
   }
 
   const options = bots.filter((bot) => bot.enabled || bot.id === principal.default_bot_id);
-  const dirty = (selected === NONE_VALUE ? null : selected) !== principal.default_bot_id;
+  const currentBot = principal.default_bot_id
+    ? bots.find((bot) => bot.id === principal.default_bot_id)
+    : undefined;
+  const nextBotId = selected === NONE_VALUE ? null : selected;
+  const dirty = nextBotId !== principal.default_bot_id;
 
   async function onSubmit(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
     try {
-      const nextBotId = selected === NONE_VALUE ? null : selected;
       await updatePrincipalDefaultBot(queryClient, principal.id, nextBotId);
       toast.success(nextBotId ? "Updated default bot." : "Cleared default bot.");
     } catch (error) {
@@ -78,13 +77,13 @@ export function DefaultBotSection({ principal }: SectionProps) {
               <code className="font-mono">nanocode</code> sessions for this principal. Sessions keep
               this principal&apos;s permissions and secrets.
             </p>
-            {principal.default_bot && (
+            {currentBot && (
               <p className="text-xs">
                 <Link
-                  to={`/console/bots/${principal.default_bot.id}`}
+                  to={`/console/bots/${currentBot.id}`}
                   className="text-primary hover:underline"
                 >
-                  Open {principal.default_bot.name} →
+                  Open {currentBot.name} →
                 </Link>
               </p>
             )}

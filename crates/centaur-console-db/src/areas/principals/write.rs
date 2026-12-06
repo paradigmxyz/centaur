@@ -295,9 +295,6 @@ impl PrincipalDraft {
     }
 }
 
-/// The record's own validations. A taken `foreign_id` needs the database, so it
-/// is merged with the field rules; a reserved prefix short-circuits the query as
-/// it always did.
 async fn resolve_default_bot_id(
     conn: &mut PgConnection,
     draft: &mut PrincipalDraft,
@@ -335,6 +332,9 @@ async fn resolve_default_bot_id(
     Ok(())
 }
 
+/// The record's own validations. A taken `foreign_id` needs the database, so it
+/// is merged with the field rules; a reserved prefix short-circuits the query as
+/// it always did.
 async fn validate_principal(conn: &mut PgConnection, draft: &mut PrincipalDraft) -> Result<()> {
     let mut validation = Validation::new();
 

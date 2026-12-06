@@ -17,6 +17,7 @@ import { errorMessage } from "@/lib/api";
 
 import { createBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
+import { AccessModeFields, SlackAppFields } from "../bot-slack-fields";
 
 function slugify(value: string): string {
   return value
@@ -209,52 +210,16 @@ function BotNew() {
                 Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
                 <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
               </p>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <Label htmlFor="bot-slack-app-id">Slack App ID</Label>
-                  <Input
-                    id="bot-slack-app-id"
-                    required
-                    className="font-mono"
-                    placeholder="A0123456789"
-                    value={slackAppId}
-                    onChange={(e) => setSlackAppId(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="bot-slack-user-id">Slack Bot User ID</Label>
-                  <Input
-                    id="bot-slack-user-id"
-                    required
-                    className="font-mono"
-                    placeholder="U0123456789"
-                    value={slackBotUserId}
-                    onChange={(e) => setSlackBotUserId(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="bot-slack-token">Bot User OAuth Token</Label>
-                  <Input
-                    id="bot-slack-token"
-                    type="password"
-                    required
-                    placeholder="xoxb-..."
-                    value={slackBotToken}
-                    onChange={(e) => setSlackBotToken(e.target.value)}
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <Label htmlFor="bot-slack-secret">Signing Secret</Label>
-                  <Input
-                    id="bot-slack-secret"
-                    type="password"
-                    required
-                    placeholder="Signing secret"
-                    value={slackSigningSecret}
-                    onChange={(e) => setSlackSigningSecret(e.target.value)}
-                  />
-                </div>
-              </div>
+              <SlackAppFields
+                idPrefix="bot-slack"
+                values={{ slackAppId, slackBotUserId, slackBotToken, slackSigningSecret }}
+                onChange={(patch) => {
+                  if (patch.slackAppId !== undefined) setSlackAppId(patch.slackAppId);
+                  if (patch.slackBotUserId !== undefined) setSlackBotUserId(patch.slackBotUserId);
+                  if (patch.slackBotToken !== undefined) setSlackBotToken(patch.slackBotToken);
+                  if (patch.slackSigningSecret !== undefined) setSlackSigningSecret(patch.slackSigningSecret);
+                }}
+              />
 
               <div className="space-y-3 border-t pt-4">
                 <div>
@@ -263,48 +228,15 @@ function BotNew() {
                     Choose whether anyone in Slack can mention this bot, or only principals holding one of the selected roles.
                   </p>
                 </div>
-                <div className="flex gap-4">
-                  <label className="flex items-center gap-2 text-sm">
-                    <input
-                      type="radio"
-                      name="access-mode"
-                      checked={accessMode === "everyone"}
-                      onChange={() => setAccessMode("everyone")}
-                    />
-                    Everyone in Slack
-                  </label>
-                  <label className="flex items-center gap-2 text-sm">
-                    <input
-                      type="radio"
-                      name="access-mode"
-                      checked={accessMode === "roles"}
-                      onChange={() => setAccessMode("roles")}
-                    />
-                    Principals with specific roles
-                  </label>
-                </div>
-
-                {accessMode === "roles" && (
-                  <div className="space-y-2 rounded-md border p-3">
-                    {roles.length === 0 ? (
-                      <p className="text-xs text-muted-foreground">No roles found. Create a role first or allow everyone.</p>
-                    ) : (
-                      roles.map((role) => (
-                        <label key={role.id} className="flex items-center gap-2 text-sm">
-                          <input
-                            type="checkbox"
-                            checked={selectedRoleIds.includes(role.id)}
-                            onChange={() => toggleRole(role.id)}
-                          />
-                          <span>{role.name || role.foreign_id || role.id}</span>
-                          {role.foreign_id && (
-                            <span className="font-mono text-xs text-muted-foreground">({role.foreign_id})</span>
-                          )}
-                        </label>
-                      ))
-                    )}
-                  </div>
-                )}
+                <AccessModeFields
+                  radioName="access-mode"
+                  accessMode={accessMode}
+                  onAccessModeChange={setAccessMode}
+                  roles={roles}
+                  selectedRoleIds={selectedRoleIds}
+                  onToggleRole={toggleRole}
+                  emptyRolesMessage="No roles found. Create a role first or allow everyone."
+                />
               </div>
             </div>
           )}

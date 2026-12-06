@@ -19,6 +19,7 @@ import { errorMessage } from "@/lib/api";
 
 import { deleteBot, updateBot, useBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
+import { AccessModeFields, SlackAppFields } from "../bot-slack-fields";
 
 export default function BotDetailPage() {
   const { id = "" } = useParams();
@@ -95,8 +96,8 @@ function BotDetail() {
     const secret = slackSigningSecret.trim();
     try {
       await updateBot(qc, bot.id, {
-        slack_app_id: slackAppId.trim() || null,
-        slack_bot_user_id: slackBotUserId.trim() || null,
+        slack_app_id: slackAppId.trim(),
+        slack_bot_user_id: slackBotUserId.trim(),
         ...(token ? { slack_bot_token: token } : {}),
         ...(secret ? { slack_signing_secret: secret } : {}),
       });
@@ -205,61 +206,26 @@ function BotDetail() {
                 </Button>
               }
               title="Disconnect Slack app?"
-              description="Removes the Slack app credentials from this bot. It can still be used as a default bot on principals."
+              description="Removes the Slack app credentials and its dedicated principal from this bot. It can still be used as a default bot on principals."
               confirmLabel="Disconnect"
               onConfirm={onDisconnectSlack}
             />
           )}
         </div>
         <form onSubmit={onSaveSlack} className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-app-id">Slack App ID</Label>
-              <Input
-                id="slack-app-id"
-                required
-                className="font-mono"
-                placeholder="A0123456789"
-                value={slackAppId}
-                onChange={(e) => setSlackAppId(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-bot-user-id">Slack Bot User ID</Label>
-              <Input
-                id="slack-bot-user-id"
-                required
-                className="font-mono"
-                placeholder="U0123456789"
-                value={slackBotUserId}
-                onChange={(e) => setSlackBotUserId(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-bot-token">Bot User OAuth Token</Label>
-              <Input
-                id="slack-bot-token"
-                type="password"
-                required={!hasSlackApp}
-                placeholder={hasSlackApp ? "•••••••• (saved, paste to rotate)" : "xoxb-..."}
-                value={slackBotToken}
-                onChange={(e) => setSlackBotToken(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="slack-signing-secret">Signing Secret</Label>
-              <Input
-                id="slack-signing-secret"
-                type="password"
-                required={!hasSlackApp}
-                placeholder={hasSlackApp ? "•••••••• (saved, paste to rotate)" : "Signing secret"}
-                value={slackSigningSecret}
-                onChange={(e) => setSlackSigningSecret(e.target.value)}
-              />
-            </div>
-          </div>
+          <SlackAppFields
+            idPrefix="slack"
+            hasSaved={hasSlackApp}
+            values={{ slackAppId, slackBotUserId, slackBotToken, slackSigningSecret }}
+            onChange={(patch) => {
+              if (patch.slackAppId !== undefined) setSlackAppId(patch.slackAppId);
+              if (patch.slackBotUserId !== undefined) setSlackBotUserId(patch.slackBotUserId);
+              if (patch.slackBotToken !== undefined) setSlackBotToken(patch.slackBotToken);
+              if (patch.slackSigningSecret !== undefined) setSlackSigningSecret(patch.slackSigningSecret);
+            }}
+          />
           <div className="flex items-center justify-between gap-2">
-            {bot.slack_app_id ? (
+            {hasSlackApp && bot.slack_app_id ? (
               <a
                 href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
                 target="_blank"
@@ -327,46 +293,16 @@ function BotDetail() {
 
             {hasSlackApp && (
               <div className="space-y-2">
-              <Label>Invokable by</Label>
-              <div className="flex gap-4">
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="radio"
-                    name="edit-access-mode"
-                    checked={accessMode === "everyone"}
-                    onChange={() => setAccessMode("everyone")}
-                  />
-                  Everyone in Slack
-                </label>
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="radio"
-                    name="edit-access-mode"
-                    checked={accessMode === "roles"}
-                    onChange={() => setAccessMode("roles")}
-                  />
-                  Principals with specific roles
-                </label>
+                <Label>Invokable by</Label>
+                <AccessModeFields
+                  radioName="edit-access-mode"
+                  accessMode={accessMode}
+                  onAccessModeChange={setAccessMode}
+                  roles={roles}
+                  selectedRoleIds={selectedRoleIds}
+                  onToggleRole={toggleRole}
+                />
               </div>
-              {accessMode === "roles" && (
-                <div className="space-y-2 rounded-md border p-3">
-                  {roles.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">No roles configured.</p>
-                  ) : (
-                    roles.map((role) => (
-                      <label key={role.id} className="flex items-center gap-2 text-sm">
-                        <input
-                          type="checkbox"
-                          checked={selectedRoleIds.includes(role.id)}
-                          onChange={() => toggleRole(role.id)}
-                        />
-                        <span>{role.name || role.foreign_id || role.id}</span>
-                      </label>
-                    ))
-                  )}
-                </div>
-              )}
-            </div>
             )}
 
             <label className="flex items-center gap-2 text-sm">

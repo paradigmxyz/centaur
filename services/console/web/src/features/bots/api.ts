@@ -114,6 +114,7 @@ export async function updateBot(qc: QueryClient, id: string, data: UpdateBotPayl
   const res = await api.patch<DataEnvelope<Bot>>(`${base}/${id}`, { data });
   qc.setQueryData(botKeys.detail(id), res);
   await qc.invalidateQueries({ queryKey: botKeys.lists() });
+  await qc.invalidateQueries({ queryKey: ["principals"] });
   return res.data;
 }
 

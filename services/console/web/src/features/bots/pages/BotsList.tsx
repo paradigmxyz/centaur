@@ -32,7 +32,7 @@ const columns: Column<Bot>[] = [
     header: "Principal",
     className: "font-mono text-[13px] whitespace-nowrap",
     cell: (bot) =>
-      bot.principal_id && bot.principal_foreign_id ? (
+      bot.principal_id ? (
         <Link to={`/console/principals/${bot.principal_id}`} className={linkClass}>
           {bot.principal_foreign_id}
         </Link>

@@ -327,10 +327,10 @@ pub trait SystemPromptSource: Send + Sync {
     }
 
     /// Optional default bot runtime config attached to a principal (by
-    /// `foreign_id`) for `nanocode` sessions.
+    /// `prn_...` OID or `foreign_id`) for `nanocode` sessions.
     async fn principal_default_bot_config(
         &self,
-        _principal_foreign_id: &str,
+        _principal_id: &str,
     ) -> Result<Option<BotBrainConfig>, String> {
         Ok(None)
     }

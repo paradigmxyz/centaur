@@ -141,9 +141,7 @@ pub struct BotSessionRuntime {
     pub slug: String,
     pub name: String,
     pub principal_id: Option<i64>,
-    pub principal_oid: Option<String>,
     pub principal_foreign_id: Option<String>,
-    pub has_slack_app: bool,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,
@@ -291,8 +289,8 @@ fn validate_thinking_level(level: Option<&str>, errors: &mut FieldErrors) {
     }
 }
 
-fn validate_required_field(field: &'static str, value: &str, errors: &mut FieldErrors) {
-    if value.trim().is_empty() {
+fn require_present<T>(field: &'static str, value: &Option<T>, errors: &mut FieldErrors) {
+    if value.is_none() {
         errors.add(field, "can't be blank");
     }
 }
@@ -301,25 +299,77 @@ fn bot_principal_foreign_id(slug: &str) -> String {
     format!("bot-{slug}")
 }
 
-/// Resolve a bot path identifier (`bot_...` OID or slug).
-pub async fn find_bot_by_ident(pool: &PgPool, ident: &str) -> Result<Option<BotRow>> {
+fn principal_foreign_id_for(slug: &str, principal: Option<&PrincipalBrief>) -> String {
+    principal
+        .and_then(|p| p.foreign_id.clone())
+        .unwrap_or_else(|| bot_principal_foreign_id(slug))
+}
+
+async fn ensure_bot_principal_free<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    slug: &str,
+    errors: &mut FieldErrors,
+) -> Result<String> {
+    let foreign_id = bot_principal_foreign_id(slug);
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM public.principals WHERE foreign_id = $1")
+            .bind(&foreign_id)
+            .fetch_optional(executor)
+            .await?;
+    if existing.is_some() {
+        errors.add("slug", "principal foreign_id already exists");
+    }
+    Ok(foreign_id)
+}
+
+async fn create_bot_principal_in_tx(
+    tx: &mut PgConnection,
+    foreign_id: String,
+    name: &str,
+    actor_id: i64,
+) -> BotResult<i64> {
+    let principal_write = PrincipalWrite {
+        foreign_id: Some(foreign_id),
+        name: Some(Some(format!("Bot {name}"))),
+        kind: Some(Some("bot".to_owned())),
+        ..PrincipalWrite::default()
+    };
+    let principal = create_principal_in_tx(tx, &principal_write, actor_id)
+        .await
+        .map_err(|error| {
+            BotError::Internal(format!("failed to create bot principal: {error:?}"))
+        })?;
+    Ok(principal.id)
+}
+
+async fn find_bot_by_ident_with<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    ident: &str,
+    for_update: bool,
+) -> Result<Option<BotRow>> {
     let ident = ident.trim();
+    let lock = if for_update { " FOR UPDATE" } else { "" };
     if let Some(id) = BotModel::decode_oid(ident) {
         return sqlx::query_as::<_, BotRow>(&format!(
-            "SELECT {BOT_COLUMNS} FROM public.bots WHERE id = $1"
+            "SELECT {BOT_COLUMNS} FROM public.bots WHERE id = $1{lock}"
         ))
         .bind(id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await
         .map_err(Into::into);
     }
     sqlx::query_as::<_, BotRow>(&format!(
-        "SELECT {BOT_COLUMNS} FROM public.bots WHERE slug = $1"
+        "SELECT {BOT_COLUMNS} FROM public.bots WHERE slug = $1{lock}"
     ))
     .bind(ident)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(Into::into)
+}
+
+/// Resolve a bot path identifier (`bot_...` OID or slug).
+pub async fn find_bot_by_ident(pool: &PgPool, ident: &str) -> Result<Option<BotRow>> {
+    find_bot_by_ident_with(pool, ident, false).await
 }
 
 /// Resolve and decrypt the Slack bot token for an enabled bot identified by
@@ -397,26 +447,10 @@ pub async fn create_bot(
     validate_model(model.as_deref(), &mut errors);
     validate_thinking_level(thinking_level.as_deref(), &mut errors);
     if has_slack {
-        validate_required_field(
-            "slack_app_id",
-            slack_app_id.as_deref().unwrap_or(""),
-            &mut errors,
-        );
-        validate_required_field(
-            "slack_bot_user_id",
-            slack_bot_user_id.as_deref().unwrap_or(""),
-            &mut errors,
-        );
-        validate_required_field(
-            "slack_bot_token",
-            slack_bot_token.as_deref().unwrap_or(""),
-            &mut errors,
-        );
-        validate_required_field(
-            "slack_signing_secret",
-            slack_signing_secret.as_deref().unwrap_or(""),
-            &mut errors,
-        );
+        require_present("slack_app_id", &slack_app_id, &mut errors);
+        require_present("slack_bot_user_id", &slack_bot_user_id, &mut errors);
+        require_present("slack_bot_token", &slack_bot_token, &mut errors);
+        require_present("slack_signing_secret", &slack_signing_secret, &mut errors);
     }
 
     let existing_slug: Option<i64> =
@@ -428,17 +462,11 @@ pub async fn create_bot(
         errors.add("slug", "has already been taken");
     }
 
-    let foreign_id = bot_principal_foreign_id(&slug);
-    if has_slack {
-        let existing_principal: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM public.principals WHERE foreign_id = $1")
-                .bind(&foreign_id)
-                .fetch_optional(pool)
-                .await?;
-        if existing_principal.is_some() {
-            errors.add("slug", "principal foreign_id already exists");
-        }
-    }
+    let foreign_id = if has_slack {
+        Some(ensure_bot_principal_free(pool, &slug, &mut errors).await?)
+    } else {
+        None
+    };
 
     let allowed_role_ids = validate_role_ids(pool, &input.allowed_role_ids, &mut errors).await?;
 
@@ -457,21 +485,11 @@ pub async fn create_bot(
 
     let now = timestamp::now();
     let mut tx = pool.begin().await?;
-    let principal_id = if has_slack {
-        let principal_write = PrincipalWrite {
-            foreign_id: Some(foreign_id.clone()),
-            name: Some(Some(format!("Bot {name}"))),
-            kind: Some(Some("bot".to_owned())),
-            ..PrincipalWrite::default()
-        };
-        let principal = create_principal_in_tx(&mut tx, &principal_write, created_by)
-            .await
-            .map_err(|error| {
-                BotError::Internal(format!("failed to create bot principal: {error:?}"))
-            })?;
-        Some(principal.id)
-    } else {
-        None
+    let principal_id = match foreign_id {
+        Some(foreign_id) => {
+            Some(create_bot_principal_in_tx(&mut tx, foreign_id, &name, created_by).await?)
+        }
+        None => None,
     };
     let row = sqlx::query_as::<_, BotRow>(&format!(
         "INSERT INTO public.bots (
@@ -505,29 +523,6 @@ pub async fn create_bot(
     show_bot(pool, &BotModel::oid(row.id)).await
 }
 
-async fn find_bot_by_ident_for_update(
-    conn: &mut PgConnection,
-    ident: &str,
-) -> Result<Option<BotRow>> {
-    let ident = ident.trim();
-    if let Some(id) = BotModel::decode_oid(ident) {
-        return sqlx::query_as::<_, BotRow>(&format!(
-            "SELECT {BOT_COLUMNS} FROM public.bots WHERE id = $1 FOR UPDATE"
-        ))
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(Into::into);
-    }
-    sqlx::query_as::<_, BotRow>(&format!(
-        "SELECT {BOT_COLUMNS} FROM public.bots WHERE slug = $1 FOR UPDATE"
-    ))
-    .bind(ident)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(Into::into)
-}
-
 pub async fn update_bot(
     pool: &PgPool,
     ident: &str,
@@ -535,7 +530,7 @@ pub async fn update_bot(
     actor_id: i64,
 ) -> BotResult<BotPayload> {
     let mut tx = pool.begin().await?;
-    let existing = find_bot_by_ident_for_update(&mut tx, ident)
+    let existing = find_bot_by_ident_with(&mut *tx, ident, true)
         .await?
         .ok_or_else(|| BotError::NotFound("Bot not found".to_owned()))?;
 
@@ -593,46 +588,31 @@ pub async fn update_bot(
         Some(value) => clean_optional(value),
         None => existing.slack_bot_user_id.clone(),
     };
-    let new_token = input.slack_bot_token.map(clean_optional);
-    let new_secret = input.slack_signing_secret.map(clean_optional);
+    // Distinguish explicit `null` (clear) from an empty/omitted secret string
+    // (keep the stored encrypted value when staying connected).
+    let resolve_secret = |incoming: Option<Option<String>>,
+                          stored: &Option<String>|
+     -> BotResult<Option<String>> {
+        match incoming {
+            Some(None) => Ok(None),
+            Some(Some(raw)) if !raw.trim().is_empty() => Ok(Some(encryption::encrypt(raw.trim())?)),
+            _ => Ok(stored.clone()),
+        }
+    };
+    let slack_bot_token = resolve_secret(input.slack_bot_token, &existing.slack_bot_token)?;
+    let slack_signing_secret =
+        resolve_secret(input.slack_signing_secret, &existing.slack_signing_secret)?;
 
-    let disconnecting_slack = slack_app_id.is_none()
-        && slack_bot_user_id.is_none()
-        && !matches!(new_token, Some(Some(_)))
-        && !matches!(new_secret, Some(Some(_)));
-
-    let (slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret) =
-        if disconnecting_slack {
-            (None, None, None, None)
-        } else {
-            validate_required_field(
-                "slack_app_id",
-                slack_app_id.as_deref().unwrap_or(""),
-                &mut errors,
-            );
-            validate_required_field(
-                "slack_bot_user_id",
-                slack_bot_user_id.as_deref().unwrap_or(""),
-                &mut errors,
-            );
-            let token = match new_token {
-                Some(Some(plaintext)) => Some(encryption::encrypt(&plaintext)?),
-                Some(None) => None,
-                None => existing.slack_bot_token.clone(),
-            };
-            let secret = match new_secret {
-                Some(Some(plaintext)) => Some(encryption::encrypt(&plaintext)?),
-                Some(None) => None,
-                None => existing.slack_signing_secret.clone(),
-            };
-            if token.is_none() {
-                errors.add("slack_bot_token", "can't be blank");
-            }
-            if secret.is_none() {
-                errors.add("slack_signing_secret", "can't be blank");
-            }
-            (slack_app_id, slack_bot_user_id, token, secret)
-        };
+    let has_slack = slack_app_id.is_some()
+        || slack_bot_user_id.is_some()
+        || slack_bot_token.is_some()
+        || slack_signing_secret.is_some();
+    if has_slack {
+        require_present("slack_app_id", &slack_app_id, &mut errors);
+        require_present("slack_bot_user_id", &slack_bot_user_id, &mut errors);
+        require_present("slack_bot_token", &slack_bot_token, &mut errors);
+        require_present("slack_signing_secret", &slack_signing_secret, &mut errors);
+    }
 
     let enabled = input.enabled.unwrap_or(existing.enabled);
 
@@ -641,37 +621,22 @@ pub async fn update_bot(
         None => None,
     };
 
-    let needs_principal = slack_app_id.is_some() && existing.principal_id.is_none();
-    let foreign_id = bot_principal_foreign_id(&existing.slug);
-    if needs_principal {
-        let existing_principal: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM public.principals WHERE foreign_id = $1")
-                .bind(&foreign_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        if existing_principal.is_some() {
-            errors.add("slug", "principal foreign_id already exists");
-        }
-    }
+    let new_principal_foreign_id = if has_slack && existing.principal_id.is_none() {
+        Some(ensure_bot_principal_free(&mut *tx, &existing.slug, &mut errors).await?)
+    } else {
+        None
+    };
 
     if !errors.is_empty() {
         return Err(BotError::Validation(errors));
     }
 
     let now = timestamp::now();
-    let principal_id = if needs_principal {
-        let principal_write = PrincipalWrite {
-            foreign_id: Some(foreign_id),
-            name: Some(Some(format!("Bot {name}"))),
-            kind: Some(Some("bot".to_owned())),
-            ..PrincipalWrite::default()
-        };
-        let principal = create_principal_in_tx(&mut tx, &principal_write, actor_id)
-            .await
-            .map_err(|error| {
-                BotError::Internal(format!("failed to create bot principal: {error:?}"))
-            })?;
-        Some(principal.id)
+    let retired_principal_id = (!has_slack).then_some(existing.principal_id).flatten();
+    let principal_id = if !has_slack {
+        None
+    } else if let Some(foreign_id) = new_principal_foreign_id {
+        Some(create_bot_principal_in_tx(&mut tx, foreign_id, &name, actor_id).await?)
     } else {
         existing.principal_id
     };
@@ -710,6 +675,14 @@ pub async fn update_bot(
     .execute(&mut *tx)
     .await?;
 
+    if let Some(old_principal_id) = retired_principal_id {
+        delete_principal_in_tx(&mut tx, old_principal_id)
+            .await
+            .map_err(|error| {
+                BotError::Internal(format!("failed to delete bot principal: {error:?}"))
+            })?;
+    }
+
     if let Some(role_ids) = replace_roles {
         replace_allowed_roles(&mut tx, existing.id, &role_ids, now).await?;
     }
@@ -742,12 +715,7 @@ pub async fn delete_bot(pool: &PgPool, ident: &str) -> BotResult<()> {
 pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime>> {
     let rows: Vec<BotRow> = sqlx::query_as(&format!(
         "SELECT {BOT_COLUMNS} FROM public.bots
-         WHERE enabled = true
-           AND principal_id IS NOT NULL
-           AND slack_app_id IS NOT NULL
-           AND slack_bot_user_id IS NOT NULL
-           AND slack_bot_token IS NOT NULL
-           AND slack_signing_secret IS NOT NULL
+         WHERE enabled = true AND slack_app_id IS NOT NULL
          ORDER BY id ASC"
     ))
     .fetch_all(pool)
@@ -780,10 +748,8 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
         let Ok(signing_secret) = encryption::decrypt(&encrypted_secret) else {
             continue;
         };
-        let principal = principals.get(&principal_id);
-        let principal_foreign_id = principal
-            .and_then(|p| p.foreign_id.clone())
-            .unwrap_or_else(|| bot_principal_foreign_id(&row.slug));
+        let principal_foreign_id =
+            principal_foreign_id_for(&row.slug, principals.get(&principal_id));
         out.push(BotSlackRuntime {
             id: BotModel::oid(row.id),
             slug: row.slug,
@@ -815,24 +781,16 @@ async fn hydrate_bot_runtime(pool: &PgPool, row: BotRow) -> Result<BotSessionRun
     .bind(row.id)
     .fetch_all(pool)
     .await?;
-    let principal_foreign_id = row.principal_id.map(|_| {
-        principal
-            .and_then(|p| p.foreign_id)
-            .unwrap_or_else(|| bot_principal_foreign_id(&row.slug))
-    });
-    let has_slack_app = row.slack_app_id.is_some()
-        && row.slack_bot_user_id.is_some()
-        && row.slack_bot_token.is_some()
-        && row.slack_signing_secret.is_some();
+    let principal_foreign_id = row
+        .principal_id
+        .map(|_| principal_foreign_id_for(&row.slug, principal.as_ref()));
     Ok(BotSessionRuntime {
         id: row.id,
         oid: BotModel::oid(row.id),
         slug: row.slug,
         name: row.name,
         principal_id: row.principal_id,
-        principal_oid: row.principal_id.map(PrincipalModel::oid),
         principal_foreign_id,
-        has_slack_app,
         system_prompt: row.system_prompt,
         model: row.model,
         thinking_level: row.thinking_level,
@@ -859,35 +817,41 @@ pub async fn find_bot_runtime_by_slug(
     hydrate_bot_runtime(pool, row).await.map(Some)
 }
 
-/// Look up the enabled default bot configured on the principal with
-/// `foreign_id`, if any. Used for `nanocode` sessions so channels/principals
-/// can run a bot's prompt, model, and thinking level without needing a
-/// dedicated Slack app identity.
-pub async fn find_default_bot_for_principal_foreign_id(
+/// Look up the enabled default bot configured on a principal identified by
+/// `prn_...` OID or `foreign_id`, if any. Used for `nanocode` sessions so
+/// channels/principals can run a bot's prompt, model, and thinking level
+/// without needing a dedicated Slack app identity.
+pub async fn find_default_bot_for_principal(
     pool: &PgPool,
-    principal_foreign_id: &str,
+    principal_ident: &str,
 ) -> Result<Option<BotSessionRuntime>> {
-    let foreign_id = principal_foreign_id.trim();
-    if foreign_id.is_empty() {
+    let ident = principal_ident.trim();
+    if ident.is_empty() {
         return Ok(None);
     }
-    let Some(row): Option<BotRow> = sqlx::query_as(
-        "SELECT b.id, b.slug, b.name, b.description, b.principal_id, b.system_prompt, \
-                b.model, b.thinking_level, b.access_mode, b.slack_app_id, b.slack_bot_user_id, \
-                b.slack_bot_token, b.slack_signing_secret, b.enabled, b.created_by_id, \
-                b.created_at, b.updated_at
-         FROM public.principals p
-         JOIN public.bots b ON b.id = p.default_bot_id
-         WHERE p.foreign_id = $1
-           AND b.enabled = true",
-    )
-    .bind(foreign_id)
-    .fetch_optional(pool)
-    .await?
-    else {
-        return Ok(None);
+    let row: Option<BotRow> = if let Some(id) = PrincipalModel::decode_oid(ident) {
+        sqlx::query_as(&format!(
+            "SELECT {BOT_COLUMNS} FROM public.bots
+             WHERE enabled = true
+               AND id = (SELECT default_bot_id FROM public.principals WHERE id = $1)"
+        ))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT {BOT_COLUMNS} FROM public.bots
+             WHERE enabled = true
+               AND id = (SELECT default_bot_id FROM public.principals WHERE foreign_id = $1)"
+        ))
+        .bind(ident)
+        .fetch_optional(pool)
+        .await?
     };
-    hydrate_bot_runtime(pool, row).await.map(Some)
+    match row {
+        Some(row) => hydrate_bot_runtime(pool, row).await.map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Resolve the Console roles held by the Slack acting user's `slack_dm` principal
@@ -1041,11 +1005,9 @@ async fn hydrate_payloads(pool: &PgPool, rows: Vec<BotRow>) -> Result<Vec<BotPay
         .into_iter()
         .map(|row| {
             let principal = row.principal_id.and_then(|pid| principals.get(&pid));
-            let principal_foreign_id = row.principal_id.map(|_| {
-                principal
-                    .and_then(|p| p.foreign_id.clone())
-                    .unwrap_or_else(|| bot_principal_foreign_id(&row.slug))
-            });
+            let principal_foreign_id = row
+                .principal_id
+                .map(|_| principal_foreign_id_for(&row.slug, principal));
             let principal_name = principal.and_then(|p| p.name.clone());
             BotPayload {
                 id: BotModel::oid(row.id),
