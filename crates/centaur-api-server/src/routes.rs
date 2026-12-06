@@ -837,11 +837,27 @@ async fn execute_session(
             },
         )
         .await?;
+    let model = execution
+        .metadata
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_owned);
+    let reasoning = execution
+        .metadata
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reasoning| !reasoning.is_empty())
+        .map(str::to_owned);
     Ok(Json(ExecuteSessionResponse {
         ok: true,
         execution_id: execution.execution_id,
         thread_key: execution.thread_key,
         status: execution.status.to_string(),
+        model,
+        reasoning,
     }))
 }
 

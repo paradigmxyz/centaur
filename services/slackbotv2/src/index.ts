@@ -2580,6 +2580,7 @@ async function syncThreadMessageToSession(
     return
   }
 
+  let responseContextParams: Parameters<typeof buildSlackResponseContextBlock>[0] | undefined
   let responseContextBlock: SlackContextBlock | undefined
   let stoppedBeforeExecute = false
   try {
@@ -2592,7 +2593,24 @@ async function syncThreadMessageToSession(
           || (input.proactive === true && proactiveMuted(latest))
         return !stoppedBeforeExecute
       },
-      onExecutionStarted: commitExecutionStarted,
+      onExecutionStarted: async execution => {
+        // Prefer the effective model/reasoning reported by the API/brain over
+        // pre-execution estimates (e.g. principal default bots or brain defaults).
+        if (responseContextParams && (execution.model || execution.reasoning)) {
+          const execModel = execution.model?.trim() || undefined
+          const execReasoning = execution.reasoning?.trim() || undefined
+          responseContextBlock = buildSlackResponseContextBlock({
+            ...responseContextParams,
+            model: execModel ?? responseContextParams.model,
+            reasoning: execReasoning ?? responseContextParams.reasoning,
+            provider:
+              execModel && execModel !== responseContextParams.model
+                ? undefined
+                : responseContextParams.provider
+          })
+        }
+        await commitExecutionStarted(execution)
+      },
       onMessagesAppended: commitMessagesAppended,
       onSessionCreated: async outcome => {
         const fallbackNotice = personaFallbackNotice(
@@ -2654,7 +2672,7 @@ async function syncThreadMessageToSession(
             resolved_harness_type: harnessType
           })
         }
-        responseContextBlock = buildSlackResponseContextBlock({
+        responseContextParams = {
           harnessType,
           metadataEnabled: includeResponseMetadata,
           provider: personaModel ? undefined : resolvedProvider,
@@ -2665,7 +2683,8 @@ async function syncThreadMessageToSession(
             input.options.responseServiceTierEnabled === true && (personaModel || !resolvedProvider || resolvedProvider === 'openai')
               ? defaultServiceTierForHarness(harnessType)
               : undefined
-        })
+        }
+        responseContextBlock = buildSlackResponseContextBlock(responseContextParams)
       },
       onSessionRestarted: handleSessionRestarted
     })

@@ -370,6 +370,10 @@ pub struct TurnSubmitted {
     pub created: bool,
     #[serde(default)]
     pub steered: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
 }
 
 /// A thread's unfinished turns: one running turn, if any, and its queue.
@@ -622,6 +626,8 @@ mod tests {
                 status: "queued".to_owned(),
                 created: true,
                 steered: false,
+                model: None,
+                reasoning: None,
             }
         );
 
