@@ -11,6 +11,23 @@ use super::{
 };
 use crate::model::{self, ConsoleModel};
 
+/// Summary of a principal's default bot.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct DefaultBotSummary {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DefaultBotSummaryPayload {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
 /// A principal with the permissions and roles every payload needs.
 #[derive(Clone, Debug)]
 pub struct PrincipalView {
@@ -19,6 +36,7 @@ pub struct PrincipalView {
     /// Role permissions of every assigned role, ordered by permission id.
     pub role_permissions: Vec<super::PermissionRow>,
     pub roles: Vec<RoleRow>,
+    pub default_bot: Option<DefaultBotSummary>,
 }
 
 /// A role with its direct Slack channel permissions.
@@ -96,11 +114,23 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
         .fetch_all(pool)
         .await?
     };
+    let default_bot = match row.default_bot_id {
+        Some(bot_id) => {
+            sqlx::query_as::<_, DefaultBotSummary>(
+                "SELECT id, slug, name, enabled FROM public.bots WHERE id = $1",
+            )
+            .bind(bot_id)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => None,
+    };
     Ok(PrincipalView {
         row,
         direct_permissions,
         role_permissions,
         roles,
+        default_bot,
     })
 }
 
@@ -175,6 +205,7 @@ pub struct PrincipalPayload {
     pub sandbox_sessions_read_enabled: bool,
     pub sandbox_workflows_read_enabled: bool,
     pub sandbox_workflows_write_enabled: bool,
+    pub default_bot_id: Option<String>,
     #[serde(with = "crate::timestamp::primitive")]
     pub created_at: PrimitiveDateTime,
     #[serde(with = "crate::timestamp::primitive")]
@@ -197,6 +228,7 @@ impl From<&PrincipalView> for PrincipalPayload {
             sandbox_sessions_read_enabled: view.row.sandbox_sessions_read_enabled,
             sandbox_workflows_read_enabled: view.row.sandbox_workflows_read_enabled,
             sandbox_workflows_write_enabled: view.row.sandbox_workflows_write_enabled,
+            default_bot_id: view.row.default_bot_id.map(model::Bot::oid),
             created_at: view.row.created_at,
             updated_at: view.row.updated_at,
         }
@@ -214,6 +246,7 @@ pub struct ConsolePrincipalPayload {
     pub principal: PrincipalPayload,
     pub kind: String,
     pub slack_user_id: Option<String>,
+    pub default_bot: Option<DefaultBotSummaryPayload>,
     pub roles: Vec<super::RoleSummaryPayload>,
     pub inherited_slack_channel_permissions: Vec<super::PermissionPayload>,
 }
@@ -223,6 +256,15 @@ pub fn console_principal_payload(view: &PrincipalView) -> ConsolePrincipalPayloa
         principal: PrincipalPayload::from(view),
         kind: view.row.kind.clone(),
         slack_user_id: view.row.slack_user_id.clone(),
+        default_bot: view
+            .default_bot
+            .as_ref()
+            .map(|bot| DefaultBotSummaryPayload {
+                id: model::Bot::oid(bot.id),
+                slug: bot.slug.clone(),
+                name: bot.name.clone(),
+                enabled: bot.enabled,
+            }),
         roles: view.roles.iter().map(role_summary).collect(),
         inherited_slack_channel_permissions: permissions_payload(&view.role_permissions, true),
     }

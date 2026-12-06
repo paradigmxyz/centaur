@@ -52,10 +52,14 @@ struct CreateBotBody {
     access_mode: String,
     #[serde(default)]
     allowed_role_ids: Vec<String>,
-    slack_app_id: String,
-    slack_bot_user_id: String,
-    slack_bot_token: String,
-    slack_signing_secret: String,
+    #[serde(default)]
+    slack_app_id: Option<String>,
+    #[serde(default)]
+    slack_bot_user_id: Option<String>,
+    #[serde(default)]
+    slack_bot_token: Option<String>,
+    #[serde(default)]
+    slack_signing_secret: Option<String>,
     #[serde(default = "default_enabled")]
     enabled: bool,
 }
@@ -84,14 +88,14 @@ struct UpdateBotBody {
     access_mode: Option<String>,
     #[serde(default)]
     allowed_role_ids: Option<Vec<String>>,
-    #[serde(default)]
-    slack_app_id: Option<String>,
-    #[serde(default)]
-    slack_bot_user_id: Option<String>,
-    #[serde(default)]
-    slack_bot_token: Option<String>,
-    #[serde(default)]
-    slack_signing_secret: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    slack_app_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    slack_bot_user_id: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    slack_bot_token: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    slack_signing_secret: Option<Option<String>>,
     #[serde(default)]
     enabled: Option<bool>,
 }
@@ -190,6 +194,7 @@ async fn create_handler(
 
 async fn update_handler(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Path(id): Path<String>,
     ConsoleData(body): ConsoleData<UpdateBotBody>,
 ) -> Result<Response, ConsoleError> {
@@ -215,6 +220,7 @@ async fn update_handler(
             slack_signing_secret: body.slack_signing_secret,
             enabled: body.enabled,
         },
+        user.id,
     )
     .await
     .map_err(map_bot_error)?;

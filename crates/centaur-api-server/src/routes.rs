@@ -678,6 +678,25 @@ async fn create_or_get_session(
             }
         },
     };
+    if outcome.session.harness_type == centaur_session_core::HarnessType::Nanocode
+        && bot_model.is_none()
+        && bot_thinking_level.is_none()
+        && let Some(principal) = outcome.session.iron_control_principal.as_deref()
+        && let Ok(pool) = state.console_db()
+        && let Some(default_bot) =
+            centaur_console_db::areas::bots::find_default_bot_for_principal_foreign_id(
+                &pool, principal,
+            )
+            .await
+            .map_err(|error| {
+                ApiError::Internal(format!(
+                    "failed to load default bot for principal {principal:?}: {error}"
+                ))
+            })?
+    {
+        bot_model = default_bot.model;
+        bot_thinking_level = default_bot.thinking_level;
+    }
     let persona_model =
         bot_model.or_else(|| runtime.persona_model(&outcome.session).map(str::to_owned));
     Ok(Json(CreateSessionResponse {
@@ -886,11 +905,12 @@ enum SessionTarget<'a> {
 
 struct AdmittedBotCaller {
     bot: centaur_console_db::areas::bots::BotSessionRuntime,
+    principal_foreign_id: String,
 }
 
 impl AdmittedBotCaller {
     fn principal_foreign_id(&self) -> &str {
-        &self.bot.principal_foreign_id
+        &self.principal_foreign_id
     }
 }
 
@@ -926,7 +946,13 @@ impl<'a> SessionTarget<'a> {
         };
         self.admit_ingress_only(caller)?;
         let bot = admit_slack_bot(state, slug, thread_key, metadata).await?;
-        Ok(Some(AdmittedBotCaller { bot }))
+        let principal_foreign_id = bot.principal_foreign_id.clone().ok_or_else(|| {
+            ApiError::BotAccessDenied(format!("bot {slug:?} does not have a Slack app configured"))
+        })?;
+        Ok(Some(AdmittedBotCaller {
+            bot,
+            principal_foreign_id,
+        }))
     }
 
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
@@ -961,6 +987,11 @@ async fn admit_slack_bot(
     if !bot.enabled {
         return Err(ApiError::BotAccessDenied(format!(
             "bot {bot_slug:?} is disabled"
+        )));
+    }
+    if !bot.has_slack_app || bot.principal_foreign_id.is_none() {
+        return Err(ApiError::BotAccessDenied(format!(
+            "bot {bot_slug:?} does not have a Slack app configured"
         )));
     }
     let slack_team_id = metadata_str(metadata, "slack_team_id");

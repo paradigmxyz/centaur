@@ -49,8 +49,9 @@ function BotDetail() {
     bot.allowed_roles.map((r) => r.id),
   );
   const [enabled, setEnabled] = useState(bot.enabled);
-  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id);
-  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id);
+  const hasSlackApp = Boolean(bot.slack_app_id);
+  const [slackAppId, setSlackAppId] = useState(bot.slack_app_id ?? "");
+  const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id ?? "");
   const [slackBotToken, setSlackBotToken] = useState("");
   const [slackSigningSecret, setSlackSigningSecret] = useState("");
   const [saving, setSaving] = useState(false);
@@ -94,8 +95,8 @@ function BotDetail() {
     const secret = slackSigningSecret.trim();
     try {
       await updateBot(qc, bot.id, {
-        slack_app_id: slackAppId.trim(),
-        slack_bot_user_id: slackBotUserId.trim(),
+        slack_app_id: slackAppId.trim() || null,
+        slack_bot_user_id: slackBotUserId.trim() || null,
         ...(token ? { slack_bot_token: token } : {}),
         ...(secret ? { slack_signing_secret: secret } : {}),
       });
@@ -105,6 +106,28 @@ function BotDetail() {
     } finally {
       setSlackBotToken("");
       setSlackSigningSecret("");
+      setSavingSlack(false);
+    }
+  }
+
+  async function onDisconnectSlack() {
+    setSavingSlack(true);
+    setError(null);
+    try {
+      await updateBot(qc, bot.id, {
+        slack_app_id: null,
+        slack_bot_user_id: null,
+        slack_bot_token: null,
+        slack_signing_secret: null,
+      });
+      setSlackAppId("");
+      setSlackBotUserId("");
+      setSlackBotToken("");
+      setSlackSigningSecret("");
+      toast.success("Slack app disconnected.");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
       setSavingSlack(false);
     }
   }
@@ -124,19 +147,29 @@ function BotDetail() {
       <BackLink to="/console/bots">Bots</BackLink>
       <PageHeader
         title={bot.name}
-        subtitle={`@${bot.slug} · Principal ${bot.principal_foreign_id}`}
+        subtitle={
+          bot.principal_foreign_id
+            ? `@${bot.slug} · Principal ${bot.principal_foreign_id}`
+            : `@${bot.slug} · Inherits caller principal`
+        }
         actions={
           <div className="flex items-center gap-2">
             <Badge variant={bot.enabled ? "outline" : "secondary"}>
               {bot.enabled ? "Enabled" : "Disabled"}
             </Badge>
-            <Button variant="outline" asChild>
-              <Link to={`/console/principals/${bot.principal_id}`}>Manage permissions →</Link>
-            </Button>
+            {bot.principal_id && (
+              <Button variant="outline" asChild>
+                <Link to={`/console/principals/${bot.principal_id}`}>Manage permissions →</Link>
+              </Button>
+            )}
             <ConfirmDialog
               trigger={<Button variant="destructive">Delete</Button>}
               title={`Delete ${bot.name}?`}
-              description={`This removes the bot and its dedicated principal (${bot.principal_foreign_id}).`}
+              description={
+                bot.principal_foreign_id
+                  ? `This removes the bot and its dedicated principal (${bot.principal_foreign_id}).`
+                  : "This removes the bot and clears it from any principals using it as their default."
+              }
               confirmLabel="Delete bot"
               destructive
               onConfirm={onDelete}
@@ -148,11 +181,35 @@ function BotDetail() {
       {error && <ErrorAlert>{error}</ErrorAlert>}
 
       <Card className="p-6 space-y-4">
-        <div>
-          <h2 className="text-base font-semibold">Slack App</h2>
-          <p className="text-sm text-muted-foreground">
-            Webhook path: <code className="font-mono">/api/webhooks/slack/bots/{bot.slug}</code>
-          </p>
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2 className="text-base font-semibold">Slack App (optional)</h2>
+            <p className="text-sm text-muted-foreground">
+              {hasSlackApp ? (
+                <>
+                  Webhook path: <code className="font-mono">/api/webhooks/slack/bots/{bot.slug}</code>
+                </>
+              ) : (
+                <>
+                  No dedicated Slack app connected. Assign this bot as a default on any principal, or
+                  fill in Slack app credentials below to give it its own Slack identity.
+                </>
+              )}
+            </p>
+          </div>
+          {hasSlackApp && (
+            <ConfirmDialog
+              trigger={
+                <Button type="button" variant="outline" size="sm" disabled={savingSlack}>
+                  Disconnect
+                </Button>
+              }
+              title="Disconnect Slack app?"
+              description="Removes the Slack app credentials from this bot. It can still be used as a default bot on principals."
+              confirmLabel="Disconnect"
+              onConfirm={onDisconnectSlack}
+            />
+          )}
         </div>
         <form onSubmit={onSaveSlack} className="space-y-4">
           <div className="grid gap-4 sm:grid-cols-2">
@@ -162,6 +219,7 @@ function BotDetail() {
                 id="slack-app-id"
                 required
                 className="font-mono"
+                placeholder="A0123456789"
                 value={slackAppId}
                 onChange={(e) => setSlackAppId(e.target.value)}
               />
@@ -172,6 +230,7 @@ function BotDetail() {
                 id="slack-bot-user-id"
                 required
                 className="font-mono"
+                placeholder="U0123456789"
                 value={slackBotUserId}
                 onChange={(e) => setSlackBotUserId(e.target.value)}
               />
@@ -181,7 +240,8 @@ function BotDetail() {
               <Input
                 id="slack-bot-token"
                 type="password"
-                placeholder="•••••••• (saved, paste to rotate)"
+                required={!hasSlackApp}
+                placeholder={hasSlackApp ? "•••••••• (saved, paste to rotate)" : "xoxb-..."}
                 value={slackBotToken}
                 onChange={(e) => setSlackBotToken(e.target.value)}
               />
@@ -191,23 +251,28 @@ function BotDetail() {
               <Input
                 id="slack-signing-secret"
                 type="password"
-                placeholder="•••••••• (saved, paste to rotate)"
+                required={!hasSlackApp}
+                placeholder={hasSlackApp ? "•••••••• (saved, paste to rotate)" : "Signing secret"}
                 value={slackSigningSecret}
                 onChange={(e) => setSlackSigningSecret(e.target.value)}
               />
             </div>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <a
-              href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
-              target="_blank"
-              rel="noreferrer"
-              className="text-xs text-primary hover:underline"
-            >
-              Open in Slack App Dashboard ↗
-            </a>
+            {bot.slack_app_id ? (
+              <a
+                href={`https://api.slack.com/apps/${encodeURIComponent(bot.slack_app_id)}`}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs text-primary hover:underline"
+              >
+                Open in Slack App Dashboard ↗
+              </a>
+            ) : (
+              <span />
+            )}
             <Button type="submit" disabled={savingSlack}>
-              {savingSlack ? "Saving..." : "Save Slack settings"}
+              {savingSlack ? "Saving..." : hasSlackApp ? "Save Slack settings" : "Connect Slack app"}
             </Button>
           </div>
         </form>
@@ -260,7 +325,8 @@ function BotDetail() {
               onThinkingLevelChange={setThinkingLevel}
             />
 
-            <div className="space-y-2">
+            {hasSlackApp && (
+              <div className="space-y-2">
               <Label>Invokable by</Label>
               <div className="flex gap-4">
                 <label className="flex items-center gap-2 text-sm">
@@ -301,6 +367,7 @@ function BotDetail() {
                 </div>
               )}
             </div>
+            )}
 
             <label className="flex items-center gap-2 text-sm">
               <input

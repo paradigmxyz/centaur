@@ -2273,7 +2273,7 @@ impl SessionRuntime {
             )));
         }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
-        let bot_config = self.brain_bot_config(thread_key).await?;
+        let bot_config = self.brain_bot_config(thread_key, session).await?;
         let line = folded.into_iter().next().expect("exactly one input line");
         let pinned_model = bot_config
             .as_ref()
@@ -2332,18 +2332,29 @@ impl SessionRuntime {
     async fn brain_bot_config(
         &self,
         thread_key: &ThreadKey,
+        session: &Session,
     ) -> Result<Option<BotBrainConfig>, SessionRuntimeError> {
-        let Some(slug) = thread_key.slack_bot_slug() else {
-            return Ok(None);
-        };
         let Some(source) = self.system_prompts.as_ref() else {
             return Ok(None);
         };
-        source.bot_config(slug).await.map_err(|error| {
-            SessionRuntimeError::SystemPrompt(format!(
-                "failed to load config for bot {slug:?}: {error}"
-            ))
-        })
+        if let Some(slug) = thread_key.slack_bot_slug() {
+            return source.bot_config(slug).await.map_err(|error| {
+                SessionRuntimeError::SystemPrompt(format!(
+                    "failed to load config for bot {slug:?}: {error}"
+                ))
+            });
+        }
+        let Some(principal) = session.iron_control_principal.as_deref() else {
+            return Ok(None);
+        };
+        source
+            .principal_default_bot_config(principal)
+            .await
+            .map_err(|error| {
+                SessionRuntimeError::SystemPrompt(format!(
+                    "failed to load default bot config for principal {principal:?}: {error}"
+                ))
+            })
     }
 
     /// The custom system prompt for one `nanocode` turn, or `None` when there
@@ -8455,6 +8466,67 @@ mod tests {
         );
         assert_eq!(turns[0].body["input_line"]["reasoning"], json!("high"));
         assert!(turns[0].body["input_line"].get("provider").is_none());
+    }
+
+    #[tokio::test]
+    async fn nanocode_principal_default_bot_applies_prompt_model_and_thinking() {
+        struct DefaultBotPrompts;
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for DefaultBotPrompts {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(Some("Org rules.".to_owned()))
+            }
+
+            async fn principal_default_bot_config(
+                &self,
+                principal_foreign_id: &str,
+            ) -> Result<Option<BotBrainConfig>, String> {
+                Ok(
+                    (principal_foreign_id == "slack-channel-C0ENG").then(|| BotBrainConfig {
+                        system_prompt: Some("You are the Eng persona.".to_owned()),
+                        model: Some("claude-sonnet-5-5".to_owned()),
+                        thinking_level: Some("medium".to_owned()),
+                    }),
+                )
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = ThreadKey::try_from("slack:C0ENG:1700.1".to_owned()).unwrap();
+        let mut session = nanocode_test_session(&thread_key);
+        session.iron_control_principal = Some("slack-channel-C0ENG".to_owned());
+        let input = ExecuteSessionInput {
+            idempotency_key: None,
+            metadata: None,
+            input_lines: vec![
+                json!({
+                    "type": "user",
+                    "model": "gpt-5.4",
+                    "reasoning": "low",
+                    "message": { "role": "user", "content": [{ "type": "text", "text": "hi" }] }
+                })
+                .to_string(),
+            ],
+            idle_timeout_ms: None,
+            max_duration_ms: None,
+        };
+        nanocode_test_runtime(&brain)
+            .with_system_prompt_source(Some(Arc::new(DefaultBotPrompts)))
+            .submit_brain_turn(&brain, &thread_key, &session, input)
+            .await
+            .expect("submit default bot turn");
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(
+            turns[0].body.get("system_prompt"),
+            Some(&json!("Org rules.\n\n---\n\nYou are the Eng persona."))
+        );
+        assert_eq!(
+            turns[0].body["input_line"]["model"],
+            json!("claude-sonnet-5-5")
+        );
+        assert_eq!(turns[0].body["input_line"]["reasoning"], json!("medium"));
     }
 
     #[test]

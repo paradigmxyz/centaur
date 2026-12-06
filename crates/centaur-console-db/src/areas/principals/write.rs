@@ -39,6 +39,8 @@ struct PrincipalDraft {
     sandbox_sessions_read_enabled: Option<bool>,
     sandbox_workflows_read_enabled: Option<bool>,
     sandbox_workflows_write_enabled: Option<bool>,
+    default_bot_id: Option<i64>,
+    default_bot_ref: Option<Option<String>>,
     created_by_id: i64,
     provided: BTreeSet<&'static str>,
 }
@@ -62,6 +64,8 @@ impl PrincipalDraft {
             sandbox_sessions_read_enabled: Some(false),
             sandbox_workflows_read_enabled: Some(false),
             sandbox_workflows_write_enabled: Some(false),
+            default_bot_id: None,
+            default_bot_ref: None,
             created_by_id,
             provided: BTreeSet::new(),
         }
@@ -85,6 +89,8 @@ impl PrincipalDraft {
             sandbox_sessions_read_enabled: Some(row.sandbox_sessions_read_enabled),
             sandbox_workflows_read_enabled: Some(row.sandbox_workflows_read_enabled),
             sandbox_workflows_write_enabled: Some(row.sandbox_workflows_write_enabled),
+            default_bot_id: row.default_bot_id,
+            default_bot_ref: None,
             created_by_id: row.created_by_id,
             provided: BTreeSet::new(),
         }
@@ -146,6 +152,10 @@ impl PrincipalDraft {
         if let Some(value) = &write.sandbox_workflows_write_enabled {
             self.sandbox_workflows_write_enabled = *value;
             self.provided.insert("sandbox_workflows_write_enabled");
+        }
+        if let Some(value) = &write.default_bot_id {
+            self.default_bot_ref = Some(value.clone());
+            self.provided.insert("default_bot_id");
         }
     }
 
@@ -288,8 +298,47 @@ impl PrincipalDraft {
 /// The record's own validations. A taken `foreign_id` needs the database, so it
 /// is merged with the field rules; a reserved prefix short-circuits the query as
 /// it always did.
-async fn validate_principal(conn: &mut PgConnection, draft: &PrincipalDraft) -> Result<()> {
+async fn resolve_default_bot_id(
+    conn: &mut PgConnection,
+    draft: &mut PrincipalDraft,
+    validation: &mut Validation,
+) -> Result<()> {
+    if let Some(bot_ref) = &draft.default_bot_ref {
+        match bot_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            None => {
+                draft.default_bot_id = None;
+            }
+            Some(ident) => {
+                let found: Option<i64> = if let Some(id) = model::Bot::decode_oid(ident) {
+                    sqlx::query_scalar("SELECT id FROM public.bots WHERE id = $1")
+                        .bind(id)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                } else {
+                    sqlx::query_scalar("SELECT id FROM public.bots WHERE slug = $1")
+                        .bind(ident)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                };
+                match found {
+                    Some(id) => draft.default_bot_id = Some(id),
+                    None => {
+                        validation.add("default_bot_id", "must reference an existing bot");
+                    }
+                }
+            }
+        }
+    }
+    if draft.default_bot_id.is_some() && draft.kind.as_deref() == Some("bot") {
+        validation.add("default_bot_id", "cannot be set on a bot principal");
+    }
+    Ok(())
+}
+
+async fn validate_principal(conn: &mut PgConnection, draft: &mut PrincipalDraft) -> Result<()> {
     let mut validation = Validation::new();
+
+    resolve_default_bot_id(conn, draft, &mut validation).await?;
 
     if let Some(foreign_id) = draft
         .non_blank_foreign_id()
@@ -313,7 +362,7 @@ async fn validate_principal(conn: &mut PgConnection, draft: &PrincipalDraft) -> 
 }
 
 /// The principal columns a write binds, in bind order.
-const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
+const PRINCIPAL_WRITE_COLUMNS: [&str; 14] = [
     "name",
     "kind",
     "labels",
@@ -327,6 +376,7 @@ const PRINCIPAL_WRITE_COLUMNS: [&str; 13] = [
     "sandbox_sessions_read_enabled",
     "sandbox_workflows_read_enabled",
     "sandbox_workflows_write_enabled",
+    "default_bot_id",
 ];
 
 /// Inserts a new principal or updates the stored one, from the same column
@@ -365,6 +415,7 @@ async fn persist_principal_row(
         .bind(draft.sandbox_sessions_read_enabled)
         .bind(draft.sandbox_workflows_read_enabled)
         .bind(draft.sandbox_workflows_write_enabled)
+        .bind(draft.default_bot_id)
         .bind(draft.id.unwrap_or(draft.created_by_id));
     Ok(query.fetch_one(&mut *conn).await?)
 }
@@ -396,7 +447,7 @@ async fn persist_principal(
         draft.link_console_user(conn).await?;
     }
     draft.apply_sandbox_repo_cache_label();
-    validate_principal(conn, &draft).await?;
+    validate_principal(conn, &mut draft).await?;
     let row = if was_new {
         let row = persist_principal_row(conn, &draft).await?;
         assign_default_roles(conn, row.id).await?;
@@ -1251,6 +1302,7 @@ mod tests {
             sandbox_sessions_read_enabled: false,
             sandbox_workflows_read_enabled: false,
             sandbox_workflows_write_enabled: false,
+            default_bot_id: None,
             sync_config_cache_version: 1,
             created_by_id: 1,
             created_at: time::PrimitiveDateTime::MIN,

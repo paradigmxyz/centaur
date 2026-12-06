@@ -31,11 +31,14 @@ const columns: Column<Bot>[] = [
     id: "principal",
     header: "Principal",
     className: "font-mono text-[13px] whitespace-nowrap",
-    cell: (bot) => (
-      <Link to={`/console/principals/${bot.principal_id}`} className={linkClass}>
-        {bot.principal_foreign_id}
-      </Link>
-    ),
+    cell: (bot) =>
+      bot.principal_id && bot.principal_foreign_id ? (
+        <Link to={`/console/principals/${bot.principal_id}`} className={linkClass}>
+          {bot.principal_foreign_id}
+        </Link>
+      ) : (
+        <span className="font-sans text-xs text-muted-foreground">Inherits caller</span>
+      ),
   },
   {
     id: "model",
@@ -59,7 +62,9 @@ const columns: Column<Bot>[] = [
     id: "access",
     header: "Invokable by",
     cell: (bot) =>
-      bot.access_mode === "everyone" ? (
+      !bot.slack_app_id ? (
+        <span className="text-xs text-muted-foreground">Via principal default</span>
+      ) : bot.access_mode === "everyone" ? (
         <Badge variant="secondary">Everyone</Badge>
       ) : bot.allowed_roles.length > 0 ? (
         <div className="flex flex-wrap gap-1">
@@ -77,12 +82,15 @@ const columns: Column<Bot>[] = [
     id: "slack",
     header: "Slack App",
     className: "font-mono text-xs whitespace-nowrap",
-    cell: (bot) => (
-      <div>
-        <div>{bot.slack_app_id}</div>
-        <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
-      </div>
-    ),
+    cell: (bot) =>
+      bot.slack_app_id ? (
+        <div>
+          <div>{bot.slack_app_id}</div>
+          <div className="text-muted-foreground">{bot.slack_bot_user_id}</div>
+        </div>
+      ) : (
+        <span className="font-sans text-xs text-muted-foreground">None</span>
+      ),
   },
   {
     id: "status",
@@ -128,7 +136,7 @@ function BotsList() {
       <ControlTabs />
       <PageHeader
         title="Bots"
-        subtitle="Named Slack identities routing to this Centaur instance, each with its own prompt, principal, and role-based access policy."
+        subtitle="Reusable nanocode prompts, models, and thinking levels — assign as a principal's default or connect a dedicated Slack app identity."
         actions={
           <Button asChild>
             <Link to="/console/bots/new">New bot</Link>

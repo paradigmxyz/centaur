@@ -326,6 +326,15 @@ pub trait SystemPromptSource: Send + Sync {
         Ok(None)
     }
 
+    /// Optional default bot runtime config attached to a principal (by
+    /// `foreign_id`) for `nanocode` sessions.
+    async fn principal_default_bot_config(
+        &self,
+        _principal_foreign_id: &str,
+    ) -> Result<Option<BotBrainConfig>, String> {
+        Ok(None)
+    }
+
     /// The Console skills listed in agents' system prompts that
     /// `principal_id` may read, composed before the deployment prompt.
     async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {

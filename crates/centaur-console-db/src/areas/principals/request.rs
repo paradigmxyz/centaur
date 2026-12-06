@@ -103,6 +103,10 @@ pub struct PrincipalWrite {
     pub sandbox_workflows_read_enabled: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present")]
     pub sandbox_workflows_write_enabled: Option<Option<bool>>,
+    /// Bot OID (`bot_...`) or slug to use as the default bot for `nanocode`
+    /// sessions under this principal. `null` clears it.
+    #[serde(default, deserialize_with = "present")]
+    pub default_bot_id: Option<Option<String>>,
     /// Present (even as `null`) replaces the permission set; absent leaves it.
     #[serde(default, deserialize_with = "present")]
     pub slack_channel_permissions: Option<Option<Vec<PermissionWrite>>>,

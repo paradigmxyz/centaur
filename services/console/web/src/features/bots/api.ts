@@ -39,16 +39,16 @@ export interface Bot {
   slug: string;
   name: string;
   description: string | null;
-  principal_id: string;
-  principal_foreign_id: string;
+  principal_id: string | null;
+  principal_foreign_id: string | null;
   principal_name: string | null;
   system_prompt: string | null;
   model: string | null;
   thinking_level: BotThinkingLevel | null;
   access_mode: "everyone" | "roles";
   allowed_roles: BotRoleRef[];
-  slack_app_id: string;
-  slack_bot_user_id: string;
+  slack_app_id: string | null;
+  slack_bot_user_id: string | null;
   enabled: boolean;
   created_at: string;
   updated_at: string;
@@ -61,12 +61,12 @@ export interface CreateBotPayload {
   system_prompt?: string | null;
   model?: string | null;
   thinking_level?: BotThinkingLevel | null;
-  access_mode: "everyone" | "roles";
-  allowed_role_ids: string[];
-  slack_app_id: string;
-  slack_bot_user_id: string;
-  slack_bot_token: string;
-  slack_signing_secret: string;
+  access_mode?: "everyone" | "roles";
+  allowed_role_ids?: string[];
+  slack_app_id?: string | null;
+  slack_bot_user_id?: string | null;
+  slack_bot_token?: string | null;
+  slack_signing_secret?: string | null;
   enabled?: boolean;
 }
 
@@ -78,10 +78,10 @@ export interface UpdateBotPayload {
   thinking_level?: BotThinkingLevel | null;
   access_mode?: "everyone" | "roles";
   allowed_role_ids?: string[];
-  slack_app_id?: string;
-  slack_bot_user_id?: string;
-  slack_bot_token?: string;
-  slack_signing_secret?: string;
+  slack_app_id?: string | null;
+  slack_bot_user_id?: string | null;
+  slack_bot_token?: string | null;
+  slack_signing_secret?: string | null;
   enabled?: boolean;
 }
 

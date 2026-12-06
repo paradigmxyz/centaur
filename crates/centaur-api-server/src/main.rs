@@ -182,6 +182,25 @@ impl SystemPromptSource for ConsoleSystemPrompt {
             .map_err(|error| error.to_string())
     }
 
+    async fn principal_default_bot_config(
+        &self,
+        principal_foreign_id: &str,
+    ) -> Result<Option<BotBrainConfig>, String> {
+        centaur_console_db::areas::bots::find_default_bot_for_principal_foreign_id(
+            &self.0,
+            principal_foreign_id,
+        )
+        .await
+        .map(|bot| {
+            bot.map(|b| BotBrainConfig {
+                system_prompt: b.system_prompt,
+                model: b.model,
+                thinking_level: b.thinking_level,
+            })
+        })
+        .map_err(|error| error.to_string())
+    }
+
     async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
         // The sandbox skill API refuses a principal it cannot decode.
         let Some(principal_id) = centaur_console_db::decode_oid("prn", principal_id) else {
