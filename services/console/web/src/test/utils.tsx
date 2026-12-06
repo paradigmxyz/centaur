@@ -17,6 +17,7 @@ export function adminMe(overrides: Partial<Me> = {}): Me {
     nav: {
       control: true,
       principals: true,
+      bots: true,
       roles: true,
       secrets: true,
       credentials: true,

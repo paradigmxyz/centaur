@@ -1836,7 +1836,7 @@ changes. Responses use the same [conventions](#conventions) and
     "acting_admin": true,
     "features": { "api_clients": false, "password_login": true },
     "nav": {
-      "control": true, "principals": true, "roles": true, "secrets": true,
+      "control": true, "principals": true, "bots": true, "roles": true, "secrets": true,
       "credentials": true, "oauth_apps": true, "users": true, "api_clients": false,
       "settings": true, "workflows": true, "integrations": true, "skills": true,
       "scheduled_tasks": true

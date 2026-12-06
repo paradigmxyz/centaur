@@ -7,6 +7,7 @@ import { sharedKeys } from "@/lib/query-keys";
 export type NavSection =
   | "control"
   | "principals"
+  | "bots"
   | "roles"
   | "secrets"
   | "credentials"
