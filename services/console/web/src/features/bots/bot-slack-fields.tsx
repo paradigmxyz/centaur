@@ -138,3 +138,46 @@ export function AccessModeFields({
     </div>
   );
 }
+
+interface EditorUserOption {
+  id: string;
+  email: string;
+  name: string | null;
+  status: string;
+  admin: boolean;
+}
+
+export function BotEditorsField({
+  users,
+  selectedEditorIds,
+  onToggleEditor,
+}: {
+  users: EditorUserOption[];
+  selectedEditorIds: string[];
+  onToggleEditor: (userId: string) => void;
+}) {
+  const candidates = users.filter((u) => u.status === "active" && !u.admin);
+  return (
+    <div className="space-y-2 rounded-md border p-3">
+      {candidates.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          No active non-admin Console users found. Admins can always edit every bot.
+        </p>
+      ) : (
+        candidates.map((user) => (
+          <label key={user.id} className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={selectedEditorIds.includes(user.id)}
+              onChange={() => onToggleEditor(user.id)}
+            />
+            <span>{user.name || user.email}</span>
+            {user.name && (
+              <span className="font-mono text-xs text-muted-foreground">({user.email})</span>
+            )}
+          </label>
+        ))
+      )}
+    </div>
+  );
+}

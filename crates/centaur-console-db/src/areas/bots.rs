@@ -10,7 +10,10 @@ use time::PrimitiveDateTime;
 
 use crate::areas::encryption;
 use crate::areas::principals::{PrincipalWrite, create_principal_in_tx, delete_principal_in_tx};
-use crate::model::{Bot as BotModel, ConsoleModel, Principal as PrincipalModel, Role as RoleModel};
+use crate::model::{
+    Bot as BotModel, ConsoleModel, Principal as PrincipalModel, Role as RoleModel,
+    User as UserModel,
+};
 use crate::timestamp;
 use crate::validation::rules::matches;
 use crate::{FieldErrors, Result};
@@ -97,6 +100,13 @@ pub struct BotRoleRef {
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct BotEditorRef {
+    pub id: String,
+    pub email: String,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BotPayload {
     pub id: String,
     pub slug: String,
@@ -110,6 +120,7 @@ pub struct BotPayload {
     pub thinking_level: Option<String>,
     pub access_mode: String,
     pub allowed_roles: Vec<BotRoleRef>,
+    pub editors: Vec<BotEditorRef>,
     pub slack_app_id: Option<String>,
     pub slack_bot_user_id: Option<String>,
     pub enabled: bool,
@@ -181,6 +192,7 @@ pub struct CreateBotInput {
     pub thinking_level: Option<String>,
     pub access_mode: String,
     pub allowed_role_ids: Vec<i64>,
+    pub editor_ids: Vec<i64>,
     pub slack_app_id: Option<String>,
     pub slack_bot_user_id: Option<String>,
     pub slack_bot_token: Option<String>,
@@ -197,6 +209,7 @@ pub struct UpdateBotInput {
     pub thinking_level: Option<Option<String>>,
     pub access_mode: Option<String>,
     pub allowed_role_ids: Option<Vec<i64>>,
+    pub editor_ids: Option<Vec<i64>>,
     pub slack_app_id: Option<Option<String>>,
     pub slack_bot_user_id: Option<Option<String>>,
     pub slack_bot_token: Option<Option<String>>,
@@ -216,6 +229,14 @@ struct AllowedRoleRow {
     bot_id: i64,
     role_id: i64,
     foreign_id: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct BotEditorRow {
+    bot_id: i64,
+    user_id: i64,
+    email: String,
     name: Option<String>,
 }
 
@@ -408,6 +429,31 @@ pub async fn list_bots(pool: &PgPool) -> Result<Vec<BotPayload>> {
     hydrate_payloads(pool, rows).await
 }
 
+/// Bots that `user_id` is explicitly listed as an editor of.
+pub async fn list_bots_for_editor(pool: &PgPool, user_id: i64) -> Result<Vec<BotPayload>> {
+    let rows: Vec<BotRow> = sqlx::query_as(&format!(
+        "SELECT {BOT_COLUMNS} FROM public.bots
+         WHERE id IN (SELECT bot_id FROM public.bot_editors WHERE user_id = $1)
+         ORDER BY name ASC, id ASC"
+    ))
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    hydrate_payloads(pool, rows).await
+}
+
+/// Whether `user_id` is listed as an editor of `bot_id`.
+pub async fn is_bot_editor(pool: &PgPool, bot_id: i64, user_id: i64) -> Result<bool> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.bot_editors WHERE bot_id = $1 AND user_id = $2)",
+    )
+    .bind(bot_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
 pub async fn show_bot(pool: &PgPool, ident: &str) -> BotResult<BotPayload> {
     let row = find_bot_by_ident(pool, ident)
         .await?
@@ -469,6 +515,7 @@ pub async fn create_bot(
     };
 
     let allowed_role_ids = validate_role_ids(pool, &input.allowed_role_ids, &mut errors).await?;
+    let editor_ids = validate_editor_ids(pool, &input.editor_ids, &mut errors).await?;
 
     if !errors.is_empty() {
         return Err(BotError::Validation(errors));
@@ -518,6 +565,7 @@ pub async fn create_bot(
     .fetch_one(&mut *tx)
     .await?;
     replace_allowed_roles(&mut tx, row.id, &allowed_role_ids, now).await?;
+    replace_editors(&mut tx, row.id, &editor_ids, now).await?;
     tx.commit().await?;
 
     show_bot(pool, &BotModel::oid(row.id)).await
@@ -620,6 +668,10 @@ pub async fn update_bot(
         Some(ids) => Some(validate_role_ids(pool, ids, &mut errors).await?),
         None => None,
     };
+    let replace_editor_ids = match &input.editor_ids {
+        Some(ids) => Some(validate_editor_ids(pool, ids, &mut errors).await?),
+        None => None,
+    };
 
     let new_principal_foreign_id = if has_slack && existing.principal_id.is_none() {
         Some(ensure_bot_principal_free(&mut *tx, &existing.slug, &mut errors).await?)
@@ -685,6 +737,9 @@ pub async fn update_bot(
 
     if let Some(role_ids) = replace_roles {
         replace_allowed_roles(&mut tx, existing.id, &role_ids, now).await?;
+    }
+    if let Some(editor_ids) = replace_editor_ids {
+        replace_editors(&mut tx, existing.id, &editor_ids, now).await?;
     }
 
     tx.commit().await?;
@@ -934,6 +989,58 @@ async fn validate_role_ids(
     Ok(unique)
 }
 
+async fn validate_editor_ids(
+    pool: &PgPool,
+    ids: &[i64],
+    errors: &mut FieldErrors,
+) -> Result<Vec<i64>> {
+    let unique: Vec<i64> = ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return Ok(unique);
+    }
+    let found: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.users WHERE id = ANY($1) AND status = 'active' AND email <> $2",
+    )
+    .bind(&unique)
+    .bind(crate::SYSTEM_USER_EMAIL)
+    .fetch_all(pool)
+    .await?;
+    if found.len() != unique.len() {
+        errors.add("editor_ids", "contains an unknown or inactive user");
+    }
+    Ok(unique)
+}
+
+async fn replace_editors(
+    conn: &mut PgConnection,
+    bot_id: i64,
+    user_ids: &[i64],
+    now: PrimitiveDateTime,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.bot_editors WHERE bot_id = $1")
+        .bind(bot_id)
+        .execute(&mut *conn)
+        .await?;
+    for user_id in user_ids {
+        sqlx::query(
+            "INSERT INTO public.bot_editors (bot_id, user_id, created_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (bot_id, user_id) DO NOTHING",
+        )
+        .bind(bot_id)
+        .bind(user_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
 async fn replace_allowed_roles(
     conn: &mut PgConnection,
     bot_id: i64,
@@ -1001,6 +1108,29 @@ async fn hydrate_payloads(pool: &PgPool, rows: Vec<BotRow>) -> Result<Vec<BotPay
         });
     }
 
+    let editor_rows: Vec<BotEditorRow> = sqlx::query_as(
+        "SELECT be.bot_id, u.id AS user_id, u.email, u.name
+         FROM public.bot_editors be
+         JOIN public.users u ON u.id = be.user_id
+         WHERE be.bot_id = ANY($1) AND u.status = 'active'
+         ORDER BY u.email ASC, u.id ASC",
+    )
+    .bind(&bot_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut editors_by_bot: BTreeMap<i64, Vec<BotEditorRef>> = BTreeMap::new();
+    for er in editor_rows {
+        editors_by_bot
+            .entry(er.bot_id)
+            .or_default()
+            .push(BotEditorRef {
+                id: UserModel::oid(er.user_id),
+                email: er.email,
+                name: er.name,
+            });
+    }
+
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -1022,6 +1152,7 @@ async fn hydrate_payloads(pool: &PgPool, rows: Vec<BotRow>) -> Result<Vec<BotPay
                 thinking_level: row.thinking_level,
                 access_mode: row.access_mode,
                 allowed_roles: roles_by_bot.remove(&row.id).unwrap_or_default(),
+                editors: editors_by_bot.remove(&row.id).unwrap_or_default(),
                 slack_app_id: row.slack_app_id,
                 slack_bot_user_id: row.slack_bot_user_id,
                 enabled: row.enabled,

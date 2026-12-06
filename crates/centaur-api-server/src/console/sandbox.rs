@@ -289,6 +289,45 @@ pub(crate) async fn authenticate_sandbox(
     Ok(SandboxAuthentication::Authenticated(Box::new(caller)))
 }
 
+/// The linked active Console user for a sandbox token, along with whether the
+/// caller passes the home-team delegated admin rule.
+pub(crate) async fn sandbox_actor(
+    pool: &sqlx::PgPool,
+    context: &SandboxContext,
+) -> Result<Option<(ConsoleUser, bool)>, ApiError> {
+    let Some(principal_id) = context.principal_id() else {
+        return Ok(None);
+    };
+    let Some(principal) = find_principal(pool, principal_id)
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let Some(user_id) = principal.console_user_id else {
+        return Ok(None);
+    };
+    let Some(user) = find_console_user(pool, user_id)
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?
+        .filter(|user| user.status == ConsoleUserStatus::Active)
+    else {
+        return Ok(None);
+    };
+    let acting_admin = if context.claims.console_delegate && user.admin {
+        let home_team = match principal.slack_team_id.as_deref() {
+            Some(team_id) => slack_bot_home_team(pool, team_id)
+                .await
+                .map_err(|error| ApiError::Internal(error.to_string()))?,
+            None => false,
+        };
+        sandbox_admin_allowed(&principal, home_team, Some(&user))
+    } else {
+        false
+    };
+    Ok(Some((user, acting_admin)))
+}
+
 /// The linked active Console admin a delegated sandbox token may act as, if the
 /// principal still passes the sandbox-admin rule.
 async fn delegated_admin(

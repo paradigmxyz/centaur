@@ -4,6 +4,7 @@ import { ErrorAlert } from "@/components/alerts";
 import { ControlTabs } from "@/components/control-tabs";
 import { DataTable, type Column } from "@/components/data-table";
 import { PageHeader } from "@/components/page-header";
+import { useSession } from "@/app/session";
 import { RequireAccess } from "@/components/require-access";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -121,26 +122,29 @@ const columns: Column<Bot>[] = [
 
 export default function BotsListPage() {
   return (
-    <RequireAccess allowed={(me) => me.acting_admin}>
+    <RequireAccess allowed={(me) => me.user.status === "active"}>
       <BotsList />
     </RequireAccess>
   );
 }
 
 function BotsList() {
+  const me = useSession();
   const list = useBotList();
   const bots = list.data ?? [];
 
   return (
     <div className="space-y-6">
-      <ControlTabs />
+      {me.acting_admin && <ControlTabs />}
       <PageHeader
         title="Bots"
         subtitle="Reusable nanocode prompts, models, and thinking levels — assign as a principal's default or connect a dedicated Slack app identity."
         actions={
-          <Button asChild>
-            <Link to="/console/bots/new">New bot</Link>
-          </Button>
+          me.acting_admin ? (
+            <Button asChild>
+              <Link to="/console/bots/new">New bot</Link>
+            </Button>
+          ) : undefined
         }
       />
 

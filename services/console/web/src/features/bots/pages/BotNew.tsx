@@ -12,12 +12,13 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useUsers } from "@/features/admin/api";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
 import { createBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
-import { AccessModeFields, SlackAppFields } from "../bot-slack-fields";
+import { AccessModeFields, BotEditorsField, SlackAppFields } from "../bot-slack-fields";
 
 function slugify(value: string): string {
   return value
@@ -41,6 +42,8 @@ function BotNew() {
   const navigate = useNavigate();
   const rolesQuery = useRoleList(1);
   const roles = rolesQuery.data?.data ?? [];
+  const usersQuery = useUsers();
+  const users = usersQuery.data ?? [];
 
   const [name, setName] = useState("");
   const [slug, setSlug] = useState("");
@@ -52,6 +55,7 @@ function BotNew() {
   const [connectSlackApp, setConnectSlackApp] = useState(false);
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
+  const [selectedEditorIds, setSelectedEditorIds] = useState<string[]>([]);
   const [slackAppId, setSlackAppId] = useState("");
   const [slackBotUserId, setSlackBotUserId] = useState("");
   const [slackBotToken, setSlackBotToken] = useState("");
@@ -62,6 +66,12 @@ function BotNew() {
   function toggleRole(roleId: string) {
     setSelectedRoleIds((prev) =>
       prev.includes(roleId) ? prev.filter((id) => id !== roleId) : [...prev, roleId],
+    );
+  }
+
+  function toggleEditor(userId: string) {
+    setSelectedEditorIds((prev) =>
+      prev.includes(userId) ? prev.filter((id) => id !== userId) : [...prev, userId],
     );
   }
 
@@ -81,6 +91,7 @@ function BotNew() {
         thinking_level: thinkingLevel,
         access_mode: accessMode,
         allowed_role_ids: connectSlackApp && accessMode === "roles" ? selectedRoleIds : [],
+        editor_ids: selectedEditorIds,
         ...(connectSlackApp
           ? {
               slack_app_id: slackAppId.trim(),
@@ -183,6 +194,20 @@ function BotNew() {
               onThinkingLevelChange={setThinkingLevel}
             />
           </div>
+        </Card>
+
+        <Card className="p-6 space-y-4">
+          <div>
+            <h2 className="text-base font-semibold">Editors (optional)</h2>
+            <p className="text-sm text-muted-foreground">
+              Non-admin users allowed to edit this bot&apos;s prompt, model, and thinking level in Console or via Code Mode.
+            </p>
+          </div>
+          <BotEditorsField
+            users={users}
+            selectedEditorIds={selectedEditorIds}
+            onToggleEditor={toggleEditor}
+          />
         </Card>
 
         <Card className="p-6 space-y-4">

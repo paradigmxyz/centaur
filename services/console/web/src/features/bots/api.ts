@@ -34,6 +34,12 @@ export interface BotRoleRef {
   name: string | null;
 }
 
+export interface BotEditorRef {
+  id: string;
+  email: string;
+  name: string | null;
+}
+
 export interface Bot {
   id: string;
   slug: string;
@@ -47,6 +53,7 @@ export interface Bot {
   thinking_level: BotThinkingLevel | null;
   access_mode: "everyone" | "roles";
   allowed_roles: BotRoleRef[];
+  editors: BotEditorRef[];
   slack_app_id: string | null;
   slack_bot_user_id: string | null;
   enabled: boolean;
@@ -63,6 +70,7 @@ export interface CreateBotPayload {
   thinking_level?: BotThinkingLevel | null;
   access_mode?: "everyone" | "roles";
   allowed_role_ids?: string[];
+  editor_ids?: string[];
   slack_app_id?: string | null;
   slack_bot_user_id?: string | null;
   slack_bot_token?: string | null;
@@ -78,6 +86,7 @@ export interface UpdateBotPayload {
   thinking_level?: BotThinkingLevel | null;
   access_mode?: "everyone" | "roles";
   allowed_role_ids?: string[];
+  editor_ids?: string[];
   slack_app_id?: string | null;
   slack_bot_user_id?: string | null;
   slack_bot_token?: string | null;
