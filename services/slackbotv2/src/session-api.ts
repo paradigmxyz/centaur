@@ -881,8 +881,6 @@ type CreateSessionOutcome = {
   unavailableRequestedPersonaId?: string
   /** Model the persona or bot pins for the session's harness; it overrides model and provider flags. */
   personaModel?: string
-  /** Thinking level (reasoning effort) pinned by the session's bot. */
-  pinnedThinkingLevel?: string
   /** The API restarted the thread onto the requested harness. */
   harnessSwitched: boolean
 }
@@ -1012,14 +1010,12 @@ async function sessionOutcomeFromResponse(response: Response): Promise<CreateSes
       'unavailable_requested_persona_id'
     )
     const personaModel = rawSlackString(payload, 'persona_model')
-    const pinnedThinkingLevel = rawSlackString(payload, 'pinned_thinking_level')
     return {
       harnessSwitched: payloadIsObject && payload.harness_switched === true,
       ...(harnessType ? { harnessType } : {}),
       ...(personaId !== undefined ? { personaId } : {}),
       ...(unavailableRequestedPersonaId ? { unavailableRequestedPersonaId } : {}),
-      ...(personaModel ? { personaModel } : {}),
-      ...(pinnedThinkingLevel ? { pinnedThinkingLevel } : {})
+      ...(personaModel ? { personaModel } : {})
     }
   } catch {
     return { harnessSwitched: false }

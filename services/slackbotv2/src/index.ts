@@ -2581,7 +2581,6 @@ async function syncThreadMessageToSession(
   }
 
   let responseContextParams: Parameters<typeof buildSlackResponseContextBlock>[0] | undefined
-  let responseContextBlock: SlackContextBlock | undefined
   let stoppedBeforeExecute = false
   try {
     await thread.setState({ activeExecution: true, activeTurnMessageId: serializedMessage.id })
@@ -2599,7 +2598,7 @@ async function syncThreadMessageToSession(
         if (responseContextParams && (execution.model || execution.reasoning)) {
           const execModel = execution.model?.trim() || undefined
           const execReasoning = execution.reasoning?.trim() || undefined
-          responseContextBlock = buildSlackResponseContextBlock({
+          responseContextParams = {
             ...responseContextParams,
             model: execModel ?? responseContextParams.model,
             reasoning: execReasoning ?? responseContextParams.reasoning,
@@ -2607,7 +2606,7 @@ async function syncThreadMessageToSession(
               execModel && execModel !== responseContextParams.model
                 ? undefined
                 : responseContextParams.provider
-          })
+          }
         }
         await commitExecutionStarted(execution)
       },
@@ -2635,12 +2634,11 @@ async function syncThreadMessageToSession(
         }
         const harnessType = outcome.harnessType ?? effectiveHarnessType
         forwardInput.metadataHarnessType = harnessType
-        // A persona- or bot-pinned model/thinking level overrides any selection.
+        // A persona- or bot-pinned model overrides any model or provider selection.
         const personaModel = outcome.personaModel
-        const pinnedThinkingLevel = outcome.pinnedThinkingLevel
         let model = effectiveModel
         let reasoning = effectiveReasoning
-        if (harnessType !== effectiveHarnessType || personaModel || pinnedThinkingLevel) {
+        if (harnessType !== effectiveHarnessType || personaModel) {
           model =
             personaModel ??
             resolvedModel ??
@@ -2648,15 +2646,12 @@ async function syncThreadMessageToSession(
           // Validate the raw request: resolvedReasoning was filtered against
           // the model expected before the session resolved.
           const provider = personaModel ? undefined : resolvedProvider
-          const modelReasoning = pinnedThinkingLevel
-            ? undefined
-            : reasoningForModel(harnessType, model, requestedReasoning, provider)
-          reasoning = pinnedThinkingLevel
-            ?? (harnessType === 'codex' && findConfiguredModel(model, provider)
-              ? modelReasoning
-              : effectiveReasoningForHarness(
-                harnessType, modelReasoning, input.options.harnessDefaultReasoning
-              ))
+          const modelReasoning = reasoningForModel(harnessType, model, requestedReasoning, provider)
+          reasoning = harnessType === 'codex' && findConfiguredModel(model, provider)
+            ? modelReasoning
+            : effectiveReasoningForHarness(
+              harnessType, modelReasoning, input.options.harnessDefaultReasoning
+            )
           forwardInput.metadataModel = model
           forwardInput.reasoning = modelReasoning
           if (personaModel) {
@@ -2667,7 +2662,6 @@ async function syncThreadMessageToSession(
           }
           traceLog(input.options, 'slackbotv2_session_harness_resolved', trace, {
             persona_model: personaModel,
-            pinned_thinking_level: pinnedThinkingLevel,
             requested_harness_type: effectiveHarnessType,
             resolved_harness_type: harnessType
           })
@@ -2684,7 +2678,6 @@ async function syncThreadMessageToSession(
               ? defaultServiceTierForHarness(harnessType)
               : undefined
         }
-        responseContextBlock = buildSlackResponseContextBlock(responseContextParams)
       },
       onSessionRestarted: handleSessionRestarted
     })
@@ -2702,6 +2695,9 @@ async function syncThreadMessageToSession(
       recordForward(input.mode, 'stopped', traceStartedAtMs)
       return
     }
+    const responseContextBlock = responseContextParams
+      ? buildSlackResponseContextBlock(responseContextParams)
+      : undefined
     scheduleExecutionRender(
       thread,
       serializedMessage,
