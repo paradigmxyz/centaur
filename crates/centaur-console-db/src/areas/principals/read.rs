@@ -175,6 +175,7 @@ pub struct PrincipalPayload {
     pub sandbox_sessions_read_enabled: bool,
     pub sandbox_workflows_read_enabled: bool,
     pub sandbox_workflows_write_enabled: bool,
+    pub default_bot_id: Option<String>,
     #[serde(with = "crate::timestamp::primitive")]
     pub created_at: PrimitiveDateTime,
     #[serde(with = "crate::timestamp::primitive")]
@@ -197,6 +198,7 @@ impl From<&PrincipalView> for PrincipalPayload {
             sandbox_sessions_read_enabled: view.row.sandbox_sessions_read_enabled,
             sandbox_workflows_read_enabled: view.row.sandbox_workflows_read_enabled,
             sandbox_workflows_write_enabled: view.row.sandbox_workflows_write_enabled,
+            default_bot_id: view.row.default_bot_id.map(model::Bot::oid),
             created_at: view.row.created_at,
             updated_at: view.row.updated_at,
         }

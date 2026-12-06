@@ -17,6 +17,7 @@ import { errorMessage } from "@/lib/api";
 
 import { createBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
+import { AccessModeFields, SlackAppFields } from "../bot-slack-fields";
 
 function slugify(value: string): string {
   return value
@@ -48,6 +49,7 @@ function BotNew() {
   const [systemPrompt, setSystemPrompt] = useState("");
   const [model, setModel] = useState<string | null>(null);
   const [thinkingLevel, setThinkingLevel] = useState<BotThinkingLevel | null>(null);
+  const [connectSlackApp, setConnectSlackApp] = useState(false);
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
   const [slackAppId, setSlackAppId] = useState("");
@@ -78,11 +80,15 @@ function BotNew() {
         model,
         thinking_level: thinkingLevel,
         access_mode: accessMode,
-        allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
-        slack_app_id: slackAppId.trim(),
-        slack_bot_user_id: slackBotUserId.trim(),
-        slack_bot_token: token,
-        slack_signing_secret: secret,
+        allowed_role_ids: connectSlackApp && accessMode === "roles" ? selectedRoleIds : [],
+        ...(connectSlackApp
+          ? {
+              slack_app_id: slackAppId.trim(),
+              slack_bot_user_id: slackBotUserId.trim(),
+              slack_bot_token: token,
+              slack_signing_secret: secret,
+            }
+          : {}),
         enabled: true,
       });
       toast.success(`Bot "${bot.name}" created.`);
@@ -101,7 +107,7 @@ function BotNew() {
       <BackLink to="/console/bots">Bots</BackLink>
       <PageHeader
         title="New bot"
-        subtitle="Connects a Slack app to a dedicated principal and prompt."
+        subtitle="Defines a nanocode prompt, model, and thinking level. Optionally attach a dedicated Slack app identity."
       />
 
       {error && <ErrorAlert>{error}</ErrorAlert>}
@@ -144,7 +150,7 @@ function BotNew() {
                 }}
               />
               <p className="text-xs text-muted-foreground">
-                Used in the webhook path (<code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
+                Stable identifier for this bot. When a Slack app is connected, also used for the webhook path (<code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>) and principal ID (<code className="font-mono">bot-{slug || "slug"}</code>).
               </p>
             </div>
 
@@ -180,112 +186,60 @@ function BotNew() {
         </Card>
 
         <Card className="p-6 space-y-4">
-          <div>
-            <h2 className="text-base font-semibold">Who can invoke this bot</h2>
-            <p className="text-sm text-muted-foreground">
-              Choose whether anyone in Slack can invoke this bot, or only principals holding one of the selected roles.
-            </p>
-          </div>
-          <div className="space-y-4">
-            <div className="flex gap-4">
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="radio"
-                  name="access-mode"
-                  checked={accessMode === "everyone"}
-                  onChange={() => setAccessMode("everyone")}
-                />
-                Everyone in Slack
-              </label>
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="radio"
-                  name="access-mode"
-                  checked={accessMode === "roles"}
-                  onChange={() => setAccessMode("roles")}
-                />
-                Principals with specific roles
-              </label>
+          <div className="flex items-start justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold">Dedicated Slack App (optional)</h2>
+              <p className="text-sm text-muted-foreground">
+                Leave unchecked to use this bot as a default on channels/principals (inheriting their permissions).
+                Check to give it its own Slack identity and dedicated principal.
+              </p>
             </div>
+            <label className="flex shrink-0 items-center gap-2 text-sm font-medium">
+              <input
+                type="checkbox"
+                checked={connectSlackApp}
+                onChange={(e) => setConnectSlackApp(e.target.checked)}
+              />
+              Connect Slack app
+            </label>
+          </div>
 
-            {accessMode === "roles" && (
-              <div className="space-y-2 rounded-md border p-3">
-                {roles.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">No roles found. Create a role first or allow everyone.</p>
-                ) : (
-                  roles.map((role) => (
-                    <label key={role.id} className="flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={selectedRoleIds.includes(role.id)}
-                        onChange={() => toggleRole(role.id)}
-                      />
-                      <span>{role.name || role.foreign_id || role.id}</span>
-                      {role.foreign_id && (
-                        <span className="font-mono text-xs text-muted-foreground">({role.foreign_id})</span>
-                      )}
-                    </label>
-                  ))
-                )}
+          {connectSlackApp && (
+            <div className="space-y-5 border-t pt-4">
+              <p className="text-sm text-muted-foreground">
+                Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
+                <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
+              </p>
+              <SlackAppFields
+                idPrefix="bot-slack"
+                values={{ slackAppId, slackBotUserId, slackBotToken, slackSigningSecret }}
+                onChange={(patch) => {
+                  if (patch.slackAppId !== undefined) setSlackAppId(patch.slackAppId);
+                  if (patch.slackBotUserId !== undefined) setSlackBotUserId(patch.slackBotUserId);
+                  if (patch.slackBotToken !== undefined) setSlackBotToken(patch.slackBotToken);
+                  if (patch.slackSigningSecret !== undefined) setSlackSigningSecret(patch.slackSigningSecret);
+                }}
+              />
+
+              <div className="space-y-3 border-t pt-4">
+                <div>
+                  <h3 className="text-sm font-semibold">Who can invoke this Slack app</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Choose whether anyone in Slack can mention this bot, or only principals holding one of the selected roles.
+                  </p>
+                </div>
+                <AccessModeFields
+                  radioName="access-mode"
+                  accessMode={accessMode}
+                  onAccessModeChange={setAccessMode}
+                  roles={roles}
+                  selectedRoleIds={selectedRoleIds}
+                  onToggleRole={toggleRole}
+                  emptyRolesMessage="No roles found. Create a role first or allow everyone."
+                />
               </div>
-            )}
-          </div>
-        </Card>
-
-        <Card className="p-6 space-y-4">
-          <div>
-            <h2 className="text-base font-semibold">Slack App</h2>
-            <p className="text-sm text-muted-foreground">
-              Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
-              <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
-            </p>
-          </div>
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-app-id">Slack App ID</Label>
-              <Input
-                id="bot-slack-app-id"
-                required
-                className="font-mono"
-                placeholder="A0123456789"
-                value={slackAppId}
-                onChange={(e) => setSlackAppId(e.target.value)}
-              />
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-user-id">Slack Bot User ID</Label>
-              <Input
-                id="bot-slack-user-id"
-                required
-                className="font-mono"
-                placeholder="U0123456789"
-                value={slackBotUserId}
-                onChange={(e) => setSlackBotUserId(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-token">Bot User OAuth Token</Label>
-              <Input
-                id="bot-slack-token"
-                type="password"
-                required
-                placeholder="xoxb-..."
-                value={slackBotToken}
-                onChange={(e) => setSlackBotToken(e.target.value)}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="bot-slack-secret">Signing Secret</Label>
-              <Input
-                id="bot-slack-secret"
-                type="password"
-                required
-                placeholder="Signing secret"
-                value={slackSigningSecret}
-                onChange={(e) => setSlackSigningSecret(e.target.value)}
-              />
-            </div>
-          </div>
+          )}
         </Card>
 
         <div className="flex justify-end gap-2">

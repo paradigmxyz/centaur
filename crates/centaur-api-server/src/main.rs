@@ -157,6 +157,14 @@ async fn seed_legacy_slack_external_team_ids(store: &PgSessionStore, raw: &str) 
     }
 }
 
+fn bot_brain_config(bot: centaur_console_db::areas::bots::BotSessionRuntime) -> BotBrainConfig {
+    BotBrainConfig {
+        system_prompt: bot.system_prompt,
+        model: bot.model,
+        thinking_level: bot.thinking_level,
+    }
+}
+
 /// The custom system prompt set on the Console's System Settings page, which
 /// `nanocode` turns apply.
 struct ConsoleSystemPrompt(sqlx::PgPool);
@@ -172,13 +180,17 @@ impl SystemPromptSource for ConsoleSystemPrompt {
     async fn bot_config(&self, bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
         centaur_console_db::areas::bots::find_bot_runtime_by_slug(&self.0, bot_slug)
             .await
-            .map(|bot| {
-                bot.map(|b| BotBrainConfig {
-                    system_prompt: b.system_prompt,
-                    model: b.model,
-                    thinking_level: b.thinking_level,
-                })
-            })
+            .map(|bot| bot.map(bot_brain_config))
+            .map_err(|error| error.to_string())
+    }
+
+    async fn principal_default_bot_config(
+        &self,
+        principal_id: &str,
+    ) -> Result<Option<BotBrainConfig>, String> {
+        centaur_console_db::areas::bots::find_default_bot_for_principal(&self.0, principal_id)
+            .await
+            .map(|bot| bot.map(bot_brain_config))
             .map_err(|error| error.to_string())
     }
 

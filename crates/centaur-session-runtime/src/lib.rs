@@ -2273,18 +2273,32 @@ impl SessionRuntime {
             )));
         }
         let request_id = brain::request_id(thread_key, input.idempotency_key.as_deref());
-        let bot_config = self.brain_bot_config(thread_key).await?;
+        let resolved_bot = self.brain_bot_config(thread_key, session).await?;
         let line = folded.into_iter().next().expect("exactly one input line");
-        let pinned_model = bot_config
-            .as_ref()
-            .and_then(|b| b.model.as_deref())
-            .filter(|m| !m.trim().is_empty())
-            .or_else(|| self.persona_model(session));
-        let pinned_thinking = bot_config
-            .as_ref()
-            .and_then(|b| b.thinking_level.as_deref())
-            .filter(|t| !t.trim().is_empty());
-        let line = input_line_with_pins(line, pinned_model, pinned_thinking);
+        let line = match resolved_bot.as_ref() {
+            Some((bot, true)) => {
+                let pinned_model = bot
+                    .model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .or_else(|| self.persona_model(session));
+                let pinned_thinking = bot
+                    .thinking_level
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty());
+                input_line_with_pins(line, pinned_model, pinned_thinking, true)
+            }
+            Some((bot, false)) => {
+                let default_model = bot.model.as_deref().filter(|m| !m.trim().is_empty());
+                let default_thinking = bot
+                    .thinking_level
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty());
+                let line = input_line_with_pins(line, self.persona_model(session), None, true);
+                input_line_with_pins(line, default_model, default_thinking, false)
+            }
+            None => input_line_with_pins(line, self.persona_model(session), None, true),
+        };
         let line = input_line_with_session_context(
             thread_key,
             &SessionTraceContext::for_execution(None, None, Some(&request_id)),
@@ -2299,7 +2313,9 @@ impl SessionRuntime {
             .brain_system_prompt(
                 thread_key,
                 grant.as_ref().map(|(_, grant)| grant),
-                bot_config.as_ref().and_then(|b| b.system_prompt.as_deref()),
+                resolved_bot
+                    .as_ref()
+                    .and_then(|(b, _)| b.system_prompt.as_deref()),
             )
             .await?;
         let submitted = brain
@@ -2329,21 +2345,45 @@ impl SessionRuntime {
         ))
     }
 
+    /// Returns `(config, pinned)`, where `pinned = true` for a named Slack
+    /// bot (overrides caller model/thinking) and `pinned = false` for a
+    /// principal's default bot (only fills in when the caller omitted them).
     async fn brain_bot_config(
         &self,
         thread_key: &ThreadKey,
-    ) -> Result<Option<BotBrainConfig>, SessionRuntimeError> {
-        let Some(slug) = thread_key.slack_bot_slug() else {
-            return Ok(None);
-        };
+        session: &Session,
+    ) -> Result<Option<(BotBrainConfig, bool)>, SessionRuntimeError> {
         let Some(source) = self.system_prompts.as_ref() else {
             return Ok(None);
         };
-        source.bot_config(slug).await.map_err(|error| {
-            SessionRuntimeError::SystemPrompt(format!(
-                "failed to load config for bot {slug:?}: {error}"
-            ))
-        })
+        if let Some(slug) = thread_key.slack_bot_slug() {
+            return source
+                .bot_config(slug)
+                .await
+                .map(|cfg| cfg.map(|c| (c, true)))
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load config for bot {slug:?}: {error}"
+                    ))
+                });
+        }
+        let Some(principal) = session.iron_control_principal.as_deref() else {
+            return Ok(None);
+        };
+        match source.principal_default_bot_config(principal).await {
+            Ok(cfg) => Ok(cfg.map(|c| (c, false))),
+            Err(error) => {
+                warn!(
+                    component = COMPONENT_SESSION_RUNTIME,
+                    event = "session_principal_default_bot_load_failed",
+                    thread_key = %thread_key,
+                    principal = %principal,
+                    error = %error,
+                    "failed to load principal default bot config; continuing without default bot"
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// The custom system prompt for one `nanocode` turn, or `None` when there
@@ -6995,17 +7035,18 @@ fn finish_execution_trace_span(span: &Span, status: &str) {
 fn input_lines_with_persona_model(input_lines: Vec<String>, model: &str) -> Vec<String> {
     input_lines
         .into_iter()
-        .map(|line| input_line_with_pins(line, Some(model), None))
+        .map(|line| input_line_with_pins(line, Some(model), None, true))
         .collect()
 }
 
 /// Pins a user turn's model and/or thinking level (reasoning effort).
 fn input_line_with_pins(
     line: String,
-    pinned_model: Option<&str>,
-    pinned_thinking: Option<&str>,
+    model: Option<&str>,
+    thinking: Option<&str>,
+    override_existing: bool,
 ) -> String {
-    if pinned_model.is_none() && pinned_thinking.is_none() {
+    if model.is_none() && thinking.is_none() {
         return line;
     }
     let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&line) else {
@@ -7014,19 +7055,31 @@ fn input_line_with_pins(
     if map.get("type").and_then(Value::as_str) != Some("user") {
         return line;
     }
-    if let Some(model) = pinned_model {
-        let replaces_model = map
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|requested| !requested.is_empty() && requested != model);
-        if replaces_model {
+    let caller_model = map
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    let caller_reasoning = map
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .is_some();
+
+    if let Some(model) = model
+        && (override_existing || caller_model.is_none())
+    {
+        if caller_model.as_deref().is_some_and(|m| m != model) {
             map.remove("reasoning");
         }
         map.insert("model".to_owned(), json!(model));
         map.remove("provider");
     }
-    if let Some(thinking) = pinned_thinking {
+    if let Some(thinking) = thinking
+        && (override_existing || (!caller_reasoning && caller_model.is_none()))
+    {
         map.insert("reasoning".to_owned(), json!(thinking));
     }
     Value::Object(map).to_string()
@@ -8455,6 +8508,103 @@ mod tests {
         );
         assert_eq!(turns[0].body["input_line"]["reasoning"], json!("high"));
         assert!(turns[0].body["input_line"].get("provider").is_none());
+    }
+
+    #[tokio::test]
+    async fn nanocode_principal_default_bot_fills_defaults_without_overriding_caller_model() {
+        struct DefaultBotPrompts;
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for DefaultBotPrompts {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(Some("Org rules.".to_owned()))
+            }
+
+            async fn principal_default_bot_config(
+                &self,
+                principal_id: &str,
+            ) -> Result<Option<BotBrainConfig>, String> {
+                Ok((principal_id == "prn_test123").then(|| BotBrainConfig {
+                    system_prompt: Some("You are the Eng persona.".to_owned()),
+                    model: Some("claude-sonnet-5-5".to_owned()),
+                    thinking_level: Some("medium".to_owned()),
+                }))
+            }
+        }
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let thread_key = ThreadKey::try_from("slack:C0ENG:1700.1".to_owned()).unwrap();
+        let mut session = nanocode_test_session(&thread_key);
+        session.iron_control_principal = Some("prn_test123".to_owned());
+        let runtime = nanocode_test_runtime(&brain)
+            .with_system_prompt_source(Some(Arc::new(DefaultBotPrompts)));
+
+        // Without caller model/reasoning: default bot fills in prompt, model, and thinking.
+        runtime
+            .submit_brain_turn(
+                &brain,
+                &thread_key,
+                &session,
+                ExecuteSessionInput {
+                    idempotency_key: None,
+                    metadata: None,
+                    input_lines: vec![
+                        json!({
+                            "type": "user",
+                            "message": { "role": "user", "content": [{ "type": "text", "text": "hi" }] }
+                        })
+                        .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .expect("submit default bot turn");
+
+        // With caller model/reasoning: caller selection wins while default bot prompt still applies.
+        runtime
+            .submit_brain_turn(
+                &brain,
+                &thread_key,
+                &session,
+                ExecuteSessionInput {
+                    idempotency_key: None,
+                    metadata: None,
+                    input_lines: vec![
+                        json!({
+                            "type": "user",
+                            "model": "gpt-5.4",
+                            "reasoning": "low",
+                            "message": { "role": "user", "content": [{ "type": "text", "text": "override" }] }
+                        })
+                        .to_string(),
+                    ],
+                    idle_timeout_ms: None,
+                    max_duration_ms: None,
+                },
+            )
+            .await
+            .expect("submit overridden turn");
+
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(
+            turns[0].body.get("system_prompt"),
+            Some(&json!("Org rules.\n\n---\n\nYou are the Eng persona."))
+        );
+        assert_eq!(
+            turns[0].body["input_line"]["model"],
+            json!("claude-sonnet-5-5")
+        );
+        assert_eq!(turns[0].body["input_line"]["reasoning"], json!("medium"));
+
+        assert_eq!(
+            turns[1].body.get("system_prompt"),
+            Some(&json!("Org rules.\n\n---\n\nYou are the Eng persona."))
+        );
+        assert_eq!(turns[1].body["input_line"]["model"], json!("gpt-5.4"));
+        assert_eq!(turns[1].body["input_line"]["reasoning"], json!("low"));
     }
 
     #[test]

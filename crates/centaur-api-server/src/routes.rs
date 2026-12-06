@@ -886,11 +886,12 @@ enum SessionTarget<'a> {
 
 struct AdmittedBotCaller {
     bot: centaur_console_db::areas::bots::BotSessionRuntime,
+    principal_foreign_id: String,
 }
 
 impl AdmittedBotCaller {
     fn principal_foreign_id(&self) -> &str {
-        &self.bot.principal_foreign_id
+        &self.principal_foreign_id
     }
 }
 
@@ -925,8 +926,8 @@ impl<'a> SessionTarget<'a> {
             return Ok(None);
         };
         self.admit_ingress_only(caller)?;
-        let bot = admit_slack_bot(state, slug, thread_key, metadata).await?;
-        Ok(Some(AdmittedBotCaller { bot }))
+        let admitted = admit_slack_bot(state, slug, thread_key, metadata).await?;
+        Ok(Some(admitted))
     }
 
     fn admit_read(&self, caller: &AuthenticatedCaller) -> Result<(), ApiError> {
@@ -947,7 +948,7 @@ async fn admit_slack_bot(
     bot_slug: &str,
     thread_key: &ThreadKey,
     metadata: Option<&Value>,
-) -> Result<centaur_console_db::areas::bots::BotSessionRuntime, ApiError> {
+) -> Result<AdmittedBotCaller, ApiError> {
     if bot_slug.is_empty() {
         return Err(ApiError::BadRequest(
             "bot slug must not be empty".to_owned(),
@@ -963,6 +964,11 @@ async fn admit_slack_bot(
             "bot {bot_slug:?} is disabled"
         )));
     }
+    let principal_foreign_id = bot.principal_foreign_id.clone().ok_or_else(|| {
+        ApiError::BotAccessDenied(format!(
+            "bot {bot_slug:?} does not have a Slack app configured"
+        ))
+    })?;
     let slack_team_id = metadata_str(metadata, "slack_team_id");
     let slack_user_id = metadata_str(metadata, "slack_user_id");
     let slack_channel_id = match thread_key.chat_destination() {
@@ -982,7 +988,10 @@ async fn admit_slack_bot(
             "caller does not have a role permitted to invoke bot {bot_slug:?}"
         )));
     }
-    Ok(bot)
+    Ok(AdmittedBotCaller {
+        bot,
+        principal_foreign_id,
+    })
 }
 
 fn metadata_str<'a>(metadata: Option<&'a Value>, key: &str) -> Option<&'a str> {

@@ -34,6 +34,7 @@ export interface Principal {
   sandbox_sessions_read_enabled: boolean;
   sandbox_workflows_read_enabled: boolean;
   sandbox_workflows_write_enabled: boolean;
+  default_bot_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -186,6 +187,15 @@ export async function createPrincipal(queryClient: QueryClient, data: NewPrincip
 
 export async function updateSandboxAccess(queryClient: QueryClient, id: string, access: SandboxAccess) {
   await api.patch(`${base}/${id}`, { data: access });
+  await refreshPrincipal(queryClient, id);
+}
+
+export async function updatePrincipalDefaultBot(
+  queryClient: QueryClient,
+  id: string,
+  defaultBotId: string | null,
+) {
+  await api.patch(`${base}/${id}`, { data: { default_bot_id: defaultBotId } });
   await refreshPrincipal(queryClient, id);
 }
 
