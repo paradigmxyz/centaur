@@ -138,6 +138,8 @@ pub struct SubmitOutcome {
     pub status: &'static str,
     pub created: bool,
     pub steered: bool,
+    pub model: String,
+    pub reasoning: String,
 }
 
 #[derive(Debug)]
@@ -247,6 +249,8 @@ enum Open {
 /// One Centaur thread: a nanocode session and its durable inbox.
 struct Thread {
     session_id: String,
+    model: ModelSelection,
+    thinking: Thinking,
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
@@ -527,7 +531,7 @@ impl Brain {
             session_id: session_id.to_owned(),
             activity_events: self.activity_events.clone(),
         });
-        let mut record = SessionRecord::root(session_id, session_model, None);
+        let mut record = SessionRecord::root(session_id, session_model.clone(), None);
         record.initial = Some(InitialSettings {
             thinking: session_thinking,
             service_tier: ServiceTier::default(),
@@ -549,6 +553,8 @@ impl Brain {
         );
         Ok(Some(Thread {
             session_id: session_id.to_owned(),
+            model: session_model,
+            thinking: session_thinking,
             inbox,
             wake,
             driving: AtomicBool::new(false),
@@ -601,6 +607,8 @@ impl Thread {
                     status: record.state.as_str(),
                     created: false,
                     steered: false,
+                    model: self.model.as_str().to_owned(),
+                    reasoning: self.thinking.as_str().to_owned(),
                 });
             }
             Submitted::Conflict(_) => {
@@ -628,6 +636,8 @@ impl Thread {
             status: record.state.as_str(),
             created: true,
             steered,
+            model: self.model.as_str().to_owned(),
+            reasoning: self.thinking.as_str().to_owned(),
         })
     }
 

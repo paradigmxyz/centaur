@@ -108,7 +108,9 @@ export type SlackbotV2ExecuteSessionRequest = {
 
 export type SlackbotV2ExecuteSessionResponse = {
   execution_id: string
+  model?: string
   ok: boolean
+  reasoning?: string
   status: string
   thread_key: string
 }

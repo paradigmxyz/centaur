@@ -1344,6 +1344,31 @@ describe('slackbotv2', () => {
     expect(input.provider).toBeUndefined()
   })
 
+  it('prefers the model and reasoning reported by execute in the response footer', async () => {
+    const sharedState = createMemoryState()
+    await sharedState.connect()
+    bot = createTestBot({ state: sharedState, defaultHarnessType: 'nanocode' })
+    codexApi.queueCreateResponse({
+      harness_switched: false,
+      harness_type: 'nanocode'
+    })
+    codexApi.queueExecuteResponse({
+      model: 'claude-opus-4-6',
+      reasoning: 'medium'
+    })
+
+    const parent = await postUserMessage('Channel default bot model context.')
+    const mention = await sendMessage(`<@${BOT_USER_ID}> hello`, { threadTs: parent.ts })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+
+    const footer = stopStreamBlocksText(slackApi.calls)
+    expect(footer).toContain(modelDisplayName('claude-opus-4-6'))
+    expect(footer).toContain('Nanocode')
+    expect(footer).toContain('Medium')
+    expect(footer).not.toContain(modelDisplayName('gpt-5.4'))
+  })
+
   it('keeps the sticky model when a persona-pinned model is rejected', async () => {
     const sharedState = createMemoryState()
     await sharedState.connect()
@@ -7060,6 +7085,7 @@ type MockSessionApi = {
   /** Steering outcome the next user-message append reports, as api-rs does. */
   nextAppendSteering: Record<string, unknown> | null
   queueCreateResponse(body: Record<string, unknown>, status?: number): void
+  queueExecuteResponse(body: Record<string, unknown>): void
   reset(): void
   streamCount: number
   url: string
@@ -7069,6 +7095,7 @@ type MockSessionApi = {
 async function startMockCodexApi(): Promise<MockSessionApi> {
   const appends: MockSessionRequest<SlackbotV2AppendMessagesRequest>[] = []
   const createResponses: Array<{ body: Record<string, unknown>; status: number }> = []
+  const executeResponses: Array<Record<string, unknown>> = []
   const creates: MockSessionRequest<SlackbotV2CreateSessionRequest>[] = []
   const eventRequests: MockSessionEventRequest[] = []
   const events: MockSessionEvent[] = []
@@ -7095,6 +7122,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
       appends,
       createResponses,
       creates,
+      executeResponses,
       events,
       eventRequests,
       executes,
@@ -7153,6 +7181,7 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
     reset() {
       appends.length = 0
       createResponses.length = 0
+      executeResponses.length = 0
       creates.length = 0
       eventRequests.length = 0
       events.length = 0
@@ -7173,6 +7202,9 @@ async function startMockCodexApi(): Promise<MockSessionApi> {
     },
     queueCreateResponse(body: Record<string, unknown>, status = 200) {
       createResponses.push({ body, status })
+    },
+    queueExecuteResponse(body: Record<string, unknown>) {
+      executeResponses.push(body)
     },
     url: `http://127.0.0.1:${port}`,
     workflowEvents,
@@ -7269,6 +7301,7 @@ async function handleMockCodexRequest(
     autoRespond: boolean
     createResponses: Array<{ body: Record<string, unknown>; status: number }>
     creates: MockSessionRequest<SlackbotV2CreateSessionRequest>[]
+    executeResponses: Array<Record<string, unknown>>
     events: MockSessionEvent[]
     eventRequests: MockSessionEventRequest[]
     executeHold: Promise<void> | null
@@ -7422,13 +7455,15 @@ async function handleMockCodexRequest(
     )
     return
   }
+  const queuedExecute = input.executeResponses.shift()
   await sendWebResponse(
     res,
     Response.json({
       ok: true,
       execution_id: executionId,
       thread_key: threadKey,
-      status: 'completed'
+      status: 'completed',
+      ...(queuedExecute ?? {})
     })
   )
 }

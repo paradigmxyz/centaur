@@ -54,9 +54,6 @@ pub struct CreateSessionResponse {
     /// runs on it; requested models and providers are ignored.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub persona_model: Option<String>,
-    /// Thinking level (reasoning effort) pinned by the session's bot.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pinned_thinking_level: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -142,6 +139,13 @@ pub struct ExecuteSessionResponse {
     pub execution_id: String,
     pub thread_key: ThreadKey,
     pub status: String,
+    /// Model resolved by the API or brain for this execution, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort / thinking level resolved by the API or brain for this
+    /// execution, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

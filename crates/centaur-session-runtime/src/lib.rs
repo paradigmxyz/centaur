@@ -2318,6 +2318,18 @@ impl SessionRuntime {
                     .and_then(|(b, _)| b.system_prompt.as_deref()),
             )
             .await?;
+        let fallback_model = input_line
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        let fallback_reasoning = input_line
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned);
         let submitted = brain
             .submit_turn(
                 thread_key,
@@ -2342,6 +2354,8 @@ impl SessionRuntime {
             thread_key,
             &submitted,
             input.idempotency_key,
+            fallback_model.as_deref(),
+            fallback_reasoning.as_deref(),
         ))
     }
 
@@ -7981,14 +7995,35 @@ fn brain_session_execution(
     thread_key: &ThreadKey,
     submitted: &TurnSubmitted,
     idempotency_key: Option<String>,
+    fallback_model: Option<&str>,
+    fallback_reasoning: Option<&str>,
 ) -> SessionExecution {
     let now = time::OffsetDateTime::now_utc();
+    let mut metadata = serde_json::Map::new();
+    if let Some(model) = submitted
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .or(fallback_model)
+    {
+        metadata.insert("model".to_owned(), json!(model));
+    }
+    if let Some(reasoning) = submitted
+        .reasoning
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .or(fallback_reasoning)
+    {
+        metadata.insert("reasoning".to_owned(), json!(reasoning));
+    }
     SessionExecution {
         execution_id: submitted.request_id.clone(),
         idempotency_key,
         thread_key: thread_key.clone(),
         status: brain_execution_status(&submitted.status),
-        metadata: json!({}),
+        metadata: Value::Object(metadata),
         error: None,
         created_at: now,
         updated_at: now,
@@ -8541,7 +8576,7 @@ mod tests {
             .with_system_prompt_source(Some(Arc::new(DefaultBotPrompts)));
 
         // Without caller model/reasoning: default bot fills in prompt, model, and thinking.
-        runtime
+        let default_exec = runtime
             .submit_brain_turn(
                 &brain,
                 &thread_key,
@@ -8564,7 +8599,7 @@ mod tests {
             .expect("submit default bot turn");
 
         // With caller model/reasoning: caller selection wins while default bot prompt still applies.
-        runtime
+        let override_exec = runtime
             .submit_brain_turn(
                 &brain,
                 &thread_key,
@@ -8598,6 +8633,8 @@ mod tests {
             json!("claude-sonnet-5-5")
         );
         assert_eq!(turns[0].body["input_line"]["reasoning"], json!("medium"));
+        assert_eq!(default_exec.metadata["model"], json!("claude-sonnet-5-5"));
+        assert_eq!(default_exec.metadata["reasoning"], json!("medium"));
 
         assert_eq!(
             turns[1].body.get("system_prompt"),
@@ -8605,6 +8642,8 @@ mod tests {
         );
         assert_eq!(turns[1].body["input_line"]["model"], json!("gpt-5.4"));
         assert_eq!(turns[1].body["input_line"]["reasoning"], json!("low"));
+        assert_eq!(override_exec.metadata["model"], json!("gpt-5.4"));
+        assert_eq!(override_exec.metadata["reasoning"], json!("low"));
     }
 
     #[test]

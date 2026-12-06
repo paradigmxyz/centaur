@@ -184,6 +184,8 @@ async fn submit(
             "status": submitted.status,
             "created": submitted.created,
             "steered": submitted.steered,
+            "model": submitted.model,
+            "reasoning": submitted.reasoning,
         }))
         .into_response(),
         Some(Err(SubmitError::BadRequest(message))) => error(StatusCode::BAD_REQUEST, &message),
@@ -1215,6 +1217,14 @@ mod tests {
             )
             .await;
         assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body["model"], "gpt-6.1-terra",
+            "submit response reports resolved model"
+        );
+        assert_eq!(
+            body["reasoning"], "high",
+            "submit response reports resolved reasoning"
+        );
         events(&brain, thread, "exe_1").await;
         let bodies = bodies.lock().unwrap();
         let last = bodies.last().unwrap();
