@@ -14,17 +14,19 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { useSession } from "@/app/session";
+import { useUsers } from "@/features/admin/api";
 import { useRoleList } from "@/features/roles/api";
 import { errorMessage } from "@/lib/api";
 
 import { deleteBot, updateBot, useBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
-import { AccessModeFields, SlackAppFields } from "../bot-slack-fields";
+import { AccessModeFields, BotEditorsField, SlackAppFields } from "../bot-slack-fields";
 
 export default function BotDetailPage() {
   const { id = "" } = useParams();
   return (
-    <RequireAccess allowed={(me) => me.acting_admin}>
+    <RequireAccess allowed={(me) => me.user.status === "active"}>
       <Suspense fallback={<div className="text-sm text-muted-foreground">Loading bot...</div>}>
         <BotDetail key={id} />
       </Suspense>
@@ -34,11 +36,15 @@ export default function BotDetailPage() {
 
 function BotDetail() {
   const { id = "" } = useParams();
+  const me = useSession();
+  const isAdmin = me.acting_admin;
   const qc = useQueryClient();
   const navigate = useNavigate();
   const { data: bot } = useBot(id);
-  const rolesQuery = useRoleList(1);
+  const rolesQuery = useRoleList(1, isAdmin);
   const roles = rolesQuery.data?.data ?? [];
+  const usersQuery = useUsers(isAdmin);
+  const users = usersQuery.data ?? [];
 
   const [name, setName] = useState(bot.name);
   const [description, setDescription] = useState(bot.description ?? "");
@@ -48,6 +54,9 @@ function BotDetail() {
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">(bot.access_mode);
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>(
     bot.allowed_roles.map((r) => r.id),
+  );
+  const [selectedEditorIds, setSelectedEditorIds] = useState<string[]>(
+    bot.editors.map((e) => e.id),
   );
   const [enabled, setEnabled] = useState(bot.enabled);
   const hasSlackApp = Boolean(bot.slack_app_id);
@@ -65,6 +74,12 @@ function BotDetail() {
     );
   }
 
+  function toggleEditor(userId: string) {
+    setSelectedEditorIds((prev) =>
+      prev.includes(userId) ? prev.filter((item) => item !== userId) : [...prev, userId],
+    );
+  }
+
   async function onSaveSettings(event: React.FormEvent) {
     event.preventDefault();
     setSaving(true);
@@ -76,9 +91,14 @@ function BotDetail() {
         system_prompt: systemPrompt.trim() || null,
         model,
         thinking_level: thinkingLevel,
-        access_mode: accessMode,
-        allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
-        enabled,
+        ...(isAdmin
+          ? {
+              access_mode: accessMode,
+              allowed_role_ids: accessMode === "roles" ? selectedRoleIds : [],
+              editor_ids: selectedEditorIds,
+              enabled,
+            }
+          : {}),
       });
       toast.success("Bot settings saved.");
     } catch (err) {
@@ -158,29 +178,32 @@ function BotDetail() {
             <Badge variant={bot.enabled ? "outline" : "secondary"}>
               {bot.enabled ? "Enabled" : "Disabled"}
             </Badge>
-            {bot.principal_id && (
+            {isAdmin && bot.principal_id && (
               <Button variant="outline" asChild>
                 <Link to={`/console/principals/${bot.principal_id}`}>Manage permissions →</Link>
               </Button>
             )}
-            <ConfirmDialog
-              trigger={<Button variant="destructive">Delete</Button>}
-              title={`Delete ${bot.name}?`}
-              description={
-                bot.principal_foreign_id
-                  ? `This removes the bot and its dedicated principal (${bot.principal_foreign_id}).`
-                  : "This removes the bot and clears it from any principals using it as their default."
-              }
-              confirmLabel="Delete bot"
-              destructive
-              onConfirm={onDelete}
-            />
+            {isAdmin && (
+              <ConfirmDialog
+                trigger={<Button variant="destructive">Delete</Button>}
+                title={`Delete ${bot.name}?`}
+                description={
+                  bot.principal_foreign_id
+                    ? `This removes the bot and its dedicated principal (${bot.principal_foreign_id}).`
+                    : "This removes the bot and clears it from any principals using it as their default."
+                }
+                confirmLabel="Delete bot"
+                destructive
+                onConfirm={onDelete}
+              />
+            )}
           </div>
         }
       />
 
       {error && <ErrorAlert>{error}</ErrorAlert>}
 
+      {isAdmin && (
       <Card className="p-6 space-y-4">
         <div className="flex items-start justify-between gap-4">
           <div>
@@ -243,6 +266,7 @@ function BotDetail() {
           </div>
         </form>
       </Card>
+      )}
 
       <form onSubmit={onSaveSettings} className="space-y-6">
         <Card className="p-6 space-y-4">
@@ -291,7 +315,21 @@ function BotDetail() {
               onThinkingLevelChange={setThinkingLevel}
             />
 
-            {hasSlackApp && (
+            {isAdmin && (
+              <div className="space-y-2">
+                <Label>Editors</Label>
+                <p className="text-xs text-muted-foreground">
+                  Non-admin users allowed to edit this bot&apos;s prompt, model, and thinking level in Console or via Code Mode.
+                </p>
+                <BotEditorsField
+                  users={users}
+                  selectedEditorIds={selectedEditorIds}
+                  onToggleEditor={toggleEditor}
+                />
+              </div>
+            )}
+
+            {isAdmin && hasSlackApp && (
               <div className="space-y-2">
                 <Label>Invokable by</Label>
                 <AccessModeFields
@@ -305,14 +343,16 @@ function BotDetail() {
               </div>
             )}
 
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
-              />
-              Bot enabled
-            </label>
+            {isAdmin && (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={enabled}
+                  onChange={(e) => setEnabled(e.target.checked)}
+                />
+                Bot enabled
+              </label>
+            )}
 
             <div className="flex justify-end">
               <Button type="submit" disabled={saving}>

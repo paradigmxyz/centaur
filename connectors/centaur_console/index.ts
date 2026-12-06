@@ -10,6 +10,8 @@ const DEFAULT_BASE = "http://centaur-console:3000";
 const PERMISSIONS_PATH = "/api/v1/sandbox/permissions";
 const OAUTH_APPS_PATH = "/api/v1/sandbox/oauth_apps";
 const SCHEDULED_TASKS_PATH = "/api/v1/sandbox/scheduled_tasks";
+const BOTS_PATH = "/api/v1/sandbox/bots";
+const ADMIN_BOTS_PATH = "/api/v1/console/bots";
 const ADMIN_PRINCIPALS_PATH = "/api/v1/console/principals";
 const ADMIN_ROLES_PATH = "/api/v1/console/roles";
 const ADMIN_GRANTS_PATH = "/api/v1/console/grants";
@@ -88,6 +90,33 @@ export interface ScheduledTask {
   updated_at?: string;
   /** Set by `run_scheduled_task`: Console queued an immediate run. */
   queued?: boolean;
+  [field: string]: unknown;
+}
+
+export interface BotEditor {
+  id: string;
+  email: string;
+  name?: string | null;
+}
+
+/** A Console bot (reusable nanocode prompt/model/thinking preset, optionally with a Slack app). */
+export interface Bot {
+  id: string;
+  slug: string;
+  name: string;
+  description?: string | null;
+  principal_id?: string | null;
+  principal_foreign_id?: string | null;
+  system_prompt?: string | null;
+  model?: string | null;
+  thinking_level?: string | null;
+  access_mode: string;
+  editors: BotEditor[];
+  slack_app_id?: string | null;
+  slack_bot_user_id?: string | null;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
   [field: string]: unknown;
 }
 
@@ -980,6 +1009,173 @@ export async function admin_remove_slack_external_team(
       current.filter((id) => id !== team_id),
     ),
   };
+}
+
+/**
+ * List bots you are allowed to view and edit (all bots for Console admins, or bots where you are
+ * listed as an editor). Works from a Slack DM linked to an active Console user.
+ */
+export async function bots(
+  args: Record<string, never>,
+  ctx: Ctx,
+): Promise<{ bots: Bot[] }> {
+  const payload = await request(ctx, BOTS_PATH, { label: sandbox });
+  return { bots: dataArray(payload, sandbox) };
+}
+
+/**
+ * Read one bot by OID (`bot_...`) or slug. Available to Console admins and editors of that bot
+ * from a linked Slack DM.
+ */
+export async function bot(
+  args: { bot: string },
+  ctx: Ctx,
+): Promise<{ bot: Bot }> {
+  const ident = args.bot.trim();
+  const payload = await request(ctx, `${BOTS_PATH}/${encodeURIComponent(ident)}`, {
+    label: sandbox,
+  });
+  return { bot: dataObject(payload, sandbox) };
+}
+
+/**
+ * Update a bot's behavioral fields (`name`, `description`, `system_prompt`, `model`,
+ * `thinking_level`). Available to Console admins and non-admin editors of that bot from a linked
+ * Slack DM. Pass `null` to clear an optional field; omit a field to keep its current value.
+ */
+export async function update_bot(
+  args: {
+    /** Bot OID (`bot_...`) or slug. */
+    bot: string;
+    name?: string;
+    description?: string | null;
+    system_prompt?: string | null;
+    model?: string | null;
+    thinking_level?: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+  },
+  ctx: Ctx,
+): Promise<{ bot: Bot }> {
+  const ident = args.bot.trim();
+  const data: Record<string, unknown> = {};
+  if (args.name !== undefined) data.name = args.name;
+  if (args.description !== undefined) data.description = args.description;
+  if (args.system_prompt !== undefined) data.system_prompt = args.system_prompt;
+  if (args.model !== undefined) data.model = args.model;
+  if (args.thinking_level !== undefined) data.thinking_level = args.thinking_level;
+  const payload = await request(ctx, `${BOTS_PATH}/${encodeURIComponent(ident)}`, {
+    method: "PATCH",
+    data: { data },
+    label: sandbox,
+  });
+  return { bot: dataObject(payload, sandbox) };
+}
+
+/**
+ * Create a new bot (persona-style nanocode prompt/model/thinking preset). `editor_ids` accepts
+ * Console user OIDs (`usr_...`) or active user email addresses. Console admins only.
+ */
+export async function admin_create_bot(
+  args: {
+    slug: string;
+    name: string;
+    description?: string | null;
+    system_prompt?: string | null;
+    model?: string | null;
+    thinking_level?: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+    /** Console user OIDs (`usr_...`) or emails of non-admin users who may edit this bot. */
+    editor_ids?: string[];
+    enabled?: boolean;
+  },
+  ctx: Ctx,
+): Promise<{ bot: Bot }> {
+  const payload = await request(ctx, ADMIN_BOTS_PATH, {
+    method: "POST",
+    data: {
+      data: {
+        slug: args.slug,
+        name: args.name,
+        ...(args.description !== undefined ? { description: args.description } : {}),
+        ...(args.system_prompt !== undefined ? { system_prompt: args.system_prompt } : {}),
+        ...(args.model !== undefined ? { model: args.model } : {}),
+        ...(args.thinking_level !== undefined ? { thinking_level: args.thinking_level } : {}),
+        ...(args.editor_ids !== undefined ? { editor_ids: args.editor_ids } : {}),
+        ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+      },
+    },
+    label: admin,
+  });
+  return { bot: dataObject(payload, admin) };
+}
+
+/**
+ * Admin update for a bot, including replacing its `editor_ids` (user OIDs `usr_...` or emails) or
+ * toggling `enabled`. Console admins only.
+ */
+export async function admin_update_bot(
+  args: {
+    /** Bot OID (`bot_...`) or slug. */
+    bot: string;
+    name?: string;
+    description?: string | null;
+    system_prompt?: string | null;
+    model?: string | null;
+    thinking_level?: "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+    /** Replaces the bot's non-admin editors (user OIDs `usr_...` or active user emails). */
+    editor_ids?: string[];
+    enabled?: boolean;
+  },
+  ctx: Ctx,
+): Promise<{ bot: Bot }> {
+  const ident = args.bot.trim();
+  const data: Record<string, unknown> = {};
+  if (args.name !== undefined) data.name = args.name;
+  if (args.description !== undefined) data.description = args.description;
+  if (args.system_prompt !== undefined) data.system_prompt = args.system_prompt;
+  if (args.model !== undefined) data.model = args.model;
+  if (args.thinking_level !== undefined) data.thinking_level = args.thinking_level;
+  if (args.editor_ids !== undefined) data.editor_ids = args.editor_ids;
+  if (args.enabled !== undefined) data.enabled = args.enabled;
+  const payload = await request(ctx, `${ADMIN_BOTS_PATH}/${encodeURIComponent(ident)}`, {
+    method: "PATCH",
+    data: { data },
+    label: admin,
+  });
+  return { bot: dataObject(payload, admin) };
+}
+
+/** Delete a bot by OID (`bot_...`) or slug. Console admins only. */
+export async function admin_delete_bot(
+  args: { bot: string },
+  ctx: Ctx,
+): Promise<{ deleted: true }> {
+  const ident = args.bot.trim();
+  await request(ctx, `${ADMIN_BOTS_PATH}/${encodeURIComponent(ident)}`, {
+    method: "DELETE",
+    label: admin,
+  });
+  return { deleted: true };
+}
+
+/**
+ * Set or clear a principal's default bot for `nanocode` sessions. Pass `bot` as a bot OID
+ * (`bot_...`) or slug, or `null` to clear. Console admins only.
+ */
+export async function admin_set_principal_default_bot(
+  args: {
+    /** Principal OID (`prn_...`) or foreign ID (for example `slack-channel-C...`). */
+    principal: string;
+    /** Bot OID (`bot_...`) or slug, or `null` to clear the default bot. */
+    bot: string | null;
+  },
+  ctx: Ctx,
+): Promise<{ principal: Principal }> {
+  const principalId = await adminPrincipalId(ctx, args.principal);
+  const payload = await request(ctx, `${ADMIN_PRINCIPALS_PATH}/${encodeURIComponent(principalId)}`, {
+    method: "PATCH",
+    data: { data: { default_bot_id: args.bot } },
+    label: admin,
+  });
+  return { principal: dataObject(payload, admin) };
 }
 
 /**

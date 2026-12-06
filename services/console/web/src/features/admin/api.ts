@@ -33,11 +33,12 @@ export type UserAction = "approve" | "disable" | "promote" | "demote";
 
 const usersBase = "/api/v1/console/users";
 
-export function useUsers() {
+export function useUsers(enabled = true) {
   return useQuery({
     queryKey: adminKeys.list({ resource: "users" }),
     queryFn: ({ signal }) => api.get<CountedList<ConsoleUser>>(usersBase, undefined, signal),
     select: (body) => body.data,
+    enabled,
   });
 }
 
