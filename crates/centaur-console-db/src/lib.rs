@@ -41,10 +41,7 @@ pub use error::{Error, Result};
 pub use errors::FieldErrors;
 pub use migrations::{migrate, rails_versions};
 pub use oid::{decode_oid, oid};
-pub use principals::{
-    Principal, SlackChannelPermission, effective_config, find_direct_slack_channel_permission,
-    find_principal, find_principal_by_foreign_id, find_user_id_by_email,
-};
+pub use principals::{Principal, effective_config, find_principal, find_principal_by_foreign_id};
 pub use sandbox::{ConsoleProxy, find_console_proxy, slack_bot_home_team};
 pub use setup_error::SetupError;
 pub use ssh_keys::{SshKey, ssh_keys};
