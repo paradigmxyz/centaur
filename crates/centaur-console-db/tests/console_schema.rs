@@ -267,10 +267,11 @@ async fn redacted_config_is_the_live_config_without_secret_values() {
         SecretValues::Live(&encryption),
         &subject,
         None,
+        None,
     )
     .await
     .unwrap();
-    let redacted = build_config(&fixture.pool, SecretValues::Redacted, &subject, None)
+    let redacted = build_config(&fixture.pool, SecretValues::Redacted, &subject, None, None)
         .await
         .unwrap();
 

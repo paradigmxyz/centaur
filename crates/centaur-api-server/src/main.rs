@@ -159,6 +159,9 @@ async fn seed_legacy_slack_external_team_ids(store: &PgSessionStore, raw: &str) 
 
 fn bot_brain_config(bot: centaur_console_db::areas::bots::BotSessionRuntime) -> BotBrainConfig {
     BotBrainConfig {
+        principal_id: bot
+            .principal_id
+            .map(|id| centaur_console_db::oid("prn", id)),
         system_prompt: bot.system_prompt,
         model: bot.model,
         thinking_level: bot.thinking_level,

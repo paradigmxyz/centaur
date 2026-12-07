@@ -161,29 +161,17 @@ async fn sandbox_secret(
     if state.api_hosts.is_empty() {
         return Ok(None);
     }
-    let channels = slack_channels(&state.pool, principal_id).await?;
+    let channels = slack_channels(&state.pool, principal_id, proxy.fallback_principal_id).await?;
     let principal_oid = oid("prn", principal_id);
 
     let mut capabilities = Vec::new();
-    if proxy
-        .principal_field("sandbox_sessions_read_enabled")
-        .as_bool()
-        .unwrap_or(false)
-    {
+    if proxy.capability_bool("sandbox_sessions_read_enabled") {
         capabilities.push("sessions.read");
     }
-    if proxy
-        .principal_field("sandbox_workflows_read_enabled")
-        .as_bool()
-        .unwrap_or(false)
-    {
+    if proxy.capability_bool("sandbox_workflows_read_enabled") {
         capabilities.push("workflows.read");
     }
-    if proxy
-        .principal_field("sandbox_workflows_write_enabled")
-        .as_bool()
-        .unwrap_or(false)
-    {
+    if proxy.capability_bool("sandbox_workflows_write_enabled") {
         capabilities.push("workflows.write");
     }
     capabilities.extend(SANDBOX_API_CAPABILITIES);

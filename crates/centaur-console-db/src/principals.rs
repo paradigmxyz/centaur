@@ -123,7 +123,7 @@ pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option
         slack_history_channel_ids: &slack_history_channel_ids,
         proxy_labels: &Value::Object(Default::default()),
     };
-    build_config(pool, SecretValues::Redacted, &subject, None)
+    build_config(pool, SecretValues::Redacted, &subject, None, None)
         .await
         .map(Some)
 }

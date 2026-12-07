@@ -49,6 +49,7 @@ async fn assemble_config(state: &AppState, proxy: &ProxyRecord) -> Result<Config
         &state.pool,
         SecretValues::Live(&state.encryption),
         &subject,
+        proxy.fallback_principal_id,
         proxy.requester_principal_id,
     )
     .await?)
@@ -71,6 +72,12 @@ pub(crate) fn config_hash(proxy: &ProxyRecord, config: &Value) -> Result<String,
         timestamp(proxy.principal_assigned_at),
     );
     payload.insert("proxy_labels".to_owned(), proxy.labels.clone());
+    if let Some(fallback_id) = proxy.fallback_principal_id {
+        payload.insert(
+            "fallback_principal".to_owned(),
+            Value::String(oid("prn", fallback_id)),
+        );
+    }
     if proxy.requester_principal_id.is_some() {
         payload.insert(
             "requester_principal".to_owned(),

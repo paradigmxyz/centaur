@@ -1045,6 +1045,7 @@ fn turn_token(
         .sign(
             &TurnGrant {
                 principal: centaur_console_db::oid("prn", principal),
+                fallback_principal: None,
                 requester: requester.map(|id| centaur_console_db::oid("prn", id)),
                 thread_key: "slack:T1:C1:1.2".to_owned(),
                 execution_id: "exe_integration".to_owned(),
@@ -1146,6 +1147,155 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
 }
 
 #[tokio::test]
+async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    let user = f.principal("dm-user").await;
+    let user_role = f.role("dm-user-role", user).await;
+    let bot = f.principal("named-bot").await;
+
+    // Enable sessions.read only on the bot principal so we verify capability union.
+    sqlx::query("UPDATE principals SET sandbox_sessions_read_enabled = true WHERE id = $1")
+        .bind(bot)
+        .execute(&f.state.pool)
+        .await
+        .unwrap();
+
+    // Grant Slack channel permissions on user and bot separately to verify union.
+    sqlx::query(
+        "INSERT INTO slack_channel_permissions \
+            (principal_id, channel_id, upload_enabled, download_enabled, history_enabled, created_at, updated_at) \
+         VALUES ($1, 'C-USER', true, false, true, now(), now()), \
+                ($2, 'C-BOT', false, true, true, now(), now())",
+    )
+    .bind(user)
+    .bind(bot)
+    .execute(&f.state.pool)
+    .await
+    .unwrap();
+
+    // User has a ROLE-priority secret on shared.example.com; bot has a DIRECT-priority
+    // secret on the same host. User (primary tier) must still win over bot (fallback tier).
+    let user_shared = f
+        .static_secret("user-shared", "Authorization", "shared.example.com")
+        .await;
+    f.grant(
+        Grantee::Role(user_role),
+        "static_secret_id",
+        user_shared,
+        ROLE,
+    )
+    .await;
+    let bot_shared = f
+        .static_secret("bot-shared", "Authorization", "shared.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        bot_shared,
+        DIRECT,
+    )
+    .await;
+
+    // Bot-only static secret and bot-only GCP auth both carry over from fallback.
+    let bot_only = f
+        .static_secret("bot-only", "X-Bot", "bot-only.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        bot_only,
+        DIRECT,
+    )
+    .await;
+    let bot_gcp = f.gcp_auth("bot-gcp", "bot-gcp.googleapis.com").await;
+    f.grant(
+        Grantee::Principal(bot),
+        "gcp_auth_secret_id",
+        bot_gcp,
+        DIRECT,
+    )
+    .await;
+
+    // User-only GCP auth on primary works alongside bot-only GCP auth.
+    let user_gcp = f.gcp_auth("user-gcp", "user-gcp.googleapis.com").await;
+    f.grant(
+        Grantee::Principal(user),
+        "gcp_auth_secret_id",
+        user_gcp,
+        DIRECT,
+    )
+    .await;
+
+    let (token, _) = f
+        .turn_signer
+        .sign(
+            &TurnGrant {
+                principal: centaur_console_db::oid("prn", user),
+                fallback_principal: Some(centaur_console_db::oid("prn", bot)),
+                requester: None,
+                thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
+                execution_id: "exe_dm_union".to_owned(),
+                tools: ToolPolicy::default(),
+            },
+            now(),
+        )
+        .unwrap();
+    let (status, body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Static secrets: shared.example.com appears only once (user's role secret, not bot's direct).
+    let shared_secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rules"][0]["host"] == "shared.example.com")
+        .collect();
+    assert_eq!(shared_secrets.len(), 1, "{shared_secrets:?}");
+    assert_eq!(shared_secrets[0]["source"]["value"], "value-user-shared");
+
+    let mut hosts = secret_hosts(&body);
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        vec!["api.internal", "bot-only.example.com", "shared.example.com"]
+    );
+
+    // Both user and bot GCP transforms are present.
+    let mut gcp_hosts: Vec<&str> = body["transforms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["name"] == "gcp_auth")
+        .filter_map(|t| t["config"]["rules"][0]["host"].as_str())
+        .collect();
+    gcp_hosts.sort();
+    assert_eq!(
+        gcp_hosts,
+        vec!["bot-gcp.googleapis.com", "user-gcp.googleapis.com"]
+    );
+
+    // Capabilities and Slack channels are unioned onto the sandbox token.
+    let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
+    let caps: Vec<&str> = claims["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(caps.contains(&"sessions.read"), "{caps:?}");
+    assert_eq!(claims["slack"]["upload_channels"], json!(["C-USER"]));
+    assert_eq!(claims["slack"]["download_channels"], json!(["C-BOT"]));
+    assert_eq!(
+        claims["slack"]["history_channels"],
+        json!(["C-BOT", "C-USER"])
+    );
+}
+
+#[tokio::test]
 async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
     let Some(mut f) = Fixture::with_jwt(true).await else {
         return;
@@ -1188,6 +1338,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
             .sign(
                 &TurnGrant {
                     principal: sub,
+                    fallback_principal: None,
                     requester: None,
                     thread_key: "slack:T1:C1:1.2".to_owned(),
                     execution_id: "exe_integration".to_owned(),

@@ -5,17 +5,19 @@ use crate::models::{Credential, CredentialData};
 /// Credentials are claimed strongest first, and a withheld credential claims
 /// nothing, so it cannot withhold others.
 pub(crate) fn suppress(credentials: &mut Vec<Credential>) {
-    // Equal priorities never withhold each other, so their order is irrelevant.
+    // Equal (tier, priority) pairs never withhold each other, so their order is irrelevant.
     let mut indexes: Vec<usize> = (0..credentials.len()).collect();
-    indexes.sort_by_key(|&index| std::cmp::Reverse(credentials[index].priority));
-    let mut claimed: Vec<(Scope, String, i32)> = Vec::new();
+    indexes.sort_by_key(|&index| {
+        std::cmp::Reverse((credentials[index].tier, credentials[index].priority))
+    });
+    let mut claimed: Vec<(Scope, String, (i32, i32))> = Vec::new();
     let mut suppressed = vec![false; credentials.len()];
     for index in indexes {
-        let priority = credentials[index].priority;
+        let rank = (credentials[index].tier, credentials[index].priority);
         let claims = claims(&credentials[index]);
         let stronger = claims.iter().any(|(scope, target)| {
-            claimed.iter().any(|(other, other_target, claimed)| {
-                other_target == target && *claimed > priority && overlaps(scope, other)
+            claimed.iter().any(|(other, other_target, claimed_rank)| {
+                other_target == target && *claimed_rank > rank && overlaps(scope, other)
             })
         });
         if stronger {
@@ -24,7 +26,7 @@ pub(crate) fn suppress(credentials: &mut Vec<Credential>) {
             claimed.extend(
                 claims
                     .into_iter()
-                    .map(|(scope, target)| (scope, target, priority)),
+                    .map(|(scope, target)| (scope, target, rank)),
             );
         }
     }
@@ -191,11 +193,25 @@ mod tests {
         Credential {
             kind,
             id,
+            tier: 1,
             priority,
             data,
             sources: vec![],
             rules: rules(hosts),
         }
+    }
+
+    #[test]
+    fn primary_tier_role_suppresses_fallback_tier_direct_on_same_host() {
+        let user_role = gcp(1, ROLE, &["*.googleapis.com"]);
+        let mut bot_direct = gcp(2, DIRECT, &["*.googleapis.com"]);
+        bot_direct.tier = 0;
+        let mut bot_only = inject(3, DIRECT, "Authorization", &["api.bot.example"]);
+        bot_only.tier = 0;
+        let mut creds = vec![bot_direct, user_role, bot_only];
+        suppress(&mut creds);
+        let ids: Vec<i64> = creds.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![1, 3]);
     }
 
     fn static_with(

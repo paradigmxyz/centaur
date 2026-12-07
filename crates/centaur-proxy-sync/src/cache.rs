@@ -52,7 +52,10 @@ impl SyncCache {
     ) -> Option<String> {
         // Requester unions depend on OAuth-app eligibility that is intentionally
         // assembled live and is not covered by the principal cache version.
-        if proxy.requester_principal_id.is_some() || proxy.has_owner_only_grant {
+        if proxy.fallback_principal_id.is_some()
+            || proxy.requester_principal_id.is_some()
+            || proxy.has_owner_only_grant
+        {
             return None;
         }
         let generation = generation_fingerprint(proxy, token_windows)?;
@@ -70,7 +73,10 @@ impl SyncCache {
         token_windows: TokenWindows,
         config_hash: String,
     ) {
-        if proxy.requester_principal_id.is_some() || proxy.has_owner_only_grant {
+        if proxy.fallback_principal_id.is_some()
+            || proxy.requester_principal_id.is_some()
+            || proxy.has_owner_only_grant
+        {
             return;
         }
         let Some(generation) = generation_fingerprint(proxy, token_windows) else {
@@ -106,11 +112,13 @@ mod tests {
             name: "sandbox-7".to_owned(),
             labels: json!({"team": "infra"}),
             principal_id: Some(11),
+            fallback_principal_id: None,
             requester_principal_id: None,
             principal_assigned_at: Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
             requester_principal_assigned_at: None,
             principal_cache_version: Some(3),
             principal: Some(json!({"id": 11, "labels": {}})),
+            fallback_principal: None,
             console_user_email: Some("user@example.com".to_owned()),
             console_user_id: Some(13),
             console_user_admin: true,

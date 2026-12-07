@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row, postgres::PgRow};
 
@@ -9,7 +9,7 @@ use crate::{ApiError, models::ProxyRecord, tokens::CODEMODE_SANDBOX_ID};
 /// `{principal}` is the SQL expression for the principal id, so the same
 /// definition serves a proxy (`p.principal_id`) and a principal without one
 /// (`pr.id`).
-fn principal_fields(principal: &str) -> String {
+fn principal_fields(principal: &str, fallback_clause: &str) -> String {
     format!(
         "pr.sync_config_cache_version AS principal_cache_version, \
          to_jsonb(pr) AS principal, u.email AS console_user_email, u.id AS console_user_id, \
@@ -31,6 +31,7 @@ fn principal_fields(principal: &str) -> String {
                  FROM slack_channel_permissions permissions \
                  WHERE permissions.principal_id = {principal} \
                     OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = {principal}) \
+                    {fallback_clause} \
                  GROUP BY permissions.channel_id \
                  HAVING bool_or(permissions.history_enabled) \
              ) effective \
@@ -52,7 +53,7 @@ pub(crate) async fn load_proxy(
          LEFT JOIN principals pr ON pr.id = p.principal_id \
          LEFT JOIN users u ON u.id = pr.console_user_id \
          WHERE p.bearer_token_hash = $1",
-        fields = principal_fields("p.principal_id"),
+        fields = principal_fields("p.principal_id", ""),
     );
     let row = sqlx::query(&sql)
         .bind(token_hash)
@@ -65,11 +66,13 @@ pub(crate) async fn load_proxy(
             name: row.get("name"),
             labels: row.get("labels"),
             principal_id: row.get("principal_id"),
+            fallback_principal_id: None,
             requester_principal_id: row.get("requester_principal_id"),
             principal_assigned_at: row.get("principal_assigned_at"),
             requester_principal_assigned_at: row.get("requester_principal_assigned_at"),
             principal_cache_version: None,
             principal: None,
+            fallback_principal: None,
             console_user_email: None,
             console_user_id: None,
             console_user_admin: false,
@@ -89,31 +92,42 @@ pub(crate) async fn load_proxy(
 pub(crate) async fn load_principal_record(
     pool: &PgPool,
     principal_id: i64,
+    fallback_principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
 ) -> Result<Option<ProxyRecord>, ApiError> {
+    let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
+    let fallback_clause = "OR ($2::bigint IS NOT NULL AND (          permissions.principal_id = $2          OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2)      ))";
     let sql = format!(
-        "SELECT {fields} \
+        "SELECT {fields}, to_jsonb(fb) AS fallback_principal \
          FROM principals pr \
          LEFT JOIN users u ON u.id = pr.console_user_id \
+         LEFT JOIN principals fb ON fb.id = $2 \
          WHERE pr.id = $1",
-        fields = principal_fields("pr.id"),
+        fields = principal_fields("pr.id", fallback_clause),
     );
     let row = sqlx::query(&sql)
         .bind(principal_id)
+        .bind(fallback_principal_id)
         .fetch_optional(pool)
         .await
         .map_err(centaur_console_db::Error::Database)?;
     Ok(row.map(|row| {
+        let fallback_principal: Option<Value> = row.get("fallback_principal");
         let mut record = ProxyRecord {
             id: 0,
             name: CODEMODE_SANDBOX_ID.to_owned(),
             labels: json!({}),
             principal_id: Some(principal_id),
+            fallback_principal_id: fallback_principal
+                .is_some()
+                .then_some(fallback_principal_id)
+                .flatten(),
             requester_principal_id,
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,
             principal: None,
+            fallback_principal,
             console_user_email: None,
             console_user_id: None,
             console_user_admin: false,

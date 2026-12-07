@@ -32,11 +32,13 @@ pub(crate) struct ProxyRecord {
     pub(crate) name: String,
     pub(crate) labels: Value,
     pub(crate) principal_id: Option<i64>,
+    pub(crate) fallback_principal_id: Option<i64>,
     pub(crate) requester_principal_id: Option<i64>,
     pub(crate) principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) requester_principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) principal_cache_version: Option<i64>,
     pub(crate) principal: Option<Value>,
+    pub(crate) fallback_principal: Option<Value>,
     pub(crate) console_user_email: Option<String>,
     pub(crate) console_user_id: Option<i64>,
     pub(crate) console_user_admin: bool,
@@ -55,6 +57,23 @@ impl ProxyRecord {
             .as_ref()
             .and_then(|principal| principal.get(field))
             .unwrap_or(&Value::Null)
+    }
+
+    pub(crate) fn fallback_principal_field(&self, field: &str) -> &Value {
+        self.fallback_principal
+            .as_ref()
+            .and_then(|principal| principal.get(field))
+            .unwrap_or(&Value::Null)
+    }
+
+    /// True when either the primary or fallback principal enables the boolean
+    /// sandbox capability `field`.
+    pub(crate) fn capability_bool(&self, field: &str) -> bool {
+        self.principal_field(field).as_bool().unwrap_or(false)
+            || self
+                .fallback_principal_field(field)
+                .as_bool()
+                .unwrap_or(false)
     }
 
     /// The same rule api-rs re-checks live: a Slack DM in the bot's home
