@@ -105,7 +105,19 @@ BEGIN
     SET principal_id = winner_id, updated_at = now()
     WHERE principal_id = loser_id;
 
-    -- 5. Direct FK references
+    -- 5. Direct FK references (disambiguate colliding scheduled_tasks names first)
+    UPDATE public.scheduled_tasks lt
+    SET name = lt.name || ' (merged ' || lt.id || ')',
+        updated_at = now()
+    WHERE lt.principal_id = loser_id
+      AND EXISTS (
+          SELECT 1 FROM public.scheduled_tasks wt
+          WHERE wt.principal_id = winner_id AND wt.name = lt.name
+      );
+    UPDATE public.scheduled_tasks
+    SET principal_id = winner_id
+    WHERE principal_id = loser_id;
+
     UPDATE public.mcp_oauth_authorization_codes
     SET principal_id = winner_id
     WHERE principal_id = loser_id;
@@ -121,10 +133,6 @@ BEGIN
     UPDATE public.proxies
     SET requester_principal_id = winner_id
     WHERE requester_principal_id = loser_id;
-
-    UPDATE public.scheduled_tasks
-    SET principal_id = winner_id
-    WHERE principal_id = loser_id;
 
     -- 6. Merge attributes onto winner
     merged_repo_cache := CASE
@@ -156,20 +164,27 @@ BEGIN
 END;
 $$;
 
--- 1. Unlink console_user_id on non-home-team slack_dm principals (external Slack
---    Connect users must never share a Console user identity).
-UPDATE public.principals p
-SET console_user_id = NULL,
-    sync_config_cache_version = p.sync_config_cache_version + 1,
-    updated_at = now()
-WHERE p.kind = 'slack_dm'
-  AND p.console_user_id IS NOT NULL
-  AND (
-      p.slack_team_id IS NULL
-      OR NOT EXISTS (
-          SELECT 1 FROM public.slack_bot_channels c WHERE c.team_id = p.slack_team_id
-      )
-  );
+-- 1. Unlink console_user_id on non-home-team slack_dm principals when the
+--    home-team catalog is populated (external Slack Connect users must never
+--    share a Console user identity).
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM public.slack_bot_channels) THEN
+        UPDATE public.principals p
+        SET console_user_id = NULL,
+            sync_config_cache_version = p.sync_config_cache_version + 1,
+            updated_at = now()
+        WHERE p.kind = 'slack_dm'
+          AND p.console_user_id IS NOT NULL
+          AND (
+              p.slack_team_id IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM public.slack_bot_channels c WHERE c.team_id = p.slack_team_id
+              )
+          );
+    END IF;
+END;
+$$;
 
 -- 2. Merge existing (slack_dm, console_user) pairs that share console_user_id,
 --    keeping the slack_dm row as winner so existing Slack session OIDs remain valid.
@@ -185,6 +200,10 @@ BEGIN
          AND c.id <> s.id
         WHERE s.kind = 'slack_dm'
           AND c.kind = 'console_user'
+          AND (
+              c.slack_user_id IS NULL OR btrim(c.slack_user_id) = ''
+              OR (c.slack_team_id = s.slack_team_id AND c.slack_user_id = s.slack_user_id)
+          )
         ORDER BY s.id, c.id
     LOOP
         PERFORM pg_temp.merge_user_principal(pair.winner_id, pair.loser_id);
@@ -192,8 +211,8 @@ BEGIN
 END;
 $$;
 
--- 3. Merge existing (slack_dm, console_user) pairs linked via user_identities
---    where the slack_dm row did not yet have console_user_id populated.
+-- 3. Merge existing home-team (slack_dm, console_user) pairs linked via
+--    user_identities where the slack_dm row did not yet have console_user_id.
 DO $$
 DECLARE
     pair record;
@@ -211,6 +230,9 @@ BEGIN
          AND c.id <> s.id
         WHERE s.kind = 'slack_dm'
           AND s.console_user_id IS NULL
+          AND EXISTS (
+              SELECT 1 FROM public.slack_bot_channels ch WHERE ch.team_id = s.slack_team_id
+          )
         ORDER BY s.id, c.id
     LOOP
         PERFORM pg_temp.merge_user_principal(pair.winner_id, pair.loser_id);
@@ -218,30 +240,72 @@ BEGIN
 END;
 $$;
 
--- 4. Deduplicate any remaining rows sharing the same console_user_id or the
---    same (slack_team_id, slack_user_id) before adding unique indexes.
+-- 4. Resolve remaining rows sharing console_user_id or (slack_team_id, slack_user_id)
+--    without deleting distinct Slack identities or merging distinct Console users.
 DO $$
 DECLARE
     dup record;
+    conflict_count bigint;
 BEGIN
+    -- Abort loudly if two rows share the same Slack identity with conflicting
+    -- non-null console_user_id values so MCP tokens are never transferred
+    -- between distinct users.
+    SELECT count(*) INTO conflict_count
+    FROM public.principals a
+    JOIN public.principals b
+      ON a.id < b.id
+     AND a.slack_team_id = b.slack_team_id
+     AND a.slack_user_id = b.slack_user_id
+    WHERE a.slack_team_id IS NOT NULL AND btrim(a.slack_team_id) <> ''
+      AND a.slack_user_id IS NOT NULL AND btrim(a.slack_user_id) <> ''
+      AND a.console_user_id IS NOT NULL
+      AND b.console_user_id IS NOT NULL
+      AND a.console_user_id <> b.console_user_id;
+    IF conflict_count > 0 THEN
+        RAISE EXCEPTION 'cannot migrate: % principal pairs share a Slack identity with conflicting console_user_id values', conflict_count;
+    END IF;
+
+    -- Rows sharing console_user_id: only merge when loser has no distinct Slack
+    -- identity; otherwise unlink console_user_id on the secondary row so live
+    -- Slack sessions bound to its OID are not stranded.
     FOR dup IN
-        SELECT DISTINCT ON (console_user_id, id)
-               first_value(id) OVER (
+        SELECT first_value(id) OVER (
                    PARTITION BY console_user_id
                    ORDER BY (kind = 'slack_dm') DESC, id ASC
                ) AS winner_id,
-               id AS loser_id
+               first_value(slack_team_id) OVER (
+                   PARTITION BY console_user_id
+                   ORDER BY (kind = 'slack_dm') DESC, id ASC
+               ) AS winner_team,
+               first_value(slack_user_id) OVER (
+                   PARTITION BY console_user_id
+                   ORDER BY (kind = 'slack_dm') DESC, id ASC
+               ) AS winner_user,
+               id AS loser_id,
+               slack_team_id AS loser_team,
+               slack_user_id AS loser_user
         FROM public.principals
         WHERE console_user_id IS NOT NULL
     LOOP
         IF dup.winner_id <> dup.loser_id THEN
-            PERFORM pg_temp.merge_user_principal(dup.winner_id, dup.loser_id);
+            IF dup.loser_user IS NULL OR btrim(dup.loser_user) = ''
+               OR (dup.loser_team = dup.winner_team AND dup.loser_user = dup.winner_user)
+            THEN
+                PERFORM pg_temp.merge_user_principal(dup.winner_id, dup.loser_id);
+            ELSE
+                UPDATE public.principals
+                SET console_user_id = NULL,
+                    sync_config_cache_version = sync_config_cache_version + 1,
+                    updated_at = now()
+                WHERE id = dup.loser_id;
+            END IF;
         END IF;
     END LOOP;
 
+    -- Rows sharing the exact same (slack_team_id, slack_user_id) without
+    -- conflicting console_user_id values are safe to merge.
     FOR dup IN
-        SELECT DISTINCT ON (slack_team_id, slack_user_id, id)
-               first_value(id) OVER (
+        SELECT first_value(id) OVER (
                    PARTITION BY slack_team_id, slack_user_id
                    ORDER BY (console_user_id IS NOT NULL) DESC, (kind = 'slack_dm') DESC, id ASC
                ) AS winner_id,
@@ -259,13 +323,14 @@ BEGIN
 END;
 $$;
 
--- 5. Backfill `users` and `user_identities` for existing home-team `slack_dm`
---    principals that have never signed into Console yet.
+-- 5. Backfill `users` for existing home-team `slack_dm` principals that have
+--    never signed into Console yet. Does NOT manufacture `user_identities`
+--    rows from unverified Slack profile emails.
 DO $$
 DECLARE
     p record;
     matched_user_id bigint;
-    existing_principal_id bigint;
+    existing_holder record;
     clean_email text;
     clean_name text;
 BEGIN
@@ -301,10 +366,14 @@ BEGIN
         THEN
             SELECT id INTO matched_user_id
             FROM public.users
-            WHERE email = clean_email;
+            WHERE lower(email) = clean_email
+            LIMIT 1;
 
             IF matched_user_id IS NULL THEN
                 clean_name := NULLIF(btrim(regexp_replace(COALESCE(p.name, ''), '^Slack DM @', '')), '');
+                IF clean_name LIKE 'Slack User %' THEN
+                    clean_name := NULL;
+                END IF;
                 INSERT INTO public.users (email, name, status, admin, created_at, updated_at)
                 VALUES (clean_email, clean_name, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
                 RETURNING id INTO matched_user_id;
@@ -312,12 +381,15 @@ BEGIN
         END IF;
 
         IF matched_user_id IS NOT NULL THEN
-            SELECT id INTO existing_principal_id
+            SELECT id, slack_user_id INTO existing_holder
             FROM public.principals
             WHERE console_user_id = matched_user_id;
 
-            IF existing_principal_id IS NOT NULL AND existing_principal_id <> p.id THEN
-                PERFORM pg_temp.merge_user_principal(p.id, existing_principal_id);
+            IF FOUND AND existing_holder.id <> p.id THEN
+                -- Only merge if the existing holder has no Slack identity of its own.
+                IF existing_holder.slack_user_id IS NULL OR btrim(existing_holder.slack_user_id) = '' THEN
+                    PERFORM pg_temp.merge_user_principal(p.id, existing_holder.id);
+                END IF;
             ELSE
                 UPDATE public.principals
                 SET console_user_id = matched_user_id,
@@ -330,34 +402,14 @@ BEGIN
 END;
 $$;
 
--- 6. Ensure every linked user principal with a home-team Slack identity has a
---    corresponding `user_identities` row.
-INSERT INTO public.user_identities (user_id, provider, subject, email, email_verified, team_id, created_at, updated_at)
-SELECT p.console_user_id,
-       'slack',
-       btrim(p.slack_user_id),
-       NULLIF(lower(btrim(COALESCE(p.slack_email, u.email))), ''),
-       true,
-       btrim(p.slack_team_id),
-       now() AT TIME ZONE 'UTC',
-       now() AT TIME ZONE 'UTC'
-FROM public.principals p
-JOIN public.users u ON u.id = p.console_user_id
-WHERE p.kind IN ('slack_dm', 'console_user', 'user')
-  AND p.console_user_id IS NOT NULL
-  AND p.slack_user_id IS NOT NULL AND btrim(p.slack_user_id) <> ''
-  AND p.slack_team_id IS NOT NULL AND btrim(p.slack_team_id) <> ''
-  AND EXISTS (SELECT 1 FROM public.slack_bot_channels c WHERE c.team_id = p.slack_team_id)
-ON CONFLICT (provider, subject) DO NOTHING;
-
--- 7. Normalize principal kind to `user`.
+-- 6. Normalize principal kind to `user`.
 UPDATE public.principals
 SET kind = 'user',
     sync_config_cache_version = sync_config_cache_version + 1,
     updated_at = now()
 WHERE kind IN ('console_user', 'slack_dm');
 
--- 8. Enforce 1:1 uniqueness on console_user_id and (slack_team_id, slack_user_id).
+-- 7. Enforce 1:1 uniqueness on console_user_id and (slack_team_id, slack_user_id).
 DROP INDEX IF EXISTS public.index_principals_on_console_user_id;
 CREATE UNIQUE INDEX index_principals_on_console_user_id_unique
     ON public.principals USING btree (console_user_id)
@@ -367,3 +419,5 @@ CREATE UNIQUE INDEX index_principals_on_slack_team_and_user_unique
     ON public.principals USING btree (slack_team_id, slack_user_id)
     WHERE slack_team_id IS NOT NULL AND btrim(slack_team_id) <> ''
       AND slack_user_id IS NOT NULL AND btrim(slack_user_id) <> '';
+
+DROP FUNCTION pg_temp.merge_user_principal(bigint, bigint);

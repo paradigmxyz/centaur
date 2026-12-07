@@ -69,8 +69,9 @@ impl IronControlClient {
     pub async fn find_principal_for_input(
         &self,
         input: &PrincipalInput,
+        allow_email_match: bool,
     ) -> Result<Option<Principal>> {
-        database::find_principal_for_input(&self.pool, input).await
+        database::find_principal_for_input(&self.pool, input, allow_email_match).await
     }
 
     /// Assign a role (by OID) to a principal (by OID).

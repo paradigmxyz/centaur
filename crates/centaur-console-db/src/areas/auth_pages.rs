@@ -252,29 +252,18 @@ pub async fn link_or_provision_user(
             crate::areas::reconciliation::apply_for_credential(&mut tx, credential_id).await?;
         }
     }
-    // Ensure the user has their unified `user` principal (claiming or merging
-    // any pre-existing Slack principal for the same person).
-    let (u_email, u_name, u_admin, u_status): (String, Option<String>, bool, String) =
-        sqlx::query_as("SELECT email, name, admin, status FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let console_user = ConsoleUser {
-        id: user_id,
-        email: u_email,
-        name: u_name,
-        admin: u_admin,
-        status: match u_status.as_str() {
-            "active" => crate::ConsoleUserStatus::Active,
-            "pending" => crate::ConsoleUserStatus::Pending,
-            _ => crate::ConsoleUserStatus::Disabled,
-        },
-    };
-    provision_principal_in_tx(&mut tx, &console_user).await?;
     tx.commit().await?;
-    Ok(find_console_user(pool, user_id)
+    let user = find_console_user(pool, user_id)
         .await?
-        .expect("the provisioned user exists"))
+        .expect("the provisioned user exists");
+    // Ensure active/pending users have their unified `user` principal
+    // (retrying on unique/deadlock races against a concurrent Slack turn).
+    // Disabled users are rejected by the SSO handler and must not provision or
+    // merge principals.
+    if user.status != crate::ConsoleUserStatus::Disabled {
+        provision_user_principal(pool, &user).await?;
+    }
+    Ok(user)
 }
 
 const MCP_CLIENT_SELECT: &str = "SELECT id, COALESCE(name, '') AS name, redirect_uris, \
@@ -593,11 +582,12 @@ pub(crate) async fn provision_console_user_principal(
     provision_user_principal(pool, &user).await.map(Some)
 }
 
-/// Postgres' `unique_violation`.
+/// Postgres' `unique_violation` (23505) or `deadlock_detected` (40P01).
 fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(
         error,
-        sqlx::Error::Database(database) if database.code().as_deref() == Some("23505")
+        sqlx::Error::Database(database)
+            if matches!(database.code().as_deref(), Some("23505" | "40P01"))
     )
 }
 
@@ -623,7 +613,26 @@ async fn provision_principal_in_tx(
         .filter(|name| !name.is_empty())
         .unwrap_or(&user.email);
 
-    let (slack_user_id, slack_team_id) = unambiguous_slack_identity(&mut *tx, user.id).await?;
+    let (raw_slack_user_id, raw_slack_team_id) =
+        unambiguous_slack_identity(&mut *tx, user.id).await?;
+    // Only bind/merge Slack identities belonging to a home workspace; external
+    // Slack Connect identities must remain isolated from Console user principals.
+    let (mut slack_user_id, mut slack_team_id) = match (raw_slack_user_id, raw_slack_team_id) {
+        (Some(su), Some(st)) => {
+            let is_home: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)",
+            )
+            .bind(&st)
+            .fetch_one(&mut *tx)
+            .await?;
+            if is_home {
+                (Some(su), Some(st))
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
+    };
 
     let by_user: Option<ProvisionedPrincipalRow> = sqlx::query_as(
         "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
@@ -649,9 +658,19 @@ async fn provision_principal_in_tx(
             None
         };
 
-    // If a Console-first principal and a separate unlinked Slack principal both
-    // exist for this user, merge the Console principal into the Slack principal
-    // so live Slack sessions keep their `prn_...` OID.
+    // If `by_slack` is already linked to a different Console user, do not copy
+    // that Slack pair onto this user's principal (would collide on the unique index).
+    if let Some(ref s_row) = by_slack
+        && s_row.console_user_id.is_some()
+        && s_row.console_user_id != Some(user.id)
+    {
+        slack_user_id = None;
+        slack_team_id = None;
+    }
+
+    // If a Console-first principal and a separate unlinked home-team Slack
+    // principal both exist for this user, merge the Console principal into the
+    // Slack principal so live Slack sessions keep their `prn_...` OID.
     let existing = match (by_user, by_slack) {
         (Some(u_row), Some(s_row)) if u_row.id != s_row.id && s_row.console_user_id.is_none() => {
             crate::areas::principals::merge_user_principals(&mut *tx, s_row.id, u_row.id)

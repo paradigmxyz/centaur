@@ -187,7 +187,9 @@ impl PrincipalDraft {
     /// did not explicitly set `console_user_id`.
     ///
     /// Non-home-team (external Slack Connect) principals are never linked to a
-    /// Console user.
+    /// Console user. Does NOT manufacture `user_identities` rows from Slack
+    /// profile metadata; `user_identities` is reserved for verified OIDC SSO
+    /// sign-ins.
     async fn link_console_user(&mut self, conn: &mut PgConnection) -> Result<()> {
         if self.kind.as_deref() != Some("user") {
             return Ok(());
@@ -224,8 +226,8 @@ impl PrincipalDraft {
             .filter(|email| !email.is_empty())
             .map(str::to_lowercase);
 
-        // 1. Check verified Slack identity in user_identities first.
-        let mut user_id: Option<i64> = if let Some(ref uid) = slack_user_id {
+        // 1. Check verified Slack OIDC identity in user_identities first.
+        let verified_user_id: Option<i64> = if let Some(ref uid) = slack_user_id {
             sqlx::query_scalar(
                 "SELECT user_id FROM user_identities \
                  WHERE provider = 'slack' AND subject = $1 AND (team_id IS NULL OR team_id = $2) \
@@ -239,13 +241,17 @@ impl PrincipalDraft {
             None
         };
 
-        // 2. Otherwise match or auto-provision a `users` row by home-team Slack email.
+        // 2. Otherwise match or auto-provision a `users` row by home-team Slack
+        //    email, respecting `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS` so Slack
+        //    guests outside allowed domains do not become active Console users.
+        let mut user_id = verified_user_id;
         if user_id.is_none()
             && let Some(ref email) = slack_email
             && email != crate::SYSTEM_USER_EMAIL
             && crate::validation::rules::matches(super::rules::EMAIL_PATTERN, email)
+            && slack_auto_provision_email_allowed(email)
         {
-            user_id = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            user_id = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1 LIMIT 1")
                 .bind(email)
                 .fetch_optional(&mut *conn)
                 .await?;
@@ -265,36 +271,24 @@ impl PrincipalDraft {
                 .bind(clean_name)
                 .execute(&mut *conn)
                 .await?;
-                user_id = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-                    .bind(email)
-                    .fetch_optional(&mut *conn)
-                    .await?;
+                user_id =
+                    sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1 LIMIT 1")
+                        .bind(email)
+                        .fetch_optional(&mut *conn)
+                        .await?;
             }
         }
 
         let Some(user_id) = user_id else {
+            if self.provided.contains("slack_email") && slack_email.is_some() {
+                self.console_user_id = None;
+            }
             return Ok(());
         };
 
-        // Ensure the user's Slack identity is recorded in `user_identities`.
-        if let Some(ref uid) = slack_user_id {
-            sqlx::query(
-                "INSERT INTO user_identities \
-                 (user_id, provider, subject, email, email_verified, team_id, created_at, updated_at) \
-                 VALUES ($1, 'slack', $2, $3, true, $4, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
-                 ON CONFLICT (provider, subject) DO NOTHING",
-            )
-            .bind(user_id)
-            .bind(uid)
-            .bind(slack_email.as_deref())
-            .bind(&team_id)
-            .execute(&mut *conn)
-            .await?;
-        }
-
         // If another principal already holds `console_user_id = user_id`, merge
-        // it into this principal when updating an existing row (or skip if it
-        // belongs to a different Slack user).
+        // it into this principal when updating an existing row (only when the
+        // other row has no distinct Slack identity of its own).
         let existing_holder: Option<(i64, Option<String>)> =
             sqlx::query_as("SELECT id, slack_user_id FROM principals WHERE console_user_id = $1")
                 .bind(user_id)
@@ -312,6 +306,12 @@ impl PrincipalDraft {
                     && !other_has_slack
                 {
                     merge_user_principals(conn, my_id, other_id).await?;
+                    if let Some(merged) =
+                        model::find_by_id::<model::Principal, PrincipalRow, _>(&mut *conn, my_id)
+                            .await?
+                    {
+                        self.merge_reloaded_winner(&merged);
+                    }
                     self.console_user_id = Some(user_id);
                 }
             }
@@ -320,6 +320,44 @@ impl PrincipalDraft {
             }
         }
         Ok(())
+    }
+
+    /// Fold merged winner columns from Postgres back into this draft so a
+    /// subsequent `persist_principal_row` does not clobber merged attributes
+    /// with stale pre-merge values.
+    fn merge_reloaded_winner(&mut self, merged: &PrincipalRow) {
+        if let Some(merged_labels) = merged.labels.as_object() {
+            let mut combined = merged_labels.clone();
+            if self.provided.contains("labels")
+                && let Some(provided_labels) = self.labels.as_object()
+            {
+                for (k, v) in provided_labels {
+                    combined.insert(k.clone(), v.clone());
+                }
+            }
+            self.labels = Value::Object(combined);
+        }
+        if !self.provided.contains("sandbox_repo_cache") {
+            self.sandbox_repo_cache = Some(merged.sandbox_repo_cache.clone());
+        }
+        if !self.provided.contains("sandbox_observability_enabled") {
+            self.sandbox_observability_enabled = Some(merged.sandbox_observability_enabled);
+        }
+        if !self.provided.contains("sandbox_sessions_read_enabled") {
+            self.sandbox_sessions_read_enabled = Some(merged.sandbox_sessions_read_enabled);
+        }
+        if !self.provided.contains("sandbox_workflows_read_enabled") {
+            self.sandbox_workflows_read_enabled = Some(merged.sandbox_workflows_read_enabled);
+        }
+        if !self.provided.contains("sandbox_workflows_write_enabled") {
+            self.sandbox_workflows_write_enabled = Some(merged.sandbox_workflows_write_enabled);
+        }
+        if !self.provided.contains("default_bot_id") {
+            self.default_bot_id = merged.default_bot_id;
+        }
+        if !self.provided.contains("slack_email") {
+            self.slack_email = merged.slack_email.clone();
+        }
     }
 
     fn apply_sandbox_repo_cache_label(&mut self) {
@@ -470,6 +508,45 @@ async fn validate_principal(conn: &mut PgConnection, draft: &mut PrincipalDraft)
         .await?;
         if taken {
             validation.add("foreign_id", FOREIGN_ID_TAKEN);
+        }
+    }
+
+    if let Some(console_user_id) = draft.console_user_id {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM principals WHERE console_user_id = $1 AND id <> $2)",
+        )
+        .bind(console_user_id)
+        .bind(draft.id.unwrap_or(0))
+        .fetch_one(&mut *conn)
+        .await?;
+        if taken {
+            validation.add("console_user_id", "has already been taken");
+        }
+    }
+
+    if let (Some(team_id), Some(user_id)) = (
+        draft
+            .slack_team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        draft
+            .slack_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM principals \
+             WHERE slack_team_id = $1 AND slack_user_id = $2 AND id <> $3)",
+        )
+        .bind(team_id)
+        .bind(user_id)
+        .bind(draft.id.unwrap_or(0))
+        .fetch_one(&mut *conn)
+        .await?;
+        if taken {
+            validation.add("slack_user_id", "has already been taken");
         }
     }
 
@@ -744,10 +821,25 @@ async fn upsert_principal_once(
         match found {
             Some(row) => {
                 let mut effective = write.clone();
-                // Preserve a Console-first principal's display name when Slack
-                // attaches to it.
-                if claimed_console_principal
-                    && row.name.as_deref().is_some_and(|n| !n.trim().is_empty())
+                // Preserve a Console-linked user principal's display name when
+                // Slack attaches or refreshes it with a synthetic Slack label.
+                let incoming_is_synthetic = write
+                    .name
+                    .as_ref()
+                    .and_then(|v| v.as_deref())
+                    .is_some_and(|n| {
+                        let t = n.trim();
+                        t.starts_with("Slack DM @") || t.starts_with("Slack User ")
+                    });
+                let existing_is_console_name = row.name.as_deref().is_some_and(|n| {
+                    let t = n.trim();
+                    !t.is_empty() && !t.starts_with("Slack DM @") && !t.starts_with("Slack User ")
+                });
+                if (claimed_console_principal
+                    || (row.kind == "user"
+                        && row.console_user_id.is_some()
+                        && incoming_is_synthetic))
+                    && existing_is_console_name
                 {
                     effective.name = None;
                 }
@@ -766,6 +858,23 @@ async fn upsert_principal_once(
     Ok((row, was_new))
 }
 
+/// Whether `email` is allowed by `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS` (empty or
+/// unset means any domain is allowed, matching `sso::sso_email_allowed`).
+fn slack_auto_provision_email_allowed(email: &str) -> bool {
+    let domains: Vec<String> = std::env::var("CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS")
+        .unwrap_or_default()
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if domains.is_empty() {
+        return true;
+    }
+    let lower = email.trim().to_ascii_lowercase();
+    let domain = lower.split_once('@').map_or(lower.as_str(), |(_, d)| d);
+    domains.iter().any(|allowed| allowed == domain)
+}
+
 /// Merge `loser_id` into `winner_id` inside an open transaction, moving roles,
 /// direct grants, Slack channel permissions, API client bindings, OAuth tokens,
 /// proxies, scheduled tasks, and scalar attributes, then deleting `loser_id`.
@@ -777,15 +886,41 @@ pub(crate) async fn merge_user_principals(
     if winner_id == loser_id {
         return Ok(());
     }
-    let Some(winner) =
-        model::find_by_id::<model::Principal, PrincipalRow, _>(&mut *conn, winner_id).await?
-    else {
+    // Lock both principal rows in deterministic ID order so concurrent writes
+    // or merges cannot deadlock or race with the final DELETE.
+    let ids = if winner_id < loser_id {
+        vec![winner_id, loser_id]
+    } else {
+        vec![loser_id, winner_id]
+    };
+    let locked: Vec<PrincipalRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE id = ANY($1) ORDER BY id FOR UPDATE"
+    )))
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    let Some(winner) = locked.iter().find(|r| r.id == winner_id).cloned() else {
         return Ok(());
     };
-    let Some(loser) =
-        model::find_by_id::<model::Principal, PrincipalRow, _>(&mut *conn, loser_id).await?
-    else {
+    let Some(loser) = locked.iter().find(|r| r.id == loser_id).cloned() else {
         return Ok(());
+    };
+    let (winner_api_server, loser_api_server): (bool, bool) = {
+        let flags: Vec<(i64, bool)> = sqlx::query_as(
+            "SELECT id, sandbox_api_server_enabled FROM principals WHERE id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let w = flags
+            .iter()
+            .find(|(id, _)| *id == winner_id)
+            .is_none_or(|(_, v)| *v);
+        let l = flags
+            .iter()
+            .find(|(id, _)| *id == loser_id)
+            .is_some_and(|(_, v)| *v);
+        (w, l)
     };
 
     let now = timestamp::now();
@@ -905,7 +1040,22 @@ pub(crate) async fn merge_user_principals(
     .execute(&mut *conn)
     .await?;
 
-    // 5. Direct FK references
+    // 5. Direct FK references (disambiguate colliding scheduled_tasks names first)
+    sqlx::query(
+        "UPDATE scheduled_tasks lt \
+         SET name = lt.name || ' (merged ' || lt.id || ')', updated_at = $3 \
+         WHERE lt.principal_id = $2 \
+           AND EXISTS ( \
+               SELECT 1 FROM scheduled_tasks wt \
+               WHERE wt.principal_id = $1 AND wt.name = lt.name \
+           )",
+    )
+    .bind(winner_id)
+    .bind(loser_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+
     for sql in [
         "UPDATE mcp_oauth_authorization_codes SET principal_id = $1 WHERE principal_id = $2",
         "UPDATE mcp_oauth_refresh_tokens SET principal_id = $1 WHERE principal_id = $2",
@@ -959,12 +1109,13 @@ pub(crate) async fn merge_user_principals(
              slack_email = $5, \
              labels = $6, \
              sandbox_repo_cache = $7, \
-             sandbox_observability_enabled = $8, \
-             sandbox_sessions_read_enabled = $9, \
-             sandbox_workflows_read_enabled = $10, \
-             sandbox_workflows_write_enabled = $11, \
-             default_bot_id = $12, \
-             updated_at = $13 \
+             sandbox_api_server_enabled = $8, \
+             sandbox_observability_enabled = $9, \
+             sandbox_sessions_read_enabled = $10, \
+             sandbox_workflows_read_enabled = $11, \
+             sandbox_workflows_write_enabled = $12, \
+             default_bot_id = $13, \
+             updated_at = $14 \
          WHERE id = $1",
     )
     .bind(winner_id)
@@ -974,6 +1125,7 @@ pub(crate) async fn merge_user_principals(
     .bind(non_empty(&winner.slack_email, &loser.slack_email))
     .bind(Value::Object(merged_labels))
     .bind(merged_repo_cache)
+    .bind(winner_api_server || loser_api_server)
     .bind(winner.sandbox_observability_enabled || loser.sandbox_observability_enabled)
     .bind(winner.sandbox_sessions_read_enabled || loser.sandbox_sessions_read_enabled)
     .bind(winner.sandbox_workflows_read_enabled || loser.sandbox_workflows_read_enabled)

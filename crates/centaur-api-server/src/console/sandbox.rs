@@ -267,14 +267,15 @@ pub(crate) async fn authenticate_sandbox(
         None,
         Some(claims.sub.clone()),
     );
+    let dm_provenance = proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
     caller.attach_sandbox(SandboxBinding {
         proxy,
         claims: claims.clone(),
     });
 
-    if claims.console_delegate {
+    if claims.console_delegate && dm_provenance {
         // api-rs never trusts the token's delegate claim alone: re-check the
-        // linked user and the DM/home-team rule on every request.
+        // linked user, DM provenance, and home-team rule on every request.
         if let Some(user) = delegated_admin(&pool, principal_id).await? {
             caller.grant([
                 Capability::ConsoleDelegate,
@@ -314,7 +315,8 @@ pub(crate) async fn sandbox_actor(
     else {
         return Ok(None);
     };
-    let acting_admin = if context.claims.console_delegate && user.admin {
+    let dm_provenance = context.proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
+    let acting_admin = if context.claims.console_delegate && dm_provenance && user.admin {
         let home_team = match principal.slack_team_id.as_deref() {
             Some(team_id) => slack_bot_home_team(pool, team_id)
                 .await
@@ -554,6 +556,7 @@ mod tests {
             id: 9,
             name: "sandbox-name".to_owned(),
             principal_id,
+            labels: serde_json::json!({ "centaur.slack_dm": "true" }),
         }
     }
 

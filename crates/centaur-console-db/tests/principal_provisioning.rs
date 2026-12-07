@@ -451,6 +451,14 @@ async fn slack_sso_merges_preapproved_slack_principal_with_console_principal() {
         (fixture.user_id.unsigned_abs() % 80_000_000) + 12_000_000
     );
     let email = format!("provisioner-{}@example.com", fixture.unique);
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(format!("C{}", fixture.unique))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
 
     // 1. Preapproved Slack principal with no email yet (e.g. admin_create_principal)
     //    and a Console-first principal for the same person.
@@ -541,6 +549,11 @@ async fn slack_sso_merges_preapproved_slack_principal_with_console_principal() {
 
     sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
         .bind(fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&home_team)
         .execute(&fixture.pool)
         .await
         .unwrap();

@@ -142,8 +142,8 @@ impl Fixture {
         let name = format!("{}-{}", self.name("sandbox"), unique());
         let id = sqlx::query_scalar(
             "INSERT INTO proxies \
-                (name, bearer_token_hash, principal_id, principal_assigned_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, now(), now(), now()) RETURNING id",
+                (name, bearer_token_hash, principal_id, principal_assigned_at, labels, created_at, updated_at) \
+             VALUES ($1, $2, $3, now(), jsonb_build_object('centaur.slack_dm', 'true'), now(), now()) RETURNING id",
         )
         .bind(&name)
         .bind(hex::encode(Sha256::digest(name.as_bytes())))

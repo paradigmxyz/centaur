@@ -998,7 +998,16 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     .execute(&f.pool)
     .await
     .unwrap();
-    let token = f.proxy(Some(principal), None, json!({})).await;
+    // Non-DM sandbox proxies (e.g. scheduled tasks / workflows) never get console_delegate.
+    let non_dm_token = f.proxy(Some(principal), None, json!({})).await;
+    let non_dm_body = f.sync(&non_dm_token).await;
+    let non_dm_claims = decode_sandbox_token(&non_dm_body["secrets"][0]);
+    assert_eq!(non_dm_claims["console_delegate"], false);
+
+    // Default-bot Slack DM proxies do get console_delegate.
+    let token = f
+        .proxy(Some(principal), None, json!({ "centaur.slack_dm": "true" }))
+        .await;
 
     let body = f.sync(&token).await;
     let claims = decode_sandbox_token(&body["secrets"][0]);
@@ -1010,14 +1019,35 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
             .contains(&json!("console.delegate"))
     );
 
-    // The tenant variant carries the same capability set and the same
-    // delegate rule, only bound to `codemode` instead of a proxy.
-    let (status, codemode) = f
+    // Non-DM codemode turns (channel / MCP / scheduled tasks) never get console_delegate.
+    let (status, non_dm_cm) = f
         .codemode(
             Some(CODEMODE_SYNC_TOKEN),
             Some(&f.turn_token(principal, None, now())),
             json!({}),
         )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{non_dm_cm}");
+    let non_dm_claims = decode_sandbox_token(codemode_sandbox_secret(&non_dm_cm));
+    assert_eq!(non_dm_claims["console_delegate"], false);
+
+    // Default-bot Slack DM codemode turns do get console_delegate.
+    let (dm_turn_token, _) = f
+        .turn_signer
+        .sign(
+            &TurnGrant {
+                principal: centaur_console_db::oid("prn", principal),
+                fallback_principal: None,
+                requester: None,
+                thread_key: "slack:T-delegate:D01234567:1.2".to_owned(),
+                execution_id: "exe_integration".to_owned(),
+                tools: ToolPolicy::default(),
+            },
+            now(),
+        )
+        .unwrap();
+    let (status, codemode) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn_token), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{codemode}");
     let claims = decode_sandbox_token(codemode_sandbox_secret(&codemode));

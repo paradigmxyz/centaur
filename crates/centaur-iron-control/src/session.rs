@@ -99,7 +99,9 @@ impl SessionRegistrar {
         )?;
         let mut input = principal.to_principal_input();
         apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
-        let existing = self.merge_existing_labels(&mut input).await?;
+        let existing = self
+            .merge_existing_labels(&mut input, create_if_missing)
+            .await?;
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         let record = match principal_write(existing, create_if_missing) {
             PrincipalWrite::UseExisting(record) => record,
@@ -163,7 +165,9 @@ impl SessionRegistrar {
                     &mut input,
                     metadata.get("slack_user_email").and_then(Value::as_str),
                 );
-                let existing = self.merge_existing_labels(&mut input).await?;
+                let existing = self
+                    .merge_existing_labels(&mut input, create_if_missing)
+                    .await?;
                 match principal_write(existing, create_if_missing) {
                     PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
                     PrincipalWrite::Upsert => {
@@ -182,8 +186,16 @@ impl SessionRegistrar {
     /// Fold an existing principal's labels under the freshly derived ones so
     /// labels an operator or the console added survive re-registration.
     /// Returns the existing record when one was found.
-    async fn merge_existing_labels(&self, input: &mut PrincipalInput) -> Result<Option<Principal>> {
-        let Some(existing) = self.client.find_principal_for_input(input).await? else {
+    async fn merge_existing_labels(
+        &self,
+        input: &mut PrincipalInput,
+        allow_email_match: bool,
+    ) -> Result<Option<Principal>> {
+        let Some(existing) = self
+            .client
+            .find_principal_for_input(input, allow_email_match)
+            .await?
+        else {
             return Ok(None);
         };
         merge_labels(&existing.labels, input);

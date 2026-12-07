@@ -37,12 +37,18 @@ pub(crate) async fn effective_config(pool: &PgPool, ident: &str) -> Result<Effec
 }
 
 /// Resolve an existing principal matching `input`'s natural identity
-/// (`(slack_team_id, slack_user_id)`, `foreign_id`, or home-team Console user).
+/// (`(slack_team_id, slack_user_id)`, `foreign_id`, and—when
+/// `allow_email_match` is true—an unlinked home-team Console user principal).
+///
+/// Preapproved-only admission passes `allow_email_match = false` so a Console
+/// SSO login never implicitly preapproves a Slack DM without an explicit Slack
+/// principal binding.
 pub(crate) async fn find_principal_for_input(
     pool: &PgPool,
     input: &PrincipalInput,
+    allow_email_match: bool,
 ) -> Result<Option<Principal>> {
-    find_row_for_input(pool, input)
+    find_row_for_input(pool, input, allow_email_match)
         .await?
         .map(principal_record)
         .transpose()
@@ -51,6 +57,7 @@ pub(crate) async fn find_principal_for_input(
 async fn find_row_for_input(
     pool: &PgPool,
     input: &PrincipalInput,
+    allow_email_match: bool,
 ) -> Result<Option<centaur_console_db::Principal>> {
     let team_id = input
         .slack_team_id
@@ -71,7 +78,8 @@ async fn find_row_for_input(
     if let Some(row) = find_principal_by_foreign_id(pool, &input.foreign_id).await? {
         return Ok(Some(row));
     }
-    if input.kind.as_deref() == Some(USER_KIND)
+    if allow_email_match
+        && input.kind.as_deref() == Some(USER_KIND)
         && let Some(team) = team_id
         && slack_bot_home_team(pool, team).await?
     {
@@ -109,7 +117,7 @@ pub(crate) async fn unchanged_principal(
     pool: &PgPool,
     input: &PrincipalInput,
 ) -> Result<Option<Principal>> {
-    let Some(row) = find_row_for_input(pool, input).await? else {
+    let Some(row) = find_row_for_input(pool, input, true).await? else {
         return Ok(None);
     };
     let linked_user = match user_slack_email(&row, input) {
@@ -157,7 +165,22 @@ fn upsert_changes_nothing(
     input: &PrincipalInput,
     linked_user: Option<Option<i64>>,
 ) -> bool {
-    if row.name.as_deref() != Some(input.name.as_str()) {
+    // Console-linked user principals keep their Console display name when Slack
+    // sends a synthetic "Slack DM @…" / "Slack User …" name, so ignore that
+    // cosmetic difference on the fast path.
+    let incoming_is_synthetic = {
+        let t = input.name.trim();
+        t.starts_with("Slack DM @") || t.starts_with("Slack User ")
+    };
+    let stored_is_console_name = row.name.as_deref().is_some_and(|n| {
+        let t = n.trim();
+        !t.is_empty() && !t.starts_with("Slack DM @") && !t.starts_with("Slack User ")
+    });
+    let name_preserved = row.kind == USER_KIND
+        && row.console_user_id.is_some()
+        && incoming_is_synthetic
+        && stored_is_console_name;
+    if !name_preserved && row.name.as_deref() != Some(input.name.as_str()) {
         return false;
     }
     if !input.labels.is_empty() {

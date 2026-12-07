@@ -439,14 +439,15 @@ async fn migration_0010_unifies_console_user_and_slack_dm_principals() {
     assert_eq!(bob_name.as_deref(), Some("Bob"));
     assert_eq!(bob_status, "active");
     assert!(!bob_admin);
+    // Migration must NOT manufacture verified SSO user_identities from Slack profile email.
     let bob_identity_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM user_identities WHERE user_id = $1 AND provider = 'slack' AND subject = 'UBOB00001' AND team_id = 'THOME0001')",
+        "SELECT EXISTS(SELECT 1 FROM user_identities WHERE user_id = $1 AND provider = 'slack')",
     )
     .bind(bob_uid)
     .fetch_one(&db.pool)
     .await
     .unwrap();
-    assert!(bob_identity_exists);
+    assert!(!bob_identity_exists);
 
     // Eve (external Slack Connect) was unlinked from Alice and has no users row.
     let (eve_kind, eve_uid): (String, Option<i64>) =

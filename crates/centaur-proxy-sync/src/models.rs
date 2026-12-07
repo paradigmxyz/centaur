@@ -61,11 +61,15 @@ impl ProxyRecord {
             .unwrap_or(&Value::Null)
     }
 
-    /// The same rule api-rs re-checks live: a Slack DM in the bot's home
-    /// workspace linked to an active Console admin may act as that admin on the
-    /// Console API. Named Slack bots never receive `console.delegate`.
+    /// The same rule api-rs re-checks live: a default-bot Slack DM in the bot's
+    /// home workspace linked to an active Console admin may act as that admin on
+    /// the Console API. MCP, scheduled-task, channel, and named-bot turns never
+    /// receive `console.delegate`.
     pub(crate) fn console_delegate(&self) -> bool {
+        let dm_provenance = self.id == 0
+            || self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true");
         !self.suppress_console_delegate
+            && dm_provenance
             && self.fallback_principal_id.is_none()
             && self.principal_field("kind").as_str() == Some("user")
             && self.slack_bot_home_team
