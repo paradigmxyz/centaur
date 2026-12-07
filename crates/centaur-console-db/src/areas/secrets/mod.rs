@@ -606,7 +606,7 @@ pub async fn list_secrets(pool: &PgPool, filter: &SecretFilter) -> Result<Secret
             sql.push_str(" WHERE ");
             sql.push_str(&conditions.join(" AND "));
         }
-        let mut query = sqlx::query_as::<_, SortRow>(&sql);
+        let mut query = sqlx::query_as::<_, SortRow>(sqlx::AssertSqlSafe(sql));
         if !filter.query.is_empty() {
             query = query.bind(like_pattern(&filter.query));
         }
@@ -704,7 +704,7 @@ pub async fn list_kind_secrets(
         if filter.is_some() { 2 } else { 1 },
         if filter.is_some() { 3 } else { 2 }
     );
-    let mut shown = sqlx::query_scalar::<_, i64>(&page_sql);
+    let mut shown = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(page_sql));
     if let Some(filter) = &filter {
         shown = shown.bind(filter.clone());
     }
@@ -715,7 +715,7 @@ pub async fn list_kind_secrets(
         .await?;
 
     let count_sql = format!("SELECT count(*) FROM {table}{where_clause}");
-    let mut counted = sqlx::query_scalar::<_, i64>(&count_sql);
+    let mut counted = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
     if let Some(filter) = &filter {
         counted = counted.bind(filter.clone());
     }
@@ -836,10 +836,10 @@ pub(crate) async fn load_sources(
     let Some(owner_column) = kind.source_owner_column() else {
         return Ok(Default::default());
     };
-    let rows: Vec<OwnedSourceRow> = sqlx::query_as(&format!(
+    let rows: Vec<OwnedSourceRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {owner_column} AS owner_id, id, source_type, config, secret, role, role_kind, \
          broker_credential_id FROM secret_sources WHERE {owner_column} = ANY($1) ORDER BY id"
-    ))
+    )))
     .bind(ids)
     .fetch_all(&mut *connection)
     .await?;
@@ -858,10 +858,10 @@ pub(crate) async fn load_rules(
     let Some(owner_column) = kind.rule_owner_column() else {
         return Ok(Default::default());
     };
-    let rows: Vec<OwnedRuleRow> = sqlx::query_as(&format!(
+    let rows: Vec<OwnedRuleRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {owner_column} AS owner_id, id, host, cidr, position, http_methods, paths \
          FROM request_rules WHERE {owner_column} = ANY($1) ORDER BY position, id"
-    ))
+    )))
     .bind(ids)
     .fetch_all(&mut *connection)
     .await?;
@@ -975,11 +975,11 @@ pub async fn role_grants(
     kind: SecretKind,
     secret_id: i64,
 ) -> Result<(Vec<GrantRow>, Vec<RoleSummary>)> {
-    let grants: Vec<GrantTableRow> = sqlx::query_as(&format!(
+    let grants: Vec<GrantTableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {GRANT_COLUMNS} {GRANT_FROM} \
          WHERE g.{} = $1 AND g.role_id IS NOT NULL ORDER BY g.id",
         kind.grant_column()
-    ))
+    )))
     .bind(secret_id)
     .fetch_all(pool)
     .await?;
@@ -1002,11 +1002,11 @@ pub async fn find_role_grant(
     let Some(id) = model::Grant::decode_oid(oid) else {
         return Ok(None);
     };
-    let row: Option<GrantTableRow> = sqlx::query_as(&format!(
+    let row: Option<GrantTableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {GRANT_COLUMNS} {GRANT_FROM} \
          WHERE g.id = $1 AND g.{} = $2 AND g.role_id IS NOT NULL",
         kind.grant_column()
-    ))
+    )))
     .bind(id)
     .bind(secret_id)
     .fetch_optional(pool)

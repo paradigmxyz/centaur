@@ -553,14 +553,11 @@ mod tests {
             "('archive', 'x', 'body', '{}', '{user:ada}')",
             "('archive', 'x', 'body', '{}', '{public,\"role:a b\"}')",
         ] {
-            let result = pool
-                .execute(
-                    format!(
-                        "INSERT INTO company_context_system.custom_documents (source, external_id, body, metadata, readers) VALUES {invalid}"
-                    )
-                    .as_str(),
-                )
-                .await;
+            let result = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO company_context_system.custom_documents (source, external_id, body, metadata, readers) VALUES {invalid}"
+            )))
+            .execute(pool)
+            .await;
             assert!(result.is_err(), "{invalid}");
         }
 

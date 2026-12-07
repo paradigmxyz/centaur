@@ -313,9 +313,9 @@ async fn proxies_round_trip_and_the_list_filter_selects_its_rows() {
     assert!(unassigned.requester_principal_assigned_at.is_some());
 
     let labels: Option<Json<serde_json::Value>> = Some(Json(serde_json::json!({"env": "prod"})));
-    let rows: Vec<ProxyRow> = sqlx::query_as(&format!(
+    let rows: Vec<ProxyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{PROXY_SELECT} {PROXY_LIST_FROM} {PROXY_LIST_ORDER} LIMIT $3 OFFSET $4"
-    ))
+    )))
     .bind(Some(principal))
     .bind(labels)
     .bind(50_i64)

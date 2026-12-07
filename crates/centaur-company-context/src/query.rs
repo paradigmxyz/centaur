@@ -843,14 +843,15 @@ pub async fn search(
                     &params,
                 )
                 .await?;
-                let distances: HashMap<String, f64> = sqlx::query_as(&distances)
-                    .bind(vector)
-                    .bind(model)
-                    .bind(&ids)
-                    .fetch_all(&mut *savepoint)
-                    .await?
-                    .into_iter()
-                    .collect();
+                let distances: HashMap<String, f64> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(distances))
+                        .bind(vector)
+                        .bind(model)
+                        .bind(&ids)
+                        .fetch_all(&mut *savepoint)
+                        .await?
+                        .into_iter()
+                        .collect();
                 anyhow::Ok((nearest, distances))
             }
             .await;
@@ -954,7 +955,7 @@ async fn keyword_search(
         );
         // One extra row shows whether another page follows.
         let rows: Vec<Row> = bind_filters(
-            sqlx::query_as(&sql)
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(query)
                 .bind(&subjects)
                 .bind(limit as i64 + 1),
@@ -1006,12 +1007,12 @@ pub async fn document(
     };
     let source = data_type.source();
     let mut tx = read_only(pool).await?;
-    let row: Option<Row> = sqlx::query_as(&format!(
+    let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {columns} FROM {documents} d WHERE d.document_id = $1 AND {visible}",
         columns = source.columns,
         documents = source.documents,
         visible = source.visible,
-    ))
+    )))
     .bind(document_id)
     .bind(&subjects)
     .fetch_optional(&mut *tx)
@@ -1027,7 +1028,7 @@ async fn read_only(pool: &PgPool) -> Result<Transaction<'static, Postgres>> {
     sqlx::query("SET TRANSACTION READ ONLY")
         .execute(&mut *tx)
         .await?;
-    sqlx::query(&format!("SET LOCAL ROLE {QUERY_ROLE}"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("SET LOCAL ROLE {QUERY_ROLE}")))
         .execute(&mut *tx)
         .await?;
     sqlx::query("SET LOCAL statement_timeout = '10s'")
@@ -1104,7 +1105,10 @@ async fn lane(
     params: &FilterParams,
 ) -> Result<Vec<Hit>> {
     let mut query = bind_filters(
-        sqlx::query_as(sql).bind(input).bind(subjects).bind(limit),
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(input)
+            .bind(subjects)
+            .bind(limit),
         params,
     );
     if let Some(model) = model {

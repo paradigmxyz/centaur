@@ -1351,11 +1351,11 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
             // A grant makes the cache bump observable: an unchanged replay must
             // neither bump `updated_at` nor touch the principal's version.
             let principal_id = principal(&pool, admin).await;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO grants ({}, principal_id, priority, created_by_id, created_at, updated_at) \
                  VALUES ($1, $2, 0, $3, now(), now())",
                 kind.grant_column()
-            ))
+            )))
             .bind(updated.row.id)
             .bind(principal_id)
             .bind(admin)

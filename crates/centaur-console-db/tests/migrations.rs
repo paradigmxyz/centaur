@@ -29,10 +29,12 @@ impl Scratch {
         let server = pool.connect_options().as_ref().clone();
         let name = format!("console_migrate_{:016x}", rand::random::<u64>());
         let mut admin = PgConnection::connect_with(&server).await.unwrap();
-        admin
-            .execute(format!("CREATE DATABASE {name} TEMPLATE template0").as_str())
-            .await
-            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {name} TEMPLATE template0"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
         let pool = PgPoolOptions::new()
             .max_connections(4)
             .connect_with(server.clone().database(&name))
@@ -50,10 +52,13 @@ impl Scratch {
     async fn drop(self) {
         self.pool.close().await;
         let mut admin = PgConnection::connect_with(&self.server).await.unwrap();
-        admin
-            .execute(format!("DROP DATABASE {} WITH (FORCE)", self.name).as_str())
-            .await
-            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {} WITH (FORCE)",
+            self.name
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
     }
 }
 

@@ -44,12 +44,12 @@ pub struct ProxyRow {
 }
 
 pub async fn admin_proxy(pool: &PgPool, id: i64) -> Result<Option<ProxyRow>> {
-    Ok(
-        sqlx::query_as(&format!("{PROXY_SELECT} FROM proxies WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(pool)
-            .await?,
-    )
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{PROXY_SELECT} FROM proxies WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// The changes a proxy update asks for. `None` leaves a column alone;
@@ -80,7 +80,7 @@ pub async fn create_proxy(
                  CASE WHEN $5::bigint IS NULL THEN NULL ELSE now() END, now(), now()) \
          RETURNING {PROXY_COLUMNS}"
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .bind(sqlx::types::Json(labels.clone()))
         .bind(token_hash)

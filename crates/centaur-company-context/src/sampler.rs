@@ -75,7 +75,7 @@ async fn queue_samples(pool: &PgPool) -> Result<Vec<Sample>> {
 /// Classifies each unfinished task by its live run: claimable now (`ready`),
 /// `running`, or `waiting` for a retry backoff, durable sleep, or event.
 async fn queue_samples_for(pool: &PgPool, queue: &'static str) -> Result<Vec<Sample>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT
             t.task_name,
@@ -98,7 +98,7 @@ async fn queue_samples_for(pool: &PgPool, queue: &'static str) -> Result<Vec<Sam
           AND t.state IN ('pending', 'running', 'sleeping')
         GROUP BY 1, 2
         "#
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     let mut samples = Vec::with_capacity(rows.len() * 2);

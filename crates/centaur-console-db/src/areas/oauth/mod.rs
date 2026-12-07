@@ -134,10 +134,10 @@ pub const APP_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
 /// The app a slug names. A slug is not a `foreign_id`, so this keeps its own
 /// `WHERE`; the descriptor supplies the table and the 404.
 pub async fn find_oauth_app_by_slug(pool: &PgPool, slug: &str) -> Result<Option<OauthApp>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {} WHERE slug = $1",
         OauthAppModel::TABLE
-    ))
+    )))
     .bind(slug)
     .fetch_optional(pool)
     .await?)
@@ -145,10 +145,10 @@ pub async fn find_oauth_app_by_slug(pool: &PgPool, slug: &str) -> Result<Option<
 
 /// Serializes consents for a shared app, which may hold only one credential.
 pub async fn lock_oauth_app_row(connection: &mut sqlx::PgConnection, slug: &str) -> Result<()> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM {} WHERE slug = $1 FOR UPDATE",
         OauthAppModel::TABLE
-    ))
+    )))
     .bind(slug)
     .execute(connection)
     .await?;
@@ -160,11 +160,11 @@ pub async fn oauth_app_credential_counts(
     pool: &PgPool,
     app_ids: &[i64],
 ) -> Result<HashMap<i64, i64>> {
-    let rows: Vec<(i64, i64)> = sqlx::query_as(&format!(
+    let rows: Vec<(i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT oauth_app_id, count(*) AS credentials_count \
          FROM {} WHERE oauth_app_id = ANY($1) GROUP BY oauth_app_id",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(app_ids)
     .fetch_all(pool)
     .await?;
@@ -172,28 +172,29 @@ pub async fn oauth_app_credential_counts(
 }
 
 pub async fn oauth_app_credentials_count(pool: &PgPool, app_id: i64) -> Result<i64> {
-    Ok(sqlx::query_scalar(&format!(
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} WHERE oauth_app_id = $1",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(app_id)
     .fetch_one(pool)
     .await?)
 }
 
 pub async fn all_oauth_app_slugs(pool: &PgPool) -> Result<Vec<String>> {
-    Ok(
-        sqlx::query_scalar(&format!("SELECT slug FROM {}", OauthAppModel::TABLE))
-            .fetch_all(pool)
-            .await?,
-    )
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT slug FROM {}",
+        OauthAppModel::TABLE
+    )))
+    .fetch_all(pool)
+    .await?)
 }
 
 pub async fn all_oauth_app_providers(pool: &PgPool) -> Result<Vec<String>> {
-    Ok(sqlx::query_scalar(&format!(
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT DISTINCT provider FROM {}",
         OauthAppModel::TABLE
-    ))
+    )))
     .fetch_all(pool)
     .await?)
 }
@@ -201,11 +202,11 @@ pub async fn all_oauth_app_providers(pool: &PgPool) -> Result<Vec<String>> {
 /// Enabled apps for the Integrations page, in slug order. Non-admins only see
 /// the apps that are not shared.
 pub async fn enabled_oauth_apps(pool: &PgPool, include_shared: bool) -> Result<Vec<OauthApp>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {} WHERE enabled = TRUE AND (shared = FALSE OR $1) \
          ORDER BY slug ASC, id ASC",
         OauthAppModel::TABLE
-    ))
+    )))
     .bind(include_shared)
     .fetch_all(pool)
     .await?)
@@ -248,7 +249,7 @@ pub async fn insert_oauth_app(pool: &PgPool, app: &NewOauthApp) -> Result<i64> {
         ],
         "id",
     );
-    Ok(sqlx::query_scalar(&sql)
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(&app.slug)
         .bind(&app.description)
         .bind(Json(&app.labels))
@@ -292,7 +293,7 @@ pub async fn update_oauth_app(
             "owner_only",
         ],
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&app.slug)
         .bind(&app.description)
         .bind(Json(&app.labels))
@@ -411,10 +412,10 @@ impl BrokerCredential {
 /// The first credential an app minted, oldest first. The console's
 /// provider-details panel reads it for a shared app.
 pub async fn first_credential(pool: &PgPool, app_id: i64) -> Result<Option<BrokerCredential>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {} WHERE oauth_app_id = $1 ORDER BY created_at ASC, id ASC LIMIT 1",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(app_id)
     .fetch_optional(pool)
     .await?)
@@ -432,10 +433,10 @@ pub async fn wrapping_secret_for_credential(
     pool: &PgPool,
     credential_id: i64,
 ) -> Result<Option<WrappingSecret>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, foreign_id, name FROM {} WHERE broker_credential_id = $1",
         StaticSecretModel::TABLE
-    ))
+    )))
     .bind(credential_id)
     .fetch_optional(pool)
     .await?)
@@ -456,10 +457,10 @@ pub async fn oauth_app_for_credential(
     pool: &PgPool,
     app_id: i64,
 ) -> Result<Option<CredentialOauthApp>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, slug, provider, client_id, provider_config FROM {} WHERE id = $1",
         OauthAppModel::TABLE
-    ))
+    )))
     .bind(app_id)
     .fetch_optional(pool)
     .await?)
@@ -476,14 +477,14 @@ pub async fn connections_for_user(
     app_ids: &[i64],
     shared_app_ids: &[i64],
 ) -> Result<Vec<BrokerCredential>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT * FROM {} \
          WHERE oauth_app_id = ANY($3) \
            AND (created_by_id = $1 OR provider_email = $2 OR oauth_app_id = ANY($4)) \
            AND dead_reason IS DISTINCT FROM $5 \
          ORDER BY updated_at ASC, id ASC",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(user_id)
     .bind(email)
     .bind(app_ids)
@@ -553,7 +554,7 @@ pub async fn insert_broker_credential(
         ],
         "id",
     );
-    Ok(sqlx::query_scalar(&sql)
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(&credential.foreign_id)
         .bind(&credential.name)
         .bind(&credential.description)
@@ -588,10 +589,10 @@ pub async fn update_broker_credential(
     values: &BrokerCredentialWrite,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let was_dead: Option<bool> = sqlx::query_scalar(&format!(
+    let was_dead: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT dead FROM {} WHERE id = $1 FOR UPDATE",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(id)
     .fetch_optional(&mut *tx)
     .await?;
@@ -618,7 +619,7 @@ pub async fn update_broker_credential(
             "refresh_timeout_seconds",
         ],
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&values.foreign_id)
         .bind(&values.name)
         .bind(&values.description)
@@ -647,7 +648,7 @@ pub async fn update_broker_credential(
             BrokerCredentialModel::TABLE,
             &["dead", "dead_reason", "failure_count", "next_attempt_at"],
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(false)
             .bind(Option::<String>::None)
             .bind(0_i32)
@@ -673,7 +674,7 @@ pub async fn delete_broker_credential(pool: &PgPool, id: i64) -> Result<()> {
         &["broker_credential_id"],
         "broker_credential_id = $2",
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(Option::<i64>::None)
         .bind(id)
         .execute(&mut *tx)
@@ -700,13 +701,14 @@ pub async fn disconnect_broker_credential(
     encryption: &OauthEncryption,
 ) -> Result<Option<DisconnectedTokens>> {
     let mut tx = pool.begin().await?;
-    let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT access_token, refresh_token FROM {} WHERE id = $1 FOR UPDATE",
-        BrokerCredentialModel::TABLE
-    ))
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT access_token, refresh_token FROM {} WHERE id = $1 FOR UPDATE",
+            BrokerCredentialModel::TABLE
+        )))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
     let Some((access_token, refresh_token)) = row else {
         tx.rollback().await?;
         return Ok(None);
@@ -731,7 +733,7 @@ pub async fn disconnect_broker_credential(
             "next_attempt_at",
         ],
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(Option::<String>::None)
         .bind(Option::<String>::None)
         .bind(timestamp::now())
@@ -750,11 +752,11 @@ pub async fn disconnect_broker_credential(
 
 /// Whether any `token_broker` secret source still references the credential.
 pub async fn credential_referenced_by_secret_source(pool: &PgPool, id: i64) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar(&format!(
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} \
          WHERE source_type = 'token_broker' AND broker_credential_id = $1",
         SecretSourceModel::TABLE
-    ))
+    )))
     .bind(id)
     .fetch_one(pool)
     .await?;
@@ -763,10 +765,10 @@ pub async fn credential_referenced_by_secret_source(pool: &PgPool, id: i64) -> R
 
 /// Whether the user saved a personal SSH key, for the Integrations page.
 pub async fn user_has_ssh_key(pool: &PgPool, user_id: i64) -> Result<bool> {
-    let count: i64 = sqlx::query_scalar(&format!(
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT count(*) FROM {} WHERE owner_id = $1",
         model::SshKeySecret::TABLE
-    ))
+    )))
     .bind(user_id)
     .fetch_one(pool)
     .await?;

@@ -220,21 +220,29 @@ impl TestSchema {
     async fn create(conn: &mut PgConnection) -> Result<Self, Box<dyn Error>> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("granola_context_{}_{}", std::process::id(), nanos);
-        conn.execute(format!(r#"create schema "{}""#, name).as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"create schema "{name}""#)))
+            .execute(&mut *conn)
             .await?;
         Ok(Self { name })
     }
 
     async fn drop(self, conn: &mut PgConnection) -> Result<(), Box<dyn Error>> {
-        conn.execute(format!(r#"drop schema if exists "{}" cascade"#, self.name).as_str())
-            .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"drop schema if exists "{}" cascade"#,
+            self.name
+        )))
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 }
 
 async fn set_search_path(conn: &mut PgConnection, schema: &str) -> Result<(), sqlx::Error> {
-    conn.execute(format!(r#"set search_path to "{}", public"#, schema).as_str())
-        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"set search_path to "{schema}", public"#
+    )))
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -321,18 +329,17 @@ async fn create_slack_identity_helpers(conn: &mut PgConnection) -> Result<(), sq
 }
 
 async fn grant_schema_usage(conn: &mut PgConnection, schema: &str) -> Result<(), sqlx::Error> {
-    conn.execute(
-        format!(
-            r#"grant usage on schema "{}" to centaur_slack_reader"#,
-            schema
-        )
-        .as_str(),
-    )
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"grant usage on schema "{schema}" to centaur_slack_reader"#
+    )))
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
 async fn execute_migration(conn: &mut PgConnection, sql: &str) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(sql).execute(&mut *conn).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }

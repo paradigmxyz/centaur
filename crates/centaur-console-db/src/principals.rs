@@ -34,9 +34,9 @@ pub struct SlackChannelPermission {
 }
 
 pub async fn find_principal(pool: &PgPool, id: i64) -> Result<Option<Principal>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?)
@@ -46,9 +46,9 @@ pub async fn find_principal_by_foreign_id(
     pool: &PgPool,
     foreign_id: &str,
 ) -> Result<Option<Principal>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE foreign_id = $1"
-    ))
+    )))
     .bind(foreign_id)
     .fetch_optional(pool)
     .await?)

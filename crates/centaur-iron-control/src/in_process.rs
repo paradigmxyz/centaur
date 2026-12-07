@@ -341,9 +341,9 @@ pub(crate) async fn list_proxies_by_labels(
     pool: &PgPool,
     labels: &BTreeMap<String, String>,
 ) -> Result<Vec<Proxy>> {
-    let rows: Vec<ProxyRow> = sqlx::query_as(&format!(
+    let rows: Vec<ProxyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{PROXY_SELECT} {PROXY_LIST_FROM} {PROXY_LIST_ORDER}"
-    ))
+    )))
     .bind(None::<i64>)
     .bind(string_map_value(labels))
     .fetch_all(pool)

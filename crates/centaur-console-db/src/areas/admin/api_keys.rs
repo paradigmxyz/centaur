@@ -34,11 +34,11 @@ pub struct ApiKeyRow {
 
 /// The owner's key whose id is `id`. Another user's key is not found.
 pub async fn api_key(pool: &PgPool, user_id: i64, id: i64) -> Result<Option<ApiKeyRow>> {
-    let row = sqlx::query_as(&format!(
+    let row = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {KEY_COLUMNS} FROM {} \
          WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL",
         ApiKeyModel::TABLE
-    ))
+    )))
     .bind(id)
     .bind(user_id)
     .fetch_optional(pool)
@@ -57,7 +57,7 @@ pub async fn create_api_key(
         &["user_id", "name", "token_hash"],
         KEY_COLUMNS,
     );
-    let row = sqlx::query_as(&sql)
+    let row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(user_id)
         .bind(name)
         .bind(token_hash)

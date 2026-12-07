@@ -344,7 +344,7 @@ struct DueFile {
 }
 
 async fn due_files(pool: &PgPool, conversation_id: &str) -> Result<Vec<DueFile>> {
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT files.file_id, files.source_version, files.extraction_status,
                files.content_hash, files.denied_credential_ids
@@ -365,7 +365,7 @@ async fn due_files(pool: &PgPool, conversation_id: &str) -> Result<Vec<DueFile>>
           )
         ORDER BY files.file_id
         "#
-    ))
+    )))
     .bind(conversation_id)
     .fetch_all(pool)
     .await?;
@@ -390,7 +390,7 @@ async fn due_files(pool: &PgPool, conversation_id: &str) -> Result<Vec<DueFile>>
 /// of the request, which distinguishes the task from earlier ones, or `None`
 /// if another projection requested it first.
 async fn claim(pool: &PgPool, file: &DueFile) -> Result<Option<DateTime<Utc>>> {
-    Ok(sqlx::query_scalar(&format!(
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         r#"
         UPDATE company_context_system.slack_files
         SET task_requested_at = NOW()
@@ -402,7 +402,7 @@ async fn claim(pool: &PgPool, file: &DueFile) -> Result<Option<DateTime<Utc>>> {
           )
         RETURNING task_requested_at
         "#
-    ))
+    )))
     .bind(&file.file_id)
     .bind(&file.source_version)
     .fetch_optional(pool)

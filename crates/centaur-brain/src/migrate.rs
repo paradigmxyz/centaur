@@ -7,7 +7,7 @@
 //! also sets the role's login password from it, so that DSN is the only
 //! credential an operator provisions.
 
-use sqlx::{Connection, Executor, PgConnection, migrate::Migrator};
+use sqlx::{Connection, PgConnection, migrate::Migrator};
 
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
@@ -22,22 +22,28 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 pub async fn run(database_url: &str, brain_database_url: Option<&str>) -> Result<(), Error> {
     let password = brain_database_url.map(brain_password).transpose()?;
     let mut connection = PgConnection::connect(database_url).await?;
-    connection
-        .execute(format!("create schema if not exists {TRACKING_SCHEMA}").as_str())
-        .await?;
-    connection
-        .execute(format!("set search_path to {TRACKING_SCHEMA}").as_str())
-        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "create schema if not exists {TRACKING_SCHEMA}"
+    )))
+    .execute(&mut connection)
+    .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "set search_path to {TRACKING_SCHEMA}"
+    )))
+    .execute(&mut connection)
+    .await?;
     MIGRATOR.run(&mut connection).await?;
     if let Some(password) = password {
         // ALTER ROLE takes no bind parameters, so let Postgres quote it.
-        let (statement,): (String,) = sqlx::query_as(&format!(
+        let (statement,): (String,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "select format('alter role {ROLE} login password %L', $1)"
-        ))
+        )))
         .bind(password)
         .fetch_one(&mut connection)
         .await?;
-        connection.execute(statement.as_str()).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement))
+            .execute(&mut connection)
+            .await?;
     }
     connection.close().await?;
     Ok(())

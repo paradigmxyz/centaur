@@ -230,19 +230,21 @@ async fn durable_feedback_restores_rejection_and_failure_and_preserves_results_o
             // Reject a real checkpoint INSERT after Slack has accepted the
             // result. Only this task's update marker is affected.
             let task_id = uuid::Uuid::parse_str(&spawn.task_id)?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE absurd.c_{} DROP CONSTRAINT IF EXISTS reject_feedback_checkpoint,
                  ADD CONSTRAINT reject_feedback_checkpoint
                  CHECK (task_id <> '{task_id}'::uuid OR checkpoint_name <> '$slack_button.updated')",
                 client.queue_name()
-            )).execute(client.pool()).await?;
+            )))
+            .execute(client.pool())
+            .await?;
         }
         if scenario == Scenario::CheckpointReadError {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO absurd.c_{} (task_id, checkpoint_name, state)
                  VALUES ($1::uuid, '$slack_button.updated', $2::jsonb)",
                 client.queue_name()
-            ))
+            )))
             .bind(&spawn.task_id)
             .bind(json!("invalid marker"))
             .execute(client.pool())

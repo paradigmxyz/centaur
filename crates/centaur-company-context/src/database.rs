@@ -155,8 +155,6 @@ pub async fn ready(pool: &PgPool) -> bool {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use sqlx::Executor;
-
     use super::*;
     use crate::test_support::MIGRATIONS;
 
@@ -242,8 +240,8 @@ mod tests {
                 .as_nanos();
             let name = format!("company_context_migrations_{}_{nanos}", std::process::id());
             let mut admin = PgConnection::connect(&self.url).await.unwrap();
-            admin
-                .execute(format!(r#"create database "{name}""#).as_str())
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"create database "{name}""#)))
+                .execute(&mut admin)
                 .await
                 .unwrap();
             admin.close().await.unwrap();
@@ -258,16 +256,13 @@ mod tests {
             database.conn.close().await.unwrap();
             let mut admin = PgConnection::connect(&self.url).await.unwrap();
             // pg_search background mergers can outlive a plain DROP DATABASE.
-            admin
-                .execute(
-                    format!(
-                        r#"drop database if exists "{}" with (force)"#,
-                        database.name
-                    )
-                    .as_str(),
-                )
-                .await
-                .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                r#"drop database if exists "{}" with (force)"#,
+                database.name
+            )))
+            .execute(&mut admin)
+            .await
+            .unwrap();
             admin.close().await.unwrap();
         }
     }

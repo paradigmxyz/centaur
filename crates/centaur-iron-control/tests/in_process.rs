@@ -348,9 +348,9 @@ async fn in_process_client_upserts_every_secret_kind_the_registrar_uses() {
             .foreign_id
             .as_deref()
             .expect("upserts carry a foreign_id");
-        let stored: i64 = sqlx::query_scalar(&format!(
+        let stored: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM {table} WHERE foreign_id = $1"
-        ))
+        )))
         .bind(foreign_id)
         .fetch_one(&pool)
         .await

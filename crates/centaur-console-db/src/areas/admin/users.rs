@@ -76,13 +76,13 @@ impl UserRecord {
 /// admins first, then email, then id. The list is never paginated. The system
 /// user api-rs writes as is not an operator and is never listed.
 pub async fn admin_users(pool: &PgPool, status: Option<&str>) -> Result<Vec<UserRow>> {
-    let records: Vec<UserRecord> = sqlx::query_as(&format!(
+    let records: Vec<UserRecord> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_COLUMNS} FROM {} u LEFT JOIN {} a ON a.id = u.approved_by_id \
          WHERE ($1::text IS NULL OR u.status = $1) AND u.email <> $2 \
          ORDER BY u.admin DESC, u.email ASC, u.id ASC",
         UserModel::TABLE,
         UserModel::TABLE,
-    ))
+    )))
     .bind(status)
     .bind(crate::SYSTEM_USER_EMAIL)
     .fetch_all(pool)
@@ -106,12 +106,12 @@ pub async fn admin_users(pool: &PgPool, status: Option<&str>) -> Result<Vec<User
 /// The lookup keeps its own `LEFT JOIN` (the payload renders the approver) and
 /// uses the model descriptor only for the table name.
 pub async fn admin_user(pool: &PgPool, id: i64) -> Result<Option<UserRow>> {
-    let record: Option<UserRecord> = sqlx::query_as(&format!(
+    let record: Option<UserRecord> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {USER_COLUMNS} FROM {} u LEFT JOIN {} a ON a.id = u.approved_by_id \
          WHERE u.id = $1 AND u.email <> $2",
         UserModel::TABLE,
         UserModel::TABLE,
-    ))
+    )))
     .bind(id)
     .bind(crate::SYSTEM_USER_EMAIL)
     .fetch_optional(pool)
@@ -147,11 +147,14 @@ pub async fn approve_user(pool: &PgPool, id: i64, approver_id: i64) -> Result<()
 /// same transaction.
 pub async fn disable_user(pool: &PgPool, id: i64) -> Result<()> {
     let mut transaction = pool.begin().await?;
-    sqlx::query(&write::update_sql(UserModel::TABLE, &["status"]))
-        .bind("disabled")
-        .bind(id)
-        .execute(&mut *transaction)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(write::update_sql(
+        UserModel::TABLE,
+        &["status"],
+    )))
+    .bind("disabled")
+    .bind(id)
+    .execute(&mut *transaction)
+    .await?;
     // Revocation stamps both time columns, so it is not an ordinary timestamped
     // attribute update.
     sqlx::query(
@@ -167,21 +170,27 @@ pub async fn disable_user(pool: &PgPool, id: i64) -> Result<()> {
 
 /// Promoting also activates: an admin must be able to use the console.
 pub async fn promote_user(pool: &PgPool, id: i64) -> Result<()> {
-    sqlx::query(&write::update_sql(UserModel::TABLE, &["admin", "status"]))
-        .bind(true)
-        .bind("active")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(write::update_sql(
+        UserModel::TABLE,
+        &["admin", "status"],
+    )))
+    .bind(true)
+    .bind("active")
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
 pub async fn demote_user(pool: &PgPool, id: i64) -> Result<()> {
-    sqlx::query(&write::update_sql(UserModel::TABLE, &["admin"]))
-        .bind(false)
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(sqlx::AssertSqlSafe(write::update_sql(
+        UserModel::TABLE,
+        &["admin"],
+    )))
+    .bind(false)
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
