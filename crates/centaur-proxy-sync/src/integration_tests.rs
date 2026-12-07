@@ -1434,7 +1434,7 @@ async fn fallback_principal_edge_cases_and_owner_only_isolation() {
     hosts.sort();
     assert_eq!(
         hosts,
-        vec!["api.internal", "both.example.com", "bot-role.example.com",],
+        vec!["api.internal", "bot-role.example.com", "both.example.com"],
         "owner-only fallback secret must be excluded and shared secret deduplicated: {body}"
     );
     let both_secrets: Vec<&Value> = body["secrets"]
