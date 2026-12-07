@@ -25,10 +25,10 @@ pub(crate) async fn due_credential_ids(
     pool: &PgPool,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM broker_credentials WHERE {REFRESHABLE} \
          ORDER BY next_attempt_at NULLS FIRST, id"
-    ))
+    )))
     .bind(now)
     .fetch_all(pool)
     .await
@@ -82,7 +82,7 @@ pub(crate) async fn lock_due_credential(
     id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<DueCredential>, Error> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT broker_credentials.\"grant\", broker_credentials.token_endpoint, \
                 broker_credentials.client_id, broker_credentials.client_secret, \
                 broker_credentials.refresh_token, broker_credentials.username, \
@@ -100,7 +100,7 @@ pub(crate) async fn lock_due_credential(
          LEFT JOIN oauth_apps ON oauth_apps.id = broker_credentials.oauth_app_id \
          WHERE broker_credentials.id = $2 AND {REFRESHABLE} \
          FOR UPDATE OF broker_credentials SKIP LOCKED"
-    ))
+    )))
     .bind(now)
     .bind(id)
     .fetch_optional(connection)

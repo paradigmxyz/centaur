@@ -80,7 +80,7 @@ where
     if let Some(column) = M::SOFT_DELETE_COLUMN {
         sql.push_str(&format!(" AND {column} IS NULL"));
     }
-    Ok(sqlx::query_as::<_, Row>(&sql)
+    Ok(sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .fetch_optional(executor)
         .await?)
@@ -114,7 +114,7 @@ where
     if let Some(column) = M::SOFT_DELETE_COLUMN {
         sql.push_str(&format!(" AND {column} IS NULL"));
     }
-    Ok(sqlx::query_as::<_, Row>(&sql)
+    Ok(sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql))
         .bind(foreign_id)
         .fetch_optional(executor)
         .await?)
@@ -149,7 +149,7 @@ where
         Some(column) => format!("UPDATE {} SET {column} = now() WHERE id = $1", M::TABLE),
         None => format!("DELETE FROM {} WHERE id = $1", M::TABLE),
     };
-    Ok(sqlx::query(&sql)
+    Ok(sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(id)
         .execute(executor)
         .await?

@@ -88,10 +88,10 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
         Vec::new()
     } else {
         let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
              WHERE role_id = ANY($1) ORDER BY id"
-        ))
+        )))
         .bind(&role_ids)
         .fetch_all(pool)
         .await?
@@ -105,10 +105,10 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
 }
 
 async fn role_view_for(pool: &PgPool, row: RoleRow) -> Result<RoleView> {
-    let permissions = sqlx::query_as(&format!(
+    let permissions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
          WHERE role_id = $1 ORDER BY channel_id, id"
-    ))
+    )))
     .bind(row.id)
     .fetch_all(pool)
     .await?;
@@ -119,10 +119,10 @@ pub(crate) async fn direct_permissions(
     pool: &PgPool,
     principal_id: i64,
 ) -> Result<Vec<super::PermissionRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
          WHERE principal_id = $1 ORDER BY channel_id, id"
-    ))
+    )))
     .bind(principal_id)
     .fetch_all(pool)
     .await?)
@@ -130,11 +130,11 @@ pub(crate) async fn direct_permissions(
 
 /// The principal's roles in assignment order (`order(:id)`).
 pub async fn principal_roles(pool: &PgPool, principal_id: i64) -> Result<Vec<RoleRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {ROLE_COLUMNS} FROM roles \
          WHERE id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1) \
          ORDER BY id"
-    ))
+    )))
     .bind(principal_id)
     .fetch_all(pool)
     .await?)
@@ -343,7 +343,7 @@ pub async fn slack_channels(
              ORDER BY lower(name), channel_id LIMIT 20",
             conditions.join(" AND ")
         );
-        let mut query = sqlx::query_as(&query_sql);
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(query_sql));
         if excluded {
             query = query.bind(exclude_channel_ids.to_vec());
         }

@@ -80,19 +80,23 @@ pub async fn system_setting(pool: &PgPool) -> Result<SystemSettingRow> {
         "SELECT {SETTING_COLUMNS} FROM {} WHERE singleton ORDER BY id LIMIT 1",
         SystemSettingModel::TABLE
     );
-    let record: Option<SystemSettingRow> = sqlx::query_as(&query).fetch_optional(pool).await?;
+    let record: Option<SystemSettingRow> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+        .fetch_optional(pool)
+        .await?;
     if let Some(record) = record {
         return Ok(record);
     }
     // A concurrent request may win the insert; either way we then read it back.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "{} ON CONFLICT (singleton) DO NOTHING",
         write::insert_sql(SystemSettingModel::TABLE, &["singleton"])
-    ))
+    )))
     .bind(true)
     .execute(pool)
     .await?;
-    let record: Option<SystemSettingRow> = sqlx::query_as(&query).fetch_optional(pool).await?;
+    let record: Option<SystemSettingRow> = sqlx::query_as(sqlx::AssertSqlSafe(query))
+        .fetch_optional(pool)
+        .await?;
     record.ok_or_else(missing)
 }
 
@@ -100,10 +104,10 @@ pub async fn system_setting(pool: &PgPool) -> Result<SystemSettingRow> {
 /// blank. Unlike [`system_setting`], it never creates the settings row, so a
 /// read-only pool can serve it.
 pub async fn system_prompt(pool: &PgPool) -> Result<Option<String>> {
-    let prompt: Option<Option<String>> = sqlx::query_scalar(&format!(
+    let prompt: Option<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT system_prompt FROM {} WHERE singleton ORDER BY id LIMIT 1",
         SystemSettingModel::TABLE
-    ))
+    )))
     .fetch_optional(pool)
     .await?;
     Ok(prompt.flatten().filter(|prompt| !prompt.trim().is_empty()))
@@ -135,7 +139,7 @@ async fn update_in(
     // The dirty guard makes the write a no-op when a concurrent request already
     // stored these values, so `updated_at` is not bumped needlessly.
     let sql = write::update_changed_sql(SystemSettingModel::TABLE, &SETTING_VALUE_COLUMNS);
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&values.default_sandbox_repo_cache)
         .bind(values.default_sandbox_observability_enabled)
         .bind(values.default_sandbox_sessions_read_enabled)

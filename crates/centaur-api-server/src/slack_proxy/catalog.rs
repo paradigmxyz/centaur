@@ -279,7 +279,7 @@ mod tests {
         routing::post,
     };
     use serde_json::json;
-    use sqlx::{Connection, Executor, PgConnection, postgres::PgPoolOptions};
+    use sqlx::{Connection, PgConnection, postgres::PgPoolOptions};
 
     use super::*;
 
@@ -375,10 +375,12 @@ mod tests {
         let mut suffix = [0_u8; 8];
         getrandom::fill(&mut suffix).unwrap();
         let name = format!("slack_catalog_{}", hex::encode(suffix));
-        admin
-            .execute(format!("CREATE DATABASE {name} TEMPLATE template0").as_str())
-            .await
-            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE {name} TEMPLATE template0"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
         let options = url
             .parse::<sqlx::postgres::PgConnectOptions>()
             .unwrap()
@@ -477,9 +479,11 @@ mod tests {
         );
 
         pool.close().await;
-        admin
-            .execute(format!("DROP DATABASE {name} WITH (FORCE)").as_str())
-            .await
-            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE {name} WITH (FORCE)"
+        )))
+        .execute(&mut admin)
+        .await
+        .unwrap();
     }
 }

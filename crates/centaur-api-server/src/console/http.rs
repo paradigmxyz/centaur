@@ -407,7 +407,7 @@ where
 
     let mut count_args = PgArguments::default();
     bind(&mut count_args).map_err(ConsoleError::internal)?;
-    let total: i64 = sqlx::query_scalar_with(&count_sql, count_args)
+    let total: i64 = sqlx::query_scalar_with(sqlx::AssertSqlSafe(count_sql), count_args)
         .fetch_one(pool)
         .await?;
 
@@ -419,7 +419,7 @@ where
     page_args
         .add(pagination.offset())
         .map_err(ConsoleError::internal)?;
-    let rows: Vec<Row> = sqlx::query_as_with(&page_sql, page_args)
+    let rows: Vec<Row> = sqlx::query_as_with(sqlx::AssertSqlSafe(page_sql), page_args)
         .fetch_all(pool)
         .await?;
 

@@ -371,17 +371,17 @@ async fn find_bot_by_ident_with<'e, E: sqlx::PgExecutor<'e>>(
     let ident = ident.trim();
     let lock = if for_update { " FOR UPDATE" } else { "" };
     if let Some(id) = BotModel::decode_oid(ident) {
-        return sqlx::query_as::<_, BotRow>(&format!(
+        return sqlx::query_as::<_, BotRow>(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_COLUMNS} FROM public.bots WHERE id = $1{lock}"
-        ))
+        )))
         .bind(id)
         .fetch_optional(executor)
         .await
         .map_err(Into::into);
     }
-    sqlx::query_as::<_, BotRow>(&format!(
+    sqlx::query_as::<_, BotRow>(sqlx::AssertSqlSafe(format!(
         "SELECT {BOT_COLUMNS} FROM public.bots WHERE slug = $1{lock}"
-    ))
+    )))
     .bind(ident)
     .fetch_optional(executor)
     .await
@@ -421,9 +421,9 @@ pub async fn resolve_bot_slack_token(pool: &PgPool, ident: &str) -> BotResult<St
 }
 
 pub async fn list_bots(pool: &PgPool) -> Result<Vec<BotPayload>> {
-    let rows: Vec<BotRow> = sqlx::query_as(&format!(
+    let rows: Vec<BotRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {BOT_COLUMNS} FROM public.bots ORDER BY name ASC, id ASC"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     hydrate_payloads(pool, rows).await
@@ -431,11 +431,11 @@ pub async fn list_bots(pool: &PgPool) -> Result<Vec<BotPayload>> {
 
 /// Bots that `user_id` is explicitly listed as an editor of.
 pub async fn list_bots_for_editor(pool: &PgPool, user_id: i64) -> Result<Vec<BotPayload>> {
-    let rows: Vec<BotRow> = sqlx::query_as(&format!(
+    let rows: Vec<BotRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {BOT_COLUMNS} FROM public.bots
          WHERE id IN (SELECT bot_id FROM public.bot_editors WHERE user_id = $1)
          ORDER BY name ASC, id ASC"
-    ))
+    )))
     .bind(user_id)
     .fetch_all(pool)
     .await?;
@@ -548,14 +548,14 @@ pub async fn create_bot(
         }
         None => None,
     };
-    let row = sqlx::query_as::<_, BotRow>(&format!(
+    let row = sqlx::query_as::<_, BotRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO public.bots (
             slug, name, description, principal_id, system_prompt, model, thinking_level,
             access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
             enabled, created_by_id, created_at, updated_at
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          RETURNING {BOT_COLUMNS}"
-    ))
+    )))
     .bind(&slug)
     .bind(&name)
     .bind(&description)
@@ -778,11 +778,11 @@ pub async fn delete_bot(pool: &PgPool, ident: &str) -> BotResult<()> {
 
 /// Active bots with decrypted Slack credentials for `slackbotv2`.
 pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime>> {
-    let rows: Vec<BotRow> = sqlx::query_as(&format!(
+    let rows: Vec<BotRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {BOT_COLUMNS} FROM public.bots
          WHERE enabled = true AND slack_app_id IS NOT NULL
          ORDER BY id ASC"
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     if rows.is_empty() {
@@ -870,9 +870,9 @@ pub async fn find_bot_runtime_by_slug(
     pool: &PgPool,
     slug: &str,
 ) -> Result<Option<BotSessionRuntime>> {
-    let Some(row): Option<BotRow> = sqlx::query_as(&format!(
+    let Some(row): Option<BotRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {BOT_COLUMNS} FROM public.bots WHERE slug = $1"
-    ))
+    )))
     .bind(slug.trim())
     .fetch_optional(pool)
     .await?
@@ -895,20 +895,20 @@ pub async fn find_default_bot_for_principal(
         return Ok(None);
     }
     let row: Option<BotRow> = if let Some(id) = PrincipalModel::decode_oid(ident) {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_COLUMNS} FROM public.bots
              WHERE enabled = true
                AND id = (SELECT default_bot_id FROM public.principals WHERE id = $1)"
-        ))
+        )))
         .bind(id)
         .fetch_optional(pool)
         .await?
     } else {
-        sqlx::query_as(&format!(
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {BOT_COLUMNS} FROM public.bots
              WHERE enabled = true
                AND id = (SELECT default_bot_id FROM public.principals WHERE foreign_id = $1)"
-        ))
+        )))
         .bind(ident)
         .fetch_optional(pool)
         .await?

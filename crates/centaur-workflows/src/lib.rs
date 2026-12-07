@@ -846,7 +846,7 @@ impl WorkflowRuntime {
 
     pub async fn initial_run_id(&self, task_id: &str) -> Result<String, WorkflowRuntimeError> {
         let (_, run_table) = absurd_queue_tables(WORKFLOW_QUEUE)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             select run_id::text as run_id
             from {run_table}
@@ -854,7 +854,7 @@ impl WorkflowRuntime {
             order by attempt, run_id
             limit 1
             "#,
-        ))
+        )))
         .bind(task_id)
         .fetch_optional(self.inner.client.pool())
         .await?;
@@ -890,7 +890,7 @@ impl WorkflowRuntime {
         workflow_name: Option<&str>,
     ) -> Result<Vec<WorkflowRun>, WorkflowRuntimeError> {
         let (task_table, run_table) = absurd_queue_tables(queue_name)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             select
                 r.run_id::text as run_id,
@@ -919,7 +919,7 @@ impl WorkflowRuntime {
             order by t.enqueue_at desc, t.task_id desc
             limit $1
             "#,
-        ))
+        )))
         .bind(limit)
         .bind(workflow_name)
         .fetch_all(self.inner.client.pool())
@@ -940,7 +940,7 @@ impl WorkflowRuntime {
         run_id: &str,
     ) -> Result<Option<WorkflowRun>, WorkflowRuntimeError> {
         let (task_table, run_table) = absurd_queue_tables(queue_name)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             select
                 r.run_id::text as run_id,
@@ -964,7 +964,7 @@ impl WorkflowRuntime {
             join {task_table} t on t.task_id = r.task_id
             where r.run_id = $1::uuid
             "#,
-        ))
+        )))
         .bind(run_id)
         .fetch_optional(self.inner.client.pool())
         .await?;
@@ -1974,7 +1974,7 @@ async fn fetch_workflow_queue_metric_rows(
     queue_name: &str,
 ) -> Result<Vec<WorkflowQueueMetricRow>, WorkflowRuntimeError> {
     let (task_table, _) = absurd_queue_tables(queue_name)?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         select
             coalesce(nullif(t.params->>'workflow_name', ''), 'unknown') as workflow_name,
@@ -1997,7 +1997,7 @@ async fn fetch_workflow_queue_metric_rows(
           and t.state not in {ABSURD_TERMINAL_TASK_STATES}
         group by 1, 2
         "#,
-    ))
+    )))
     .bind(WORKFLOW_TASK)
     .fetch_all(client.pool())
     .await?;
@@ -2120,14 +2120,14 @@ async fn fetch_active_named_tasks(
     params_name_field: &str,
 ) -> Result<Vec<(String, String)>, WorkflowRuntimeError> {
     let (task_table, _) = absurd_queue_tables(queue_name)?;
-    let rows = sqlx::query(&format!(
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         select t.task_id::text as task_id, t.params->>'{params_name_field}' as name
         from {task_table} t
         where t.task_name = $1
           and t.state not in {ABSURD_TERMINAL_TASK_STATES}
         "#,
-    ))
+    )))
     .bind(task_name)
     .fetch_all(client.pool())
     .await?;
@@ -2274,7 +2274,7 @@ async fn has_active_schedule_tick(
     schedule_id: &str,
 ) -> Result<bool, WorkflowRuntimeError> {
     let (task_table, _) = absurd_queue_tables(WORKFLOW_SCHEDULE_QUEUE)?;
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         select 1
         from {task_table} t
@@ -2283,7 +2283,7 @@ async fn has_active_schedule_tick(
           and t.state not in {ABSURD_TERMINAL_TASK_STATES}
         limit 1
         "#,
-    ))
+    )))
     .bind(WORKFLOW_SCHEDULE_TASK)
     .bind(schedule_id)
     .fetch_optional(client.pool())

@@ -332,7 +332,7 @@ async fn api_keys_are_soft_deleted_without_touching_updated_at() {
         &["user_id", "name", "token_hash"],
         "id, name, created_at, updated_at",
     );
-    let row: ApiKeyTestRow = sqlx::query_as(&sql)
+    let row: ApiKeyTestRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(fixture.admin)
         .bind(fixture.name("key"))
         .bind(&token_hash)
@@ -387,7 +387,7 @@ async fn write_helpers_bump_updated_at_only_on_a_change() {
         &["name", "foreign_id", "created_by_id"],
         "id, name, foreign_id, created_at, updated_at",
     );
-    let row: SecretRow = sqlx::query_as(&sql)
+    let row: SecretRow = sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(fixture.name("written"))
         .bind(fixture.name("written-foreign"))
         .bind(fixture.admin)
@@ -411,7 +411,7 @@ async fn write_helpers_bump_updated_at_only_on_a_change() {
 
     // Writing the same name affects no row and leaves updated_at alone.
     let sql = write::update_changed_sql(StaticSecret::TABLE, &["name"]);
-    let affected = sqlx::query(&sql)
+    let affected = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(&row.name)
         .bind(row.id)
         .execute(&fixture.pool)
@@ -428,7 +428,7 @@ async fn write_helpers_bump_updated_at_only_on_a_change() {
     assert_eq!(unchanged, old_updated_at);
 
     // A real change bumps updated_at.
-    let affected = sqlx::query(&sql)
+    let affected = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(fixture.name("renamed"))
         .bind(row.id)
         .execute(&fixture.pool)

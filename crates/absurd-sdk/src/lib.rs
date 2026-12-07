@@ -1803,13 +1803,13 @@ async fn wait_for_run_cancellation(pool: PgPool, queue_name: String, run_id: Str
 
     loop {
         sleep(CANCELLATION_POLL_INTERVAL).await;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT state
             FROM absurd.{run_table}
             WHERE run_id = $1::uuid
             "#
-        ))
+        )))
         .bind(&run_id)
         .fetch_optional(&pool)
         .await?;
@@ -1833,7 +1833,7 @@ async fn terminal_outcome_for_run(
     run_id: &str,
 ) -> Result<Option<TaskResultState>> {
     let task_table = format!("t_{}", validate_queue_name(queue_name)?);
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT state
         FROM absurd.{task_table}
@@ -1841,7 +1841,7 @@ async fn terminal_outcome_for_run(
           AND last_attempt_run = $2::uuid
           AND state IN ('completed', 'failed', 'cancelled')
         "#,
-    ))
+    )))
     .bind(task_id)
     .bind(run_id)
     .fetch_optional(pool)

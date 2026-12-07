@@ -54,7 +54,7 @@ pub(crate) async fn load_proxy(
          WHERE p.bearer_token_hash = $1",
         fields = principal_fields("p.principal_id"),
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(token_hash)
         .fetch_optional(pool)
         .await
@@ -98,7 +98,7 @@ pub(crate) async fn load_principal_record(
          WHERE pr.id = $1",
         fields = principal_fields("pr.id"),
     );
-    let row = sqlx::query(&sql)
+    let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(principal_id)
         .fetch_optional(pool)
         .await

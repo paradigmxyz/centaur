@@ -61,6 +61,7 @@ pub fn rails_versions() -> BTreeSet<&'static str> {
         .expect("the baseline migration is embedded");
     let inserts = baseline
         .sql
+        .as_str()
         .split_once("INSERT INTO public.schema_migrations (version) VALUES")
         .expect("the baseline records the Rails versions")
         .1;
@@ -142,7 +143,7 @@ async fn adopt_rails_schema(conn: &mut PgConnection) -> Result<()> {
         .iter()
         .find(|migration| migration.version == BASELINE_VERSION)
         .expect("the baseline migration is embedded");
-    conn.ensure_migrations_table().await?;
+    conn.ensure_migrations_table("_sqlx_migrations").await?;
     // The row `Migrator::run` writes when it applies a migration itself.
     sqlx::query(
         "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) \

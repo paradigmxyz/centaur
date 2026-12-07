@@ -190,9 +190,9 @@ impl Fixture {
         .await
         .unwrap();
         for (column, value) in encrypted {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE broker_credentials SET {column} = $2 WHERE id = $1"
-            ))
+            )))
             .bind(id)
             .bind(self.encryption.encrypt(value).unwrap())
             .execute(&self.pool)
@@ -222,9 +222,9 @@ impl Fixture {
     }
 
     async fn update(&self, credential: i64, assignments: &str) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE broker_credentials SET {assignments} WHERE id = $1"
-        ))
+        )))
         .bind(credential)
         .execute(&self.pool)
         .await

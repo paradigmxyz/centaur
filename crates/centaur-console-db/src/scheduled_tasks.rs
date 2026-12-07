@@ -412,9 +412,9 @@ fn present(value: Option<String>) -> Option<String> {
 }
 
 async fn lock_task(connection: &mut PgConnection, id: i64, lock: &str) -> Result<Option<Task>> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {TASK_COLUMNS} FROM scheduled_tasks WHERE id = $1 {lock}"
-    ))
+    )))
     .bind(id)
     .fetch_optional(&mut *connection)
     .await?;

@@ -66,10 +66,10 @@ impl Fixture {
     }
 
     async fn grant(&self, principal: i64, column: &str, secret: i64) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO grants (principal_id, {column}, priority, created_by_id, created_at, updated_at) \
              VALUES ($1, $2, 100, $3, now(), now())"
-        ))
+        )))
         .bind(principal)
         .bind(secret)
         .bind(self.admin)
@@ -79,10 +79,10 @@ impl Fixture {
     }
 
     async fn rule(&self, column: &str, secret: i64, host: &str) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO request_rules ({column}, host, position, created_at, updated_at) \
              VALUES ($1, $2, 0, now(), now())"
-        ))
+        )))
         .bind(secret)
         .bind(host)
         .execute(&self.pool)
@@ -129,10 +129,10 @@ impl Fixture {
         secret: Option<&str>,
         broker: Option<i64>,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO secret_sources ({column}, source_type, config, secret, broker_credential_id, created_at, updated_at) \
              VALUES ($1, $2, '{{}}', $3, $4, now(), now())"
-        ))
+        )))
         .bind(owner)
         .bind(source_type)
         .bind(secret)

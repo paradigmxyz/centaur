@@ -135,7 +135,7 @@ pub async fn find_enrichment_credential(
     pool: &PgPool,
     credential_id: i64,
 ) -> Result<Option<EnrichmentCredential>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT c.id, c.name, c.provider_subject, c.provider_email, c.access_token, \
          c.scopes, a.provider, s.id AS static_secret_id, s.name AS static_secret_name \
          FROM {} c JOIN {} a ON a.id = c.oauth_app_id \
@@ -143,7 +143,7 @@ pub async fn find_enrichment_credential(
         BrokerCredentialModel::TABLE,
         OauthAppModel::TABLE,
         StaticSecretModel::TABLE
-    ))
+    )))
     .bind(credential_id)
     .fetch_optional(pool)
     .await?)
@@ -162,7 +162,7 @@ pub async fn apply_enriched_identity(
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     let sql = write::update_changed_sql(BrokerCredentialModel::TABLE, &["name", "provider_email"]);
-    let changed = sqlx::query(&sql)
+    let changed = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .bind(provider_email)
         .bind(credential.id)
@@ -184,7 +184,7 @@ pub async fn apply_enriched_identity(
             || credential.static_secret_name.as_deref() == Some(generated_name.as_str());
         if rename {
             let sql = write::update_changed_sql(StaticSecretModel::TABLE, &["name"]);
-            let secret_changed = sqlx::query(&sql)
+            let secret_changed = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(format!("{name} token"))
                 .bind(secret_id)
                 .execute(&mut *tx)
@@ -217,10 +217,10 @@ pub async fn credential_for_app_subject(
     app_id: i64,
     subject: &str,
 ) -> Result<Option<FlowCredential>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {FLOW_COLUMNS} FROM {} WHERE oauth_app_id = $1 AND provider_subject = $2",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(app_id)
     .bind(subject)
     .fetch_optional(&mut *connection)
@@ -232,11 +232,11 @@ pub async fn first_credential_for_app(
     connection: &mut PgConnection,
     app_id: i64,
 ) -> Result<Option<FlowCredential>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {FLOW_COLUMNS} FROM {} WHERE oauth_app_id = $1 \
          ORDER BY created_at ASC, id ASC LIMIT 1",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(app_id)
     .fetch_optional(&mut *connection)
     .await?)
@@ -283,7 +283,7 @@ pub async fn upsert_flow_credential(
             ],
             FLOW_COLUMNS,
         );
-        return Ok(sqlx::query_as(&sql)
+        return Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(app.id)
             .bind(&new.provider_subject)
             .bind(&write_values.provider_email)
@@ -305,10 +305,10 @@ pub async fn upsert_flow_credential(
             .await?);
     };
     // Reload under the same row lock the token broker and disconnect use.
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM {} WHERE id = $1 FOR UPDATE",
         BrokerCredentialModel::TABLE
-    ))
+    )))
     .bind(existing.id)
     .execute(&mut *connection)
     .await?;
@@ -330,7 +330,7 @@ pub async fn upsert_flow_credential(
             "created_by_id",
         ],
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&write_values.provider_email)
         .bind(Json(&write_values.scopes))
         .bind(Json(&write_values.labels))
@@ -386,10 +386,10 @@ pub async fn upsert_wrapping_secret(
     credential_id: i64,
     spec: &WrappingSecretSpec,
 ) -> Result<()> {
-    let existing: Option<(i64, Value)> = sqlx::query_as(&format!(
+    let existing: Option<(i64, Value)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT id, labels FROM {} WHERE broker_credential_id = $1",
         StaticSecretModel::TABLE
-    ))
+    )))
     .bind(credential_id)
     .fetch_optional(&mut *connection)
     .await?;
@@ -406,7 +406,7 @@ pub async fn upsert_wrapping_secret(
                 StaticSecretModel::TABLE,
                 &["name", "labels", "kind", "inject_config", "replace_config"],
             );
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(&spec.name)
                 .bind(Json(Value::Object(labels)))
                 .bind(spec.kind)
@@ -415,10 +415,10 @@ pub async fn upsert_wrapping_secret(
                 .bind(id)
                 .execute(&mut *connection)
                 .await?;
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM {} WHERE static_secret_id = $1",
                 RequestRuleModel::TABLE
-            ))
+            )))
             .bind(id)
             .execute(&mut *connection)
             .await?;
@@ -437,7 +437,7 @@ pub async fn upsert_wrapping_secret(
                 ],
                 "id",
             );
-            sqlx::query_scalar(&sql)
+            sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
                 .bind(credential_id)
                 .bind(&spec.name)
                 .bind(Json(&spec.labels))
@@ -460,7 +460,7 @@ pub async fn upsert_wrapping_secret(
                 "position",
             ],
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(secret_id)
             .bind(&rule.host)
             .bind(Json(&rule.http_methods))
@@ -470,10 +470,10 @@ pub async fn upsert_wrapping_secret(
             .await?;
     }
 
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {} WHERE static_secret_id = $1",
         SecretSourceModel::TABLE
-    ))
+    )))
     .bind(secret_id)
     .execute(&mut *connection)
     .await?;
@@ -486,7 +486,7 @@ pub async fn upsert_wrapping_secret(
             "config",
         ],
     );
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(secret_id)
         .bind("token_broker")
         .bind(credential_id)

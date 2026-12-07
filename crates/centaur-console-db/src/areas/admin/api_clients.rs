@@ -86,10 +86,10 @@ impl LinkRecord {
 
 /// Every API client in id order, with its links in link-id order.
 pub async fn api_clients(pool: &PgPool) -> Result<Vec<ApiClientWithLinks>> {
-    let clients: Vec<ApiClientRow> = sqlx::query_as(&format!(
+    let clients: Vec<ApiClientRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CLIENT_COLUMNS} FROM {} ORDER BY id ASC",
         ApiClientModel::TABLE
-    ))
+    )))
     .fetch_all(pool)
     .await?;
     let ids = clients.iter().map(|client| client.id).collect::<Vec<_>>();
@@ -105,10 +105,10 @@ pub async fn api_clients(pool: &PgPool) -> Result<Vec<ApiClientWithLinks>> {
 
 /// The API client whose id is `id`, or `None` when it does not exist.
 pub async fn api_client(pool: &PgPool, id: i64) -> Result<Option<ApiClientWithLinks>> {
-    let client: Option<ApiClientRow> = sqlx::query_as(&format!(
+    let client: Option<ApiClientRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {CLIENT_COLUMNS} FROM {} WHERE id = $1",
         ApiClientModel::TABLE
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
     .await?;
@@ -133,11 +133,11 @@ pub async fn create_api_client(
     principal_id: Option<i64>,
 ) -> Result<i64> {
     let mut transaction = pool.begin().await?;
-    let id: i64 = sqlx::query_scalar(&write::insert_returning_sql(
+    let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(write::insert_returning_sql(
         ApiClientModel::TABLE,
         &["name", "secret_digest", "scopes", "created_by_id"],
         "id",
-    ))
+    )))
     .bind(name)
     .bind(secret_digest)
     .bind(Json(scopes))
@@ -146,10 +146,10 @@ pub async fn create_api_client(
     .await?;
     if let Some(principal_id) = principal_id {
         // A brand-new client has no default link, so the first one is it.
-        sqlx::query(&write::insert_sql(
+        sqlx::query(sqlx::AssertSqlSafe(write::insert_sql(
             ApiClientPrincipalModel::TABLE,
             &["api_client_id", "principal_id", "default"],
-        ))
+        )))
         .bind(id)
         .bind(principal_id)
         .bind(true)
@@ -168,7 +168,7 @@ pub async fn update_api_client(
     scopes: &[String],
 ) -> Result<()> {
     let sql = write::update_sql(ApiClientModel::TABLE, &["name", "scopes"]);
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(name)
         .bind(Json(scopes))
         .bind(id)
@@ -180,7 +180,7 @@ pub async fn update_api_client(
 /// Replace the digest and bump `updated_at`.
 pub async fn rotate_api_client_secret(pool: &PgPool, id: i64, secret_digest: &str) -> Result<()> {
     let sql = write::update_sql(ApiClientModel::TABLE, &["secret_digest"]);
-    sqlx::query(&sql)
+    sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(secret_digest)
         .bind(id)
         .execute(pool)
@@ -251,10 +251,10 @@ pub async fn attach_api_client_principal(
     let id = match existing {
         Some((id, default)) => {
             if !default && !has_default {
-                sqlx::query(&write::update_sql(
+                sqlx::query(sqlx::AssertSqlSafe(write::update_sql(
                     ApiClientPrincipalModel::TABLE,
                     &["default"],
-                ))
+                )))
                 .bind(true)
                 .bind(id)
                 .execute(&mut *transaction)
@@ -263,11 +263,11 @@ pub async fn attach_api_client_principal(
             id
         }
         None => {
-            sqlx::query_scalar(&write::insert_returning_sql(
+            sqlx::query_scalar(sqlx::AssertSqlSafe(write::insert_returning_sql(
                 ApiClientPrincipalModel::TABLE,
                 &["api_client_id", "principal_id", "default"],
                 "id",
-            ))
+            )))
             .bind(api_client_id)
             .bind(principal_id)
             .bind(!has_default)
@@ -299,10 +299,10 @@ pub async fn make_default_api_client_principal(
     .bind(id)
     .execute(&mut *transaction)
     .await?;
-    sqlx::query(&write::update_changed_sql(
+    sqlx::query(sqlx::AssertSqlSafe(write::update_changed_sql(
         ApiClientPrincipalModel::TABLE,
         &["default"],
-    ))
+    )))
     .bind(true)
     .bind(id)
     .execute(&mut *transaction)

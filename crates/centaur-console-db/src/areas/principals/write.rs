@@ -397,7 +397,7 @@ async fn persist_principal_row(
             write::update_sql(model::Principal::TABLE, &PRINCIPAL_WRITE_COLUMNS)
         )
     };
-    let mut query = sqlx::query_as(&sql);
+    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
     if new {
         query = query.bind(&draft.foreign_id);
     }
@@ -663,7 +663,7 @@ async fn insert_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<RoleR
         ],
         ROLE_COLUMNS,
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&draft.foreign_id)
         .bind(&draft.name)
         .bind(&draft.labels)
@@ -678,7 +678,7 @@ async fn update_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<RoleR
         "{} RETURNING {ROLE_COLUMNS}",
         write::update_sql(model::Role::TABLE, &["name", "labels"])
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(&draft.name)
         .bind(&draft.labels)
         .bind(draft.id.expect("persisted role"))
@@ -876,11 +876,11 @@ async fn owner_permissions(
     conn: &mut PgConnection,
     owner: Grantee,
 ) -> Result<Vec<super::PermissionRow>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {} FROM {} ORDER BY channel_id, id",
         super::PERMISSION_COLUMNS,
         owner.owner_sql("slack_channel_permissions")
-    ))
+    )))
     .bind(owner.id())
     .fetch_all(&mut *conn)
     .await?)
@@ -1012,10 +1012,10 @@ async fn replace_permissions_in_tx(
     }
 
     let affected = grantee_principals(&mut *conn, owner.principal_id(), owner.role_id()).await?;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {}",
         owner.owner_sql("slack_channel_permissions")
-    ))
+    )))
     .bind(owner.id())
     .execute(&mut *conn)
     .await?;
@@ -1031,7 +1031,7 @@ async fn replace_permissions_in_tx(
         ],
     );
     for row in &rows {
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(owner.principal_id())
             .bind(owner.role_id())
             .bind(&row.channel_id)
@@ -1067,7 +1067,7 @@ async fn owner_permission(
         super::PERMISSION_COLUMNS,
         owner.owner_sql("slack_channel_permissions")
     );
-    Ok(sqlx::query_as(&sql)
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(owner.id())
         .bind(channel_id)
         .fetch_optional(&mut *conn)
@@ -1127,7 +1127,7 @@ pub async fn upsert_slack_channel_permission(
             ],
             super::PERMISSION_COLUMNS,
         );
-        sqlx::query_as(&sql)
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(owner.principal_id())
             .bind(owner.role_id())
             .bind(&row.channel_id)
@@ -1146,7 +1146,7 @@ pub async fn upsert_slack_channel_permission(
             ),
             super::PERMISSION_COLUMNS
         );
-        sqlx::query_as(&sql)
+        sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(row.upload_enabled)
             .bind(row.download_enabled)
             .bind(row.history_enabled)

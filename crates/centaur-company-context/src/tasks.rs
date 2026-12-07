@@ -1670,7 +1670,7 @@ async fn record_file_failure(
           AND observation_key = $2
         "#
     );
-    if let Err(db_error) = sqlx::query(&query)
+    if let Err(db_error) = sqlx::query(sqlx::AssertSqlSafe(query))
         .bind(file_id)
         .bind(observation_key)
         .bind(message)

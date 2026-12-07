@@ -152,10 +152,10 @@ impl Fixture {
             Grantee::Principal(id) => (Some(id), None),
             Grantee::Role(id) => (None, Some(id)),
         };
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO grants (principal_id, role_id, {column}, priority, created_by_id, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, now(), now())"
-        ))
+        )))
         .bind(principal)
         .bind(role)
         .bind(secret)
@@ -167,10 +167,10 @@ impl Fixture {
     }
 
     async fn rule(&self, column: &str, secret: i64, host: &str) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO request_rules ({column}, host, position, created_at, updated_at) \
              VALUES ($1, $2, 0, now(), now())"
-        ))
+        )))
         .bind(secret)
         .bind(host)
         .execute(&self.pool)
@@ -186,10 +186,10 @@ impl Fixture {
         config: Value,
         broker: Option<i64>,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO secret_sources ({column}, source_type, config, broker_credential_id, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, now(), now())"
-        ))
+        )))
         .bind(owner)
         .bind(source_type)
         .bind(config)
@@ -390,10 +390,10 @@ impl Fixture {
         upload: bool,
         history: bool,
     ) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO slack_channel_permissions ({column}, channel_id, upload_enabled, history_enabled, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, now(), now())"
-        ))
+        )))
         .bind(owner)
         .bind(channel)
         .bind(upload)
@@ -423,7 +423,11 @@ impl Fixture {
     }
 
     async fn update(&self, sql: &str, id: i64) {
-        sqlx::query(sql).bind(id).execute(&self.pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
     }
 
     /// Console bumps a principal's cache version whenever its config changes.

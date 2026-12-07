@@ -311,7 +311,7 @@ pub(super) async fn run_write(
     if kind == SecretKind::SshKey {
         // The key's source belongs_to it with `touch: true`, so replacing the
         // source also bumps the key's updated_at.
-        sqlx::query(&write::touch_sql(kind.table()))
+        sqlx::query(sqlx::AssertSqlSafe(write::touch_sql(kind.table())))
             .bind(id)
             .execute(&mut *transaction)
             .await?;
@@ -336,10 +336,10 @@ pub(super) async fn resolve_target(
             let Some(id) = kind.decode_oid(oid) else {
                 return Err(not_found(kind));
             };
-            let locked = sqlx::query(&format!(
+            let locked = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "SELECT id FROM {} WHERE id = $1 FOR UPDATE",
                 kind.table()
-            ))
+            )))
             .bind(id)
             .fetch_optional(&mut **transaction)
             .await?;
@@ -350,10 +350,10 @@ pub(super) async fn resolve_target(
             Ok((row, false))
         }
         WriteTarget::ForeignId(foreign_id) => {
-            let id = sqlx::query_scalar::<_, i64>(&format!(
+            let id = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
                 "SELECT id FROM {} WHERE foreign_id = $1 FOR UPDATE",
                 kind.table()
-            ))
+            )))
             .bind(foreign_id)
             .fetch_optional(&mut **transaction)
             .await?;
@@ -386,10 +386,10 @@ pub(super) async fn foreign_id_taken(
         return Ok(false);
     }
     let excluded = existing.map(|row| row.id).unwrap_or_default();
-    Ok(sqlx::query_scalar::<_, bool>(&format!(
+    Ok(sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
         "SELECT EXISTS (SELECT 1 FROM {} WHERE foreign_id = $1 AND id <> $2)",
         kind.table()
-    ))
+    )))
     .bind(foreign_id)
     .bind(excluded)
     .fetch_one(&mut **transaction)
@@ -773,7 +773,7 @@ async fn persist_parent(
         let row = document
             .parent
             .clone()
-            .bind(sqlx::query(&sql).bind(foreign_id))
+            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)).bind(foreign_id))
             .bind(operator_id)
             .fetch_one(&mut **transaction)
             .await?;
@@ -793,7 +793,10 @@ async fn persist_parent(
             columns.push("foreign_id");
         }
         let sql = write::update_sql(kind.table(), &columns);
-        let mut query = document.parent.clone().bind(sqlx::query(&sql));
+        let mut query = document
+            .parent
+            .clone()
+            .bind(sqlx::query(sqlx::AssertSqlSafe(sql)));
         if foreign_changed {
             query = query.bind(foreign_id);
         }
@@ -806,16 +809,16 @@ async fn persist_parent(
     document
         .parent
         .clone()
-        .bind(sqlx::query(&sql))
+        .bind(sqlx::query(sqlx::AssertSqlSafe(sql)))
         .bind(existing.id)
         .execute(&mut **transaction)
         .await?;
     if let ForeignIdValue::Set(foreign_id) = &document.foreign_id {
         // The identity changes without a second `updated_at` bump.
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {} SET foreign_id = $1 WHERE id = $2",
             kind.table()
-        ))
+        )))
         .bind(foreign_id)
         .bind(existing.id)
         .execute(&mut **transaction)
@@ -839,10 +842,12 @@ async fn replace_nested(
     .into_iter()
     .filter_map(|(table, column)| column.map(|column| (table, column)))
     {
-        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-            .bind(id)
-            .execute(&mut **transaction)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE {column} = $1"
+        )))
+        .bind(id)
+        .execute(&mut **transaction)
+        .await?;
     }
 
     if let Some(owner_column) = kind.source_owner_column() {
@@ -865,7 +870,7 @@ async fn replace_nested(
                 .map(super::encrypt)
                 .transpose()
                 .map_err(WriteError::Internal)?;
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(source.source_type.clone().unwrap_or_default())
                 .bind(source.config.clone())
@@ -890,7 +895,7 @@ async fn replace_nested(
             ],
         );
         for rule in &document.rules {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(rule.host.clone())
                 .bind(rule.cidr.clone())
@@ -1000,10 +1005,10 @@ pub async fn delete_secret(
     id: i64,
 ) -> std::result::Result<(), WriteError> {
     let mut transaction = pool.begin().await?;
-    let locked = sqlx::query(&format!(
+    let locked = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM {} WHERE id = $1 FOR UPDATE",
         kind.table()
-    ))
+    )))
     .bind(id)
     .fetch_optional(&mut *transaction)
     .await?;
@@ -1017,10 +1022,10 @@ pub async fn delete_secret(
     if kind.editable() {
         invalidate::invalidate(&mut transaction, Scope::Secret { kind, id }).await?;
     }
-    let grants: Vec<GranteeRow> = sqlx::query_as(&format!(
+    let grants: Vec<GranteeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT principal_id, role_id FROM grants WHERE {} = $1",
         kind.grant_column()
-    ))
+    )))
     .bind(id)
     .fetch_all(&mut *transaction)
     .await?;
@@ -1034,10 +1039,10 @@ pub async fn delete_secret(
         )
         .await?;
     }
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM grants WHERE {} = $1",
         kind.grant_column()
-    ))
+    )))
     .bind(id)
     .execute(&mut *transaction)
     .await?;
@@ -1048,15 +1053,20 @@ pub async fn delete_secret(
     .into_iter()
     .filter_map(|(table, column)| column.map(|column| (table, column)))
     {
-        sqlx::query(&format!("DELETE FROM {table} WHERE {column} = $1"))
-            .bind(id)
-            .execute(&mut *transaction)
-            .await?;
-    }
-    sqlx::query(&format!("DELETE FROM {} WHERE id = $1", kind.table()))
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE {column} = $1"
+        )))
         .bind(id)
         .execute(&mut *transaction)
         .await?;
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM {} WHERE id = $1",
+        kind.table()
+    )))
+    .bind(id)
+    .execute(&mut *transaction)
+    .await?;
     transaction.commit().await?;
     Ok(())
 }
@@ -1076,10 +1086,10 @@ pub async fn create_role_grant(
     operator_id: Option<i64>,
 ) -> std::result::Result<(GrantRow, bool), WriteError> {
     let mut transaction = pool.begin().await?;
-    let existing = sqlx::query_scalar::<_, i64>(&format!(
+    let existing = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM grants WHERE {} = $1 AND role_id = $2",
         kind.grant_column()
-    ))
+    )))
     .bind(secret_id)
     .bind(role_id)
     .fetch_optional(&mut *transaction)
@@ -1087,21 +1097,21 @@ pub async fn create_role_grant(
     let (id, created) = match existing {
         Some(id) => (id, false),
         None => {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "INSERT INTO grants ({}, role_id, priority, created_by_id, created_at, updated_at) \
                  VALUES ($1, $2, 0, $3, now(), now())",
                 kind.grant_column()
-            ))
+            )))
             .bind(secret_id)
             .bind(role_id)
             .bind(operator_id)
             .execute(&mut *transaction)
             .await
             .map_err(crate::Error::Database)?;
-            let id = sqlx::query_scalar::<_, i64>(&format!(
+            let id = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
                 "SELECT id FROM grants WHERE {} = $1 AND role_id = $2",
                 kind.grant_column()
-            ))
+            )))
             .bind(secret_id)
             .bind(role_id)
             .fetch_one(&mut *transaction)
@@ -1130,11 +1140,11 @@ async fn load_grant(
     secret_id: i64,
     id: i64,
 ) -> std::result::Result<Option<GrantRow>, WriteError> {
-    let row: Option<GrantTableRow> = sqlx::query_as(&format!(
+    let row: Option<GrantTableRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {GRANT_COLUMNS} {GRANT_FROM} \
          WHERE g.id = $1 AND g.{} = $2 AND g.role_id IS NOT NULL",
         kind.grant_column()
-    ))
+    )))
     .bind(id)
     .bind(secret_id)
     .fetch_optional(&mut **transaction)
@@ -1149,11 +1159,11 @@ pub async fn delete_role_grant(
     grant_id: i64,
 ) -> std::result::Result<(), WriteError> {
     let mut transaction = pool.begin().await?;
-    let row: Option<GranteeRow> = sqlx::query_as(&format!(
+    let row: Option<GranteeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT principal_id, role_id FROM grants WHERE id = $1 AND {} = $2 \
          AND role_id IS NOT NULL FOR UPDATE",
         kind.grant_column()
-    ))
+    )))
     .bind(grant_id)
     .bind(secret_id)
     .fetch_optional(&mut *transaction)

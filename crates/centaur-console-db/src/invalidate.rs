@@ -129,7 +129,7 @@ async fn bump_secret(
     kind: SecretKind,
     secret_id: i64,
 ) -> Result<()> {
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE principals SET sync_config_cache_version = sync_config_cache_version + 1 \
          WHERE id IN ( \
            SELECT principal_id FROM grants WHERE {} = $1 AND principal_id IS NOT NULL \
@@ -139,7 +139,7 @@ async fn bump_secret(
          )",
         kind.grant_column(),
         kind.grant_column()
-    ))
+    )))
     .bind(secret_id)
     .execute(connection)
     .await?;

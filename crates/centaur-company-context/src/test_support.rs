@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::{Json, Router, http::StatusCode, routing::post};
 use clap::Parser;
 use serde_json::{Value, json};
-use sqlx::{Connection, Executor, PgConnection, PgPool};
+use sqlx::{Connection, PgConnection, PgPool};
 use tokio::sync::Mutex;
 
 use crate::{
@@ -31,8 +31,8 @@ impl TestDatabase {
             .unwrap()
             .as_nanos();
         let name = format!("company_context_{label}_{}_{nanos}", std::process::id());
-        admin
-            .execute(format!(r#"create database "{name}""#).as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"create database "{name}""#)))
+            .execute(&mut admin)
             .await
             .unwrap();
         let mut url = url::Url::parse(database_url).unwrap();
@@ -52,10 +52,13 @@ impl TestDatabase {
         // pg_search starts background mergers connected to the database after
         // index writes, and a plain DROP DATABASE fails if one outlives its
         // five-second wait.
-        self.admin
-            .execute(format!(r#"drop database if exists "{}" with (force)"#, self.name).as_str())
-            .await
-            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"drop database if exists "{}" with (force)"#,
+            self.name
+        )))
+        .execute(&mut self.admin)
+        .await
+        .unwrap();
     }
 }
 

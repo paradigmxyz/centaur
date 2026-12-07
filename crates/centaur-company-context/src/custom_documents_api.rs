@@ -189,7 +189,7 @@ pub async fn create(
     request.validate()?;
     let writer = writer(identity)?;
     let readers = readers(identity, &writer, request.readers.as_deref())?;
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         WITH d AS (
             INSERT INTO company_context_system.custom_documents
@@ -199,7 +199,7 @@ pub async fn create(
         )
         {SELECT}
         "#
-    ))
+    )))
     .bind(source)
     .bind(Uuid::now_v7().to_string())
     .bind(&request.title)
@@ -238,7 +238,7 @@ pub async fn list(
                 .map_err(|_| ApiError::BadRequest("before must be a document ID".to_owned()))
         })
         .transpose()?;
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         WITH d AS (
             SELECT * FROM company_context_system.custom_documents
@@ -251,7 +251,7 @@ pub async fn list(
         {SELECT}
         ORDER BY d.external_id DESC
         "#
-    ))
+    )))
     .bind(writer(identity)?)
     .bind(source)
     .bind(before)
@@ -276,7 +276,7 @@ pub async fn replace(
     request.validate()?;
     let writer = writer(identity)?;
     let readers = readers(identity, &writer, request.readers.as_deref())?;
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         WITH d AS (
             UPDATE company_context_system.custom_documents
@@ -286,7 +286,7 @@ pub async fn replace(
         )
         {SELECT}
         "#
-    ))
+    )))
     .bind(source)
     .bind(external_id)
     .bind(&request.title)
@@ -445,7 +445,6 @@ mod tests {
     use std::env;
 
     use serde_json::json;
-    use sqlx::Executor;
 
     use super::*;
     use crate::{
@@ -660,12 +659,10 @@ mod tests {
 
         // Rows written directly to the table have no writer to reach them.
         let imported = Uuid::now_v7().to_string();
-        pool.execute(
-            format!(
-                "INSERT INTO company_context_system.custom_documents (source, external_id, body, readers) VALUES ('memory', '{imported}', 'imported', '{{principal:prn_5CO4fITZ}}')"
-            )
-            .as_str(),
-        )
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO company_context_system.custom_documents (source, external_id, body, readers) VALUES ('memory', '{imported}', 'imported', '{{principal:prn_5CO4fITZ}}')"
+        )))
+        .execute(pool)
         .await
         .unwrap();
         assert_eq!(
