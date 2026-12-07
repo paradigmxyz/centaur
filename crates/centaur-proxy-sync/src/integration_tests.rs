@@ -1300,6 +1300,197 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
 }
 
 #[tokio::test]
+async fn fallback_principal_edge_cases_and_owner_only_isolation() {
+    let Some(f) = Fixture::with_jwt(true).await else {
+        return;
+    };
+    sqlx::query("UPDATE users SET status = 'active' WHERE id = $1")
+        .bind(f.admin)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let user = f.principal("edge-user").await;
+    let user_role = f.role("edge-user-role", user).await;
+    let bot = f.principal("edge-bot").await;
+    let bot_role = f.role("edge-bot-role", bot).await;
+
+    // 1. Fallback role grant carries over when non-conflicting.
+    let bot_role_secret = f
+        .static_secret("bot-role-only", "X-Bot-Role", "bot-role.example.com")
+        .await;
+    f.grant(
+        Grantee::Role(bot_role),
+        "static_secret_id",
+        bot_role_secret,
+        ROLE,
+    )
+    .await;
+
+    // 2. Same credential granted to BOTH user (role, priority 0) and bot (direct,
+    //    priority 100) must be deduplicated at tier 1 — so it appears once and
+    //    still suppresses a separate conflicting bot direct secret on the same host.
+    let both_secret = f
+        .static_secret("shared-cred", "Authorization", "both.example.com")
+        .await;
+    f.grant(
+        Grantee::Role(user_role),
+        "static_secret_id",
+        both_secret,
+        ROLE,
+    )
+    .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        both_secret,
+        DIRECT,
+    )
+    .await;
+    let bot_conflicting = f
+        .static_secret("bot-conflicting", "Authorization", "both.example.com")
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        bot_conflicting,
+        DIRECT + 50,
+    )
+    .await;
+
+    // 3. Owner-only OAuth app granted directly (and via role) to the fallback bot
+    //    must NEVER be exposed to the user.
+    let owner_only_app = f.oauth_app("fallback-owner-only", true).await;
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(owner_only_app)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let owner_cred = f
+        .broker_credential("fallback-owner-cred", Some(owner_only_app), true)
+        .await;
+    let owner_wrapper = f
+        .wrapper_secret(
+            "fallback-owner-wrapper",
+            owner_cred,
+            owner_cred,
+            "owner-only.example.com",
+        )
+        .await;
+    f.grant(
+        Grantee::Principal(bot),
+        "static_secret_id",
+        owner_wrapper,
+        DIRECT,
+    )
+    .await;
+    f.grant(
+        Grantee::Role(bot_role),
+        "static_secret_id",
+        owner_wrapper,
+        ROLE,
+    )
+    .await;
+
+    // 4. Cross-tier Postgres DSN conflict: user role DSN (tier 1, priority 0)
+    //    must overwrite bot direct DSN (tier 0, priority 100) for the same
+    //    database, while a non-conflicting bot role DSN still carries over.
+    let user_pg = f.pg_dsn("user-analytics", "analytics", json!([])).await;
+    f.grant(Grantee::Role(user_role), "pg_dsn_secret_id", user_pg, ROLE)
+        .await;
+    let bot_pg = f.pg_dsn("bot-analytics", "analytics", json!([])).await;
+    f.grant(Grantee::Principal(bot), "pg_dsn_secret_id", bot_pg, DIRECT)
+        .await;
+    let bot_only_pg = f.pg_dsn("bot-only-db", "bot_db", json!([])).await;
+    f.grant(
+        Grantee::Role(bot_role),
+        "pg_dsn_secret_id",
+        bot_only_pg,
+        ROLE,
+    )
+    .await;
+
+    // Verify via /codemode/config (static secrets + owner-only exclusion + dedup).
+    let (token, _) = f
+        .turn_signer
+        .sign(
+            &TurnGrant {
+                principal: centaur_console_db::oid("prn", user),
+                fallback_principal: Some(centaur_console_db::oid("prn", bot)),
+                requester: None,
+                thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
+                execution_id: "exe_edge".to_owned(),
+                tools: ToolPolicy::default(),
+            },
+            now(),
+        )
+        .unwrap();
+    let (status, body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut hosts = secret_hosts(&body);
+    hosts.sort();
+    assert_eq!(
+        hosts,
+        vec!["api.internal", "both.example.com", "bot-role.example.com",],
+        "owner-only fallback secret must be excluded and shared secret deduplicated: {body}"
+    );
+    let both_secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["rules"][0]["host"] == "both.example.com")
+        .collect();
+    assert_eq!(both_secrets.len(), 1, "{both_secrets:?}");
+    assert_eq!(both_secrets[0]["source"]["var"], "shared-cred");
+
+    // Verify a normal DM turn WITHOUT fallback_principal receives none of bot's secrets.
+    let plain_token = f.turn_token(user, None, now());
+    let (status, plain_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&plain_token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{plain_body}");
+    let mut plain_hosts = secret_hosts(&plain_body);
+    plain_hosts.sort();
+    assert_eq!(plain_hosts, vec!["api.internal", "both.example.com"]);
+
+    // Verify Postgres DSN cross-tier precedence directly through build_config.
+    let empty = json!([]);
+    let labels = json!({});
+    let subject = centaur_console_db::Subject {
+        principal_id: user,
+        principal: None,
+        console_user_id: None,
+        console_user_email: None,
+        slack_history_channel_ids: &empty,
+        proxy_labels: &labels,
+    };
+    let pg_config = centaur_console_db::build_config(
+        &f.pool,
+        centaur_console_db::SecretValues::Live(&f.state.encryption),
+        &subject,
+        Some(bot),
+        None,
+    )
+    .await
+    .unwrap();
+    let analytics = pg_config
+        .postgres
+        .iter()
+        .find(|entry| entry["database"] == "analytics")
+        .expect("analytics DSN");
+    assert_eq!(analytics["dsn"]["var"], "user-analytics");
+    let bot_db = pg_config
+        .postgres
+        .iter()
+        .find(|entry| entry["database"] == "bot_db")
+        .expect("bot_db DSN");
+    assert_eq!(bot_db["dsn"]["var"], "bot-only-db");
+}
+
+#[tokio::test]
 async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
     let Some(mut f) = Fixture::with_jwt(true).await else {
         return;
