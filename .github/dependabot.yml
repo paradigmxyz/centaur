@@ -89,6 +89,11 @@ updates:
       - dependency-name: rama-utils
         versions:
           - "> 0.3.0-alpha.4"
+      # sqlx 0.9 requires audited `SqlStr` queries and changes the migration API across the
+      # workspace's database crates; remove once that migration lands.
+      - dependency-name: sqlx
+        versions:
+          - "> 0.8.6"
     groups:
       rust-dependencies:
         patterns:

@@ -1460,7 +1460,7 @@ async fn run_realm(cell: &Arc<Cell>, realm: Realm<'_>) -> Result<String, ExecErr
             .await;
     }
     let context = AsyncContext::full(&runtime).await.map_err(internal)?;
-    context
+    let result = context
         .async_with(async |ctx| {
             let caught = |error| caught(&ctx, error);
             let host = match realm.host {
@@ -1536,7 +1536,23 @@ async fn run_realm(cell: &Arc<Cell>, realm: Realm<'_>) -> Result<String, ExecErr
             }
             Ok(text)
         })
-        .await
+        .await;
+    match result {
+        Ok(result) => result,
+        // A queued job threw: report its exception like any other uncaught error.
+        Err(job) => Err(context
+            .with(|ctx| {
+                let error = match job.into_value(&ctx) {
+                    Ok(value) => match value.try_into_exception() {
+                        Ok(exception) => CaughtError::Exception(exception),
+                        Err(value) => CaughtError::Value(value),
+                    },
+                    Err(error) => CaughtError::Error(error),
+                };
+                caught(&ctx, error)
+            })
+            .await),
+    }
 }
 
 fn caught<'js>(ctx: &Ctx<'js>, error: CaughtError<'js>) -> ExecError {
