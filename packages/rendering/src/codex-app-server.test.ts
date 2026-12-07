@@ -1182,7 +1182,7 @@ describe('background agent task cards', () => {
 })
 
 describe('summarizedTasks mode', () => {
-  it('renders activity summaries and Thinking reasoning blocks while hiding raw tool calls', async () => {
+  it('updates one rolling task card with activity summaries while hiding raw reasoning and tool calls', async () => {
     const chunks = await collect(
       codexAppServerToChatSdkStream(
         toAsyncIterable([
@@ -1239,146 +1239,84 @@ describe('summarizedTasks mode', () => {
       (chunk): chunk is Extract<(typeof chunks)[number], { type: 'task_update' }> =>
         chunk.type === 'task_update'
     )
-    expect(taskChunks.some(chunk => chunk.title.includes('Command execution'))).toBe(false)
-    expect(taskChunks.some(chunk => chunk.id === 'mcp-1')).toBe(false)
-    expect(taskChunks).toContainEqual({
-      type: 'task_update',
-      id: 'thinking',
-      title: 'Thinking',
-      status: 'in_progress',
-      details: 'Inspecting the billing config.'
-    })
-    expect(taskChunks).toContainEqual({
-      type: 'task_update',
-      id: 'thinking',
-      title: 'Thinking',
-      status: 'complete'
-    })
-    const summaryTitles = Array.from(
-      new Set(taskChunks.filter(chunk => chunk.id.startsWith('summary-')).map(chunk => chunk.title))
-    )
-    expect(summaryTitles).toEqual(["I'm checking the billing config", 'I found two stale keys'])
-    const finalStatusById = new Map(taskChunks.map(chunk => [chunk.id, chunk.status]))
-    expect(Array.from(finalStatusById.values()).every(status => status === 'complete')).toBe(true)
+    expect(taskChunks).toEqual([
+      {
+        type: 'task_update',
+        id: 'thinking',
+        title: "I'm checking the billing config",
+        status: 'in_progress'
+      },
+      {
+        type: 'task_update',
+        id: 'thinking',
+        title: 'I found two stale keys',
+        status: 'in_progress'
+      },
+      {
+        type: 'task_update',
+        id: 'thinking',
+        title: 'I found two stale keys',
+        status: 'complete'
+      }
+    ])
     expect(chunks).toContainEqual({ type: 'markdown_text', text: 'All done.' })
   })
 
-  it('separates reasoning summary sections and emits renderer.status alongside summary tasks', () => {
+  it('emits renderer.status alongside the single rolling task update', () => {
     const mapper = new CodexAppServerRendererEventMapper({ summarizedTasks: true })
-    mapper.process({
-      type: 'item.reasoning.summaryTextDelta',
-      itemId: 'r-1',
-      summaryIndex: 0,
-      delta: 'First thought.'
-    })
-    const second = mapper.process({
-      type: 'item.reasoning.summaryTextDelta',
-      itemId: 'r-1',
-      summaryIndex: 1,
-      delta: 'Second thought.'
-    })
-    expect(second).toContainEqual({
-      type: 'renderer.task.update',
-      task: expect.objectContaining({
-        id: 'thinking',
-        title: 'Thinking',
-        status: 'in_progress',
-        details: [expect.objectContaining({ text: 'First thought.\n\nSecond thought.' })]
-      }),
-      flush: true
-    })
+    expect(
+      mapper.process({
+        type: 'item.reasoning.summaryTextDelta',
+        itemId: 'r-1',
+        summaryIndex: 0,
+        delta: 'Internal reasoning should not emit a task.'
+      })
+    ).toEqual([])
 
     const statusEvents = mapper.process({
       eventKind: 'session.activity_summary',
       data: { execution_id: 'exe-1', summary: "I'm reviewing the logs" }
     })
-    expect(statusEvents[0]).toEqual({
-      type: 'renderer.status',
-      status: "I'm reviewing the logs"
-    })
-    expect(statusEvents).toContainEqual({
-      type: 'renderer.task.update',
-      task: expect.objectContaining({
-        id: 'thinking',
-        title: 'Thinking',
-        status: 'complete'
-      }),
-      flush: true
-    })
-    expect(statusEvents).toContainEqual({
-      type: 'renderer.task.update',
-      task: expect.objectContaining({
-        title: "I'm reviewing the logs",
-        status: 'in_progress'
-      }),
-      flush: true
-    })
+    expect(statusEvents).toEqual([
+      {
+        type: 'renderer.status',
+        status: "I'm reviewing the logs"
+      },
+      {
+        type: 'renderer.task.update',
+        task: {
+          id: 'thinking',
+          title: "I'm reviewing the logs",
+          status: 'in_progress',
+          details: undefined,
+          output: undefined
+        },
+        flush: true
+      }
+    ])
   })
 
-  it('preserves accumulated Thinking text when an activity summary arrives mid-reasoning', () => {
-    const mapper = new CodexAppServerRendererEventMapper({ summarizedTasks: true })
-    mapper.process({
-      type: 'item.reasoning.textDelta',
-      itemId: 'r-1',
-      delta: 'Checking the first part '
-    })
-    mapper.process({
-      eventKind: 'session.activity_summary',
-      data: { execution_id: 'exe-1', summary: "I'm checking the config" }
-    })
-    const continued = mapper.process({
-      type: 'item.reasoning.textDelta',
-      itemId: 'r-1',
-      delta: 'and the tail.'
-    })
-    expect(continued).toContainEqual({
-      type: 'renderer.task.update',
-      task: expect.objectContaining({
-        id: 'thinking',
-        title: 'Thinking',
-        status: 'in_progress',
-        details: [expect.objectContaining({ text: 'Checking the first part and the tail.' })]
-      }),
-      flush: true
-    })
-  })
+  it('emits no task cards when a turn completes without activity summaries', async () => {
+    const chunks = await collect(
+      codexAppServerToChatSdkStream(
+        toAsyncIterable([
+          {
+            method: 'item/reasoning/textDelta',
+            params: { threadId: 't-1', turnId: 'turn-1', itemId: 'r-1', delta: 'Quick thought.' }
+          },
+          {
+            method: 'item/agentMessage/delta',
+            params: { threadId: 't-1', turnId: 'turn-1', itemId: 'msg-1', delta: 'Quick answer.' }
+          },
+          {
+            eventKind: 'session.execution_completed',
+            data: { execution_id: 'exe-1', result_text: 'Quick answer.' }
+          }
+        ]),
+        { summarizedTasks: true }
+      )
+    )
 
-  it('reuses one rolling Thinking card across reasoning items, ID-less deltas, and caps long text', () => {
-    const mapper = new CodexAppServerRendererEventMapper({ summarizedTasks: true })
-    mapper.process({ type: 'item.reasoning.textDelta', delta: 'Token ' })
-    const second = mapper.process({ type: 'item.reasoning.textDelta', delta: 'stream.' })
-    expect(second).toContainEqual({
-      type: 'renderer.task.update',
-      task: expect.objectContaining({
-        id: 'thinking',
-        details: [expect.objectContaining({ text: 'Token stream.' })]
-      }),
-      flush: true
-    })
-
-    // A new reasoning item with a huge stream caps at 512 chars and stops re-emitting.
-    mapper.process({ type: 'item.reasoning.textDelta', itemId: 'r-2', delta: 'a'.repeat(600) })
-    const afterCap = mapper.process({
-      type: 'item.reasoning.textDelta',
-      itemId: 'r-2',
-      delta: 'more text after cap'
-    })
-    expect(afterCap).toEqual([])
-  })
-
-  it('prefers summaryTextDelta over raw textDelta for the same reasoning item', () => {
-    const mapper = new CodexAppServerRendererEventMapper({ summarizedTasks: true })
-    mapper.process({
-      type: 'item.reasoning.summaryTextDelta',
-      itemId: 'r-1',
-      summaryIndex: 0,
-      delta: 'Clean summary.'
-    })
-    const raw = mapper.process({
-      type: 'item.reasoning.textDelta',
-      itemId: 'r-1',
-      delta: 'raw chain of thought'
-    })
-    expect(raw).toEqual([])
+    expect(chunks).toEqual([{ type: 'markdown_text', text: 'Quick answer.' }])
   })
 })

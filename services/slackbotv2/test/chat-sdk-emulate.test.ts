@@ -3741,7 +3741,7 @@ describe('slackbotv2', () => {
     expect(text).not.toContain(summary)
   })
 
-  it('renders session activity summaries and Thinking blocks in the Slack timeline instead of raw tool calls', async () => {
+  it('updates a single compact task block with session activity summaries instead of raw reasoning or tool calls', async () => {
     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false
 
@@ -3758,6 +3758,7 @@ describe('slackbotv2', () => {
     const key = threadKey(parent.ts)
     const summary =
       "I'm checking the benchmark page and related logs so I can explain the chart shape."
+    const secondSummary = "I'm comparing the benchmark results"
     const clippedSummary = `${summary.slice(0, 47).trimEnd()}...`
     codexApi.emitOutputLine(
       key,
@@ -3787,6 +3788,10 @@ describe('slackbotv2', () => {
         }
       })
     )
+    codexApi.emitSessionEvent(key, 'session.activity_summary', {
+      execution_id: 'exe-activity-summary-status',
+      summary: secondSummary
+    })
     codexApi.emitOutputLine(
       key,
       JSON.stringify({
@@ -3800,6 +3805,7 @@ describe('slackbotv2', () => {
     expect(statusCalls.map(call => stringField(call.body.status))).toEqual([
       'Thinking...',
       clippedSummary,
+      secondSummary,
       ''
     ])
     expect(Array.from(clippedSummary)).toHaveLength(50)
@@ -3815,19 +3821,18 @@ describe('slackbotv2', () => {
     expect(transcripts).toHaveLength(1)
     expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
     const taskChunks = transcripts[0]!.chunks.filter(chunk => chunk.type === 'task_update')
-    const thinkingChunk = taskChunks.find(chunk => chunk.title === 'Thinking')
-    expect(thinkingChunk).toBeDefined()
-    expect(String(thinkingChunk?.details ?? '')).not.toContain('<@U12345>')
-    expect(String(thinkingChunk?.details ?? '')).not.toContain('<!here>')
-    expect(String(thinkingChunk?.details ?? '')).not.toContain('@channel')
-    expect(String(thinkingChunk?.details ?? '')).toContain('benchmark chart')
-    expect(taskChunks.some(chunk => chunk.title === summary)).toBe(true)
+    expect(taskChunks.length).toBeGreaterThan(0)
+    // All summaries update the same single task card in place with no details dump.
+    expect(new Set(taskChunks.map(chunk => chunk.id))).toEqual(new Set(['thinking']))
+    expect(taskChunks.every(chunk => !chunk.details)).toBe(true)
+    expect(taskChunks.some(chunk => chunk.title === secondSummary)).toBe(true)
     expect(taskChunks.some(chunk => String(chunk.title ?? '').includes('Command execution'))).toBe(
       false
     )
     const text = await threadText(parent.ts)
     expect(text).toContain('Done with status.')
     expect(text).not.toContain('Command execution')
+    expect(text).not.toContain('benchmark chart')
   })
 
   it('posts only the terminal answer when unphased agent messages surround tool calls', async () => {

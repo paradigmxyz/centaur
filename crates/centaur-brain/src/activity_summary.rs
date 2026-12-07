@@ -83,7 +83,7 @@ fn from_lookup(
         max_output_tokens: (u64_env("SESSION_ACTIVITY_SUMMARY_MAX_OUTPUT_TOKENS", 128) as u16)
             .max(16),
         min_interval: Duration::from_secs(
-            u64_env("SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS", 20).max(1),
+            u64_env("SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS", 5).max(1),
         ),
         model: get("SESSION_ACTIVITY_SUMMARY_MODEL").unwrap_or_else(|| "gpt-5.4-nano".to_owned()),
         reasoning_effort,
