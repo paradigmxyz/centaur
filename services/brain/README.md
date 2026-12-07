@@ -151,6 +151,11 @@ turn's metadata. Steers get none; they use the running turn's.
 - Checkout is an external effect, like a cell. Checking out again is always
   safe.
 
+## Durability roadmap
+
+The planned move from the legacy `OneLog` writer to nanocode's Postgres gate log is in
+[DURABILITY.md](DURABILITY.md).
+
 ## Migrations
 
 The brain owns its schema, separately from api-rs. `centaur-brain migrate`
