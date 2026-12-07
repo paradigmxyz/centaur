@@ -160,6 +160,7 @@ impl BrainClient {
         tool_token: Option<&str>,
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
+        traceparent: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
         let mut request = self
             .control
@@ -176,9 +177,7 @@ impl BrainClient {
                 hands_token,
                 system_prompt,
             });
-        if let Some(traceparent) =
-            centaur_telemetry::traceparent_for_span(&tracing::Span::current())
-        {
+        if let Some(traceparent) = traceparent {
             request = request.header("traceparent", traceparent);
         }
         let response = request.send().await?;
@@ -620,6 +619,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -645,6 +645,7 @@ mod tests {
                 Some("token"),
                 None,
                 Some("Answer in French."),
+                None,
             )
             .await
             .unwrap();
@@ -680,6 +681,7 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
                 None,
                 None,
                 None,

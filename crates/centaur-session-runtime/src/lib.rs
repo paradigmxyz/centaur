@@ -2330,6 +2330,7 @@ impl SessionRuntime {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .map(str::to_owned);
+        let traceparent = centaur_telemetry::traceparent_for_span(&tracing::Span::current());
         let submitted = brain
             .submit_turn(
                 thread_key,
@@ -2339,6 +2340,7 @@ impl SessionRuntime {
                 grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
                 system_prompt.as_deref(),
+                traceparent.as_deref(),
             )
             .await?;
         info!(
@@ -2667,6 +2669,7 @@ impl SessionRuntime {
                     &brain::new_request_id(),
                     input_line,
                     true,
+                    None,
                     None,
                     None,
                     None,

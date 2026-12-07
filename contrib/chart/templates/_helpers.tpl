@@ -36,12 +36,7 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{/*
-NetworkPolicy egress rule for Postgres clients. With the bundled Postgres,
-allow only its pod. With an external database (postgres.enabled=false), allow
-externalDatabase.cidrs (e.g. RDS or Cloud SQL) and the pods matching
-externalDatabase.podSelector (an in-cluster database) on externalDatabase.port.
-NetworkPolicy cannot match hostnames, so the ranges must cover every address
-the database endpoint can resolve to.
+NetworkPolicy egress rule for in-cluster OTLP trace collectors (e.g. Laminar).
 */}}
 {{- define "centaur.otlpEgress" -}}
 - to:
@@ -57,6 +52,14 @@ the database endpoint can resolve to.
       port: {{ .Values.networkPolicy.otlpEgress.port }}
 {{- end -}}
 
+{{/*
+NetworkPolicy egress rule for Postgres clients. With the bundled Postgres,
+allow only its pod. With an external database (postgres.enabled=false), allow
+externalDatabase.cidrs (e.g. RDS or Cloud SQL) and the pods matching
+externalDatabase.podSelector (an in-cluster database) on externalDatabase.port.
+NetworkPolicy cannot match hostnames, so the ranges must cover every address
+the database endpoint can resolve to.
+*/}}
 {{- define "centaur.postgresEgress" -}}
 {{- $root := . -}}
 {{- if $root.Values.postgres.enabled -}}

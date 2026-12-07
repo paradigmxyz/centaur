@@ -501,6 +501,7 @@ mod tests {
                 code_mode,
                 activity_events: None,
                 tracer,
+                capture_transcripts: false,
             },
             receiver,
         )
@@ -1636,9 +1637,14 @@ mod tests {
             .unwrap()
             .clone()
             .expect("executor should receive traceparent header");
-        assert!(
-            forwarded.starts_with("00-abcdef0123456789abcdef0123456789-"),
-            "forwarded traceparent should preserve trace id: {forwarded}"
+        let expected_tp = format!(
+            "00-{}-{}-01",
+            turn.span_context.trace_id(),
+            turn.span_context.span_id()
+        );
+        assert_eq!(
+            forwarded, expected_tp,
+            "forwarded traceparent should parent executor spans to the turn span"
         );
     }
 }

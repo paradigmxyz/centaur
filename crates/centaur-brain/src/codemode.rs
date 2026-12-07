@@ -219,16 +219,7 @@ impl CodeMode {
             return Rendered::error(EXPIRED);
         }
         let started = std::time::Instant::now();
-        let rendered = self
-            .request(
-                kind,
-                &token.token,
-                call_id,
-                args,
-                turn.hand.clone(),
-                turn.traceparent.as_deref(),
-            )
-            .await;
+        let rendered = self.request(kind, turn, &token.token, call_id, args).await;
         info!(
             thread_key,
             request_id,
@@ -244,15 +235,15 @@ impl CodeMode {
     async fn request(
         &self,
         kind: Kind,
+        turn: &Turn,
         token: &str,
         call_id: &str,
         args: Value,
-        hand: Option<HandTarget>,
-        traceparent: Option<&str>,
     ) -> Rendered {
         let invalid = |error: serde_json::Error| {
             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
         };
+        let traceparent = turn.traceparent.as_deref();
         match kind {
             Kind::Search => {
                 let body: SearchRequest = match serde_json::from_value(args) {
@@ -260,9 +251,16 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let url = format!("{}{SEARCH_PATH}", self.endpoints.executor_url);
-                match self
-                    .post(&url, token, &body, CATALOG_TIMEOUT, traceparent)
-                    .await
+                match http::post_json(
+                    &self.client,
+                    &SERVICE,
+                    &url,
+                    token,
+                    &body,
+                    CATALOG_TIMEOUT,
+                    traceparent,
+                )
+                .await
                 {
                     Ok(Reply::Ok(body)) => tools::render_search(body),
                     Ok(reply) => reply.failure("search"),
@@ -275,9 +273,16 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let url = format!("{}{LOAD_PATH}", self.endpoints.executor_url);
-                match self
-                    .post(&url, token, &body, CATALOG_TIMEOUT, traceparent)
-                    .await
+                match http::post_json(
+                    &self.client,
+                    &SERVICE,
+                    &url,
+                    token,
+                    &body,
+                    CATALOG_TIMEOUT,
+                    traceparent,
+                )
+                .await
                 {
                     Ok(Reply::Ok(reply)) => tools::render_load(&reply),
                     Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => {
@@ -299,12 +304,19 @@ impl CodeMode {
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
-                    hand,
+                    hand: turn.hand.clone(),
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
-                match self
-                    .post(&url, token, &body, EXEC_TIMEOUT, traceparent)
-                    .await
+                match http::post_json(
+                    &self.client,
+                    &SERVICE,
+                    &url,
+                    token,
+                    &body,
+                    EXEC_TIMEOUT,
+                    traceparent,
+                )
+                .await
                 {
                     Ok(Reply::Ok(body)) => tools::render_exec(body).unwrap_or_else(|error| {
                         Rendered::error(format!(
@@ -316,25 +328,6 @@ impl CodeMode {
                 }
             }
         }
-    }
-    async fn post(
-        &self,
-        url: &str,
-        token: &str,
-        body: &impl Serialize,
-        timeout: Duration,
-        traceparent: Option<&str>,
-    ) -> Result<Reply, String> {
-        http::post_json(
-            &self.client,
-            &SERVICE,
-            url,
-            token,
-            body,
-            timeout,
-            traceparent,
-        )
-        .await
     }
 }
 
@@ -532,7 +525,7 @@ impl Tool for CentaurTool {
             let traceparent = self
                 .tracer
                 .as_deref()
-                .and_then(|tracer| tracer.traceparent(&running.request_id, Some(&call_id)));
+                .and_then(|tracer| tracer.traceparent(&running.request_id));
             let turn = Turn {
                 thread_key: self.thread_key.clone(),
                 request_id: running.request_id,
