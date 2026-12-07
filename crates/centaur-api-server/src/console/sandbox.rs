@@ -435,7 +435,7 @@ fn sandbox_admin_allowed(
     home_slack_team: bool,
     user: Option<&ConsoleUser>,
 ) -> bool {
-    principal.kind == "slack_dm"
+    principal.kind == "user"
         && home_slack_team
         && user.is_some_and(|user| user.status == ConsoleUserStatus::Active && user.admin)
 }
@@ -656,10 +656,10 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_admin_requires_slack_dm_home_team_and_active_admin() {
+    fn sandbox_admin_requires_user_home_team_and_active_admin() {
         let active_admin = user(ConsoleUserStatus::Active, true);
         assert!(sandbox_admin_allowed(
-            &principal("slack_dm"),
+            &principal("user"),
             true,
             Some(&active_admin)
         ));
@@ -669,21 +669,21 @@ mod tests {
             Some(&active_admin)
         ));
         assert!(!sandbox_admin_allowed(
-            &principal("slack_dm"),
+            &principal("user"),
             false,
             Some(&active_admin)
         ));
         assert!(!sandbox_admin_allowed(
-            &principal("slack_dm"),
+            &principal("user"),
             true,
             Some(&user(ConsoleUserStatus::Pending, true))
         ));
         assert!(!sandbox_admin_allowed(
-            &principal("slack_dm"),
+            &principal("user"),
             true,
             Some(&user(ConsoleUserStatus::Active, false))
         ));
-        assert!(!sandbox_admin_allowed(&principal("slack_dm"), true, None));
+        assert!(!sandbox_admin_allowed(&principal("user"), true, None));
     }
 
     #[test]

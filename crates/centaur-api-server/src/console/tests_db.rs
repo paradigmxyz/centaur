@@ -118,15 +118,18 @@ impl Fixture {
     }
 
     async fn principal(&self, kind: &str, team_id: Option<&str>, console_user_id: i64) -> i64 {
+        let token = unique();
+        let slack_user_id = format!("U{}", token.replace('-', "").to_uppercase());
         sqlx::query_scalar(
             "INSERT INTO principals \
                 (foreign_id, name, kind, labels, slack_user_id, slack_team_id, console_user_id, \
                  created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Example', $2, '{}', 'U12345678', $3, $4, $5, now(), now()) \
+             VALUES ($1, 'Example', $2, '{}', $3, $4, $5, $6, now(), now()) \
              RETURNING id",
         )
-        .bind(format!("{}-{kind}-{}", self.name("principal"), unique()))
+        .bind(format!("{}-{kind}-{token}", self.name("principal")))
         .bind(kind)
+        .bind(&slack_user_id)
         .bind(team_id)
         .bind(console_user_id)
         .bind(self.admin)
@@ -1052,7 +1055,7 @@ async fn console_session_db_sandbox_token_checks_proxy_binding_and_admin() {
         return;
     };
     let principal = fixture
-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
+        .principal("user", Some("T-console-home"), fixture.admin)
         .await;
     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
     sqlx::query(
@@ -1173,7 +1176,7 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
         return;
     };
     let principal = fixture
-        .principal("slack_dm", Some("T-codemode-home"), fixture.admin)
+        .principal("user", Some("T-codemode-home"), fixture.admin)
         .await;
     sqlx::query(
         "INSERT INTO slack_bot_channels \
@@ -1292,7 +1295,7 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
         return;
     };
     let principal = fixture
-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
+        .principal("user", Some("T-console-home"), fixture.admin)
         .await;
     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
     sqlx::query(
@@ -1547,9 +1550,17 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
         );
     }
 
-    // A valid sandbox token for a non-DM principal is not a console credential.
+    // A valid sandbox token for a non-user principal is not a console credential.
+    let channel_admin = insert_user(
+        &fixture.pool,
+        &format!("channel-admin-{}@example.com", unique()),
+        "active",
+        true,
+        None,
+    )
+    .await;
     let channel_principal = fixture
-        .principal("slack_channel", Some("T-console-home"), fixture.admin)
+        .principal("slack_channel", Some("T-console-home"), channel_admin)
         .await;
     let (channel_proxy, channel_sandbox) = fixture.proxy(channel_principal).await;
     let channel_token = sandbox_token(
@@ -1622,7 +1633,7 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
         return;
     };
     let principal = fixture
-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
+        .principal("user", Some("T-console-home"), fixture.admin)
         .await;
     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
     sqlx::query(
@@ -1699,8 +1710,16 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
         .execute(&fixture.pool)
         .await
         .unwrap();
+    let other_admin = insert_user(
+        &fixture.pool,
+        &format!("other-admin-{}@example.com", unique()),
+        "active",
+        true,
+        None,
+    )
+    .await;
     let other = fixture
-        .principal("other_dm", Some("T-console-home"), fixture.admin)
+        .principal("user", Some("T-console-home"), other_admin)
         .await;
     sqlx::query("UPDATE proxies SET principal_id = $1 WHERE id = $2")
         .bind(other)
@@ -2026,7 +2045,7 @@ async fn console_session_db_responses_have_exactly_one_data_envelope() {
     .await
     .unwrap();
     let principal = fixture
-        .principal("slack_dm", Some("T-envelope"), fixture.admin)
+        .principal("user", Some("T-envelope"), fixture.admin)
         .await;
     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
 
@@ -2167,7 +2186,7 @@ async fn console_can_delete_oauth_token_secret() {
 
     // Sandbox-delegated admin callers cannot delete oauth_token secrets.
     let principal = fixture
-        .principal("slack_dm", Some("T-delete-oauth"), fixture.admin)
+        .principal("user", Some("T-delete-oauth"), fixture.admin)
         .await;
     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
@@ -2236,7 +2255,7 @@ impl Fixture {
         let email = format!("{label}-{}@example.com", self.unique);
         let password = hash(PASSWORD, 4).unwrap();
         let id = insert_user(&self.pool, &email, "active", false, Some(&password)).await;
-        let principal = self.principal("slack_dm", None, id).await;
+        let principal = self.principal("user", None, id).await;
         let (proxy, name) = self.proxy(principal).await;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let token = sandbox_token(

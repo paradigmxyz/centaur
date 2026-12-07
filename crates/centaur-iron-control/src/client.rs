@@ -64,6 +64,15 @@ impl IronControlClient {
         database::principal(&self.pool, principal).await
     }
 
+    /// Look up an existing principal by natural identity (`(slack_team_id,
+    /// slack_user_id)`, `foreign_id`, or home-team Console user). Never creates it.
+    pub async fn find_principal_for_input(
+        &self,
+        input: &PrincipalInput,
+    ) -> Result<Option<Principal>> {
+        database::find_principal_for_input(&self.pool, input).await
+    }
+
     /// Assign a role (by OID) to a principal (by OID).
     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
         in_process::assign_role(&self.pool, principal_id, role_id).await

@@ -183,10 +183,8 @@ impl SessionRegistrar {
     /// labels an operator or the console added survive re-registration.
     /// Returns the existing record when one was found.
     async fn merge_existing_labels(&self, input: &mut PrincipalInput) -> Result<Option<Principal>> {
-        let existing = match self.client.get_principal(&input.foreign_id).await {
-            Ok(existing) => existing,
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error),
+        let Some(existing) = self.client.find_principal_for_input(input).await? else {
+            return Ok(None);
         };
         merge_labels(&existing.labels, input);
         Ok(Some(existing))

@@ -54,12 +54,55 @@ pub async fn find_principal_by_foreign_id(
     .await?)
 }
 
+/// The principal linked to Slack workspace `team_id` and user `user_id`.
+pub async fn find_principal_by_slack_identity(
+    pool: &PgPool,
+    team_id: &str,
+    user_id: &str,
+) -> Result<Option<Principal>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE slack_team_id = $1 AND slack_user_id = $2"
+    )))
+    .bind(team_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The principal linked to Console user `console_user_id`.
+pub async fn find_principal_by_console_user_id(
+    pool: &PgPool,
+    console_user_id: i64,
+) -> Result<Option<Principal>> {
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE console_user_id = $1"
+    )))
+    .bind(console_user_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
 /// The Console user whose email is exactly `email`.
 pub async fn find_user_id_by_email(pool: &PgPool, email: &str) -> Result<Option<i64>> {
     Ok(sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
         .bind(email)
         .fetch_optional(pool)
         .await?)
+}
+
+/// The Console user linked to Slack identity `(team_id, user_id)` in `user_identities`.
+pub async fn find_user_id_by_slack_identity(
+    pool: &PgPool,
+    team_id: &str,
+    user_id: &str,
+) -> Result<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT user_id FROM user_identities          WHERE provider = 'slack' AND subject = $1 AND (team_id IS NULL OR team_id = $2)          LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(team_id)
+    .fetch_optional(pool)
+    .await?)
 }
 
 pub async fn find_direct_slack_channel_permission(
