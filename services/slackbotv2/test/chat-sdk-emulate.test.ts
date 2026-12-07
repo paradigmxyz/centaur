@@ -3741,7 +3741,7 @@ describe('slackbotv2', () => {
     expect(text).not.toContain(summary)
   })
 
-  it('uses session activity summaries as assistant status instead of visible text', async () => {
+  it('renders session activity summaries and Thinking blocks in the Slack timeline instead of raw tool calls', async () => {
     bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false
 
@@ -3759,6 +3759,18 @@ describe('slackbotv2', () => {
     const summary =
       "I'm checking the benchmark page and related logs so I can explain the chart shape."
     const clippedSummary = `${summary.slice(0, 47).trimEnd()}...`
+    codexApi.emitOutputLine(
+      key,
+      JSON.stringify({
+        method: 'item/reasoning/textDelta',
+        params: {
+          threadId: 'thread-1',
+          turnId: 'turn-1',
+          itemId: 'reasoning-1',
+          delta: 'Comparing <@U12345> <!here> @channel benchmark chart against the latest logs.'
+        }
+      })
+    )
     codexApi.emitSessionEvent(key, 'session.activity_summary', {
       execution_id: 'exe-activity-summary-status',
       summary
@@ -3801,13 +3813,21 @@ describe('slackbotv2', () => {
     )
     const transcripts = slackStreamTranscripts(slackApi.calls)
     expect(transcripts).toHaveLength(1)
-    expect(transcripts[0]!.start.body.task_display_mode).toBeUndefined()
-    expect(transcripts[0]!.chunks.every(chunk => chunk.type === 'markdown_text')).toBe(true)
+    expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
+    const taskChunks = transcripts[0]!.chunks.filter(chunk => chunk.type === 'task_update')
+    const thinkingChunk = taskChunks.find(chunk => chunk.title === 'Thinking')
+    expect(thinkingChunk).toBeDefined()
+    expect(String(thinkingChunk?.details ?? '')).not.toContain('<@U12345>')
+    expect(String(thinkingChunk?.details ?? '')).not.toContain('<!here>')
+    expect(String(thinkingChunk?.details ?? '')).not.toContain('@channel')
+    expect(String(thinkingChunk?.details ?? '')).toContain('benchmark chart')
+    expect(taskChunks.some(chunk => chunk.title === summary)).toBe(true)
+    expect(taskChunks.some(chunk => String(chunk.title ?? '').includes('Command execution'))).toBe(
+      false
+    )
     const text = await threadText(parent.ts)
     expect(text).toContain('Done with status.')
-    expect(text).not.toContain(summary)
     expect(text).not.toContain('Command execution')
-    expect(text).not.toContain('Thinking')
   })
 
   it('posts only the terminal answer when unphased agent messages surround tool calls', async () => {
@@ -3927,15 +3947,14 @@ describe('slackbotv2', () => {
     expect(await threadText(parent.ts)).toContain('Deploy is fine.')
   })
 
-  it('posts progress updates as separate thread messages once, even when recovery replays them', async () => {
-    const sharedState = createMemoryState()
-    await sharedState.connect()
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true, state: sharedState })
+  it('does not post session progress updates as standalone thread messages', async () => {
+    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
     codexApi.autoRespond = false
 
     const parent = await postUserMessage('Context before a long task.')
-    const mentionText = `<@${BOT_USER_ID}> audit every service`
-    const mention = await sendMessage(mentionText, { threadTs: parent.ts })
+    const mention = await sendMessage(`<@${BOT_USER_ID}> audit every service`, {
+      threadTs: parent.ts
+    })
     expect(mention.response.status).toBe(200)
     await waitFor(() => codexApi.streamCount === 1)
 
@@ -3944,100 +3963,18 @@ describe('slackbotv2', () => {
     const progress = 'I audited billing and found two stale configs; now checking the search service.'
     codexApi.emitSessionEvent(key, 'session.activity_summary', { summary })
     codexApi.emitSessionEvent(key, 'session.progress_update', { elapsed_secs: 120, text: progress })
-    await waitFor(async () => (await threadTexts(parent.ts)).includes(progress))
     codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Audit complete.' }))
     await mention.finished()
 
     const texts = await threadTexts(parent.ts)
-    expect(texts.filter(text => text === progress)).toHaveLength(1)
-    expect(texts.indexOf(progress)).toBeLessThan(
-      texts.findIndex(text => text.includes('Audit complete.'))
-    )
-    // Posting in the thread clears Slack's assistant status, so it is restored.
-    const statuses = slackApi.calls
-      .filter(call => call.method === 'assistant.threads.setStatus')
-      .map(call => stringField(call.body.status))
-    expect(statuses).toEqual(['Thinking...', summary, summary, ''])
-
-    // A recovery render replays the execution from its start.
-    const stopStreams = () => slackApi.calls.filter(call => call.method === 'chat.stopStream').length
-    const stopStreamsBeforeRecovery = stopStreams()
-    await sharedState.set(`thread-state:${key}`, {
-      activeExecution: true,
-      renderObligation: {
-        afterEventId: 0,
-        executionId: 'exe-progress-replay',
-        message: apiMessageFromSlackEvent({
-          isMention: true,
-          text: mentionText,
-          threadId: key,
-          ts: mention.ts
-        })
-      }
-    })
-    await sharedState.appendToList('slackbotv2:render:index', key)
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true, state: sharedState })
-    await waitFor(() => stopStreams() > stopStreamsBeforeRecovery, 2000)
-
-    expect((await threadTexts(parent.ts)).filter(text => text === progress)).toHaveLength(1)
-  })
-
-  it('skips a progress update once the answer is already streaming', async () => {
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
-    codexApi.autoRespond = false
-
-    const parent = await postUserMessage('Context before a streaming answer.')
-    const mention = await sendMessage(`<@${BOT_USER_ID}> audit every service`, {
-      threadTs: parent.ts
-    })
-    expect(mention.response.status).toBe(200)
-    await waitFor(() => codexApi.streamCount === 1)
-
-    const key = threadKey(parent.ts)
-    // Complete lines, long enough to flush the Slack SDK's stream buffer.
-    const answer = `Audit started streaming.\n\n${'x'.repeat(300)}\n\n`
-    const lines = sampleCodexOutputLines(answer)
-    const turnCompleted = lines.pop()!
-    const answerDelta = lines.at(-1)!
-    codexApi.emitOutputLines(key, lines)
-    // Buffered answer text flushes on the first event after the pre-stream grace.
-    await new Promise(resolve => setTimeout(resolve, 600))
-    codexApi.emitOutputLine(key, answerDelta.replace(answer, ' Still going.'))
-    await waitFor(() => slackApi.calls.some(call => call.method === 'chat.startStream'))
-    const progress = 'I audited billing; now checking the search service.'
-    codexApi.emitSessionEvent(key, 'session.progress_update', { elapsed_secs: 120, text: progress })
-    codexApi.emitOutputLine(key, turnCompleted)
-    await mention.finished()
-
-    const texts = await threadTexts(parent.ts)
-    expect(texts.some(text => text.includes('Audit started streaming.'))).toBe(true)
     expect(texts).not.toContain(progress)
-  })
-
-  it('drops progress updates that are already stale when rendered', async () => {
-    bot = createProductionDefaultTestBot({ activitySummaryStatusEnabled: true })
-    codexApi.autoRespond = false
-
-    const parent = await postUserMessage('Context before a long-running task.')
-    const mention = await sendMessage(`<@${BOT_USER_ID}> audit every service`, {
-      threadTs: parent.ts
-    })
-    expect(mention.response.status).toBe(200)
-    await waitFor(() => codexApi.streamCount === 1)
-
-    const key = threadKey(parent.ts)
-    const stale = 'I am starting with the billing service.'
-    const current = 'I audited billing; now checking the search service.'
-    codexApi.emitSessionEvent(key, 'session.progress_update', {
-      created_at_ms: Date.now() - 10 * 60 * 1000,
-      text: stale
-    })
-    codexApi.emitSessionEvent(key, 'session.progress_update', { created_at_ms: Date.now(), text: current })
-    await waitFor(async () => (await threadTexts(parent.ts)).includes(current))
-    codexApi.emitOutputLine(key, JSON.stringify({ type: 'turn.done', result: 'Audit complete.' }))
-    await mention.finished()
-
-    expect(await threadTexts(parent.ts)).not.toContain(stale)
+    expect(texts.some(text => text.includes('Audit complete.'))).toBe(true)
+    const transcripts = slackStreamTranscripts(slackApi.calls)
+    expect(transcripts).toHaveLength(1)
+    expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
+    expect(
+      transcripts[0]!.chunks.some(chunk => chunk.type === 'task_update' && chunk.title === summary)
+    ).toBe(true)
   })
 
   it('restores the default status after a steering message when no summary was published', async () => {
