@@ -959,10 +959,7 @@ async fn turn_trace_metadata(
     request_id: &str,
     capture_transcripts: bool,
 ) -> (Option<String>, Option<String>) {
-    let Ok(pending) = log.pending().await else {
-        return (None, None);
-    };
-    let Some(record) = pending.into_iter().find(|r| r.request_id == request_id) else {
+    let Ok(Some(record)) = log.turn(request_id).await else {
         return (None, None);
     };
     let Ok(metadata) = serde_json::from_str::<Value>(record.metadata.get()) else {

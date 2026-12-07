@@ -2,14 +2,13 @@
 //!
 //! Emits one root (or parented) span per turn (`centaur.brain.turn`), a child
 //! `LLM` span per model call (`nanocode.model.call`), and a child `TOOL` span
-//! per tool invocation (`nanocode.tool.<name>`), carrying Laminar-compatible
+//! per tool result (`nanocode.tool.<name>`), carrying Laminar-compatible
 //! session, usage, and tool attributes.
 //!
 //! Transcript capture (user prompt and assistant answer text) is opt-in via
 //! `CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS`, matching `harness-server`.
 
 use std::{
-    collections::HashMap,
     env,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -69,12 +68,13 @@ pub(crate) fn needs_event(raw: &str) -> bool {
     raw.contains("\"running\"")
         || raw.contains("\"result\"")
         || raw.contains("\"model.call.")
-        || raw.contains("\"tool.call\"")
         || raw.contains("\"tool.result\"")
 }
 
 /// Per-thread OTLP span recorder shared between `Host::publish` and Code Mode
-/// tool calls.
+/// tool calls. A nanocode thread runs at most one turn at a time, so the only
+/// in-memory state is `Option<ActiveTurn>`; child LLM and tool spans are emitted
+/// statelessly at completion.
 pub(crate) struct ThreadTracer {
     tracer: SdkTracer,
     thread_key: String,
@@ -83,12 +83,12 @@ pub(crate) struct ThreadTracer {
     gen_ai_system: &'static str,
     thinking: String,
     capture_transcripts: bool,
-    active: Mutex<HashMap<String, ActiveTurn>>,
+    active: Mutex<Option<ActiveTurn>>,
 }
 
 struct ActiveTurn {
+    request_id: String,
     span: SdkSpan,
-    tools: HashMap<String, SdkSpan>,
 }
 
 impl ThreadTracer {
@@ -109,7 +109,7 @@ impl ThreadTracer {
             gen_ai_system: gen_ai_system(backend),
             thinking: thinking.into(),
             capture_transcripts,
-            active: Mutex::new(HashMap::new()),
+            active: Mutex::new(None),
         }
     }
 
@@ -124,12 +124,12 @@ impl ThreadTracer {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let turn = active.get(request_id)?;
+        let turn = active.as_ref().filter(|t| t.request_id == request_id)?;
         format_traceparent(turn.span.span_context())
     }
 
-    /// Starts the turn span on `running` (no-op if already active, e.g. on
-    /// resume).
+    /// Starts the turn span on `running` (no-op if the same turn is already
+    /// active, e.g. on resume; replaces any stale prior turn).
     pub(crate) fn start_turn(
         &self,
         request_id: &str,
@@ -137,12 +137,17 @@ impl ThreadTracer {
         traceparent: Option<&str>,
         input: Option<&str>,
     ) {
+        let at = wall_time(created_at_ms);
         let mut active = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.contains_key(request_id) {
+        if active.as_ref().is_some_and(|t| t.request_id == request_id) {
             return;
+        }
+        if let Some(mut stale) = active.take() {
+            stale.span.set_status(Status::error("turn superseded"));
+            stale.span.end_with_timestamp(at);
         }
         let parent_context = traceparent
             .and_then(parse_traceparent)
@@ -168,19 +173,16 @@ impl ThreadTracer {
         }
         let span = SpanBuilder::from_name("centaur.brain.turn")
             .with_kind(SpanKind::Internal)
-            .with_start_time(wall_time(created_at_ms))
+            .with_start_time(at)
             .with_attributes(attributes)
             .start_with_context(&self.tracer, &parent_context);
-        active.insert(
-            request_id.to_owned(),
-            ActiveTurn {
-                span,
-                tools: HashMap::new(),
-            },
-        );
+        *active = Some(ActiveTurn {
+            request_id: request_id.to_owned(),
+            span,
+        });
     }
 
-    /// Observes a non-`running` nanocode log event for an active turn. Events
+    /// Observes a non-`running` nanocode log event for the active turn. Events
     /// for turns that are not active are ignored.
     pub(crate) fn observe_event(
         &self,
@@ -202,16 +204,18 @@ impl ThreadTracer {
             self.record_model_call(request_id, telemetry, at);
             return;
         }
-        if body["source"] != "agent" {
-            return;
+        if body["source"] == "agent" && body["event"]["type"] == "tool.result" {
+            self.record_tool_result(request_id, &body["event"]["payload"], at);
         }
-        let event = &body["event"];
-        let payload = &event["payload"];
-        match event["type"].as_str() {
-            Some("tool.call") => self.start_tool(request_id, payload, at),
-            Some("tool.result") => self.finish_tool(request_id, payload, at),
-            _ => {}
-        }
+    }
+
+    fn parent_context(&self, request_id: &str) -> Option<Context> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let turn = active.as_ref().filter(|t| t.request_id == request_id)?;
+        Some(Context::new().with_remote_span_context(turn.span.span_context().clone()))
     }
 
     fn common_attributes(&self, request_id: &str) -> Vec<KeyValue> {
@@ -239,22 +243,15 @@ impl ThreadTracer {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(mut turn) = active.remove(request_id) else {
+        if !active.as_ref().is_some_and(|t| t.request_id == request_id) {
             return;
-        };
+        }
+        let mut turn = active.take().expect("checked above");
         let normalized_status = match status {
             "completed" => "completed",
             "cancelled" => "cancelled",
             _ => "failed",
         };
-        let dangling_status = if normalized_status == "cancelled" {
-            "cancelled"
-        } else {
-            "failed"
-        };
-        for (_, mut span) in turn.tools.drain() {
-            finish_tool_span(&mut span, dangling_status, at);
-        }
         turn.span.set_attribute(KeyValue::new(
             "centaur.turn_status",
             normalized_status.to_owned(),
@@ -308,15 +305,8 @@ impl ThreadTracer {
                 return;
             }
         };
-        let parent = {
-            let active = self
-                .active
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(turn) = active.get(request_id) else {
-                return;
-            };
-            Context::new().with_remote_span_context(turn.span.span_context().clone())
+        let Some(parent) = self.parent_context(request_id) else {
+            return;
         };
         let start = duration_ns
             .and_then(|ns| end.checked_sub(Duration::from_nanos(ns)))
@@ -388,97 +378,49 @@ impl ThreadTracer {
         span.end_with_timestamp(end);
     }
 
-    fn start_tool(&self, request_id: &str, payload: &Value, at: SystemTime) {
+    fn record_tool_result(&self, request_id: &str, payload: &Value, end: SystemTime) {
         let Some(call_id) = payload["call_id"].as_str() else {
+            return;
+        };
+        let Some(parent) = self.parent_context(request_id) else {
             return;
         };
         let tool_name = payload["tool"].as_str().unwrap_or("tool");
-        let common = self.common_attributes(request_id);
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(turn) = active.get_mut(request_id) else {
-            return;
-        };
-        if turn.tools.contains_key(call_id) {
-            return;
-        }
-        let parent = Context::new().with_remote_span_context(turn.span.span_context().clone());
-        let span = self.build_tool_span(&parent, common, tool_name, call_id, at);
-        turn.tools.insert(call_id.to_owned(), span);
-    }
-
-    fn finish_tool(&self, request_id: &str, payload: &Value, at: SystemTime) {
-        let Some(call_id) = payload["call_id"].as_str() else {
-            return;
-        };
+        let kind = tool_kind(tool_name);
         let status = if payload["status"] == "completed" {
             "completed"
         } else {
             "failed"
         };
-        let common = self.common_attributes(request_id);
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(turn) = active.get_mut(request_id) else {
-            return;
-        };
-        if let Some(mut span) = turn.tools.remove(call_id) {
-            finish_tool_span(&mut span, status, at);
-            return;
-        }
-        let tool_name = payload["tool"].as_str().unwrap_or("tool");
         let start = payload["duration_ns"]
             .as_u64()
-            .and_then(|ns| at.checked_sub(Duration::from_nanos(ns)))
-            .unwrap_or(at);
-        let parent = Context::new().with_remote_span_context(turn.span.span_context().clone());
-        let mut span = self.build_tool_span(&parent, common, tool_name, call_id, start);
-        finish_tool_span(&mut span, status, at);
-    }
-
-    fn build_tool_span(
-        &self,
-        parent: &Context,
-        mut attributes: Vec<KeyValue>,
-        tool_name: &str,
-        call_id: &str,
-        start: SystemTime,
-    ) -> SdkSpan {
-        let kind = tool_kind(tool_name);
+            .and_then(|ns| end.checked_sub(Duration::from_nanos(ns)))
+            .unwrap_or(end);
+        let mut attributes = self.common_attributes(request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "TOOL"),
             KeyValue::new("tool.kind", kind),
             KeyValue::new("tool.name", tool_name.to_owned()),
             KeyValue::new("tool.call_id", call_id.to_owned()),
+            KeyValue::new("tool.status", status.to_owned()),
             KeyValue::new(
                 "lmnr.span.input",
                 json!({ "kind": kind, "tool": tool_name, "call_id": call_id }).to_string(),
             ),
+            KeyValue::new("lmnr.span.output", json!({ "status": status }).to_string()),
         ]);
-        SpanBuilder::from_name(format!("nanocode.tool.{tool_name}"))
+        let mut span = SpanBuilder::from_name(format!("nanocode.tool.{tool_name}"))
             .with_kind(SpanKind::Internal)
             .with_start_time(start)
             .with_attributes(attributes)
-            .start_with_context(&self.tracer, parent)
+            .start_with_context(&self.tracer, &parent);
+        span.set_status(if status == "completed" {
+            Status::Ok
+        } else {
+            Status::error(format!("tool {status}"))
+        });
+        span.end_with_timestamp(end);
     }
-}
-
-fn finish_tool_span(span: &mut SdkSpan, status: &str, at: SystemTime) {
-    span.set_attribute(KeyValue::new("tool.status", status.to_owned()));
-    span.set_attribute(KeyValue::new(
-        "lmnr.span.output",
-        json!({ "status": status }).to_string(),
-    ));
-    span.set_status(if status == "completed" {
-        Status::Ok
-    } else {
-        Status::error(format!("tool {status}"))
-    });
-    span.end_with_timestamp(at);
 }
 
 fn tool_kind(tool_name: &str) -> &'static str {
@@ -632,22 +574,6 @@ mod tests {
 
         tracer.observe_event(
             "req_1",
-            1_700_000_002_100,
-            &json!({
-                "source": "agent",
-                "event": {
-                    "type": "tool.call",
-                    "payload": {
-                        "call_id": "call_1",
-                        "tool": "centaur_execute",
-                        "arguments": {"code": "return 1"}
-                    }
-                }
-            }),
-            None,
-        );
-        tracer.observe_event(
-            "req_1",
             1_700_000_003_100,
             &json!({
                 "source": "agent",
@@ -708,6 +634,10 @@ mod tests {
         assert_eq!(turn.parent_span_id.to_string(), "1111111111111111");
         assert_eq!(llm.parent_span_id, turn.span_context.span_id());
         assert_eq!(tool.parent_span_id, turn.span_context.span_id());
+        assert_eq!(
+            tool.end_time.duration_since(tool.start_time).unwrap(),
+            Duration::from_secs(1)
+        );
 
         assert_eq!(attr(turn, "lmnr.span.type").as_deref(), Some("DEFAULT"));
         assert_eq!(
@@ -775,8 +705,13 @@ mod tests {
             &json!({
                 "source": "agent",
                 "event": {
-                    "type": "tool.call",
-                    "payload": {"call_id": "c_dangling", "tool": "hand_exec"}
+                    "type": "tool.result",
+                    "payload": {
+                        "call_id": "c_failed",
+                        "tool": "hand_exec",
+                        "status": "failed",
+                        "duration_ns": 250_000_000_u64
+                    }
                 }
             }),
             None,
@@ -827,7 +762,7 @@ mod tests {
         let tool = spans
             .iter()
             .find(|s| s.name == "nanocode.tool.hand_exec")
-            .expect("dangling tool span closed on turn failure");
+            .expect("failed tool span");
         assert_eq!(attr(tool, "tool.kind").as_deref(), Some("hand"));
         assert_eq!(attr(tool, "tool.status").as_deref(), Some("failed"));
         assert!(matches!(tool.status, Status::Error { .. }));
@@ -841,13 +776,13 @@ mod tests {
         assert!(!needs_event(
             r#"{"source":"agent","event":{"type":"reasoning.summary.delta","payload":{"text":"..."}}}"#
         ));
+        assert!(!needs_event(
+            r#"{"source":"agent","event":{"type":"tool.call","payload":{}}}"#
+        ));
         assert!(needs_event(r#"{"type":"running"}"#));
         assert!(needs_event(r#"{"type":"result","status":"completed"}"#));
         assert!(needs_event(
             r#"{"source":"agent","event":{"type":"model.call.completed","payload":{}}}"#
-        ));
-        assert!(needs_event(
-            r#"{"source":"agent","event":{"type":"tool.call","payload":{}}}"#
         ));
         assert!(needs_event(
             r#"{"source":"agent","event":{"type":"tool.result","payload":{}}}"#
