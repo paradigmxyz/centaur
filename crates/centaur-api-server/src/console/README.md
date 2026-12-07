@@ -153,10 +153,18 @@ dependency. Claims:
   "capabilities": ["sessions.read", "workflows.read", "slack.proxy",
                    "sandbox.permissions", "sandbox.skills", "sandbox.tasks",
                    "sandbox.oauth_apps", "console.delegate"],
-  "slack": {"upload_channels": [], "download_channels": [], "history_channels": []},
+  "slack": {"upload_channels": [], "download_channels": [], "history_channels": [],
+            "user_id": "U..."},
   "console_delegate": true
 }
 ```
+
+`slack.user_id` is present only for a Slack DM principal: the person the
+sandbox acts for. `POST /api/slack/messages` and `/api/slack/files/upload` post
+for that person in a channel outside `upload_channels` only when the bot and
+that user are both members (a live `conversations.members` read), and never in
+a Slack Connect channel, a DM, or a group DM. A channel principal has no
+`user_id` and keeps the `upload_channels` and public-channel rule.
 
 Signatures, `aud`, `iss`, and `exp` are checked on every request. The token is
 never trusted alone: the guard re-reads the proxy -> principal binding (assigned,
