@@ -4375,10 +4375,23 @@ function slackSafeChatSdkChunk(chunk: ChatSDKStreamChunk): ChatSDKStreamChunk {
   if (chunk.type !== 'task_update') return chunk
   const { output: _output, details, ...safeChunk } = chunk
   void _output
+  const safeTitle = stripSlackTaskMentions(safeChunk.title, false) || safeChunk.title
+  const sanitizedDetails = details
+    ? stripSlackTaskMentions(details, safeTitle === 'Thinking')
+    : undefined
   return {
     ...safeChunk,
-    ...(details ? { details: truncateSlackTaskField(details) } : {})
+    title: safeTitle,
+    ...(sanitizedDetails ? { details: truncateSlackTaskField(sanitizedDetails) } : {})
   }
+}
+
+function stripSlackTaskMentions(value: string, stripBareHandles: boolean): string {
+  let out = value.replace(/<[@!#][^>]*>/g, '')
+  if (stripBareHandles) {
+    out = out.replace(/(^|[^A-Za-z0-9])@(?=[A-Za-z0-9_.-])/g, '$1')
+  }
+  return out.replace(/[ \t]{2,}/g, ' ').trim()
 }
 
 function truncateSlackTaskField(value: string): string {

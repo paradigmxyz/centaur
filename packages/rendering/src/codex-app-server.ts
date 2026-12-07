@@ -15,6 +15,8 @@ import type {
 } from './types'
 
 const COMMAND_EXECUTION_TITLE = 'Command execution'
+const THINKING_TASK_ID = 'thinking'
+const MAX_REASONING_CHARS = 512
 const PRE_STREAM_GRACE_MS = 500
 
 const limits = {
@@ -60,8 +62,10 @@ type CodexMapperState = {
   agentMessagePhase: AgentMessagePhase | null
   agentMessagePhaseByItemId: Map<string, AgentMessagePhase>
   planText: string
-  reasoningTextByItemId: Map<string, string>
-  reasoningSummaryIndexByItemId: Map<string, number>
+  activeReasoningItemId: string
+  activeReasoningText: string
+  activeReasoningSummaryIndex: number | undefined
+  activeReasoningSource: 'summary' | 'raw' | null
   lastActivitySummaryTitle: string
   taskByUseId: Map<string, HarnessTask>
   commandOutputById: Map<string, string>
@@ -385,8 +389,6 @@ export class CodexAppServerRendererEventMapper
     if (!title || title === this.state.lastActivitySummaryTitle) return
     this.state.lastActivitySummaryTitle = title
     completeOpenTasks(this.state)
-    this.state.reasoningTextByItemId.clear()
-    this.state.reasoningSummaryIndexByItemId.clear()
     const id = `summary-${++this.state.stepCounter}`
     this.state.taskByUseId.set(id, {
       id,
@@ -400,67 +402,91 @@ export class CodexAppServerRendererEventMapper
 
   private processReasoningEvent(event: ServerNotification, out: RendererEvent[]): void {
     const reasoningMessage = reasoningText(event)
-    const itemId = reasoningEventItemId(event)
-    const hasExistingReasoning =
-      isReasoningDeltaEvent(event) && Boolean(itemId) && this.state.reasoningTextByItemId.has(itemId)
-    if (reasoningMessage && (reasoningMessage.trim() || hasExistingReasoning)) {
-      if (isReasoningDeltaEvent(event) && itemId) {
+    if (reasoningMessage) {
+      if (isReasoningDeltaEvent(event)) {
+        const itemId = reasoningEventItemId(event) || THINKING_TASK_ID
+        const source = event?.type === 'item.reasoning.summaryTextDelta' ? 'summary' : 'raw'
+        if (itemId !== this.state.activeReasoningItemId) {
+          this.state.activeReasoningItemId = itemId
+          this.state.activeReasoningText = ''
+          this.state.activeReasoningSummaryIndex = undefined
+          this.state.activeReasoningSource = source
+        } else if (this.state.activeReasoningSource === 'summary' && source === 'raw') {
+          return
+        } else if (this.state.activeReasoningSource === 'raw' && source === 'summary') {
+          this.state.activeReasoningText = ''
+          this.state.activeReasoningSummaryIndex = undefined
+          this.state.activeReasoningSource = 'summary'
+        }
+        if (!this.state.activeReasoningText && !reasoningMessage.trim()) return
+        if (this.state.activeReasoningText.length >= MAX_REASONING_CHARS) return
+
         for (const [id, task] of this.state.taskByUseId) {
-          if (id !== itemId && (task.status === 'in_progress' || task.status === 'pending')) {
+          if (id !== THINKING_TASK_ID && (task.status === 'in_progress' || task.status === 'pending')) {
             this.state.taskByUseId.set(id, { ...task, status: 'complete' })
-            this.state.reasoningTextByItemId.delete(id)
-            this.state.reasoningSummaryIndexByItemId.delete(id)
           }
         }
-        const previous = this.state.reasoningTextByItemId.get(itemId) ?? ''
         const summaryIndex = reasoningSummaryIndex(event)
         const needsBreak =
           summaryIndex !== undefined &&
-          this.state.reasoningSummaryIndexByItemId.get(itemId) !== undefined &&
-          this.state.reasoningSummaryIndexByItemId.get(itemId) !== summaryIndex &&
-          previous.trim() !== ''
+          this.state.activeReasoningSummaryIndex !== undefined &&
+          this.state.activeReasoningSummaryIndex !== summaryIndex &&
+          this.state.activeReasoningText.trim() !== ''
         if (summaryIndex !== undefined) {
-          this.state.reasoningSummaryIndexByItemId.set(itemId, summaryIndex)
+          this.state.activeReasoningSummaryIndex = summaryIndex
         }
-        const accumulated = previous + (needsBreak ? '\n\n' : '') + reasoningMessage
-        this.state.reasoningTextByItemId.set(itemId, accumulated)
-        this.state.taskByUseId.set(itemId, {
-          id: itemId,
+        const nextText = capReasoningText(
+          this.state.activeReasoningText + (needsBreak ? '\n\n' : '') + reasoningMessage
+        )
+        if (nextText === this.state.activeReasoningText) return
+        this.state.activeReasoningText = nextText
+        this.state.taskByUseId.set(THINKING_TASK_ID, {
+          id: THINKING_TASK_ID,
           title: 'Thinking',
           status: 'in_progress',
-          details: [section([text(accumulated.trim())])],
+          details: [section([text(nextText.trim())])],
           output: []
         })
-      } else {
+        this.emitActivitySummary(out)
+      } else if (reasoningMessage.trim()) {
         completeOpenTasks(this.state)
-        const id = itemId || `reasoning-${++this.state.stepCounter}`
-        this.state.taskByUseId.set(id, {
-          id,
+        const finalText = capReasoningText(reasoningMessage.trim())
+        this.state.activeReasoningItemId = ''
+        this.state.activeReasoningText = ''
+        this.state.activeReasoningSummaryIndex = undefined
+        this.state.activeReasoningSource = null
+        this.state.taskByUseId.set(THINKING_TASK_ID, {
+          id: THINKING_TASK_ID,
           title: 'Thinking',
           status: 'complete',
-          details: [section([text(reasoningMessage.trim())])],
+          details: [section([text(finalText)])],
           output: []
         })
+        this.emitActivitySummary(out)
       }
-      this.emitActivitySummary(out)
     }
 
     const sealedReasoning = completedReasoningItem(event)
     if (sealedReasoning) {
       const id = String(sealedReasoning.id ?? '')
-      const accumulated = id ? this.state.reasoningTextByItemId.get(id) ?? '' : ''
-      const finalText = (reasoningItemText(sealedReasoning) || accumulated).trim()
-      const existing = id ? this.state.taskByUseId.get(id) : undefined
-      if (id && (existing || finalText)) {
-        this.state.taskByUseId.set(id, {
-          id,
+      const isActive = !id || id === this.state.activeReasoningItemId
+      const itemText = reasoningItemText(sealedReasoning)
+      const finalText = capReasoningText((itemText || (isActive ? this.state.activeReasoningText : '')).trim())
+      const existing = this.state.taskByUseId.get(THINKING_TASK_ID)
+      if (finalText || (isActive && existing)) {
+        this.state.taskByUseId.set(THINKING_TASK_ID, {
+          id: THINKING_TASK_ID,
           title: 'Thinking',
           status: 'complete',
           details: finalText ? [section([text(finalText)])] : existing?.details ?? [],
           output: []
         })
-        this.state.reasoningTextByItemId.delete(id)
-        this.state.reasoningSummaryIndexByItemId.delete(id)
+        if (isActive) {
+          this.state.activeReasoningItemId = ''
+          this.state.activeReasoningText = ''
+          this.state.activeReasoningSummaryIndex = undefined
+          this.state.activeReasoningSource = null
+        }
         this.emitActivitySummary(out)
       }
     }
@@ -858,8 +884,10 @@ function newState(): CodexMapperState {
     agentMessagePhase: null,
     agentMessagePhaseByItemId: new Map(),
     planText: '',
-    reasoningTextByItemId: new Map(),
-    reasoningSummaryIndexByItemId: new Map(),
+    activeReasoningItemId: '',
+    activeReasoningText: '',
+    activeReasoningSummaryIndex: undefined,
+    activeReasoningSource: null,
     lastActivitySummaryTitle: '',
     taskByUseId: new Map(),
     commandOutputById: new Map(),
@@ -1270,17 +1298,21 @@ function completeOpenTasks(state: CodexMapperState): void {
 }
 
 function sealOpenReasoningTasks(state: CodexMapperState): boolean {
-  let changed = false
-  for (const id of Array.from(state.reasoningTextByItemId.keys())) {
-    const task = state.taskByUseId.get(id)
-    if (task && (task.status === 'in_progress' || task.status === 'pending')) {
-      state.taskByUseId.set(id, { ...task, status: 'complete' })
-      changed = true
-    }
-    state.reasoningTextByItemId.delete(id)
-    state.reasoningSummaryIndexByItemId.delete(id)
+  const task = state.taskByUseId.get(THINKING_TASK_ID)
+  if (state.activeReasoningItemId === THINKING_TASK_ID) {
+    state.activeReasoningItemId = ''
+    state.activeReasoningText = ''
+    state.activeReasoningSummaryIndex = undefined
+    state.activeReasoningSource = null
   }
-  return changed
+  if (!task || (task.status !== 'in_progress' && task.status !== 'pending')) return false
+  state.taskByUseId.set(THINKING_TASK_ID, { ...task, status: 'complete' })
+  return true
+}
+
+function capReasoningText(value: string): string {
+  if (value.length <= MAX_REASONING_CHARS) return value
+  return `${value.slice(0, MAX_REASONING_CHARS - 1).trimEnd()}…`
 }
 
 function isNonReasoningWorkEvent(event: any): boolean {

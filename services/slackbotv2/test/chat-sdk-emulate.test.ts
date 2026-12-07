@@ -3767,7 +3767,7 @@ describe('slackbotv2', () => {
           threadId: 'thread-1',
           turnId: 'turn-1',
           itemId: 'reasoning-1',
-          delta: 'Comparing the benchmark chart against the latest logs.'
+          delta: 'Comparing <@U12345> <!here> @channel benchmark chart against the latest logs.'
         }
       })
     )
@@ -3815,7 +3815,12 @@ describe('slackbotv2', () => {
     expect(transcripts).toHaveLength(1)
     expect(transcripts[0]!.start.body.task_display_mode).toBe('timeline')
     const taskChunks = transcripts[0]!.chunks.filter(chunk => chunk.type === 'task_update')
-    expect(taskChunks.some(chunk => chunk.title === 'Thinking')).toBe(true)
+    const thinkingChunk = taskChunks.find(chunk => chunk.title === 'Thinking')
+    expect(thinkingChunk).toBeDefined()
+    expect(String(thinkingChunk?.details ?? '')).not.toContain('<@U12345>')
+    expect(String(thinkingChunk?.details ?? '')).not.toContain('<!here>')
+    expect(String(thinkingChunk?.details ?? '')).not.toContain('@channel')
+    expect(String(thinkingChunk?.details ?? '')).toContain('benchmark chart')
     expect(taskChunks.some(chunk => chunk.title === summary)).toBe(true)
     expect(taskChunks.some(chunk => String(chunk.title ?? '').includes('Command execution'))).toBe(
       false
