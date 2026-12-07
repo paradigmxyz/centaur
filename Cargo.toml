@@ -70,7 +70,7 @@ opentelemetry_sdk = { version = "0.33.0", features = ["trace"] }
 prost = "0.14"
 metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
-sqlx = { version = "0.8.6", default-features = false, features = ["derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "time"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "time"] }
 ssh-key = { version = "0.6.7", features = ["ed25519", "rsa", "p256", "p384", "p521"] }
 strum = { version = "0.28", features = ["derive"] }
 subtle = "2"
