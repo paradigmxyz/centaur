@@ -20,6 +20,8 @@ nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba
 nanocode-partitions = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
 nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
 nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ba599897ba2de77f72f846cd60296a079c18dd9a" }
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
 reqwest.workspace = true
 # Enables rustls `prefer-post-quantum` so reqwest/sqlx TLS leads with X25519MLKEM768.
 rustls.workspace = true
@@ -36,6 +38,7 @@ uuid = { workspace = true, features = ["v7"] }
 [dev-dependencies]
 aws-lc-rs = "1"
 base64.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [lints]
 workspace = true

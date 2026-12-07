@@ -189,6 +189,14 @@ impl TraceExporter {
 }
 
 impl TelemetryGuard {
+    /// Returns an OpenTelemetry tracer backed by the initialized OTLP provider,
+    /// or `None` when OTLP trace export is disabled.
+    pub fn tracer(&self, name: &'static str) -> Option<opentelemetry_sdk::trace::SdkTracer> {
+        self.tracer_provider
+            .as_ref()
+            .map(|provider| provider.tracer(name))
+    }
+
     pub fn shutdown(mut self) {
         if let Some(provider) = self.tracer_provider.take()
             && let Err(error) = provider.shutdown()
@@ -450,13 +458,10 @@ pub fn http_status_class(status: u16) -> &'static str {
     }
 }
 
-/// W3C `traceparent` for a tracing span, when the OpenTelemetry layer is
-/// installed and the span carries a valid trace context. The sampled flag is
-/// always `01`: downstream harness exporters (codex OTLP) must keep emitting
+/// Format a valid OpenTelemetry `SpanContext` as a W3C `traceparent` header.
+/// The sampled flag is always `01`: downstream exporters must keep emitting
 /// usage/cost spans regardless of any upstream sampling decision.
-pub fn traceparent_for_span(span: &tracing::Span) -> Option<String> {
-    let context = span.context();
-    let span_context = context.span().span_context().clone();
+pub fn format_traceparent(span_context: &SpanContext) -> Option<String> {
     if !span_context.is_valid() {
         return None;
     }
@@ -467,46 +472,50 @@ pub fn traceparent_for_span(span: &tracing::Span) -> Option<String> {
     ))
 }
 
-/// Assign a W3C `traceparent` as the remote parent of a not-yet-entered span.
-pub fn set_span_parent_from_traceparent(span: &tracing::Span, traceparent: &str) -> bool {
+/// W3C `traceparent` for a tracing span, when the OpenTelemetry layer is
+/// installed and the span carries a valid trace context.
+pub fn traceparent_for_span(span: &tracing::Span) -> Option<String> {
+    let context = span.context();
+    format_traceparent(context.span().span_context())
+}
+
+/// Parse a W3C `traceparent` header into a remote, sampled `SpanContext`.
+pub fn parse_traceparent(traceparent: &str) -> Option<SpanContext> {
     let mut parts = traceparent.trim().split('-');
-    let Some(version) = parts.next() else {
-        return false;
-    };
-    let (Some(trace_id), Some(parent_span_id), Some(flags)) =
-        (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_span_id = parts.next()?;
+    let flags = parts.next()?;
     if parts.next().is_some()
         || version.len() != 2
         || flags.len() != 2
         || !version.chars().all(|ch| ch.is_ascii_hexdigit())
         || !flags.chars().all(|ch| ch.is_ascii_hexdigit())
     {
-        return false;
+        return None;
     }
-    let Some(parent_context) = remote_parent_context(trace_id, parent_span_id) else {
-        return false;
-    };
-    span.set_parent(parent_context).is_ok()
-}
-
-fn remote_parent_context(trace_id: &str, parent_span_id: &str) -> Option<Context> {
     let trace_id = normalize_trace_id_hex(trace_id)?;
     let trace_id = TraceId::from_hex(&trace_id).ok()?;
     let parent_span_id = SpanId::from_hex(parent_span_id).ok()?;
     if trace_id == TraceId::INVALID || parent_span_id == SpanId::INVALID {
         return None;
     }
-    let span_context = SpanContext::new(
+    Some(SpanContext::new(
         trace_id,
         parent_span_id,
         TraceFlags::SAMPLED,
         true,
         TraceState::default(),
-    );
-    Some(Context::new().with_remote_span_context(span_context))
+    ))
+}
+
+/// Assign a W3C `traceparent` as the remote parent of a not-yet-entered span.
+pub fn set_span_parent_from_traceparent(span: &tracing::Span, traceparent: &str) -> bool {
+    let Some(span_context) = parse_traceparent(traceparent) else {
+        return false;
+    };
+    span.set_parent(Context::new().with_remote_span_context(span_context))
+        .is_ok()
 }
 
 fn normalize_trace_id_hex(trace_id: &str) -> Option<String> {

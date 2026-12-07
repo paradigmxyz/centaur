@@ -240,6 +240,7 @@ impl ThreadHands {
             bearer,
             &json!({}),
             LEASE_TIMEOUT,
+            None,
         )
         .await?
         {
@@ -274,6 +275,7 @@ impl ThreadHands {
             bearer,
             &json!({}),
             TOUCH_TIMEOUT,
+            None,
         )
         .await
         {

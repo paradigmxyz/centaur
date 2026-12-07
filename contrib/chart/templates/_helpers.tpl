@@ -36,6 +36,23 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{/*
+NetworkPolicy egress rule for in-cluster OTLP trace collectors (e.g. Laminar).
+*/}}
+{{- define "centaur.otlpEgress" -}}
+- to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ required "networkPolicy.otlpEgress.namespace is required when networkPolicy.otlpEgress.enabled" .Values.networkPolicy.otlpEgress.namespace | quote }}
+{{- with .Values.networkPolicy.otlpEgress.podSelector }}
+      podSelector:
+{{ toYaml . | indent 8 }}
+{{- end }}
+  ports:
+    - protocol: TCP
+      port: {{ .Values.networkPolicy.otlpEgress.port }}
+{{- end -}}
+
+{{/*
 NetworkPolicy egress rule for Postgres clients. With the bundled Postgres,
 allow only its pod. With an external database (postgres.enabled=false), allow
 externalDatabase.cidrs (e.g. RDS or Cloud SQL) and the pods matching

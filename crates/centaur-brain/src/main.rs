@@ -6,6 +6,7 @@ mod codemode;
 mod hands;
 mod http;
 mod migrate;
+mod otel;
 mod projector;
 mod prompt;
 mod server;
@@ -109,6 +110,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             code_mode,
             hands,
             activity_events,
+            tracer: telemetry.tracer("centaur-brain"),
+            capture_transcripts: otel::capture_transcripts_from_env(),
         },
         receiver,
     )?;

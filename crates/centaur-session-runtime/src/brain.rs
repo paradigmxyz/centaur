@@ -160,8 +160,9 @@ impl BrainClient {
         tool_token: Option<&str>,
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
+        traceparent: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
-        let response = self
+        let mut request = self
             .control
             .post(self.thread_url(thread_key, "turns"))
             .header(
@@ -175,9 +176,11 @@ impl BrainClient {
                 tool_token,
                 hands_token,
                 system_prompt,
-            })
-            .send()
-            .await?;
+            });
+        if let Some(traceparent) = traceparent {
+            request = request.header("traceparent", traceparent);
+        }
+        let response = request.send().await?;
         let response = ensure_success(response, "submit turn").await?;
         Ok(response.json().await?)
     }
@@ -616,6 +619,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -641,6 +645,7 @@ mod tests {
                 Some("token"),
                 None,
                 Some("Answer in French."),
+                None,
             )
             .await
             .unwrap();
@@ -676,6 +681,7 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
                 None,
                 None,
                 None,

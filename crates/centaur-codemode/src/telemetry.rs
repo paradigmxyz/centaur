@@ -62,6 +62,13 @@ impl TraceParent {
         })
     }
 
+    /// Attaches Centaur session and execution identifiers to exported spans.
+    pub fn with_session(mut self, thread_key: &str, execution_id: &str) -> Self {
+        self.thread_key = Some(thread_key.to_owned());
+        self.execution_id = Some(execution_id.to_owned());
+        self
+    }
+
     /// The parent for a CLI cell: the running turn's trace file, else a
     /// `TRACEPARENT` environment variable.
     pub fn for_cli() -> Option<Self> {
