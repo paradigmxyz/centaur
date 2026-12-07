@@ -90,7 +90,11 @@ spec:
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
 {{- range $name, $value := $executor.extraEnv }}
             - name: {{ $name }}
+{{- if kindIs "map" $value }}
+{{ toYaml $value | nindent 14 }}
+{{- else }}
               value: {{ $value | quote }}
+{{- end }}
 {{- end }}
           ports:
             - name: http
@@ -309,6 +313,17 @@ spec:
       ports:
         - protocol: TCP
           port: 7070
+{{- end }}
+{{- if .Values.networkPolicy.otlpEgress.enabled }}
+    # Export Code Mode cell/tool spans to the in-cluster OTLP collector
+    # (e.g. Laminar) without granting broader observabilityEgress.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "networkPolicy.otlpEgress.namespace is required when networkPolicy.otlpEgress.enabled" .Values.networkPolicy.otlpEgress.namespace | quote }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.otlpEgress.port }}
 {{- end }}
 ---
 # The tenancy iron-proxy injects principals' credentials: reachable from the

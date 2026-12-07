@@ -254,7 +254,8 @@ async fn exec(
     let trace = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
-        .and_then(TraceParent::parse);
+        .and_then(TraceParent::parse)
+        .map(|trace| trace.with_session(&turn.claims.thread_key, &turn.claims.execution_id));
     let response = state
         .engine
         .exec(ExecRequest {
