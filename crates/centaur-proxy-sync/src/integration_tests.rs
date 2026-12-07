@@ -1256,7 +1256,7 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
         .filter(|s| s["rules"][0]["host"] == "shared.example.com")
         .collect();
     assert_eq!(shared_secrets.len(), 1, "{shared_secrets:?}");
-    assert_eq!(shared_secrets[0]["source"]["value"], "value-user-shared");
+    assert_eq!(shared_secrets[0]["source"]["var"], "user-shared");
 
     let mut hosts = secret_hosts(&body);
     hosts.sort();
