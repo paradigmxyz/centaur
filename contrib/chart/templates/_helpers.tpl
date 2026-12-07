@@ -43,6 +43,20 @@ externalDatabase.podSelector (an in-cluster database) on externalDatabase.port.
 NetworkPolicy cannot match hostnames, so the ranges must cover every address
 the database endpoint can resolve to.
 */}}
+{{- define "centaur.otlpEgress" -}}
+- to:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ required "networkPolicy.otlpEgress.namespace is required when networkPolicy.otlpEgress.enabled" .Values.networkPolicy.otlpEgress.namespace | quote }}
+{{- with .Values.networkPolicy.otlpEgress.podSelector }}
+      podSelector:
+{{ toYaml . | indent 8 }}
+{{- end }}
+  ports:
+    - protocol: TCP
+      port: {{ .Values.networkPolicy.otlpEgress.port }}
+{{- end -}}
+
 {{- define "centaur.postgresEgress" -}}
 {{- $root := . -}}
 {{- if $root.Values.postgres.enabled -}}

@@ -9,7 +9,7 @@
 //! `CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS`, matching `harness-server`.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     env,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -29,6 +29,9 @@ const LAMINAR_METADATA_PREFIX: &str = "lmnr.association.properties.metadata.";
 const TRANSCRIPT_CAPTURE_ENV: &str = "CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS";
 const MAX_SPAN_IO_BYTES: usize = 60 * 1024;
 const TRUNCATION_SUFFIX: &str = "…[truncated]";
+const MAX_PENDING_TURNS: usize = 64;
+const MAX_ACTIVE_TOOLS: usize = 128;
+const MAX_FINISHED_TOOLS: usize = 1024;
 
 /// Fast substring pre-filter on raw nanocode log JSON so high-frequency token
 /// delta events are not parsed when only OTLP tracing needs them.
@@ -100,8 +103,22 @@ pub(crate) struct ThreadTracer {
 
 #[derive(Default)]
 struct TracerState {
-    pending: HashMap<String, PendingTurn>,
+    pending: VecDeque<(String, PendingTurn)>,
     active: HashMap<String, ActiveTurn>,
+}
+
+impl TracerState {
+    fn take_pending(&mut self, request_id: &str) -> Option<PendingTurn> {
+        let index = self.pending.iter().position(|(id, _)| id == request_id)?;
+        self.pending.remove(index).map(|(_, pending)| pending)
+    }
+
+    fn get_pending(&self, request_id: &str) -> Option<&PendingTurn> {
+        self.pending
+            .iter()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, pending)| pending)
+    }
 }
 
 struct PendingTurn {
@@ -174,13 +191,15 @@ impl ThreadTracer {
         }
     }
 
-    /// Records submission-time metadata for a newly accepted turn.
+    /// Records submission-time metadata before the turn is enqueued. Returns
+    /// `true` if a new pending entry was inserted (`false` when `request_id` is
+    /// already pending or active, e.g. on an idempotent retry).
     pub(crate) fn register_submission(
         &self,
         request_id: &str,
         traceparent: Option<&str>,
         input: &str,
-    ) {
+    ) -> bool {
         let traceparent = traceparent
             .filter(|value| parse_traceparent(value).is_some())
             .map(|value| value.trim().to_owned());
@@ -192,9 +211,25 @@ impl ThreadTracer {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active.contains_key(request_id) || state.get_pending(request_id).is_some() {
+            return false;
+        }
+        while state.pending.len() >= MAX_PENDING_TURNS {
+            state.pending.pop_front();
+        }
         state
             .pending
-            .insert(request_id.to_owned(), PendingTurn { traceparent, input });
+            .push_back((request_id.to_owned(), PendingTurn { traceparent, input }));
+        true
+    }
+
+    /// Removes a pending entry when a pre-registered submission is not accepted.
+    pub(crate) fn cancel_submission(&self, request_id: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.take_pending(request_id);
     }
 
     /// Returns the W3C `traceparent` for an outbound call (e.g. Code Mode
@@ -214,8 +249,7 @@ impl ThreadTracer {
             return Some(turn.traceparent.clone());
         }
         state
-            .pending
-            .get(request_id)
+            .get_pending(request_id)
             .and_then(|pending| pending.traceparent.clone())
     }
 
@@ -235,14 +269,16 @@ impl ThreadTracer {
             }
             Some("result") => {
                 let status = body["status"].as_str().unwrap_or_default();
-                if status == "cancelled" && body["steered"] == true {
-                    // Steered input folded into the running turn; not a separate execution.
-                    return;
-                }
                 let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if status == "cancelled" && body["steered"] == true {
+                    // Steered input folded into the running turn; drop any
+                    // pending metadata without ending an active turn span.
+                    state.take_pending(request_id);
+                    return;
+                }
                 self.finish_turn(&mut state, request_id, status, body, at);
             }
             _ if body["source"] == "agent" => {
@@ -302,7 +338,7 @@ impl ThreadTracer {
         at: SystemTime,
     ) -> &'a mut ActiveTurn {
         if !state.active.contains_key(request_id) {
-            let pending = state.pending.remove(request_id);
+            let pending = state.take_pending(request_id);
             let parent_context = pending
                 .as_ref()
                 .and_then(|p| p.traceparent.as_deref())
@@ -358,7 +394,7 @@ impl ThreadTracer {
         at: SystemTime,
     ) {
         let Some(mut turn) = state.active.remove(request_id) else {
-            state.pending.remove(request_id);
+            state.take_pending(request_id);
             return;
         };
         let normalized_status = match status {
@@ -538,7 +574,10 @@ impl ThreadTracer {
         let tool_name = payload["tool"].as_str().unwrap_or("tool");
         let common = self.common_attributes(request_id);
         let turn = self.ensure_turn_started(state, request_id, at);
-        if turn.finished_tools.contains(call_id) || turn.tools.contains_key(call_id) {
+        if turn.finished_tools.contains(call_id)
+            || turn.tools.contains_key(call_id)
+            || turn.tools.len() >= MAX_ACTIVE_TOOLS
+        {
             return;
         }
         let span = self.build_tool_span(&turn.context, common, tool_name, call_id, at);
@@ -564,8 +603,11 @@ impl ThreadTracer {
         };
         let common = self.common_attributes(request_id);
         let turn = self.ensure_turn_started(state, request_id, at);
-        if !turn.finished_tools.insert(call_id.to_owned()) {
+        if turn.finished_tools.contains(call_id) {
             return;
+        }
+        if turn.finished_tools.len() < MAX_FINISHED_TOOLS {
+            turn.finished_tools.insert(call_id.to_owned());
         }
         if let Some(mut tool) = turn.tools.remove(call_id) {
             finish_tool_span(&mut tool.span, status, Some(at));
@@ -1043,5 +1085,40 @@ mod tests {
         assert!(needs_event(
             r#"{"source":"agent","event":{"type":"tool.result","payload":{}}}"#
         ));
+    }
+
+    #[test]
+    fn steered_results_and_capacity_bounds_prevent_pending_leaks() {
+        let (_exporter, _provider, tracer) = test_tracer(true);
+        let tp = "00-0123456789abcdef0123456789abcdef-1111111111111111-01";
+        assert!(tracer.register_submission("steer_1", Some(tp), "follow up"));
+        // Duplicate registration for the same request id is ignored.
+        assert!(!tracer.register_submission("steer_1", None, "different"));
+        assert_eq!(tracer.traceparent("steer_1", None).as_deref(), Some(tp));
+
+        // Steered cancellation drops pending metadata.
+        tracer.observe_event(
+            Some("steer_1"),
+            1_700_000_000_000,
+            &json!({"type": "result", "status": "cancelled", "steered": true}),
+        );
+        assert!(tracer.traceparent("steer_1", None).is_none());
+
+        // Cancel removes rejected submissions.
+        assert!(tracer.register_submission("rejected_1", Some(tp), "nope"));
+        tracer.cancel_submission("rejected_1");
+        assert!(tracer.traceparent("rejected_1", None).is_none());
+
+        // Pending map is bounded at MAX_PENDING_TURNS (FIFO eviction).
+        for idx in 0..=(MAX_PENDING_TURNS + 5) {
+            tracer.register_submission(&format!("q_{idx}"), Some(tp), "queued");
+        }
+        assert!(tracer.traceparent("q_0", None).is_none());
+        assert_eq!(
+            tracer
+                .traceparent(&format!("q_{}", MAX_PENDING_TURNS + 5), None)
+                .as_deref(),
+            Some(tp)
+        );
     }
 }

@@ -1271,15 +1271,19 @@ networkPolicy:
   # on clusters whose API server endpoint already listens on 443.
   apiServerPort: 6443
   # Egress to an in-cluster OTLP trace collector (e.g. Laminar) in another
-  # namespace. The policy selects only pods labeled
-  # centaur.ai/observability-enabled=true, matching observabilityEgress. api-rs
-  # and brain always receive that label; sandboxes and proxy pods receive it
-  # only when their principal has observability enabled. The collector's own
-  # namespace must also admit ingress from this namespace's pods.
+  # namespace. The shared policy selects pods labeled
+  # centaur.ai/observability-enabled=true (api-rs, plus sandboxes/proxies when
+  # their principal has observability enabled); brain and codemode-executor
+  # receive OTLP-only egress on their own NetworkPolicies without broader
+  # observabilityEgress. The collector's own namespace must also admit ingress
+  # from this namespace's pods.
   otlpEgress:
     enabled: false
     # kubernetes.io/metadata.name of the collector's namespace, e.g. "laminar".
     namespace: ""
+    # Optional Kubernetes podSelector (e.g. matchLabels) within the collector
+    # namespace to restrict egress to the collector pods.
+    podSelector: {}
     port: 8000
   # Egress to observability backends such as VictoriaLogs or VictoriaMetrics.
   # This policy selects only pods labeled centaur.ai/observability-enabled=true.

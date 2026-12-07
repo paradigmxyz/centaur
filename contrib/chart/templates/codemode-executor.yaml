@@ -317,13 +317,7 @@ spec:
 {{- if .Values.networkPolicy.otlpEgress.enabled }}
     # Export Code Mode cell/tool spans to the in-cluster OTLP collector
     # (e.g. Laminar) without granting broader observabilityEgress.
-    - to:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: {{ required "networkPolicy.otlpEgress.namespace is required when networkPolicy.otlpEgress.enabled" .Values.networkPolicy.otlpEgress.namespace | quote }}
-      ports:
-        - protocol: TCP
-          port: {{ .Values.networkPolicy.otlpEgress.port }}
+    {{- include "centaur.otlpEgress" . | nindent 4 }}
 {{- end }}
 ---
 # The tenancy iron-proxy injects principals' credentials: reachable from the

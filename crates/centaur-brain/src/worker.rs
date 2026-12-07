@@ -396,19 +396,18 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                traceparent,
+                &turn.goal_text,
             )
             .await?;
-        if outcome.created {
-            if let Some(tracer) = &thread.tracer {
-                tracer.register_submission(request_id, traceparent, &turn.goal_text);
-            }
-            if let Some(tx) = &self.activity_events {
-                let _ = tx.try_send(ActivityInput::turn_goal(
-                    thread.session_id.clone(),
-                    request_id.to_owned(),
-                    &turn.goal_text,
-                ));
-            }
+        if outcome.created
+            && let Some(tx) = &self.activity_events
+        {
+            let _ = tx.try_send(ActivityInput::turn_goal(
+                thread.session_id.clone(),
+                request_id.to_owned(),
+                &turn.goal_text,
+            ));
         }
         thread.drive();
         Ok(outcome)
@@ -594,6 +593,7 @@ impl Brain {
 }
 
 impl Thread {
+    #[allow(clippy::too_many_arguments)]
     async fn submit(
         &self,
         request_id: &str,
@@ -602,6 +602,8 @@ impl Thread {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        traceparent: Option<&str>,
+        goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
@@ -621,18 +623,31 @@ impl Thread {
             hand: None,
             metadata: to_raw_value(&metadata).map_err(|error| internal(&error))?,
         };
-        let submitted = self
-            .inbox
-            .log()
-            .submit(&submission)
-            .await
-            .map_err(|error| internal(&error))?;
+        // Register trace metadata before enqueuing so an already-driving thread
+        // never observes `running` before `traceparent` / input are recorded.
+        let registered_trace = self
+            .tracer
+            .as_deref()
+            .is_some_and(|tracer| tracer.register_submission(request_id, traceparent, goal_text));
+        let cancel_trace = || {
+            if registered_trace && let Some(tracer) = &self.tracer {
+                tracer.cancel_submission(request_id);
+            }
+        };
+        let submitted = match self.inbox.log().submit(&submission).await {
+            Ok(submitted) => submitted,
+            Err(error) => {
+                cancel_trace();
+                return Err(internal(&error));
+            }
+        };
         let record = match submitted {
             Submitted::Accepted { record, event } => {
                 self.wake(event.seq);
                 record
             }
             Submitted::Existing(record) => {
+                cancel_trace();
                 return Ok(SubmitOutcome {
                     status: record.state.as_str(),
                     created: false,
@@ -642,11 +657,13 @@ impl Thread {
                 });
             }
             Submitted::Conflict(_) => {
+                cancel_trace();
                 return Err(SubmitError::Conflict(format!(
                     "request {request_id} was already submitted with different input"
                 )));
             }
             Submitted::TooLarge { bytes, limit } => {
+                cancel_trace();
                 return Err(SubmitError::BadRequest(format!(
                     "the turn is {bytes} bytes; the limit is {limit}"
                 )));
