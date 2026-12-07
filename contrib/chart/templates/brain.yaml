@@ -154,12 +154,6 @@ spec:
               value: {{ .Values.apiRs.activitySummary.maxOutputTokens | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT
               value: {{ .Values.apiRs.activitySummary.reasoningEffort | default "" | quote }}
-            - name: SESSION_PROGRESS_UPDATE_ENABLED
-              value: {{ .Values.apiRs.activitySummary.progressUpdates.enabled | quote }}
-            - name: SESSION_PROGRESS_UPDATE_AFTER_SECS
-              value: {{ .Values.apiRs.activitySummary.progressUpdates.afterSecs | quote }}
-            - name: SESSION_PROGRESS_UPDATE_INTERVAL_SECS
-              value: {{ .Values.apiRs.activitySummary.progressUpdates.intervalSecs | quote }}
 {{- end }}
             - name: RUST_LOG
               value: info
