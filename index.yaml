@@ -3,6 +3,27 @@ entries:
   centaur:
   - apiVersion: v2
     appVersion: 0.1.0
+    created: "2026-12-07T20:58:24.566887787Z"
+    dependencies:
+    - alias: onepasswordConnect
+      condition: onepasswordConnect.connect.create
+      name: connect
+      repository: https://1password.github.io/connect-helm-charts
+      version: 2.4.1
+    - alias: agentSandbox
+      condition: agentSandbox.enabled
+      name: agent-sandbox
+      repository: ""
+      version: 0.1.4
+    description: Helm chart for the trusted Centaur control plane
+    digest: 477ac4c02cf98d54adf260f1e11cfd762a2c38e7b9c73bed569ca33c3f4c7916
+    name: centaur
+    type: application
+    urls:
+    - https://github.com/paradigmxyz/centaur/releases/download/centaur-0.1.243/centaur-0.1.243.tgz
+    version: 0.1.243
+  - apiVersion: v2
+    appVersion: 0.1.0
     created: "2026-12-07T04:11:56.803023822Z"
     dependencies:
     - alias: onepasswordConnect
@@ -3881,4 +3902,4 @@ entries:
     urls:
     - https://paradigmxyz.github.io/centaur/centaur-0.1.38.tgz
     version: 0.1.38
-generated: "2026-12-07T04:11:56.803248635Z"
+generated: "2026-12-07T20:58:24.567290448Z"
