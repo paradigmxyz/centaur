@@ -652,16 +652,82 @@ async fn create_or_get_session(
                     ));
                 }
                 bot_model = admitted.bot.model.clone();
-                runtime
-                    .create_or_get_session_with_principal(
-                        &thread_key,
-                        HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
-                        None,
-                        request.metadata,
-                        on_harness_conflict,
-                        Some(admitted.principal_foreign_id()),
-                    )
-                    .await?
+                if thread_key.is_slack_dm() {
+                    // Preserve the existing principal binding on pre-existing
+                    // named-bot DM sessions (for example, threads created
+                    // before user-DM binding or before a preapproval change) so
+                    // follow-up turns never hit PrincipalConflict.
+                    let existing_principal = match runtime.session(&thread_key).await {
+                        Ok(session) => session.iron_control_principal,
+                        Err(SessionRuntimeError::Store(SessionStoreError::NotFound { .. })) => None,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if let Some(bound) = existing_principal.as_deref() {
+                        runtime
+                            .create_or_get_session_with_principal(
+                                &thread_key,
+                                HarnessSelection::Explicit(
+                                    centaur_session_core::HarnessType::Nanocode,
+                                ),
+                                None,
+                                request.metadata,
+                                on_harness_conflict,
+                                Some(bound),
+                            )
+                            .await?
+                    } else {
+                        // In a new 1:1 DM with a named Slack bot, bind the
+                        // session to the user's `slack_dm` principal so user
+                        // permissions come first and the bot's principal layers
+                        // underneath at turn time. Fall back to the bot's own
+                        // principal when preapproved-only admission rejects an
+                        // unapproved DM principal or when DM identity metadata
+                        // is unavailable (e.g. Slack Connect / unverified team).
+                        match runtime
+                            .create_or_get_admitted_session(
+                                &thread_key,
+                                HarnessSelection::Explicit(
+                                    centaur_session_core::HarnessType::Nanocode,
+                                ),
+                                None,
+                                request.metadata.clone(),
+                                on_harness_conflict,
+                            )
+                            .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(SessionRuntimeError::IronControl(
+                                centaur_iron_control::IronControlError::SessionPrincipalNotPreapproved { .. }
+                                | centaur_iron_control::IronControlError::PrincipalDerivation(_),
+                            )) => {
+                                runtime
+                                    .create_or_get_session_with_principal(
+                                        &thread_key,
+                                        HarnessSelection::Explicit(
+                                            centaur_session_core::HarnessType::Nanocode,
+                                        ),
+                                        None,
+                                        request.metadata,
+                                        on_harness_conflict,
+                                        Some(admitted.principal_foreign_id()),
+                                    )
+                                    .await?
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                } else {
+                    runtime
+                        .create_or_get_session_with_principal(
+                            &thread_key,
+                            HarnessSelection::Explicit(centaur_session_core::HarnessType::Nanocode),
+                            None,
+                            request.metadata,
+                            on_harness_conflict,
+                            Some(admitted.principal_foreign_id()),
+                        )
+                        .await?
+                }
             }
             None => {
                 runtime

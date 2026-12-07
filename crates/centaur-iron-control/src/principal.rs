@@ -367,6 +367,15 @@ fn parse_slack_segments(thread_key: &str) -> (Option<&str>, Option<&str>) {
     else {
         return (None, None);
     };
+    // Skip `bot:<slug>:` on named Slack bot keys so a bot slug can never be
+    // mistaken for a Slack team or conversation ID.
+    let rest = match rest.strip_prefix("bot:") {
+        Some(after_bot) => after_bot
+            .split_once(':')
+            .map(|(_, tail)| tail)
+            .unwrap_or(""),
+        None => rest,
+    };
     let mut team = None;
     let mut conversation = None;
     // Slack object ids are always uppercase, so match case-sensitively: a
@@ -482,6 +491,21 @@ mod tests {
         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
         assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
         assert!(principal.labels.is_empty());
+    }
+
+    #[test]
+    fn named_bot_dm_keys_on_the_user_and_ignores_bot_slug() {
+        let principal = derive_principal_with_slack_team(
+            "slack:bot:Cbot:D0420:1780000000.0001",
+            Some("U07ABC"),
+            Some("T123"),
+            Some("Alice"),
+        );
+        assert_eq!(principal.foreign_id, "slack-user-t123-u07abc");
+        assert_eq!(principal.name, "Slack DM @Alice");
+        assert_eq!(principal.slack_user_id.as_deref(), Some("U07ABC"));
+        assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
+        assert_eq!(principal.kind.as_deref(), Some("slack_dm"));
     }
 
     #[test]

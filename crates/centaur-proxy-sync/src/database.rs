@@ -9,7 +9,7 @@ use crate::{ApiError, models::ProxyRecord, tokens::CODEMODE_SANDBOX_ID};
 /// `{principal}` is the SQL expression for the principal id, so the same
 /// definition serves a proxy (`p.principal_id`) and a principal without one
 /// (`pr.id`).
-fn principal_fields(principal: &str) -> String {
+fn principal_fields(principal: &str, fallback_clause: &str) -> String {
     format!(
         "pr.sync_config_cache_version AS principal_cache_version, \
          to_jsonb(pr) AS principal, u.email AS console_user_email, u.id AS console_user_id, \
@@ -31,6 +31,7 @@ fn principal_fields(principal: &str) -> String {
                  FROM slack_channel_permissions permissions \
                  WHERE permissions.principal_id = {principal} \
                     OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = {principal}) \
+                    {fallback_clause} \
                  GROUP BY permissions.channel_id \
                  HAVING bool_or(permissions.history_enabled) \
              ) effective \
@@ -52,7 +53,7 @@ pub(crate) async fn load_proxy(
          LEFT JOIN principals pr ON pr.id = p.principal_id \
          LEFT JOIN users u ON u.id = pr.console_user_id \
          WHERE p.bearer_token_hash = $1",
-        fields = principal_fields("p.principal_id"),
+        fields = principal_fields("p.principal_id", ""),
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(token_hash)
@@ -65,7 +66,9 @@ pub(crate) async fn load_proxy(
             name: row.get("name"),
             labels: row.get("labels"),
             principal_id: row.get("principal_id"),
+            fallback_principal_id: None,
             requester_principal_id: row.get("requester_principal_id"),
+            suppress_console_delegate: false,
             principal_assigned_at: row.get("principal_assigned_at"),
             requester_principal_assigned_at: row.get("requester_principal_assigned_at"),
             principal_cache_version: None,
@@ -89,27 +92,36 @@ pub(crate) async fn load_proxy(
 pub(crate) async fn load_principal_record(
     pool: &PgPool,
     principal_id: i64,
+    fallback_principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
+    suppress_console_delegate: bool,
 ) -> Result<Option<ProxyRecord>, ApiError> {
+    let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
+    let fallback_clause = "OR ($2::bigint IS NOT NULL AND (permissions.principal_id = $2         OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2)))";
     let sql = format!(
-        "SELECT {fields} \
+        "SELECT {fields}, fb.id AS resolved_fallback_principal_id \
          FROM principals pr \
          LEFT JOIN users u ON u.id = pr.console_user_id \
+         LEFT JOIN principals fb ON fb.id = $2 \
          WHERE pr.id = $1",
-        fields = principal_fields("pr.id"),
+        fields = principal_fields("pr.id", fallback_clause),
     );
     let row = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(principal_id)
+        .bind(fallback_principal_id)
         .fetch_optional(pool)
         .await
         .map_err(centaur_console_db::Error::Database)?;
     Ok(row.map(|row| {
+        let resolved_fallback_principal_id: Option<i64> = row.get("resolved_fallback_principal_id");
         let mut record = ProxyRecord {
             id: 0,
             name: CODEMODE_SANDBOX_ID.to_owned(),
             labels: json!({}),
             principal_id: Some(principal_id),
+            fallback_principal_id: resolved_fallback_principal_id,
             requester_principal_id,
+            suppress_console_delegate,
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,

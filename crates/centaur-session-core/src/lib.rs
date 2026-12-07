@@ -366,6 +366,15 @@ impl ThreadKey {
         let slug = rest.split(':').next()?.trim();
         (!slug.is_empty()).then_some(slug)
     }
+
+    /// Whether this thread key addresses a Slack 1:1 direct message (`D...`).
+    pub fn is_slack_dm(&self) -> bool {
+        matches!(
+            self.chat_destination(),
+            Some(ChatDestination::Slack { ref channel_id, .. })
+                if channel_id.starts_with('D')
+        )
+    }
 }
 
 /// Slack conversation ids start with `C` (channel), `D` (DM), or `G` (group).
@@ -825,6 +834,42 @@ mod tests {
         assert!(slack_dm.contains("Slack DM"));
         assert!(slack_dm.contains("D123"));
         assert!(slack_dm.contains("use direct (`*-direct`) methods"));
+
+        assert!(
+            ThreadKey::parse("slack:D123:123.456")
+                .unwrap()
+                .is_slack_dm()
+        );
+        assert!(
+            ThreadKey::parse("slack:T1:D123:123.456")
+                .unwrap()
+                .is_slack_dm()
+        );
+        assert!(
+            ThreadKey::parse("slack:bot:ea:D123:123.456")
+                .unwrap()
+                .is_slack_dm()
+        );
+        assert!(
+            ThreadKey::parse("slack:bot:ea:T1:D123:123.456")
+                .unwrap()
+                .is_slack_dm()
+        );
+        assert!(
+            !ThreadKey::parse("slack:bot:ea:C123:123.456")
+                .unwrap()
+                .is_slack_dm()
+        );
+        assert!(
+            !ThreadKey::parse("slack:C123:123.456")
+                .unwrap()
+                .is_slack_dm()
+        );
+        assert!(
+            !ThreadKey::parse("discord:111:222:333")
+                .unwrap()
+                .is_slack_dm()
+        );
 
         let discord = ThreadKey::parse("discord:111:222:333")
             .unwrap()

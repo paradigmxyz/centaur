@@ -529,6 +529,7 @@ mod tests {
         fn token(&self, thread_key: &str, issued_at: i64) -> (String, i64) {
             let grant = TurnGrant {
                 principal: "prn_channel".into(),
+                fallback_principal: None,
                 requester: None,
                 thread_key: thread_key.into(),
                 execution_id: "exe_1".into(),
@@ -588,6 +589,7 @@ mod tests {
         let signer = TurnTokenSigner::from_pem(private.as_bytes()).unwrap();
         let grant = TurnGrant {
             principal: "prn_channel".into(),
+            fallback_principal: None,
             requester: Some("prn_user".into()),
             thread_key: "slack:T:C:1".into(),
             execution_id: "exe_1".into(),
@@ -650,6 +652,7 @@ mod tests {
             .sign(
                 &TurnGrant {
                     principal: "prn_channel".into(),
+                    fallback_principal: None,
                     requester: None,
                     thread_key: "slack:T:C:1".into(),
                     execution_id: "exe_1".into(),

@@ -30,6 +30,13 @@ pub(crate) async fn tenant_config(
     let Some(principal_id) = decode_oid("prn", claims.principal()) else {
         return Err(ApiError::not_found("unknown principal"));
     };
+    let fallback_principal_id = match claims.fallback_principal.as_deref() {
+        Some(fallback) => Some(
+            decode_oid("prn", fallback)
+                .ok_or_else(|| ApiError::not_found("unknown fallback principal"))?,
+        ),
+        None => None,
+    };
     let requester_principal_id = match claims.requester.as_deref() {
         Some(requester) => Some(
             decode_oid("prn", requester)
@@ -37,8 +44,15 @@ pub(crate) async fn tenant_config(
         ),
         None => None,
     };
-    let Some(record) =
-        load_principal_record(&state.pool, principal_id, requester_principal_id).await?
+    let suppress_console_delegate = claims.thread_key.starts_with("slack:bot:");
+    let Some(record) = load_principal_record(
+        &state.pool,
+        principal_id,
+        fallback_principal_id,
+        requester_principal_id,
+        suppress_console_delegate,
+    )
+    .await?
     else {
         return Err(ApiError::not_found("unknown principal"));
     };

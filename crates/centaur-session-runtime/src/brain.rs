@@ -348,6 +348,9 @@ pub trait SystemPromptSource: Send + Sync {
 /// Runtime overrides configured for a named Slack bot in Console.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BotBrainConfig {
+    /// The bot's own principal OID (`prn_...`), layered as a fallback below the
+    /// user's `slack_dm` principal on named-bot DM turns.
+    pub principal_id: Option<String>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,
     pub thinking_level: Option<String>,

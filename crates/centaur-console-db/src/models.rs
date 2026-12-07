@@ -33,6 +33,7 @@ impl CredentialKind {
 pub struct Credential {
     pub kind: CredentialKind,
     pub id: i64,
+    pub tier: i32,
     pub priority: i32,
     pub data: CredentialData,
     pub sources: Vec<SecretSource>,

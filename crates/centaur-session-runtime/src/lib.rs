@@ -922,6 +922,15 @@ impl SessionRuntime {
         &self,
         principal_id: &str,
     ) -> Result<ToolHostCallPolicy, SessionRuntimeError> {
+        self.resolve_tool_host_call_policy_with_fallback(principal_id, None)
+            .await
+    }
+
+    async fn resolve_tool_host_call_policy_with_fallback(
+        &self,
+        principal_id: &str,
+        fallback_principal_id: Option<&str>,
+    ) -> Result<ToolHostCallPolicy, SessionRuntimeError> {
         let principal_id = principal_id.trim();
         if principal_id.is_empty() {
             return Err(SessionRuntimeError::BadRequest(
@@ -932,9 +941,29 @@ impl SessionRuntime {
         let harness = self.default_harness();
         let spec =
             (self.sandbox_runtime.spec_factory)(&thread_key, "mcp-tool-catalog", &harness, None);
-        let capabilities = self
+        let primary_caps = self
             .resolve_sandbox_capabilities(Some(principal_id))
             .await?;
+        let capabilities = match fallback_principal_id
+            .map(str::trim)
+            .filter(|fb| !fb.is_empty() && *fb != principal_id)
+        {
+            Some(fallback_id) => match self.resolve_sandbox_capabilities(Some(fallback_id)).await {
+                Ok(fallback_caps) => union_sandbox_capabilities(primary_caps, fallback_caps),
+                Err(error) => {
+                    warn!(
+                        component = COMPONENT_SESSION_RUNTIME,
+                        event = "session_fallback_capabilities_load_failed",
+                        principal_id = principal_id,
+                        fallback_principal_id = fallback_id,
+                        %error,
+                        "failed to load fallback principal capabilities; continuing with primary only"
+                    );
+                    primary_caps
+                }
+            },
+            None => primary_caps,
+        };
         Ok(ToolHostCallPolicy {
             principal_id: principal_id.to_owned(),
             tool_filter: tool_host_tool_filter_from_spec(spec, &capabilities),
@@ -2305,8 +2334,30 @@ impl SessionRuntime {
             &line,
         );
         let input_line = brain_input_line(&line)?;
+        // On a 1:1 DM with a named Slack bot, the session's primary principal is
+        // the user's `slack_dm` principal and the bot's principal layers below
+        // as a fallback so the union of both applies with the user taking precedence.
+        let fallback_principal = if thread_key.is_slack_dm() {
+            resolved_bot
+                .as_ref()
+                .filter(|(_, pinned)| *pinned)
+                .and_then(|(bot, _)| bot.principal_id.as_deref())
+                .map(str::trim)
+                .filter(|fb| {
+                    !fb.is_empty()
+                        && session.iron_control_principal.as_deref().map(str::trim) != Some(*fb)
+                })
+        } else {
+            None
+        };
         let grant = self
-            .brain_tool_token(thread_key, session, &request_id, input.metadata.as_ref())
+            .brain_tool_token(
+                thread_key,
+                session,
+                &request_id,
+                input.metadata.as_ref(),
+                fallback_principal,
+            )
             .await;
         let hands_token = self.brain_hands_token(thread_key, session, &request_id);
         let system_prompt = self
@@ -2488,6 +2539,7 @@ impl SessionRuntime {
         session: &Session,
         execution_id: &str,
         metadata: Option<&Value>,
+        fallback_principal: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -2495,7 +2547,13 @@ impl SessionRuntime {
             .as_deref()
             .map(str::trim)
             .filter(|principal| !principal.is_empty())?;
-        let policy = match self.resolve_tool_host_call_policy(principal).await {
+        let fallback_principal = fallback_principal
+            .map(str::trim)
+            .filter(|fb| !fb.is_empty() && *fb != principal);
+        let policy = match self
+            .resolve_tool_host_call_policy_with_fallback(principal, fallback_principal)
+            .await
+        {
             Ok(policy) => policy,
             Err(error) => {
                 warn!(
@@ -2512,6 +2570,7 @@ impl SessionRuntime {
         let requester = self.resolve_requester_principal(thread_key, metadata).await;
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            fallback_principal: fallback_principal.map(ToOwned::to_owned),
             requester,
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
@@ -2557,6 +2616,7 @@ impl SessionRuntime {
             .filter(|principal| !principal.is_empty())?;
         let grant = TurnGrant {
             principal: principal.to_owned(),
+            fallback_principal: None,
             requester: None,
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
@@ -6361,6 +6421,27 @@ fn sandbox_capabilities_from_principal(
     }
 }
 
+fn union_sandbox_capabilities(
+    primary: SessionSandboxCapabilities,
+    fallback: SessionSandboxCapabilities,
+) -> SessionSandboxCapabilities {
+    let repo_cache = match (primary.repo_cache, fallback.repo_cache) {
+        (SessionRepoCacheAccess::All, _) | (_, SessionRepoCacheAccess::All) => {
+            SessionRepoCacheAccess::All
+        }
+        (SessionRepoCacheAccess::Public, _) | (_, SessionRepoCacheAccess::Public) => {
+            SessionRepoCacheAccess::Public
+        }
+        (SessionRepoCacheAccess::None, SessionRepoCacheAccess::None) => {
+            SessionRepoCacheAccess::None
+        }
+    };
+    SessionSandboxCapabilities {
+        repo_cache,
+        observability_enabled: primary.observability_enabled || fallback.observability_enabled,
+    }
+}
+
 fn apply_sandbox_capabilities(spec: &mut SandboxSpec, capabilities: &SessionSandboxCapabilities) {
     spec.capabilities = BackendSandboxCapabilities {
         repo_cache: match capabilities.repo_cache {
@@ -8503,6 +8584,7 @@ mod tests {
 
             async fn bot_config(&self, bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
                 Ok((bot_slug == "ea").then(|| BotBrainConfig {
+                    principal_id: Some("prn_bot_ea".to_owned()),
                     system_prompt: Some("You are the EA bot.".to_owned()),
                     model: Some("claude-opus-5-5".to_owned()),
                     thinking_level: Some("high".to_owned()),
@@ -8549,6 +8631,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nanocode_named_bot_dm_layers_bot_as_fallback_principal() {
+        use centaur_codemode_protocol::token::{TurnTokenSigner, TurnTokenVerifier, testing};
+
+        struct BotPrompts;
+
+        #[async_trait::async_trait]
+        impl SystemPromptSource for BotPrompts {
+            async fn system_prompt(&self) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+
+            async fn bot_config(&self, bot_slug: &str) -> Result<Option<BotBrainConfig>, String> {
+                Ok((bot_slug == "ea").then(|| BotBrainConfig {
+                    principal_id: Some("prn_bot_ea".to_owned()),
+                    system_prompt: Some("You are the EA bot.".to_owned()),
+                    model: None,
+                    thinking_level: None,
+                }))
+            }
+        }
+
+        let (private, public) = testing::pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private.as_bytes()).unwrap());
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).unwrap();
+
+        let fake_brain = crate::fake_brain::FakeBrain::start().await;
+        let brain = BrainClient::new(fake_brain.url(), fake_brain.signer()).unwrap();
+        let runtime = nanocode_test_runtime(&brain)
+            .with_codemode_token_signer(Some(signer))
+            .with_system_prompt_source(Some(Arc::new(BotPrompts)));
+
+        // DM with named bot -> user's slack_dm principal is primary, bot is fallback.
+        let dm_key = ThreadKey::try_from("slack:bot:ea:T1:D123:1700.1".to_owned()).unwrap();
+        let mut dm_session = nanocode_test_session(&dm_key);
+        dm_session.iron_control_principal = Some("prn_user_dm".to_owned());
+        runtime
+            .submit_brain_turn(&brain, &dm_key, &dm_session, nanocode_turn_input(None))
+            .await
+            .expect("submit dm turn");
+
+        // Channel with named bot -> no fallback principal.
+        let ch_key = ThreadKey::try_from("slack:bot:ea:T1:C123:1700.1".to_owned()).unwrap();
+        let mut ch_session = nanocode_test_session(&ch_key);
+        ch_session.iron_control_principal = Some("prn_bot_ea".to_owned());
+        runtime
+            .submit_brain_turn(&brain, &ch_key, &ch_session, nanocode_turn_input(None))
+            .await
+            .expect("submit channel turn");
+
+        // DM where session principal is already the bot principal -> deduplicated to None.
+        let dm_bot_only_key =
+            ThreadKey::try_from("slack:bot:ea:T1:D999:1700.1".to_owned()).unwrap();
+        let mut dm_bot_only = nanocode_test_session(&dm_bot_only_key);
+        dm_bot_only.iron_control_principal = Some("prn_bot_ea".to_owned());
+        runtime
+            .submit_brain_turn(
+                &brain,
+                &dm_bot_only_key,
+                &dm_bot_only,
+                nanocode_turn_input(None),
+            )
+            .await
+            .expect("submit bot-only dm turn");
+
+        let turns = fake_brain.recorded_turns();
+        assert_eq!(turns.len(), 3);
+
+        let dm_claims = verifier
+            .verify(turns[0].body["tool_token"].as_str().expect("dm token"))
+            .expect("verify dm token");
+        assert_eq!(dm_claims.principal(), "prn_user_dm");
+        assert_eq!(dm_claims.fallback_principal.as_deref(), Some("prn_bot_ea"));
+
+        let ch_claims = verifier
+            .verify(turns[1].body["tool_token"].as_str().expect("channel token"))
+            .expect("verify channel token");
+        assert_eq!(ch_claims.principal(), "prn_bot_ea");
+        assert_eq!(ch_claims.fallback_principal, None);
+
+        let bot_only_claims = verifier
+            .verify(
+                turns[2].body["tool_token"]
+                    .as_str()
+                    .expect("bot-only token"),
+            )
+            .expect("verify bot-only token");
+        assert_eq!(bot_only_claims.principal(), "prn_bot_ea");
+        assert_eq!(bot_only_claims.fallback_principal, None);
+    }
+
+    #[tokio::test]
     async fn nanocode_principal_default_bot_fills_defaults_without_overriding_caller_model() {
         struct DefaultBotPrompts;
 
@@ -8563,6 +8736,7 @@ mod tests {
                 principal_id: &str,
             ) -> Result<Option<BotBrainConfig>, String> {
                 Ok((principal_id == "prn_test123").then(|| BotBrainConfig {
+                    principal_id: None,
                     system_prompt: Some("You are the Eng persona.".to_owned()),
                     model: Some("claude-sonnet-5-5".to_owned()),
                     thinking_level: Some("medium".to_owned()),

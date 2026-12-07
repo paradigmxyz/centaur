@@ -58,9 +58,16 @@ pub async fn build_config(
     pool: &PgPool,
     values: SecretValues<'_>,
     subject: &Subject<'_>,
+    fallback_principal_id: Option<i64>,
     requester_id: Option<i64>,
 ) -> Result<Config> {
-    let loaded = load_credentials(pool, subject.principal_id, requester_id).await?;
+    let loaded = load_credentials(
+        pool,
+        subject.principal_id,
+        fallback_principal_id,
+        requester_id,
+    )
+    .await?;
     let mut credentials = Vec::with_capacity(loaded.len());
     for credential in loaded {
         let deliverable = if credential.kind == CredentialKind::Static {
