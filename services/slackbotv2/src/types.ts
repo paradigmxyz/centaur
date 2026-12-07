@@ -150,8 +150,8 @@ export type SlackbotV2Options = {
   assistantStatus?: string
   /**
    * When enabled, session.activity_summary events update Slack's assistant
-   * status and render alongside Thinking reasoning blocks in Slack's timeline
-   * card instead of individual raw tool tasks.
+   * status and a single compact task block in Slack's timeline instead of
+   * raw reasoning or individual tool tasks.
    */
   activitySummaryStatusEnabled?: boolean
   /** Join public channels after Slack channel_created events. */
