@@ -82,6 +82,8 @@ pub struct Config {
     pub tracer: Option<SdkTracer>,
     /// Whether to include user prompt and assistant answer text on turn spans.
     pub capture_transcripts: bool,
+    /// Whether to include bounded tool call arguments on tool spans.
+    pub capture_tool_traces: bool,
 }
 
 /// A Centaur thread and the nanocode session that holds it.
@@ -197,6 +199,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         activity_events: config.activity_events,
         tracer: config.tracer,
         capture_transcripts: config.capture_transcripts,
+        capture_tool_traces: config.capture_tool_traces,
         threads: Default::default(),
         opening: Default::default(),
         opened: watch::channel(0).0,
@@ -236,6 +239,7 @@ struct Brain {
     activity_events: Option<mpsc::Sender<ActivityInput>>,
     tracer: Option<SdkTracer>,
     capture_transcripts: bool,
+    capture_tool_traces: bool,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
     /// Serializes opening, so a thread is opened once.
     opening: tokio::sync::Mutex<()>,
@@ -512,6 +516,7 @@ impl Brain {
                 session_model.backend.as_str(),
                 session_thinking.as_str(),
                 self.capture_transcripts,
+                self.capture_tool_traces,
             ))
         });
         let log: Arc<dyn codemode::Turns> = parts.log.clone();
@@ -889,7 +894,10 @@ impl InboxHost for Host {
                 let needs_activity = is_new_durable && self.activity_events.is_some();
                 let raw = event.event.get();
                 let maybe_model_telemetry = has_model_telemetry(raw);
-                let needs_otel = self.tracer.is_some() && otel::needs_event(raw);
+                let needs_otel = self
+                    .tracer
+                    .as_ref()
+                    .is_some_and(|tracer| tracer.needs_event(raw));
                 if !needs_activity && !maybe_model_telemetry && !needs_otel {
                     continue;
                 }

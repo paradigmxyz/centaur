@@ -88,6 +88,10 @@ spec:
             # Verifies the turn token on every request. The executor holds no
             # credential, signing key, or sync token.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
+{{- if not (hasKey $executor.extraEnv "CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES") }}
+            - name: CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES
+              value: {{ .Values.sandbox.telemetry.captureToolTraces | toString | quote }}
+{{- end }}
 {{- range $name, $value := $executor.extraEnv }}
             - name: {{ $name }}
 {{- if kindIs "map" $value }}

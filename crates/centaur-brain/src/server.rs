@@ -502,6 +502,7 @@ mod tests {
                 activity_events: None,
                 tracer,
                 capture_transcripts: false,
+                capture_tool_traces: false,
             },
             receiver,
         )
