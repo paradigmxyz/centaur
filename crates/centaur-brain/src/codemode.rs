@@ -179,6 +179,7 @@ impl CodeMode {
         thread_key: &str,
         log: &Arc<dyn Turns>,
         hands: Option<Arc<crate::hands::ThreadHands>>,
+        tracer: Option<Arc<crate::otel::ThreadTracer>>,
     ) -> Vec<CentaurTool> {
         Kind::ALL
             .into_iter()
@@ -189,6 +190,7 @@ impl CodeMode {
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
                 hands: hands.clone(),
+                tracer: tracer.clone(),
             })
             .collect()
     }
@@ -218,7 +220,14 @@ impl CodeMode {
         }
         let started = std::time::Instant::now();
         let rendered = self
-            .request(kind, &token.token, call_id, args, turn.hand.clone())
+            .request(
+                kind,
+                &token.token,
+                call_id,
+                args,
+                turn.hand.clone(),
+                turn.traceparent.as_deref(),
+            )
             .await;
         info!(
             thread_key,
@@ -239,6 +248,7 @@ impl CodeMode {
         call_id: &str,
         args: Value,
         hand: Option<HandTarget>,
+        traceparent: Option<&str>,
     ) -> Rendered {
         let invalid = |error: serde_json::Error| {
             Rendered::error(format!("Invalid arguments for {}: {error}", kind.name()))
@@ -250,7 +260,10 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let url = format!("{}{SEARCH_PATH}", self.endpoints.executor_url);
-                match self.post(&url, token, &body, CATALOG_TIMEOUT).await {
+                match self
+                    .post(&url, token, &body, CATALOG_TIMEOUT, traceparent)
+                    .await
+                {
                     Ok(Reply::Ok(body)) => tools::render_search(body),
                     Ok(reply) => reply.failure("search"),
                     Err(message) => Rendered::error(message),
@@ -262,7 +275,10 @@ impl CodeMode {
                     Err(error) => return invalid(error),
                 };
                 let url = format!("{}{LOAD_PATH}", self.endpoints.executor_url);
-                match self.post(&url, token, &body, CATALOG_TIMEOUT).await {
+                match self
+                    .post(&url, token, &body, CATALOG_TIMEOUT, traceparent)
+                    .await
+                {
                     Ok(Reply::Ok(reply)) => tools::render_load(&reply),
                     Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => {
                         tools::render_unknown_tool(&body.tool)
@@ -286,7 +302,10 @@ impl CodeMode {
                     hand,
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
-                match self.post(&url, token, &body, EXEC_TIMEOUT).await {
+                match self
+                    .post(&url, token, &body, EXEC_TIMEOUT, traceparent)
+                    .await
+                {
                     Ok(Reply::Ok(body)) => tools::render_exec(body).unwrap_or_else(|error| {
                         Rendered::error(format!(
                             "The executor answered an unreadable cell: {error}"
@@ -304,8 +323,18 @@ impl CodeMode {
         token: &str,
         body: &impl Serialize,
         timeout: Duration,
+        traceparent: Option<&str>,
     ) -> Result<Reply, String> {
-        http::post_json(&self.client, &SERVICE, url, token, body, timeout).await
+        http::post_json(
+            &self.client,
+            &SERVICE,
+            url,
+            token,
+            body,
+            timeout,
+            traceparent,
+        )
+        .await
     }
 }
 
@@ -360,6 +389,7 @@ pub struct CentaurTool {
     thread_key: String,
     log: Arc<dyn Turns>,
     hands: Option<Arc<crate::hands::ThreadHands>>,
+    tracer: Option<Arc<crate::otel::ThreadTracer>>,
 }
 
 /// A turn's Code Mode token and its expiry, in unix seconds. The brain keeps
@@ -395,6 +425,7 @@ pub struct Turn {
     pub request_id: String,
     pub token: Option<TurnToken>,
     pub hand: Option<HandTarget>,
+    pub traceparent: Option<String>,
 }
 
 /// The thread's running turn, as a tool call sees it.
@@ -498,11 +529,16 @@ impl Tool for CentaurTool {
                         .and_then(|hands| hands.target_for(running.hands_token.as_ref()))
                 })
                 .flatten();
+            let traceparent = self
+                .tracer
+                .as_deref()
+                .and_then(|tracer| tracer.traceparent(&running.request_id, Some(&call_id)));
             let turn = Turn {
                 thread_key: self.thread_key.clone(),
                 request_id: running.request_id,
                 token: running.token,
                 hand,
+                traceparent,
             };
             let rendered = match args {
                 Ok(args) => self.code_mode.run(self.kind, turn, &call_id, args).await,
@@ -596,6 +632,7 @@ pub(crate) mod tests {
                 expires_at,
             }),
             hand: None,
+            traceparent: None,
         }
     }
 
@@ -888,7 +925,7 @@ pub(crate) mod tests {
         hands: Option<Arc<crate::hands::ThreadHands>>,
         code: &str,
     ) -> ToolOutput {
-        let tools = code_mode.tools("thread-1", &turns, hands);
+        let tools = code_mode.tools("thread-1", &turns, hands, None);
         let input =
             ToolInput::Function(serde_json::value::to_raw_value(&json!({ "code": code })).unwrap());
         let (sender, receiver) = tokio::sync::oneshot::channel();

@@ -45,6 +45,7 @@ spec:
         checksum/infra-secrets: {{ include "centaur.infraSecretsChecksum" . }}
       labels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 8 }}
+        centaur.ai/observability-enabled: "true"
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false

@@ -161,7 +161,7 @@ impl BrainClient {
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
-        let response = self
+        let mut request = self
             .control
             .post(self.thread_url(thread_key, "turns"))
             .header(
@@ -175,9 +175,13 @@ impl BrainClient {
                 tool_token,
                 hands_token,
                 system_prompt,
-            })
-            .send()
-            .await?;
+            });
+        if let Some(traceparent) =
+            centaur_telemetry::traceparent_for_span(&tracing::Span::current())
+        {
+            request = request.header("traceparent", traceparent);
+        }
+        let response = request.send().await?;
         let response = ensure_success(response, "submit turn").await?;
         Ok(response.json().await?)
     }

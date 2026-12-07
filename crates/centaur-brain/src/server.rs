@@ -5,7 +5,7 @@ use std::{convert::Infallible, time::Duration};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{
         IntoResponse, Response,
@@ -141,11 +141,16 @@ struct SubmitRequest {
 async fn submit(
     State(state): State<AppState>,
     Path(thread_key): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<SubmitRequest>,
 ) -> Response {
     if request.request_id.trim().is_empty() {
         return error(StatusCode::BAD_REQUEST, "request_id is required");
     }
+    let traceparent = headers
+        .get("traceparent")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     // Checked before anything is stored, so a rejected request leaves no
     // trace on the thread.
     let line = match serde_json::to_string(&request.input_line) {
@@ -175,6 +180,7 @@ async fn submit(
         steer: request.steer,
         tool_token,
         hands_token,
+        traceparent,
         reply,
     })
     .await;
@@ -463,6 +469,15 @@ mod tests {
         code_mode_url: &str,
         hands: Option<std::sync::Arc<crate::hands::Hands>>,
     ) -> Brain {
+        brain_with_tracer(model_url, code_mode_url, hands, None).await
+    }
+
+    async fn brain_with_tracer(
+        model_url: &str,
+        code_mode_url: &str,
+        hands: Option<std::sync::Arc<crate::hands::Hands>>,
+        tracer: Option<opentelemetry_sdk::trace::SdkTracer>,
+    ) -> Brain {
         let (private, public) = keys::pair();
         let (commands, receiver) = mpsc::unbounded_channel();
         let code_mode = std::sync::Arc::new(
@@ -485,6 +500,7 @@ mod tests {
                 gemini_base_url: Some(model_url.into()),
                 code_mode,
                 activity_events: None,
+                tracer,
             },
             receiver,
         )
@@ -1527,6 +1543,102 @@ mod tests {
         assert_eq!(
             actual, expected,
             "Antigravity turn must expose only Code Mode tools"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_turn_exports_otlp_spans_and_propagates_traceparent() {
+        use opentelemetry::trace::TracerProvider as _;
+        use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let tracer = provider.tracer("centaur-brain");
+
+        let seen_traceparent = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+        let seen_tp = std::sync::Arc::clone(&seen_traceparent);
+        let executor_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let executor_url = format!("http://{}", executor_listener.local_addr().unwrap());
+        let executor_app = Router::new().route(
+            "/v1/exec",
+            post(move |headers: HeaderMap| {
+                let seen_tp = std::sync::Arc::clone(&seen_tp);
+                async move {
+                    *seen_tp.lock().unwrap() = headers
+                        .get("traceparent")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    Json(json!({"ok": true, "result": 1, "logs": []}))
+                }
+            }),
+        );
+        tokio::spawn(async move { axum::serve(executor_listener, executor_app).await });
+
+        let (model_url, _) = model_server(None).await;
+        let brain = brain_with_tracer(&model_url, &executor_url, None, Some(tracer)).await;
+        let thread = "slack:T:C:otel";
+        let (token, _) = brain.token(thread, now());
+        let incoming_tp = "00-abcdef0123456789abcdef0123456789-2222222222222222-01";
+        let response = brain
+            .client
+            .post(format!("{}/v1/threads/{thread}/turns", brain.url))
+            .header(AUTHORIZATION, brain.auth_header(thread))
+            .header("traceparent", incoming_tp)
+            .json(&json!({
+                "request_id": "exe_otel",
+                "input_line": {
+                    "type": "user",
+                    "thread_key": thread,
+                    "message": {"role": "user", "content": [{"type": "text", "text": "go"}]},
+                },
+                "tool_token": token,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+
+        let stream = events(&brain, thread, "exe_otel").await;
+        assert!(stream.contains("The answer is 42."), "{stream}");
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let turn = spans
+            .iter()
+            .find(|s| s.name == "centaur.brain.turn")
+            .expect("turn span");
+        let llm_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "nanocode.model.call")
+            .collect();
+        let tool = spans
+            .iter()
+            .find(|s| s.name == "nanocode.tool.centaur_execute")
+            .expect("tool span");
+
+        assert_eq!(
+            turn.span_context.trace_id().to_string(),
+            "abcdef0123456789abcdef0123456789"
+        );
+        assert_eq!(turn.parent_span_id.to_string(), "2222222222222222");
+        assert!(
+            !llm_spans.is_empty(),
+            "expected at least one nanocode.model.call span"
+        );
+        for llm in &llm_spans {
+            assert_eq!(llm.parent_span_id, turn.span_context.span_id());
+        }
+        assert_eq!(tool.parent_span_id, turn.span_context.span_id());
+
+        let forwarded = seen_traceparent
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("executor should receive traceparent header");
+        assert!(
+            forwarded.starts_with("00-abcdef0123456789abcdef0123456789-"),
+            "forwarded traceparent should preserve trace id: {forwarded}"
         );
     }
 }

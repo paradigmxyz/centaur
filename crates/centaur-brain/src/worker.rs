@@ -38,6 +38,7 @@ use nanocode::{
 };
 use nanocode_partitions::{Partition, Row as PartitionRow};
 use nanocode_store_sql::{PgOptions, PgPool, PgSql};
+use opentelemetry_sdk::trace::SdkTracer;
 use serde_json::{Map, Value, json, value::to_raw_value};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{info, warn};
@@ -46,7 +47,7 @@ use crate::{
     activity_summary::ActivityInput,
     blocks::{self, Input},
     codemode::{self, CodeMode},
-    hands, prompt,
+    hands, otel, prompt,
 };
 
 const PG_CONNECTIONS: usize = 8;
@@ -77,6 +78,8 @@ pub struct Config {
     pub hands: Option<Arc<hands::Hands>>,
     /// When set, forwards committed turn events to the activity summary worker.
     pub activity_events: Option<mpsc::Sender<ActivityInput>>,
+    /// When set, exports OpenTelemetry spans for turns, model calls, and tools.
+    pub tracer: Option<SdkTracer>,
 }
 
 /// A Centaur thread and the nanocode session that holds it.
@@ -100,6 +103,8 @@ pub enum Command {
         /// The turn's verified hands token, kept next to the Code Mode token.
         /// It carries the immutable identity a hand is bound to.
         hands_token: Option<codemode::HandsToken>,
+        /// Optional W3C `traceparent` header from the caller.
+        traceparent: Option<String>,
         reply: oneshot::Sender<Result<SubmitOutcome, SubmitError>>,
     },
     Interrupt {
@@ -188,6 +193,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         code_mode: config.code_mode,
         hands: config.hands,
         activity_events: config.activity_events,
+        tracer: config.tracer,
         threads: Default::default(),
         opening: Default::default(),
         opened: watch::channel(0).0,
@@ -225,6 +231,7 @@ struct Brain {
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
+    tracer: Option<SdkTracer>,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
     /// Serializes opening, so a thread is opened once.
     opening: tokio::sync::Mutex<()>,
@@ -254,6 +261,7 @@ struct Thread {
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
+    tracer: Option<Arc<otel::ThreadTracer>>,
     /// Kept alive for the inbox's lifetime.
     _runtime: Nanocode,
 }
@@ -268,6 +276,7 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                traceparent,
                 reply,
             } => {
                 let outcome = self
@@ -278,6 +287,7 @@ impl Brain {
                         steer,
                         tool_token,
                         hands_token,
+                        traceparent.as_deref(),
                     )
                     .await;
                 let _ = reply.send(outcome);
@@ -340,6 +350,7 @@ impl Brain {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn submit(
         self: &Arc<Self>,
         thread_ref: &ThreadRef,
@@ -348,6 +359,7 @@ impl Brain {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        traceparent: Option<&str>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let line = serde_json::to_string(input_line)
             .map_err(|error| SubmitError::BadRequest(error.to_string()))?;
@@ -386,14 +398,17 @@ impl Brain {
                 hands_token,
             )
             .await?;
-        if outcome.created
-            && let Some(tx) = &self.activity_events
-        {
-            let _ = tx.try_send(ActivityInput::turn_goal(
-                thread.session_id.clone(),
-                request_id.to_owned(),
-                &turn.goal_text,
-            ));
+        if outcome.created {
+            if let Some(tracer) = &thread.tracer {
+                tracer.register_submission(request_id, traceparent, &turn.goal_text);
+            }
+            if let Some(tx) = &self.activity_events {
+                let _ = tx.try_send(ActivityInput::turn_goal(
+                    thread.session_id.clone(),
+                    request_id.to_owned(),
+                    &turn.goal_text,
+                ));
+            }
         }
         thread.drive();
         Ok(outcome)
@@ -485,12 +500,25 @@ impl Brain {
             .effect_gate(Arc::clone(&parts.gate))
             .cell_journals(parts.journals.clone())
             .exposure(ToolExposure::DirectOnly);
+        let tracer = self.tracer.clone().map(|tracer| {
+            Arc::new(otel::ThreadTracer::new(
+                tracer,
+                thread_key,
+                session_id,
+                session_model.as_str(),
+                session_model.backend.as_str(),
+                session_thinking.as_str(),
+            ))
+        });
         let log: Arc<dyn codemode::Turns> = parts.log.clone();
         let hands = self
             .hands
             .as_ref()
             .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
-        for tool in self.code_mode.tools(thread_key, &log, hands.clone()) {
+        for tool in self
+            .code_mode
+            .tools(thread_key, &log, hands.clone(), tracer.clone())
+        {
             tools = tools.tool(tool);
         }
         if let Some(hands) = &hands {
@@ -530,6 +558,7 @@ impl Brain {
             last_forwarded_seq: AtomicU64::new(durable),
             session_id: session_id.to_owned(),
             activity_events: self.activity_events.clone(),
+            tracer: tracer.clone(),
         });
         let mut record = SessionRecord::root(session_id, session_model.clone(), None);
         record.initial = Some(InitialSettings {
@@ -558,6 +587,7 @@ impl Brain {
             inbox,
             wake,
             driving: AtomicBool::new(false),
+            tracer,
             _runtime: runtime,
         }))
     }
@@ -810,6 +840,7 @@ struct Host {
     last_forwarded_seq: AtomicU64,
     session_id: String,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
+    tracer: Option<Arc<otel::ThreadTracer>>,
 }
 
 impl InboxHost for Host {
@@ -842,7 +873,8 @@ impl InboxHost for Host {
                 }
                 let needs_activity = is_new_durable && self.activity_events.is_some();
                 let maybe_model_telemetry = has_model_telemetry(event.event.get());
-                if !needs_activity && !maybe_model_telemetry {
+                let needs_otel = self.tracer.is_some() && otel::needs_event(event.event.get());
+                if !needs_activity && !maybe_model_telemetry && !needs_otel {
                     continue;
                 }
                 let expanded = match event.expanded(&self.session_id) {
@@ -855,6 +887,13 @@ impl InboxHost for Host {
                 let body: Value = serde_json::from_str(expanded.event.get()).unwrap_or_default();
                 if maybe_model_telemetry {
                     log_model_telemetry(&self.session_id, expanded.request_id.as_deref(), &body);
+                }
+                if needs_otel && let Some(tracer) = &self.tracer {
+                    tracer.observe_event(
+                        expanded.request_id.as_deref(),
+                        expanded.created_at,
+                        &body,
+                    );
                 }
                 if needs_activity
                     && let Some(tx) = &self.activity_events

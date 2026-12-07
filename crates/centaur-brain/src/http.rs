@@ -35,6 +35,7 @@ pub(crate) async fn post_json(
     token: &str,
     body: &impl Serialize,
     timeout: Duration,
+    traceparent: Option<&str>,
 ) -> Result<Reply, String> {
     let unreachable = |error: reqwest::Error| {
         if error.is_timeout() {
@@ -47,14 +48,15 @@ pub(crate) async fn post_json(
             format!("{} is unreachable: {}", service.name, without_url(&error))
         }
     };
-    let mut response = client
+    let mut request = client
         .post(url)
         .bearer_auth(token)
         .json(body)
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(unreachable)?;
+        .timeout(timeout);
+    if let Some(traceparent) = traceparent {
+        request = request.header("traceparent", traceparent);
+    }
+    let mut response = request.send().await.map_err(unreachable)?;
     let status = response.status();
     let max = service.max_response_bytes;
     if response

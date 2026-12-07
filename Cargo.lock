@@ -632,6 +632,8 @@ dependencies = [
  "nanocode-partitions",
  "nanocode-store-sql",
  "nanocode-types-core",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "reqwest",
  "rustls",
  "serde",

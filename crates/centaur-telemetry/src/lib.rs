@@ -189,6 +189,14 @@ impl TraceExporter {
 }
 
 impl TelemetryGuard {
+    /// Returns an OpenTelemetry tracer backed by the initialized OTLP provider,
+    /// or `None` when OTLP trace export is disabled.
+    pub fn tracer(&self, name: &'static str) -> Option<opentelemetry_sdk::trace::SdkTracer> {
+        self.tracer_provider
+            .as_ref()
+            .map(|provider| provider.tracer(name))
+    }
+
     pub fn shutdown(mut self) {
         if let Some(provider) = self.tracer_provider.take()
             && let Err(error) = provider.shutdown()
