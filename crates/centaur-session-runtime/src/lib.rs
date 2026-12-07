@@ -2359,8 +2359,7 @@ impl SessionRuntime {
                 fallback_principal,
             )
             .await;
-        let hands_token =
-            self.brain_hands_token(thread_key, session, &request_id, fallback_principal);
+        let hands_token = self.brain_hands_token(thread_key, session, &request_id);
         let system_prompt = self
             .brain_system_prompt(
                 thread_key,
@@ -2603,7 +2602,6 @@ impl SessionRuntime {
         thread_key: &ThreadKey,
         session: &Session,
         execution_id: &str,
-        fallback_principal: Option<&str>,
     ) -> Option<String> {
         if !self.hands_tokens {
             return None;
@@ -2614,12 +2612,9 @@ impl SessionRuntime {
             .as_deref()
             .map(str::trim)
             .filter(|principal| !principal.is_empty())?;
-        let fallback_principal = fallback_principal
-            .map(str::trim)
-            .filter(|fb| !fb.is_empty() && *fb != principal);
         let grant = TurnGrant {
             principal: principal.to_owned(),
-            fallback_principal: fallback_principal.map(ToOwned::to_owned),
+            fallback_principal: None,
             requester: None,
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),

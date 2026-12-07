@@ -34,11 +34,13 @@ pub(crate) struct ProxyRecord {
     pub(crate) principal_id: Option<i64>,
     pub(crate) fallback_principal_id: Option<i64>,
     pub(crate) requester_principal_id: Option<i64>,
+    /// Named Slack bot turns never receive `console.delegate` even when the
+    /// primary principal is a linked Console admin's `slack_dm`.
+    pub(crate) suppress_console_delegate: bool,
     pub(crate) principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) requester_principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) principal_cache_version: Option<i64>,
     pub(crate) principal: Option<Value>,
-    pub(crate) fallback_principal: Option<Value>,
     pub(crate) console_user_email: Option<String>,
     pub(crate) console_user_id: Option<i64>,
     pub(crate) console_user_admin: bool,
@@ -59,30 +61,58 @@ impl ProxyRecord {
             .unwrap_or(&Value::Null)
     }
 
-    pub(crate) fn fallback_principal_field(&self, field: &str) -> &Value {
-        self.fallback_principal
-            .as_ref()
-            .and_then(|principal| principal.get(field))
-            .unwrap_or(&Value::Null)
-    }
-
-    /// True when either the primary or fallback principal enables the boolean
-    /// sandbox capability `field`.
-    pub(crate) fn capability_bool(&self, field: &str) -> bool {
-        self.principal_field(field).as_bool().unwrap_or(false)
-            || self
-                .fallback_principal_field(field)
-                .as_bool()
-                .unwrap_or(false)
-    }
-
     /// The same rule api-rs re-checks live: a Slack DM in the bot's home
     /// workspace linked to an active Console admin may act as that admin on the
-    /// Console API.
+    /// Console API. Named Slack bots never receive `console.delegate`.
     pub(crate) fn console_delegate(&self) -> bool {
-        self.principal_field("kind").as_str() == Some("slack_dm")
+        !self.suppress_console_delegate
+            && self.fallback_principal_id.is_none()
+            && self.principal_field("kind").as_str() == Some("slack_dm")
             && self.slack_bot_home_team
             && self.console_user_admin
             && self.console_user_status.as_deref() == Some("active")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::ProxyRecord;
+
+    fn admin_dm() -> ProxyRecord {
+        ProxyRecord {
+            id: 0,
+            name: "codemode".to_owned(),
+            labels: json!({}),
+            principal_id: Some(11),
+            fallback_principal_id: None,
+            requester_principal_id: None,
+            suppress_console_delegate: false,
+            principal_assigned_at: None,
+            requester_principal_assigned_at: None,
+            principal_cache_version: None,
+            principal: Some(json!({ "id": 11, "kind": "slack_dm" })),
+            console_user_email: Some("admin@example.com".to_owned()),
+            console_user_id: Some(1),
+            console_user_admin: true,
+            console_user_status: Some("active".to_owned()),
+            slack_bot_home_team: true,
+            slack_history_channel_ids: json!([]),
+            has_owner_only_grant: false,
+        }
+    }
+
+    #[test]
+    fn named_bots_never_receive_console_delegate() {
+        let mut record = admin_dm();
+        assert!(record.console_delegate());
+
+        record.suppress_console_delegate = true;
+        assert!(!record.console_delegate());
+
+        record.suppress_console_delegate = false;
+        record.fallback_principal_id = Some(99);
+        assert!(!record.console_delegate());
     }
 }

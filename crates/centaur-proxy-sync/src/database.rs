@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row, postgres::PgRow};
 
@@ -68,11 +68,11 @@ pub(crate) async fn load_proxy(
             principal_id: row.get("principal_id"),
             fallback_principal_id: None,
             requester_principal_id: row.get("requester_principal_id"),
+            suppress_console_delegate: false,
             principal_assigned_at: row.get("principal_assigned_at"),
             requester_principal_assigned_at: row.get("requester_principal_assigned_at"),
             principal_cache_version: None,
             principal: None,
-            fallback_principal: None,
             console_user_email: None,
             console_user_id: None,
             console_user_admin: false,
@@ -94,11 +94,12 @@ pub(crate) async fn load_principal_record(
     principal_id: i64,
     fallback_principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
+    suppress_console_delegate: bool,
 ) -> Result<Option<ProxyRecord>, ApiError> {
     let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
-    let fallback_clause = "OR ($2::bigint IS NOT NULL AND (          permissions.principal_id = $2          OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2)      ))";
+    let fallback_clause = "OR ($2::bigint IS NOT NULL AND (permissions.principal_id = $2         OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2)))";
     let sql = format!(
-        "SELECT {fields}, to_jsonb(fb) AS fallback_principal \
+        "SELECT {fields}, fb.id AS resolved_fallback_principal_id \
          FROM principals pr \
          LEFT JOIN users u ON u.id = pr.console_user_id \
          LEFT JOIN principals fb ON fb.id = $2 \
@@ -112,22 +113,19 @@ pub(crate) async fn load_principal_record(
         .await
         .map_err(centaur_console_db::Error::Database)?;
     Ok(row.map(|row| {
-        let fallback_principal: Option<Value> = row.get("fallback_principal");
+        let resolved_fallback_principal_id: Option<i64> = row.get("resolved_fallback_principal_id");
         let mut record = ProxyRecord {
             id: 0,
             name: CODEMODE_SANDBOX_ID.to_owned(),
             labels: json!({}),
             principal_id: Some(principal_id),
-            fallback_principal_id: fallback_principal
-                .is_some()
-                .then_some(fallback_principal_id)
-                .flatten(),
+            fallback_principal_id: resolved_fallback_principal_id,
             requester_principal_id,
+            suppress_console_delegate,
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,
             principal: None,
-            fallback_principal,
             console_user_email: None,
             console_user_id: None,
             console_user_admin: false,

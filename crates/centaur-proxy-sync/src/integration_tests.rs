@@ -1155,7 +1155,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
     let user_role = f.role("dm-user-role", user).await;
     let bot = f.principal("named-bot").await;
 
-    // Enable sessions.read only on the bot principal so we verify capability union.
+    // Enable sessions.read only on the bot principal: it must NOT bleed onto
+    // the user's sub identity, and named-bot DMs must never get console.delegate.
     sqlx::query("UPDATE principals SET sandbox_sessions_read_enabled = true WHERE id = $1")
         .bind(bot)
         .execute(&f.state.pool)
@@ -1278,7 +1279,8 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
         vec!["bot-gcp.googleapis.com", "user-gcp.googleapis.com"]
     );
 
-    // Capabilities and Slack channels are unioned onto the sandbox token.
+    // Slack channels are unioned, while sessions.read (from bot) and
+    // console.delegate are NOT granted on named-bot DM tokens.
     let claims = decode_sandbox_token(codemode_sandbox_secret(&body));
     let caps: Vec<&str> = claims["capabilities"]
         .as_array()
@@ -1286,7 +1288,9 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert!(caps.contains(&"sessions.read"), "{caps:?}");
+    assert!(!caps.contains(&"sessions.read"), "{caps:?}");
+    assert!(!caps.contains(&"console.delegate"), "{caps:?}");
+    assert_eq!(claims["console_delegate"], json!(false));
     assert_eq!(claims["slack"]["upload_channels"], json!(["C-USER"]));
     assert_eq!(claims["slack"]["download_channels"], json!(["C-BOT"]));
     assert_eq!(
