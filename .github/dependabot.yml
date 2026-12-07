@@ -118,6 +118,11 @@ updates:
       # Chat SDK packages must stay aligned with the locally patched adapters.
       - dependency-name: "@chat-adapter/*"
       - dependency-name: chat
+      # Console web stays on TypeScript 6 because typescript-eslint 8.74 requires typescript <6.1.0.
+      # Remove once typescript-eslint supports TypeScript 7 and the Console moves to it.
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
     groups:
       typescript-dependencies:
         patterns:
