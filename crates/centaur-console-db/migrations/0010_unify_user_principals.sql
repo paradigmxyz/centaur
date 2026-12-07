@@ -1,10 +1,10 @@
 -- Unify `console_user` and `slack_dm` principals into a single `user` principal
 -- 1:1 with `users` (for home-workspace humans) and `(slack_team_id, slack_user_id)`.
 
--- Helper function used only within this migration to merge `loser_id` into
--- `winner_id` across every table referencing `principals(id)`, then delete
--- `loser_id`. Dropped at the end of the migration.
-CREATE OR REPLACE FUNCTION pg_temp.merge_user_principal(winner_id bigint, loser_id bigint)
+-- Merges `loser_id` into `winner_id` across every table referencing
+-- `principals(id)`, then deletes `loser_id`. Shared by this migration and
+-- runtime identity convergence so both paths stay identical.
+CREATE OR REPLACE FUNCTION public.merge_user_principal(winner_id bigint, loser_id bigint)
 RETURNS void
 LANGUAGE plpgsql
 AS $$
@@ -16,6 +16,14 @@ BEGIN
     IF winner_id = loser_id THEN
         RETURN;
     END IF;
+
+    -- Lock both rows in deterministic ID order so concurrent writes or merges
+    -- cannot deadlock or race with the final DELETE.
+    PERFORM 1
+    FROM public.principals
+    WHERE id IN (winner_id, loser_id)
+    ORDER BY id
+    FOR UPDATE;
 
     SELECT * INTO w FROM public.principals WHERE id = winner_id;
     SELECT * INTO l FROM public.principals WHERE id = loser_id;
@@ -146,7 +154,8 @@ BEGIN
     DELETE FROM public.principals WHERE id = loser_id;
 
     UPDATE public.principals
-    SET console_user_id = COALESCE(w.console_user_id, l.console_user_id),
+    SET kind = 'user',
+        console_user_id = COALESCE(w.console_user_id, l.console_user_id),
         slack_user_id = COALESCE(NULLIF(btrim(w.slack_user_id), ''), NULLIF(btrim(l.slack_user_id), '')),
         slack_team_id = COALESCE(NULLIF(btrim(w.slack_team_id), ''), NULLIF(btrim(l.slack_team_id), '')),
         slack_email = COALESCE(NULLIF(btrim(w.slack_email), ''), NULLIF(btrim(l.slack_email), '')),
@@ -206,7 +215,7 @@ BEGIN
           )
         ORDER BY s.id, c.id
     LOOP
-        PERFORM pg_temp.merge_user_principal(pair.winner_id, pair.loser_id);
+        PERFORM public.merge_user_principal(pair.winner_id, pair.loser_id);
     END LOOP;
 END;
 $$;
@@ -235,7 +244,7 @@ BEGIN
           )
         ORDER BY s.id, c.id
     LOOP
-        PERFORM pg_temp.merge_user_principal(pair.winner_id, pair.loser_id);
+        PERFORM public.merge_user_principal(pair.winner_id, pair.loser_id);
     END LOOP;
 END;
 $$;
@@ -291,7 +300,7 @@ BEGIN
             IF dup.loser_user IS NULL OR btrim(dup.loser_user) = ''
                OR (dup.loser_team = dup.winner_team AND dup.loser_user = dup.winner_user)
             THEN
-                PERFORM pg_temp.merge_user_principal(dup.winner_id, dup.loser_id);
+                PERFORM public.merge_user_principal(dup.winner_id, dup.loser_id);
             ELSE
                 UPDATE public.principals
                 SET console_user_id = NULL,
@@ -317,7 +326,7 @@ BEGIN
           AND btrim(slack_user_id) <> ''
     LOOP
         IF dup.winner_id <> dup.loser_id THEN
-            PERFORM pg_temp.merge_user_principal(dup.winner_id, dup.loser_id);
+            PERFORM public.merge_user_principal(dup.winner_id, dup.loser_id);
         END IF;
     END LOOP;
 END;
@@ -388,7 +397,7 @@ BEGIN
             IF FOUND AND existing_holder.id <> p.id THEN
                 -- Only merge if the existing holder has no Slack identity of its own.
                 IF existing_holder.slack_user_id IS NULL OR btrim(existing_holder.slack_user_id) = '' THEN
-                    PERFORM pg_temp.merge_user_principal(p.id, existing_holder.id);
+                    PERFORM public.merge_user_principal(p.id, existing_holder.id);
                 END IF;
             ELSE
                 UPDATE public.principals
@@ -419,5 +428,3 @@ CREATE UNIQUE INDEX index_principals_on_slack_team_and_user_unique
     ON public.principals USING btree (slack_team_id, slack_user_id)
     WHERE slack_team_id IS NOT NULL AND btrim(slack_team_id) <> ''
       AND slack_user_id IS NOT NULL AND btrim(slack_user_id) <> '';
-
-DROP FUNCTION pg_temp.merge_user_principal(bigint, bigint);
