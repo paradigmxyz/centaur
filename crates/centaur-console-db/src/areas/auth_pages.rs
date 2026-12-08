@@ -9,7 +9,7 @@
 //!
 //! Projections derive [`sqlx::FromRow`] and are read with `query_as`; the MCP
 //! client and the console-user principal are addressed through their
-//! [`model`] descriptors, and timestamped inserts go through [`write`]. A
+//! [`model`] descriptors, and timestamped inserts go through [`mod@write`]. A
 //! statement that assigns a server clock to another column (`approved_at`,
 //! `consumed_at`, `expires_at`, `last_used_at`, `revoked_at`), merges JSONB, or
 //! needs `ON CONFLICT`/a conditional `WHERE` stays plain SQL.

@@ -29,3 +29,6 @@ url = "2"
 
 [dev-dependencies]
 rand = "0.10"
+
+[lints]
+workspace = true

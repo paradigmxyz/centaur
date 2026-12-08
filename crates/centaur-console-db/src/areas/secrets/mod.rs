@@ -9,7 +9,7 @@
 //! All eight kinds live here. The four the Console SPA edits (`static`,
 //! `pg_dsn`, `gcp_auth`, `gcp_id_token`) are written from a document built by
 //! [`SecretDocumentPayload`]; the four bearer-only kinds (`aws_auth`,
-//! `oauth_token`, `hmac`, `ssh_key`) have their own typed request in [`more`].
+//! `oauth_token`, `hmac`, `ssh_key`) have their own typed request in `more`.
 //! [`WriteDocument`] is the entry point that accepts either, so the HTTP layer
 //! has one write call per route.
 

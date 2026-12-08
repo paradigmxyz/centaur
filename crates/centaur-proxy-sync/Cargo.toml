@@ -30,3 +30,6 @@ url = "2"
 [dev-dependencies]
 centaur-codemode-protocol = { path = "../centaur-codemode-protocol", features = ["testing"] }
 tower = { version = "0.5", features = ["util"] }
+
+[lints]
+workspace = true

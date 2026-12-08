@@ -119,7 +119,7 @@ impl SessionRegistrar {
     }
 
     /// Bind the principal of the human requesting this turn, resolved from the
-    /// execute metadata (see [`requester_plan`]): fetched for authenticated
+    /// execute metadata (see `requester_plan`): fetched for authenticated
     /// Console executions and upserted for Slack channel and GitHub turns.
     /// Returns ``Ok(None)`` when the metadata carries no eligible requester.
     /// For Slack that includes DM threads (the conversation principal already
