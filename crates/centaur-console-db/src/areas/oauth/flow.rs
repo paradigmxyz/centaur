@@ -11,8 +11,6 @@ use sqlx::{PgConnection, PgPool, types::Json};
 use time::PrimitiveDateTime;
 
 use super::{OauthApp, OauthEncryption};
-use crate::areas::secrets::SecretKind;
-use crate::invalidate::{self, Scope};
 use crate::model::{
     BrokerCredential as BrokerCredentialModel, ConsoleModel, OauthApp as OauthAppModel,
     RequestRule as RequestRuleModel, SecretSource as SecretSourceModel,
@@ -192,16 +190,6 @@ pub async fn apply_enriched_identity(
                 .rows_affected()
                 > 0;
             if secret_changed {
-                // `StaticSecret` includes `SyncConfigCacheInvalidation`: a saved
-                // change bumps each grantee once.
-                invalidate::invalidate(
-                    &mut tx,
-                    Scope::Secret {
-                        kind: SecretKind::Static,
-                        id: secret_id,
-                    },
-                )
-                .await?;
                 crate::areas::reconciliation::apply_for_credential(&mut tx, credential.id).await?;
             }
         }
@@ -352,9 +340,6 @@ pub async fn upsert_flow_credential(
         .bind(existing.id)
         .execute(&mut *connection)
         .await?;
-    // Re-consent rewrites access_token, expires_at, and last_refresh, so the
-    // sync-config invalidation always runs on this update.
-    invalidate::invalidate(&mut *connection, Scope::BrokerCredential(existing.id)).await?;
     Ok(existing)
 }
 

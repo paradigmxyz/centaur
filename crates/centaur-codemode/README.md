@@ -297,8 +297,10 @@ ends, so cell spans sit beside the harness's spans for that execution. Without
 the file, a `TRACEPARENT` environment variable is used. `serve` takes the
 `traceparent` header api-rs sends with the MCP tool call. With no parent,
 nothing is exported. `exec` waits up to 3 s (or `OTEL_EXPORTER_OTLP_TIMEOUT`)
-for the export before it exits. Spans never carry code, arguments, results,
-logs or query strings.
+for the export before it exits. By default spans never carry code, arguments,
+results, logs or query strings; setting `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES`
+to a truthy value (`1`, `true`, `yes`, `on`) includes bounded tool arguments on
+`codemode.tool.*` spans.
 
 ## Environment
 
@@ -314,6 +316,7 @@ environment variable.
 | `CENTAUR_CONSOLE_URL` | | none | Console base URL; `serve` uses it for the calling context when there is no context file. |
 | `CENTAUR_CODEMODE_FILES_DIR` | `--files-dir` | none | Turns on the files capability, rooted here. |
 | `CENTAUR_TURN_TRACE_FILE` | | `~/.centaur/turn-trace.json` | Turn trace file `exec` parents its spans on. |
+| `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` | | `false` | Include bounded tool call arguments on `codemode.tool.*` spans. |
 
 ## Limits (hard-coded)
 

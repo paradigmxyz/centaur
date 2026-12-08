@@ -13,9 +13,8 @@ mod credentials;
 pub mod cron;
 mod error;
 pub mod errors;
-pub mod invalidate;
 mod migrations;
-/// Table descriptors and the generic lookups/deletes (`ConsoleModel`).
+// Table descriptors and the generic lookups/deletes (`ConsoleModel`).
 pub mod model;
 /// The credential shapes the proxy configuration is built from (not table
 /// descriptors; those are in [`model`]).
@@ -42,9 +41,9 @@ pub use errors::FieldErrors;
 pub use migrations::{migrate, rails_versions};
 pub use oid::{decode_oid, oid};
 pub use principals::{
-    Principal, SlackChannelPermission, effective_config, find_direct_slack_channel_permission,
-    find_principal, find_principal_by_console_user_id, find_principal_by_foreign_id,
-    find_principal_by_slack_identity, find_user_id_by_email, find_user_id_by_slack_identity,
+    Principal, effective_config, find_principal, find_principal_by_console_user_id,
+    find_principal_by_foreign_id, find_principal_by_slack_identity, find_user_id_by_email,
+    find_user_id_by_slack_identity,
 };
 pub use sandbox::{ConsoleProxy, find_console_proxy, slack_bot_home_team};
 pub use setup_error::SetupError;

@@ -167,7 +167,7 @@ BEGIN
         sandbox_workflows_read_enabled = w.sandbox_workflows_read_enabled OR l.sandbox_workflows_read_enabled,
         sandbox_workflows_write_enabled = w.sandbox_workflows_write_enabled OR l.sandbox_workflows_write_enabled,
         default_bot_id = COALESCE(w.default_bot_id, l.default_bot_id),
-        sync_config_cache_version = w.sync_config_cache_version + 1,
+        sync_config_cache_version = sync_config_cache_version + 1,
         updated_at = now()
     WHERE id = winner_id;
 END;
@@ -181,7 +181,6 @@ BEGIN
     IF EXISTS (SELECT 1 FROM public.slack_bot_channels) THEN
         UPDATE public.principals p
         SET console_user_id = NULL,
-            sync_config_cache_version = p.sync_config_cache_version + 1,
             updated_at = now()
         WHERE p.kind = 'slack_dm'
           AND p.console_user_id IS NOT NULL
@@ -304,7 +303,6 @@ BEGIN
             ELSE
                 UPDATE public.principals
                 SET console_user_id = NULL,
-                    sync_config_cache_version = sync_config_cache_version + 1,
                     updated_at = now()
                 WHERE id = dup.loser_id;
             END IF;
@@ -402,7 +400,6 @@ BEGIN
             ELSE
                 UPDATE public.principals
                 SET console_user_id = matched_user_id,
-                    sync_config_cache_version = sync_config_cache_version + 1,
                     updated_at = now()
                 WHERE id = p.id;
             END IF;
@@ -414,7 +411,6 @@ $$;
 -- 6. Normalize principal kind to `user`.
 UPDATE public.principals
 SET kind = 'user',
-    sync_config_cache_version = sync_config_cache_version + 1,
     updated_at = now()
 WHERE kind IN ('console_user', 'slack_dm');
 

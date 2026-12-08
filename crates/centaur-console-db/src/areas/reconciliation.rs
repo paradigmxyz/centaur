@@ -12,7 +12,6 @@ use sqlx::PgConnection;
 use time::PrimitiveDateTime;
 
 use crate::Result;
-use crate::invalidate::{self, Scope};
 use crate::validation::rules::matches;
 
 const USER_KIND: &str = "user";
@@ -287,9 +286,6 @@ async fn grant_credential(
     .await?
     .rows_affected()
         == 1;
-    if inserted {
-        invalidate::invalidate(conn, Scope::Principal(principal.id)).await?;
-    }
     Ok(inserted)
 }
 
@@ -313,7 +309,6 @@ async fn update_labels(
         .execute(&mut *conn)
         .await?;
     principal.labels = labels;
-    invalidate::invalidate(conn, Scope::Principal(principal.id)).await?;
     Ok(())
 }
 
@@ -363,7 +358,6 @@ async fn sync_provider_labels(
                 .await?;
                 principal.slack_user_id = Some(subject);
                 principal.slack_team_id = Some(team);
-                invalidate::invalidate(conn, Scope::Principal(principal.id)).await?;
             }
         }
     }

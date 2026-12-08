@@ -14,11 +14,9 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use time::PrimitiveDateTime;
 
-use super::secrets::SecretKind;
 use crate::{
     FieldErrors, Principal, Result,
     cron::Schedule,
-    invalidate::{self, Scope},
     model::{self, ConsoleModel},
     validation::{ValidateFields, Validation, rules},
     write,
@@ -3137,25 +3135,7 @@ pub async fn save_personal_ssh_key(
         }
         None => false,
     };
-    // `SecretSource` invalidates the principals granted its owner whenever one of
-    // its own attributes changes, and a re-submitted plaintext is not a change.
-    // A new key has no grants yet, so only replacing an existing value bumps.
-    let source_changed = match (&existing, private_key) {
-        (Some((id, _, _)), Some((value, _))) => {
-            let stored: Option<String> = sqlx::query_scalar(
-                "SELECT secret FROM secret_sources WHERE ssh_key_secret_id = $1",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-            stored
-                .map(|secret| encryption.decrypt(&secret))
-                .transpose()?
-                .as_deref()
-                != Some(value)
-        }
-        _ => false,
-    };
+
     // A submitted key that failed to parse still created (or replaced) a source,
     // so it is the source's own error rather than the blank one, and it
     // suppresses the public-key rule.
@@ -3200,18 +3180,6 @@ pub async fn save_personal_ssh_key(
                 .execute(&mut *tx)
                 .await?;
             }
-            if source_changed {
-                // The source belongs to the key, so it invalidates every union of
-                // principals reached by the key's direct and role grants.
-                invalidate::invalidate(
-                    &mut tx,
-                    Scope::Secret {
-                        kind: SecretKind::SshKey,
-                        id: *id,
-                    },
-                )
-                .await?;
-            }
         }
         None => {
             let id: i64 = sqlx::query_scalar(
@@ -3250,23 +3218,10 @@ pub async fn delete_personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<()>
             .fetch_all(&mut *tx)
             .await?;
     for id in ids {
-        // Each destroyed grant invalidates its grantee.
-        let grants: Vec<(Option<i64>, Option<i64>)> = sqlx::query_as(
-            "DELETE FROM grants WHERE ssh_key_secret_id = $1 RETURNING principal_id, role_id",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for (principal_id, role_id) in grants {
-            invalidate::invalidate(
-                &mut tx,
-                Scope::Grantee {
-                    principal_id,
-                    role_id,
-                },
-            )
+        sqlx::query("DELETE FROM grants WHERE ssh_key_secret_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
             .await?;
-        }
         sqlx::query("DELETE FROM secret_sources WHERE ssh_key_secret_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -3316,16 +3271,6 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() > 0 {
-            // `Grant`'s sync-config invalidation bumps its grantee; grants are
-            // owned by the principals area, so reuse its invalidation.
-            invalidate::invalidate(
-                &mut tx,
-                Scope::Grantee {
-                    principal_id: Some(principal_id),
-                    role_id: None,
-                },
-            )
-            .await?;
             granted += 1;
         }
     }

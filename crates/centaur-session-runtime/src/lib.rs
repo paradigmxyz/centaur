@@ -2391,6 +2391,7 @@ impl SessionRuntime {
                 grant.as_ref().map(|(token, _)| token.as_str()),
                 hands_token.as_deref(),
                 system_prompt.as_deref(),
+                input.metadata.as_ref(),
                 traceparent.as_deref(),
             )
             .await?;
@@ -2729,6 +2730,7 @@ impl SessionRuntime {
                     &brain::new_request_id(),
                     input_line,
                     true,
+                    None,
                     None,
                     None,
                     None,
