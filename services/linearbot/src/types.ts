@@ -182,6 +182,16 @@ export type LinearbotThreadState = {
    * their own permissions until they connect Linear. Capped FIFO.
    */
   requesterNoticeUserIds?: string[];
+  /**
+   * Agent-session model: ids of session messages this thread has already
+   * handled, so a webhook redelivery never runs a second turn. Capped FIFO.
+   */
+  handledSessionMessageIds?: string[];
+  /**
+   * Agent-session model: the person pressed stop, so the running turn settles
+   * the session with "Stopped." instead of an error.
+   */
+  stopRequested?: boolean;
 };
 
 export type LinearbotRendererSource = RustSessionStreamEvent | JsonObject;

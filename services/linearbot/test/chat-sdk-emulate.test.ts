@@ -853,6 +853,409 @@ function agentSessionCreatedPayload(input: {
   };
 }
 
+describe("linearbot agent sessions", () => {
+  beforeEach(() => {
+    bot = createTestBot({ agentSessions: true });
+  });
+
+  const sessionKey = (sessionId: string) => `linear:${ISSUE_ID}:s:${sessionId}`;
+  const sessionActivities = (sessionId: string) =>
+    linearApi.activities.filter((a) => a.agentSessionId === sessionId);
+  const responses = (sessionId: string) =>
+    sessionActivities(sessionId).flatMap((a) =>
+      a.content.type === "response" ? [a.content.body] : [],
+    );
+
+  async function openMentionSession(sessionId: string, commentId: string) {
+    linearApi.addAgentSession({ id: sessionId, rootCommentId: commentId });
+    const res = await postWebhook(
+      agentSessionCreatedPayload({
+        sessionId,
+        commentId,
+        commentBody: "@centaur how long will this take?",
+        promptContext: "ENG-1: x",
+      }),
+    );
+    expect(res.status).toBe(200);
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === sessionKey(sessionId)),
+    );
+  }
+
+  it("runs a mention's turn in its agent session, as the person, and answers there", async () => {
+    const sessionId = "sess-mention";
+    const threadKey = sessionKey(sessionId);
+    // Linear sends both webhooks for one mention: the comment and the session.
+    const commentRes = await postWebhook(
+      commentCreatedPayload({
+        id: "comment-m",
+        body: "@centaur how long will this take?",
+      }),
+    );
+    expect(commentRes.status).toBe(200);
+    await openMentionSession(sessionId, "comment-m");
+
+    const exec = codexApi.executes.find((e) => e.threadKey === threadKey)!;
+    expect(exec.body.metadata.linear_user_id).toBe(USER_ID);
+    expect(exec.body.metadata.linear_user_name).toBe("Ada Lovelace");
+    const execTexts = executeInputTexts(threadKey);
+    expect(execTexts.some((t) => t.includes("[Linear issue context]"))).toBe(
+      true,
+    );
+    expect(execTexts.some((t) => t.includes("how long will this take?"))).toBe(
+      true,
+    );
+    // The session acks right away with an ephemeral thought.
+    expect(
+      sessionActivities(sessionId).some(
+        (a) => a.content.type === "thought" && a.ephemeral === true,
+      ),
+    ).toBe(true);
+
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("About a day."));
+    await waitFor(() => responses(sessionId).length > 0);
+
+    // One response, in the session, with no chain-of-thought transcript.
+    expect(responses(sessionId)).toHaveLength(1);
+    expect(responses(sessionId)[0]).toContain("About a day.");
+    expect(responses(sessionId)[0]).not.toContain("Chain of thought");
+    expect(responses(sessionId)[0]).not.toContain("comment thread");
+    // Nothing in the comment thread: no reply, no reaction, no second turn.
+    expect(linearApi.botComments).toHaveLength(0);
+    expect(linearApi.reactions).toHaveLength(0);
+    expect(codexApi.executes.some((e) => e.threadKey.includes(":c:"))).toBe(
+      false,
+    );
+    expect(codexApi.executes).toHaveLength(1);
+  });
+
+  it("narrates the run's steps as session activities before the response", async () => {
+    const sessionId = "sess-narrate";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-n");
+
+    codexApi.emitOutputLines(threadKey, thinkingOnlyOutputLines());
+    // The command shows up as an action while the run is still going.
+    await waitFor(() =>
+      sessionActivities(sessionId).some((a) => a.content.type === "action"),
+    );
+    const action = sessionActivities(sessionId).find(
+      (a) => a.content.type === "action",
+    )!;
+    expect(action.ephemeral).not.toBe(true);
+    expect(
+      action.content.type === "action" ? action.content.parameter : "",
+    ).toBe("pnpm test");
+    expect(responses(sessionId)).toHaveLength(0);
+
+    codexApi.emitOutputLines(threadKey, answerOutputLines("All done."));
+    await waitFor(() => responses(sessionId).length > 0);
+    const kinds = sessionActivities(sessionId).map((a) => a.content.type);
+    // The response is the last activity; the steps came before it.
+    expect(kinds[kinds.length - 1]).toBe("response");
+    expect(kinds.filter((kind) => kind === "response")).toHaveLength(1);
+    // Each step is narrated once, however often the renderer re-emits it.
+    expect(kinds.filter((kind) => kind === "action")).toHaveLength(1);
+    expect(responses(sessionId)[0]).toContain("All done.");
+  });
+
+  it("runs a delegation in its session with the ownership contract and issue status", async () => {
+    const sessionId = "sess-delegate";
+    const threadKey = sessionKey(sessionId);
+    linearApi.setIssueDelegate(BOT_USER_ID);
+    linearApi.addAgentSession({ id: sessionId });
+    // Linear sends both webhooks for one delegation: the issue and the session.
+    await postWebhook(
+      issueAssignmentPayload({
+        updatedAt: "2026-06-16T00:00:00.000Z",
+        delegateId: BOT_USER_ID,
+        updatedFrom: { delegateId: null },
+      }),
+    );
+    // No comment: the session was opened by the delegation itself.
+    const res = await postWebhook(
+      agentSessionCreatedPayload({ sessionId, promptContext: "ENG-1: x" }),
+    );
+    expect(res.status).toBe(200);
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+
+    const execTexts = executeInputTexts(threadKey);
+    expect(execTexts.some((t) => t.includes("You own this Linear issue"))).toBe(
+      true,
+    );
+    expect(execTexts.some((t) => t.includes("work the task"))).toBe(true);
+    // The delegator is the turn's requester.
+    const exec = codexApi.executes.find((e) => e.threadKey === threadKey)!;
+    expect(exec.body.metadata.linear_user_id).toBe(USER_ID);
+    // Work started: the issue moves to In Progress.
+    await waitFor(() =>
+      linearApi.issueStateUpdates.some((u) => u.stateId === "st-progress"),
+    );
+
+    codexApi.emitOutputLines(
+      threadKey,
+      sampleCodexOutputLines("Shipped.\n\nLinear-Status: done"),
+    );
+    await waitFor(() => responses(sessionId).length > 0);
+    // The status marker is applied and stripped from the response.
+    expect(responses(sessionId)[0]).toContain("Shipped.");
+    expect(responses(sessionId)[0]).not.toContain("Linear-Status");
+    await waitFor(() =>
+      linearApi.issueStateUpdates.some((u) => u.stateId === "st-done"),
+    );
+    // The issue webhook started no turn and posted no comment.
+    expect(codexApi.executes).toHaveLength(1);
+    expect(linearApi.botComments).toHaveLength(0);
+  });
+
+  it("does not move the status of an issue that is not delegated to the bot", async () => {
+    const sessionId = "sess-description";
+    const threadKey = sessionKey(sessionId);
+    linearApi.addAgentSession({ id: sessionId });
+    // A mention in the issue description also opens a session with no comment.
+    await postWebhook(
+      agentSessionCreatedPayload({ sessionId, promptContext: "ENG-1: x" }),
+    );
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    codexApi.emitOutputLines(
+      threadKey,
+      sampleCodexOutputLines("Looked into it.\n\nLinear-Status: done"),
+    );
+    await waitFor(() => responses(sessionId).length > 0);
+    expect(linearApi.issueStateUpdates).toHaveLength(0);
+    expect(
+      executeInputTexts(threadKey).some((t) =>
+        t.includes("You own this Linear issue"),
+      ),
+    ).toBe(false);
+  });
+
+  it("runs an automation-opened session without a requester", async () => {
+    const sessionId = "sess-automation";
+    const threadKey = sessionKey(sessionId);
+    linearApi.addAgentSession({ id: sessionId });
+    await postWebhook(
+      agentSessionCreatedPayload({
+        sessionId,
+        creatorId: null,
+        promptContext: "ENG-1: x",
+      }),
+    );
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    const exec = codexApi.executes.find((e) => e.threadKey === threadKey)!;
+    expect(exec.body.metadata).not.toHaveProperty("linear_user_id");
+    expect(exec.body.metadata).not.toHaveProperty("linear_user_name");
+  });
+
+  it("dedupes a redelivered session webhook", async () => {
+    const sessionId = "sess-dedupe";
+    await openMentionSession(sessionId, "comment-d");
+    await postWebhook(
+      agentSessionCreatedPayload({
+        sessionId,
+        commentId: "comment-d",
+        commentBody: "@centaur how long will this take?",
+        promptContext: "ENG-1: x",
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(
+      codexApi.executes.filter((e) => e.threadKey === sessionKey(sessionId)),
+    ).toHaveLength(1);
+  });
+
+  it("runs a follow-up typed into a finished session as a new turn there", async () => {
+    const sessionId = "sess-followup";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-f");
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("First answer."));
+    await waitFor(() => responses(sessionId).length === 1);
+
+    codexApi.steerAppends(threadKey, "no_active_execution");
+    const res = await postWebhook(
+      agentSessionPromptedPayload({
+        body: "and what about staging?",
+        rootCommentId: "comment-f",
+        sessionId,
+        sourceCommentId: "comment-f2",
+      }),
+    );
+    expect(res.status).toBe(200);
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
+    );
+    expect(
+      executeInputTexts(threadKey).some((t) =>
+        t.includes("and what about staging?"),
+      ),
+    ).toBe(true);
+    codexApi.emitOutputLines(
+      threadKey,
+      sampleCodexOutputLines("Staging is fine."),
+    );
+    await waitFor(() => responses(sessionId).length === 2);
+    expect(responses(sessionId)[1]).toContain("Staging is fine.");
+  });
+
+  it("hands a follow-up to the running turn instead of starting another", async () => {
+    const sessionId = "sess-steer";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-s");
+
+    // The turn is still running: api-rs delivers the appended message to it.
+    codexApi.steerAppends(threadKey, "delivered");
+    const res = await postWebhook(
+      agentSessionPromptedPayload({
+        body: "actually, check staging first",
+        rootCommentId: "comment-s",
+        sessionId,
+        sourceCommentId: "comment-s2",
+      }),
+    );
+    expect(res.status).toBe(200);
+    await waitFor(() =>
+      codexApi.appends.some(
+        (a) =>
+          a.threadKey === threadKey &&
+          sessionMessageTexts(a.body.messages).some((t) =>
+            t.includes("actually, check staging first"),
+          ),
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // No second turn; the running turn answers once, in the session.
+    expect(
+      codexApi.executes.filter((e) => e.threadKey === threadKey),
+    ).toHaveLength(1);
+    codexApi.emitOutputLines(
+      threadKey,
+      sampleCodexOutputLines("Checked staging first."),
+    );
+    await waitFor(() => responses(sessionId).length > 0);
+    expect(responses(sessionId)).toHaveLength(1);
+    expect(responses(sessionId)[0]).toContain("Checked staging first.");
+  });
+
+  it("stops the running turn when the person presses stop, and settles the session", async () => {
+    const sessionId = "sess-stop";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-x");
+    codexApi.steerAppends(threadKey, "delivered");
+
+    const res = await postWebhook(
+      agentSessionPromptedPayload({
+        body: "stop",
+        rootCommentId: "comment-x",
+        sessionId,
+        signal: "stop",
+        sourceCommentId: "comment-x2",
+      }),
+    );
+    expect(res.status).toBe(200);
+    await waitFor(() => codexApi.interrupts.length > 0);
+    expect(codexApi.interrupts[0]?.threadKey).toBe(threadKey);
+
+    // api-rs ends the interrupted run's stream as cancelled.
+    codexApi.emitSessionEvent(threadKey, "session.execution_cancelled", {
+      error: "Execution cancelled",
+    });
+    await waitFor(() => responses(sessionId).length > 0);
+    expect(responses(sessionId)).toEqual(["Stopped."]);
+    // Stop is a signal, never a prompt: nothing steered, no second turn, no error.
+    expect(
+      codexApi.appends.some((a) =>
+        sessionMessageTexts(a.body.messages).some((t) => t === "stop"),
+      ),
+    ).toBe(false);
+    expect(
+      codexApi.executes.filter((e) => e.threadKey === threadKey),
+    ).toHaveLength(1);
+    expect(
+      sessionActivities(sessionId).some((a) => a.content.type === "error"),
+    ).toBe(false);
+  });
+
+  it("reports a failed run as the session's error activity", async () => {
+    const sessionId = "sess-error";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-e");
+    codexApi.emitSessionEvent(threadKey, "session.execution_failed", {
+      error: "sandbox exploded",
+    });
+    await waitFor(() =>
+      sessionActivities(sessionId).some((a) => a.content.type === "error"),
+    );
+    const error = sessionActivities(sessionId).find(
+      (a) => a.content.type === "error",
+    )!;
+    expect(error.content.type === "error" ? error.content.body : "").toContain(
+      "sandbox exploded",
+    );
+    expect(responses(sessionId)).toHaveLength(0);
+    expect(linearApi.botComments).toHaveLength(0);
+  });
+
+  it("tells an unlinked person in the session how to connect Linear, once", async () => {
+    const sessionId = "sess-unlinked";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-u");
+    codexApi.emitSessionEvent(threadKey, "session.requester_unresolved", {
+      provider: "linear",
+      refused: false,
+    });
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Answer one."));
+    await waitFor(() => responses(sessionId).length === 1);
+    expect(responses(sessionId)[0]).toContain("Answer one.");
+    expect(responses(sessionId)[0]).toContain("isn't connected to Centaur");
+
+    codexApi.steerAppends(threadKey, "no_active_execution");
+    await postWebhook(
+      agentSessionPromptedPayload({
+        body: "again",
+        rootCommentId: "comment-u",
+        sessionId,
+        sourceCommentId: "comment-u2",
+      }),
+    );
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
+    );
+    codexApi.emitSessionEvent(threadKey, "session.requester_unresolved", {
+      provider: "linear",
+      refused: false,
+    });
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Answer two."));
+    await waitFor(() => responses(sessionId).length === 2);
+    expect(responses(sessionId)[1]).not.toContain("isn't connected to Centaur");
+  });
+
+  it("answers in the session with connect instructions when api-rs refuses the turn", async () => {
+    const sessionId = "sess-refused";
+    const threadKey = sessionKey(sessionId);
+    codexApi.refuseExecutes(threadKey);
+    linearApi.addAgentSession({ id: sessionId, rootCommentId: "comment-r" });
+    await postWebhook(
+      agentSessionCreatedPayload({
+        sessionId,
+        commentId: "comment-r",
+        commentBody: "@centaur hi",
+        promptContext: "ENG-1: x",
+      }),
+    );
+    await waitFor(() => responses(sessionId).length > 0);
+    expect(responses(sessionId)[0]).toContain("I can't work on this yet");
+    expect(
+      sessionActivities(sessionId).some((a) => a.content.type === "error"),
+    ).toBe(false);
+  });
+});
+
 describe("linearbot unlinked requester", () => {
   const CONSOLE_URL = "https://console.example.test";
 
@@ -1049,6 +1452,8 @@ function agentSessionPromptedPayload(input: {
   body: string;
   rootCommentId: string;
   sessionId: string;
+  /** Set to "stop" for the person pressing stop in the session. */
+  signal?: string;
   sourceCommentId: string;
 }) {
   return {
@@ -1071,6 +1476,7 @@ function agentSessionPromptedPayload(input: {
       sourceCommentId: input.sourceCommentId,
       createdAt: new Date().toISOString(),
       content: { type: "prompt", body: input.body },
+      ...(input.signal ? { signal: input.signal } : {}),
       user: {
         id: USER_ID,
         name: "Ada Lovelace",
@@ -1764,6 +2170,10 @@ type MockSessionApi = {
     threadKey: string;
   }>;
   executes: MockSessionRequest<LinearbotExecuteSessionRequest>[];
+  /** Interrupt requests received, in order. */
+  interrupts: Array<{ reason?: string; threadKey: string }>;
+  /** Report this steering status for appends to the thread (a running turn). */
+  steerAppends(threadKey: string, status: string): void;
   /** Answer this thread's executes like api-rs refusing an unlinked requester. */
   refuseExecutes(threadKey: string): void;
   reset(): void;
@@ -1781,6 +2191,8 @@ function startMockCodexApi(): MockSessionApi {
   }> = [];
   const idempotentExecutions = new Map<string, string>();
   const refusedThreads = new Set<string>();
+  const interrupts: Array<{ reason?: string; threadKey: string }> = [];
+  const steeringStatuses = new Map<string, string>();
   type StreamHandle = {
     controller: ReadableStreamDefaultController<Uint8Array>;
     executionId?: string;
@@ -1844,7 +2256,20 @@ function startMockCodexApi(): MockSessionApi {
       if (request.method === "POST" && suffix === "messages") {
         const body = (await request.json()) as LinearbotAppendMessagesRequest;
         appends.push({ body, threadKey });
-        return Response.json({ ok: true });
+        const steering = steeringStatuses.get(threadKey);
+        return Response.json({
+          ok: true,
+          ...(steering
+            ? { steering: { execution_id: "exec-running", status: steering } }
+            : {}),
+        });
+      }
+      if (request.method === "POST" && suffix === "interrupt") {
+        const body = (await request.json()) as { reason?: string };
+        interrupts.push({ reason: body.reason, threadKey });
+        // A thread with a steerable (running) turn has something to interrupt.
+        const interrupted = steeringStatuses.get(threadKey) === "delivered";
+        return Response.json({ interrupted, ok: true, thread_key: threadKey });
       }
       if (request.method === "POST" && suffix === "execute") {
         const body = (await request.json()) as LinearbotExecuteSessionRequest;
@@ -1911,6 +2336,10 @@ function startMockCodexApi(): MockSessionApi {
     creates,
     eventRequests,
     executes,
+    interrupts,
+    steerAppends(threadKey, status) {
+      steeringStatuses.set(threadKey, status);
+    },
     url: `http://127.0.0.1:${server.port}`,
     emitOutputLines(threadKey, lines, executionId) {
       for (const line of lines) {
@@ -1932,6 +2361,8 @@ function startMockCodexApi(): MockSessionApi {
       eventRequests.length = 0;
       executes.length = 0;
       idempotentExecutions.clear();
+      interrupts.length = 0;
+      steeringStatuses.clear();
       refusedThreads.clear();
       pendingEvents.clear();
       for (const handles of streams.values()) {

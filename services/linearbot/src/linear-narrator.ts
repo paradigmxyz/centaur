@@ -4,8 +4,9 @@ import { errorMessage } from "./utils";
 
 /**
  * Best-effort working acknowledgement: an ephemeral thought via the adapter's
- * startTyping. Fired when a (vestigial) agent session starts — Linear expects a
- * thought within 10 seconds — before the session is settled. Never throws.
+ * startTyping. Fired when an agent session starts — Linear expects a thought
+ * within 10 seconds — before the session is settled or its turn runs. Never
+ * throws.
  */
 export function ackWorking(thread: Thread, logger: Logger): void {
   const adapter = thread.adapter as unknown as LinearSessionCapableAdapter;
