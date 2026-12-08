@@ -186,9 +186,9 @@ async fn provisions_the_rails_row_and_assignments() {
         json!({ "managed-by": "centaur", "centaur.sandbox_repo_cache": "all" }),
         "the sandbox repo-cache label plus managed-by"
     );
-    // The principal insert itself leaves the version at 0; the `user-mcp`
-    // PrincipalRole insert bumps it once, and the default-role insert does not.
-    assert_eq!(version, 1);
+    // Both the default-role insert and the `user-mcp` PrincipalRole insert
+    // fire the `principal_roles` trigger.
+    assert_eq!(version, 2);
     let roles = fixture.role_ids(principal.id).await;
     assert!(
         roles.contains(&default_role),
