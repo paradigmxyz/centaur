@@ -235,6 +235,18 @@ impl PrincipalDraft {
                 != Some(original.sandbox_workflows_write_enabled)
     }
 
+    /// Whether any persisted column on `principals` differs from `original`.
+    fn any_field_changed(&self) -> bool {
+        let Some(original) = &self.original else {
+            return true;
+        };
+        self.sync_config_changed()
+            || self.foreign_id != original.foreign_id
+            || self.sandbox_repo_cache.as_deref() != Some(original.sandbox_repo_cache.as_str())
+            || self.sandbox_observability_enabled != Some(original.sandbox_observability_enabled)
+            || self.default_bot_id != original.default_bot_id
+    }
+
     /// The `foreign_id` a write validates: a blank one is no foreign id at all.
     fn non_blank_foreign_id(&self) -> Option<&str> {
         self.foreign_id
@@ -448,6 +460,9 @@ async fn persist_principal(
     }
     draft.apply_sandbox_repo_cache_label();
     validate_principal(conn, &mut draft).await?;
+    if !was_new && !draft.any_field_changed() && write.slack_channel_permissions.is_none() {
+        return Ok(draft.original.expect("existing principal"));
+    }
     let row = if was_new {
         let row = persist_principal_row(conn, &draft).await?;
         assign_default_roles(conn, row.id).await?;
@@ -1114,6 +1129,18 @@ pub async fn upsert_slack_channel_permission(
                 || permission.download_enabled != row.download_enabled
                 || permission.history_enabled != row.history_enabled
         });
+    if !changed {
+        let current = current.expect("existing permission");
+        return Ok((
+            PermissionPayload {
+                channel_id: current.channel_id,
+                upload_enabled: current.upload_enabled,
+                download_enabled: current.download_enabled,
+                history_enabled: current.history_enabled,
+            },
+            false,
+        ));
+    }
     let permission: super::PermissionRow = if was_new {
         let sql = write::insert_returning_sql(
             model::SlackChannelPermission::TABLE,

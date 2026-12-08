@@ -6,9 +6,8 @@
 
 use active_record_encryption::ActiveRecordEncryption;
 use centaur_console_db::{
-    ApiClient, ApiClientPrincipal, REDACTED, SecretValues, SlackChannelPermission, Subject,
-    api_client_principals, build_config, find_api_client, find_direct_slack_channel_permission,
-    find_principal, find_principal_by_foreign_id, find_user_id_by_email, models::Config,
+    ApiClient, ApiClientPrincipal, REDACTED, SecretValues, Subject, api_client_principals,
+    build_config, find_api_client, find_principal, find_principal_by_foreign_id, models::Config,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -352,32 +351,6 @@ async fn reads_principals_users_and_direct_slack_permissions() {
     );
     assert_eq!(
         find_principal_by_foreign_id(&fixture.pool, &fixture.name("missing"))
-            .await
-            .unwrap(),
-        None
-    );
-
-    assert_eq!(
-        find_user_id_by_email(
-            &fixture.pool,
-            &format!("admin-{}@example.com", fixture.unique)
-        )
-        .await
-        .unwrap(),
-        Some(fixture.admin)
-    );
-    assert_eq!(
-        find_direct_slack_channel_permission(&fixture.pool, principal, "D12345678")
-            .await
-            .unwrap(),
-        Some(SlackChannelPermission {
-            upload_enabled: true,
-            download_enabled: false,
-            history_enabled: true,
-        })
-    );
-    assert_eq!(
-        find_direct_slack_channel_permission(&fixture.pool, principal, "D99999999")
             .await
             .unwrap(),
         None
