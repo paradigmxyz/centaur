@@ -487,7 +487,7 @@ export async function send_message(
   ctx: Ctx,
 ): Promise<{ message: GmailMessage }> {
   const raw = b64url(ctx, await buildMessage(ctx, args, "gmail.send_message"));
-  return { message: await gmail(ctx, "/messages", { body: { raw } }) };
+  return { message: await gmail(ctx, "/messages/send", { body: { raw } }) };
 }
 
 /**
@@ -530,7 +530,7 @@ export async function reply(
     ),
   );
   return {
-    message: await gmail(ctx, "/messages", {
+    message: await gmail(ctx, "/messages/send", {
       body: { raw, threadId: original.threadId },
     }),
   };
