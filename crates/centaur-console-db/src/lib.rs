@@ -14,7 +14,7 @@ pub mod cron;
 mod error;
 pub mod errors;
 mod migrations;
-/// Table descriptors and the generic lookups/deletes (`ConsoleModel`).
+// Table descriptors and the generic lookups/deletes (`ConsoleModel`).
 pub mod model;
 /// The credential shapes the proxy configuration is built from (not table
 /// descriptors; those are in [`model`]).
