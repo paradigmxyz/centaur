@@ -107,6 +107,8 @@ pub enum Command {
         /// The turn's verified hands token, kept next to the Code Mode token.
         /// It carries the immutable identity a hand is bound to.
         hands_token: Option<codemode::HandsToken>,
+        /// Optional caller-supplied execution metadata for telemetry attribution.
+        metadata: Option<Value>,
         /// Optional W3C `traceparent` header from the caller.
         traceparent: Option<String>,
         reply: oneshot::Sender<Result<SubmitOutcome, SubmitError>>,
@@ -284,6 +286,7 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                metadata,
                 traceparent,
                 reply,
             } => {
@@ -295,6 +298,7 @@ impl Brain {
                         steer,
                         tool_token,
                         hands_token,
+                        metadata.as_ref(),
                         traceparent.as_deref(),
                     )
                     .await;
@@ -367,6 +371,7 @@ impl Brain {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        caller_metadata: Option<&Value>,
         traceparent: Option<&str>,
     ) -> Result<SubmitOutcome, SubmitError> {
         let line = serde_json::to_string(input_line)
@@ -404,6 +409,8 @@ impl Brain {
                 steer,
                 tool_token,
                 hands_token,
+                caller_metadata,
+                turn.model.as_deref(),
                 traceparent,
                 &turn.goal_text,
             )
@@ -612,6 +619,8 @@ impl Thread {
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
+        caller_metadata: Option<&Value>,
+        requested_model: Option<&str>,
         traceparent: Option<&str>,
         goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
@@ -626,6 +635,12 @@ impl Thread {
         }
         if let Some(token) = hands_token {
             metadata["hands_token"] = json!(token);
+        }
+        if let Some(turn_metadata) = caller_metadata.and_then(otel::filter_turn_metadata) {
+            metadata["turn_metadata"] = Value::Object(turn_metadata);
+        }
+        if let Some(model) = requested_model.map(str::trim).filter(|s| !s.is_empty()) {
+            metadata["model"] = json!(model);
         }
         if let Some(tp) =
             traceparent.filter(|tp| centaur_telemetry::parse_traceparent(tp).is_some())
@@ -924,7 +939,7 @@ impl InboxHost for Host {
                     && let Some(request_id) = request_id
                 {
                     if body["type"] == "running" {
-                        let (traceparent, input) = turn_trace_metadata(
+                        let trace_meta = turn_trace_metadata(
                             &self.log,
                             request_id,
                             tracer.capture_transcripts(),
@@ -933,8 +948,10 @@ impl InboxHost for Host {
                         tracer.start_turn(
                             request_id,
                             expanded.created_at,
-                            traceparent.as_deref(),
-                            input.as_deref(),
+                            trace_meta.traceparent.as_deref(),
+                            trace_meta.input.as_deref(),
+                            trace_meta.model.as_deref(),
+                            trace_meta.turn_metadata.as_ref(),
                         );
                     } else {
                         tracer.observe_event(
@@ -962,22 +979,33 @@ impl InboxHost for Host {
     }
 }
 
+#[derive(Default)]
+struct TurnTraceMetadata {
+    traceparent: Option<String>,
+    input: Option<String>,
+    model: Option<String>,
+    turn_metadata: Option<serde_json::Map<String, Value>>,
+}
+
 async fn turn_trace_metadata(
     log: &OneLog,
     request_id: &str,
     capture_transcripts: bool,
-) -> (Option<String>, Option<String>) {
+) -> TurnTraceMetadata {
     let Ok(Some(record)) = log.turn(request_id).await else {
-        return (None, None);
+        return TurnTraceMetadata::default();
     };
     let Ok(metadata) = serde_json::from_str::<Value>(record.metadata.get()) else {
-        return (None, None);
+        return TurnTraceMetadata::default();
     };
-    let traceparent = metadata["traceparent"].as_str().map(str::to_owned);
-    let input = capture_transcripts
-        .then(|| metadata["trace_input"].as_str().map(str::to_owned))
-        .flatten();
-    (traceparent, input)
+    TurnTraceMetadata {
+        traceparent: metadata["traceparent"].as_str().map(str::to_owned),
+        input: capture_transcripts
+            .then(|| metadata["trace_input"].as_str().map(str::to_owned))
+            .flatten(),
+        model: metadata["model"].as_str().map(str::to_owned),
+        turn_metadata: metadata["turn_metadata"].as_object().cloned(),
+    }
 }
 
 fn has_model_telemetry(raw: &str) -> bool {

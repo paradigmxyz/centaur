@@ -96,6 +96,12 @@ impl TraceParent {
         })
     }
 
+    /// Attaches a Centaur thread key to exported spans.
+    pub fn with_thread_key(mut self, thread_key: &str) -> Self {
+        self.thread_key = Some(thread_key.to_owned());
+        self
+    }
+
     /// Attaches Centaur session and execution identifiers to exported spans.
     pub fn with_session(mut self, thread_key: &str, execution_id: &str) -> Self {
         self.thread_key = Some(thread_key.to_owned());

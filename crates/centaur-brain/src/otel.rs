@@ -28,6 +28,36 @@ use serde_json::{Value, json};
 use crate::worker::ModelTelemetry;
 
 const LAMINAR_METADATA_PREFIX: &str = "lmnr.association.properties.metadata.";
+const TURN_METADATA_KEYS: &[&str] = &[
+    "source",
+    "platform",
+    "user_id",
+    "user_name",
+    "slack_team_id",
+    "slack_user_id",
+    "slack_user_name",
+    "slack_user_email",
+    "slack_display_name",
+    "message_id",
+    "console_user_email",
+    "console_user_name",
+];
+
+pub(crate) fn filter_turn_metadata(value: &Value) -> Option<serde_json::Map<String, Value>> {
+    let map = value.as_object()?;
+    let mut filtered = serde_json::Map::new();
+    for key in TURN_METADATA_KEYS {
+        if let Some(text) = map
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            filtered.insert((*key).to_owned(), Value::String(text.to_owned()));
+        }
+    }
+    (!filtered.is_empty()).then_some(filtered)
+}
 const TRANSCRIPT_CAPTURE_ENV: &str = "CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS";
 const TOOL_TRACE_CAPTURE_ENV: &str = "CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES";
 const MAX_SPAN_IO_BYTES: usize = 60 * 1024;
@@ -169,6 +199,8 @@ impl ThreadTracer {
         created_at_ms: u64,
         traceparent: Option<&str>,
         input: Option<&str>,
+        model: Option<&str>,
+        turn_metadata: Option<&serde_json::Map<String, Value>>,
     ) {
         let at = wall_time(created_at_ms);
         let mut active = self
@@ -186,14 +218,46 @@ impl ThreadTracer {
             .and_then(parse_traceparent)
             .map(|sc| Context::new().with_remote_span_context(sc))
             .unwrap_or_default();
+        let resolved_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.default_model);
         let mut attributes = self.common_attributes(request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "DEFAULT"),
             KeyValue::new("centaur.harness", "nanocode"),
             KeyValue::new("centaur.turn_id", request_id.to_owned()),
-            KeyValue::new("centaur.model", self.default_model.clone()),
+            KeyValue::new("centaur.model", resolved_model.to_owned()),
             KeyValue::new("centaur.thinking", self.thinking.clone()),
         ]);
+        if let Some(meta) = turn_metadata {
+            for (key, value) in meta {
+                if let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    attributes.push(KeyValue::new(
+                        format!("{LAMINAR_METADATA_PREFIX}{key}"),
+                        text.to_owned(),
+                    ));
+                }
+            }
+            if let Some(user_id) = [
+                "slack_user_email",
+                "console_user_email",
+                "slack_user_id",
+                "user_id",
+            ]
+            .into_iter()
+            .find_map(|key| {
+                meta.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }) {
+                attributes.push(KeyValue::new(
+                    "lmnr.association.properties.user_id",
+                    user_id.to_owned(),
+                ));
+            }
+        }
         if self.capture_transcripts
             && let Some(input) = clean_optional(input)
         {
@@ -356,6 +420,16 @@ impl ThreadTracer {
         let model = model
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.default_model);
+        if let Some(turn) = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .filter(|t| t.request_id == request_id)
+        {
+            turn.span
+                .set_attribute(KeyValue::new("centaur.model", model.to_owned()));
+        }
         let mut attributes = self.common_attributes(request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "LLM"),
@@ -630,6 +704,8 @@ mod tests {
             1_700_000_000_000,
             Some(parent_tp),
             Some("check status"),
+            None,
+            None,
         );
         let turn_tp = tracer
             .traceparent("req_1")
@@ -793,7 +869,14 @@ mod tests {
     #[test]
     fn captures_transcripts_only_when_enabled_and_marks_failures() {
         let (exporter, _provider, tracer) = test_tracer("claude", true, false);
-        tracer.start_turn("req_2", 1_700_000_000_000, None, Some("hello brain"));
+        tracer.start_turn(
+            "req_2",
+            1_700_000_000_000,
+            None,
+            Some("hello brain"),
+            None,
+            None,
+        );
         tracer.observe_event(
             "req_2",
             1_700_000_001_000,
@@ -866,7 +949,14 @@ mod tests {
     #[test]
     fn captures_tool_arguments_independently_of_transcripts() {
         let (exporter, _provider, tracer) = test_tracer("codex", false, true);
-        tracer.start_turn("req_3", 1_700_000_000_000, None, Some("secret prompt"));
+        tracer.start_turn(
+            "req_3",
+            1_700_000_000_000,
+            None,
+            Some("secret prompt"),
+            None,
+            None,
+        );
         tracer.observe_event(
             "req_3",
             1_700_000_000_500,

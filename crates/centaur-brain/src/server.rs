@@ -136,6 +136,9 @@ struct SubmitRequest {
     /// blank when it has none. The thread's first turn pins it for life.
     #[serde(default)]
     system_prompt: Option<String>,
+    /// Caller-supplied execution metadata for telemetry attribution.
+    #[serde(default)]
+    metadata: Option<Value>,
 }
 
 async fn submit(
@@ -180,6 +183,7 @@ async fn submit(
         steer: request.steer,
         tool_token,
         hands_token,
+        metadata: request.metadata,
         traceparent,
         reply,
     })
