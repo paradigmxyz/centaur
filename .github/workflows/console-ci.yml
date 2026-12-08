@@ -78,12 +78,12 @@ jobs:
 
   console-ci-success:
     name: Console CI success
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-slim
     if: always()
     needs:
       - console_changes
       - web
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
