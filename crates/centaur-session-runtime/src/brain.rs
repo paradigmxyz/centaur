@@ -160,6 +160,7 @@ impl BrainClient {
         tool_token: Option<&str>,
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
+        metadata: Option<&Value>,
         traceparent: Option<&str>,
     ) -> Result<TurnSubmitted, BrainError> {
         let mut request = self
@@ -176,6 +177,7 @@ impl BrainClient {
                 tool_token,
                 hands_token,
                 system_prompt,
+                metadata,
             });
         if let Some(traceparent) = traceparent {
             request = request.header("traceparent", traceparent);
@@ -296,7 +298,7 @@ impl BrainClient {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct SubmitTurn<'a> {
     request_id: &'a str,
     input_line: Value,
@@ -313,6 +315,10 @@ struct SubmitTurn<'a> {
     /// brain applies the one the thread's first turn brought.
     #[serde(skip_serializing_if = "Option::is_none")]
     system_prompt: Option<&'a str>,
+    /// Caller-supplied execution metadata (actor, source, platform, etc.) for
+    /// telemetry attribution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<&'a Value>,
 }
 
 /// Where `nanocode` turns get the deployment's custom system prompt (and any
@@ -623,6 +629,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -648,6 +655,7 @@ mod tests {
                 Some("token"),
                 None,
                 Some("Answer in French."),
+                None,
                 None,
             )
             .await
@@ -684,6 +692,7 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
                 None,
                 None,
                 None,
