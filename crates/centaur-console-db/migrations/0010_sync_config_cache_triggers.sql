@@ -397,3 +397,52 @@ CREATE TRIGGER trg_broker_credentials_delete_sync_config_version
     BEFORE DELETE ON public.broker_credentials
     FOR EACH ROW
     EXECUTE FUNCTION public.trg_broker_credentials_bump_sync_config();
+
+-- 9. `oauth_apps`: bump principals granted any `token_broker` secret backed by
+--    this app when delivery eligibility (`owner_only`, `shared`, `enabled`) changes.
+CREATE OR REPLACE FUNCTION public.trg_oauth_apps_bump_sync_config()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.owner_only IS NOT DISTINCT FROM OLD.owner_only
+       AND NEW.shared IS NOT DISTINCT FROM OLD.shared
+       AND NEW.enabled IS NOT DISTINCT FROM OLD.enabled
+    THEN
+        RETURN NEW;
+    END IF;
+
+    WITH owner_grants AS (
+        SELECT grants.principal_id, grants.role_id
+        FROM public.broker_credentials bc
+        JOIN public.secret_sources sources
+          ON sources.source_type = 'token_broker'
+         AND sources.broker_credential_id = bc.id
+        JOIN public.grants
+          ON grants.static_secret_id = sources.static_secret_id
+          OR grants.gcp_auth_secret_id = sources.gcp_auth_secret_id
+          OR grants.gcp_id_token_secret_id = sources.gcp_id_token_secret_id
+          OR grants.aws_auth_secret_id = sources.aws_auth_secret_id
+          OR grants.oauth_token_secret_id = sources.oauth_token_secret_id
+          OR grants.pg_dsn_secret_id = sources.pg_dsn_secret_id
+          OR grants.hmac_secret_id = sources.hmac_secret_id
+          OR grants.ssh_key_secret_id = sources.ssh_key_secret_id
+        WHERE bc.oauth_app_id = NEW.id
+    )
+    UPDATE public.principals
+    SET sync_config_cache_version = sync_config_cache_version + 1
+    WHERE id IN (SELECT principal_id FROM owner_grants WHERE principal_id IS NOT NULL)
+       OR id IN (
+           SELECT principal_roles.principal_id
+           FROM public.principal_roles
+           JOIN owner_grants ON owner_grants.role_id = principal_roles.role_id
+       );
+
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER trg_oauth_apps_sync_config_version
+    AFTER UPDATE ON public.oauth_apps
+    FOR EACH ROW
+    EXECUTE FUNCTION public.trg_oauth_apps_bump_sync_config();

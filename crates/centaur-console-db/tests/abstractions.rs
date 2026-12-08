@@ -227,6 +227,38 @@ async fn triggers_bump_sync_config_cache_version_automatically() {
         .unwrap();
     assert_eq!(fixture.version(direct).await, 5);
     assert_eq!(fixture.version(in_role).await, 5);
+
+    // Flipping oauth_apps.owner_only bumps both direct and role-held principals;
+    // changing a cosmetic field like description does not.
+    let app: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_apps (slug, description, provider, client_id, client_secret, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'App', 'custom', 'cid', 'csec', $2, now(), now()) RETURNING id",
+    )
+    .bind(fixture.name("app"))
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE broker_credentials SET oauth_app_id = $1 WHERE id = $2")
+        .bind(app)
+        .bind(credential)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE oauth_apps SET description = 'Renamed App' WHERE id = $1")
+        .bind(app)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(direct).await, 5);
+    assert_eq!(fixture.version(in_role).await, 5);
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(app)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(direct).await, 6);
+    assert_eq!(fixture.version(in_role).await, 6);
 }
 
 #[tokio::test]
