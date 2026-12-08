@@ -110,6 +110,7 @@ pub(crate) async fn lock_due_credential(
     };
     let decrypt = |column: &str| -> Result<Option<String>, Error> {
         row.try_get::<Option<String>, _>(column)?
+            .filter(|value| !value.is_empty())
             .map(|value| encryption.decrypt(&value))
             .transpose()
             .map_err(|error| format!("decrypting {column}: {error}").into())
