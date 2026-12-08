@@ -1,0 +1,116 @@
+# Klaviyo build for the klaviyo/k fork. Upstream publishes with
+# .github/workflows/publish-images.yml (GHCR + Depot). This file replaces that
+# for Klaviyo and is the only Klaviyo-specific file in the fork.
+#
+# Images are tagged with the commit SHA. On main they go to prod ECR and dev
+# ECR; on other branches only to dev ECR. The internaltooling account pulls
+# through its ROOT ECR pull-through cache, which reads from prod ECR. kbc
+# creates missing repositories on first publish.
+env:
+  # The one place for the image-name prefix: <prefix><service>, for example
+  # klaviyo-agent-k-api-rs.
+  IMAGE_PREFIX: "klaviyo-agent-k-"
+  # prod (368154587575) and dev (439508887365).
+  AWS_ECR_LOGIN_REGISTRY_IDS: "368154587575,439508887365"
+  DOCKER_BUILDKIT: "1"
+
+# AMD64 only for now.
+agents:
+  queue: default-large-amd
+
+steps:
+  - group: "Publish klaviyo/k images (AMD64)"
+    steps:
+      # Rust workspace services: targets of the shared Dockerfile.rust.
+      - label: "Publish api-rs"
+        timeout_in_minutes: 120
+        env: { SERVICE: api-rs, DOCKERFILE: Dockerfile.rust, TARGET: api-rs }
+        # Shared by every step below through the *publish alias.
+        command: &publish |
+          set -euo pipefail
+          accounts=(-a dev)
+          if [[ "$${BUILDKITE_BRANCH}" == "main" ]]; then
+            accounts=(-a prod -a dev)
+          fi
+          target_args=()
+          if [[ -n "$${TARGET:-}" ]]; then
+            target_args=(--target "$${TARGET}")
+          fi
+          kbc docker-utils build-and-publish \
+            -f "$${DOCKERFILE}" "$${target_args[@]}" \
+            -i "$${IMAGE_PREFIX}$${SERVICE}" \
+            -t "$${BUILDKITE_COMMIT}" \
+            -b RUST_BUILD_PROFILE=release \
+            "$${accounts[@]}"
+
+      - label: "Publish company-context"
+        timeout_in_minutes: 120
+        env: { SERVICE: company-context, DOCKERFILE: Dockerfile.rust, TARGET: company-context }
+        command: *publish
+
+      - label: "Publish proxy-sync"
+        timeout_in_minutes: 120
+        env: { SERVICE: proxy-sync, DOCKERFILE: Dockerfile.rust, TARGET: proxy-sync }
+        command: *publish
+
+      - label: "Publish codemode"
+        timeout_in_minutes: 120
+        env: { SERVICE: codemode, DOCKERFILE: Dockerfile.rust, TARGET: codemode }
+        command: *publish
+
+      - label: "Publish token-broker"
+        timeout_in_minutes: 120
+        env: { SERVICE: token-broker, DOCKERFILE: Dockerfile.rust, TARGET: token-broker }
+        command: *publish
+
+      - label: "Publish brain"
+        timeout_in_minutes: 120
+        env: { SERVICE: brain, DOCKERFILE: Dockerfile.rust, TARGET: brain }
+        command: *publish
+
+      - label: "Publish hand"
+        timeout_in_minutes: 120
+        env: { SERVICE: hand, DOCKERFILE: Dockerfile.rust, TARGET: hand }
+        command: *publish
+
+      # Services with their own Dockerfile.
+      - label: "Publish chart-renderer"
+        timeout_in_minutes: 120
+        env: { SERVICE: chart-renderer, DOCKERFILE: services/chart-renderer/Dockerfile }
+        command: *publish
+
+      - label: "Publish slackbotv2"
+        timeout_in_minutes: 120
+        env: { SERVICE: slackbotv2, DOCKERFILE: services/slackbotv2/Dockerfile }
+        command: *publish
+
+      - label: "Publish linearbot"
+        timeout_in_minutes: 120
+        env: { SERVICE: linearbot, DOCKERFILE: services/linearbot/Dockerfile }
+        command: *publish
+
+      - label: "Publish discordbot"
+        timeout_in_minutes: 120
+        env: { SERVICE: discordbot, DOCKERFILE: services/discordbot/Dockerfile }
+        command: *publish
+
+      - label: "Publish githubbot"
+        timeout_in_minutes: 120
+        env: { SERVICE: githubbot, DOCKERFILE: services/githubbot/Dockerfile }
+        command: *publish
+
+      - label: "Publish teamsbot"
+        timeout_in_minutes: 120
+        env: { SERVICE: teamsbot, DOCKERFILE: services/teamsbot/Dockerfile }
+        command: *publish
+
+      - label: "Publish iron-proxy"
+        timeout_in_minutes: 120
+        env: { SERVICE: iron-proxy, DOCKERFILE: services/iron-proxy/Dockerfile }
+        command: *publish
+
+      # The sandbox image. The chart calls it centaur-agent.
+      - label: "Publish agent"
+        timeout_in_minutes: 120
+        env: { SERVICE: agent, DOCKERFILE: services/sandbox/Dockerfile, TARGET: sandbox }
+        command: *publish
