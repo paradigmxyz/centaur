@@ -245,20 +245,43 @@ async fn triggers_bump_sync_config_cache_version_automatically() {
         .execute(&fixture.pool)
         .await
         .unwrap();
+    assert_eq!(fixture.version(direct).await, 6);
+    assert_eq!(fixture.version(in_role).await, 6);
     sqlx::query("UPDATE oauth_apps SET description = 'Renamed App' WHERE id = $1")
-        .bind(app)
-        .execute(&fixture.pool)
-        .await
-        .unwrap();
-    assert_eq!(fixture.version(direct).await, 5);
-    assert_eq!(fixture.version(in_role).await, 5);
-    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
         .bind(app)
         .execute(&fixture.pool)
         .await
         .unwrap();
     assert_eq!(fixture.version(direct).await, 6);
     assert_eq!(fixture.version(in_role).await, 6);
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(app)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(direct).await, 7);
+    assert_eq!(fixture.version(in_role).await, 7);
+
+    // Statement-level fan-out: inserting/deleting multiple permissions for a role
+    // in one statement bumps its members only once per statement.
+    sqlx::query(
+        "INSERT INTO slack_channel_permissions \
+             (role_id, channel_id, upload_enabled, download_enabled, history_enabled, created_at, updated_at) \
+         VALUES ($1, 'C00000001', true, true, true, now(), now()), \
+                ($1, 'C00000002', true, true, true, now(), now()), \
+                ($1, 'C00000003', true, true, true, now(), now())",
+    )
+    .bind(role)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(fixture.version(in_role).await, 8);
+    sqlx::query("DELETE FROM slack_channel_permissions WHERE role_id = $1")
+        .bind(role)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(in_role).await, 9);
 }
 
 #[tokio::test]
