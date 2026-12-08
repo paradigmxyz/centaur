@@ -99,7 +99,7 @@ pub(crate) async fn lock_due_credential(
          FROM broker_credentials \
          LEFT JOIN oauth_apps ON oauth_apps.id = broker_credentials.oauth_app_id \
          WHERE broker_credentials.id = $2 AND {REFRESHABLE} \
-         FOR UPDATE OF broker_credentials SKIP LOCKED"
+         FOR NO KEY UPDATE OF broker_credentials SKIP LOCKED"
     )))
     .bind(now)
     .bind(id)
