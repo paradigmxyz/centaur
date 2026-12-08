@@ -7,11 +7,10 @@ use time::PrimitiveDateTime;
 use super::{
     GRANT_COLUMNS, GrantRow, GrantWrite, Grantee, PrincipalError, Result, RoleSummaryPayload,
 };
+use crate::FieldErrors;
 use crate::areas::reconciliation;
 use crate::areas::secrets::SecretKind;
 use crate::model::{self, ConsoleModel};
-use crate::{FieldErrors, invalidate};
-use invalidate::Scope;
 
 const DEFAULT_DIRECT_PRIORITY: i32 = 100;
 const DEFAULT_ROLE_PRIORITY: i32 = 0;
@@ -183,14 +182,6 @@ pub async fn destroy_grant(pool: &PgPool, oid: &str) -> Result<()> {
     let row = load_grant_by_oid(pool, oid).await?;
     let mut tx = pool.begin().await?;
     model::delete::<model::Grant, _>(&mut *tx, row.id).await?;
-    invalidate::invalidate(
-        &mut tx,
-        Scope::Grantee {
-            principal_id: row.principal_id,
-            role_id: row.role_id,
-        },
-    )
-    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -329,15 +320,6 @@ pub async fn create_grant(
         }
         Err(error) => return Err(error.into()),
     };
-    let mut conn = pool.acquire().await?;
-    invalidate::invalidate(
-        &mut conn,
-        Scope::Grantee {
-            principal_id: row.principal_id,
-            role_id: row.role_id,
-        },
-    )
-    .await?;
     Ok((row, true))
 }
 

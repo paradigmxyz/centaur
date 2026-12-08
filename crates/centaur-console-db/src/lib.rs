@@ -13,7 +13,6 @@ mod credentials;
 pub mod cron;
 mod error;
 pub mod errors;
-pub mod invalidate;
 mod migrations;
 /// Table descriptors and the generic lookups/deletes (`ConsoleModel`).
 pub mod model;

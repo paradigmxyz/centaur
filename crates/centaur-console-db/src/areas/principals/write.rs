@@ -11,11 +11,10 @@ use super::request::{PermissionWrite, PrincipalWrite, RoleWrite};
 use super::{
     PERMISSION_ATTRIBUTES, PRINCIPAL_COLUMNS, PRINCIPAL_RESERVED_PREFIX, PermissionPayload,
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
-    grantee_principals, principal_defaults,
+    principal_defaults,
 };
 use crate::areas::reconciliation;
 use crate::areas::secrets::Grantee;
-use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
 use crate::timestamp;
 use crate::validation::{ValidateFields, Validation};
@@ -246,7 +245,6 @@ impl PrincipalDraft {
             || self.sandbox_observability_enabled != Some(original.sandbox_observability_enabled)
             || self.default_bot_id != original.default_bot_id
     }
-
     /// The `foreign_id` a write validates: a blank one is no foreign id at all.
     fn non_blank_foreign_id(&self) -> Option<&str> {
         self.foreign_id
@@ -468,12 +466,7 @@ async fn persist_principal(
         assign_default_roles(conn, row.id).await?;
         row
     } else {
-        let changed = draft.sync_config_changed();
-        let row = persist_principal_row(conn, &draft).await?;
-        if changed {
-            invalidate::invalidate(conn, Scope::Principal(row.id)).await?;
-        }
-        row
+        persist_principal_row(conn, &draft).await?
     };
     if let Some(permissions) = &write.slack_channel_permissions {
         replace_permissions_in_tx(
@@ -810,7 +803,6 @@ async fn upsert_role_once(
 pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
     let mut tx = pool.begin().await?;
     let id = view.row.id;
-    let affected = grantee_principals(&mut tx, None, Some(id)).await?;
     sqlx::query("DELETE FROM grants WHERE role_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -824,7 +816,6 @@ pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     model::delete::<model::Role, _>(&mut *tx, id).await?;
-    invalidate::invalidate(&mut tx, Scope::Principals(&affected)).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -860,9 +851,6 @@ pub async fn assign_role(
     .await?
     .rows_affected()
         == 1;
-    if inserted {
-        invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
-    }
     tx.commit().await?;
     Ok((role, inserted))
 }
@@ -880,7 +868,6 @@ pub async fn remove_role(pool: &PgPool, principal_id: i64, role_oid: &str) -> Re
     if deleted == 0 {
         return Err(model::PrincipalRole::not_found().into());
     }
-    invalidate::invalidate(&mut tx, Scope::Principal(principal_id)).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1026,7 +1013,6 @@ async fn replace_permissions_in_tx(
         return Ok(current_payload);
     }
 
-    let affected = grantee_principals(&mut *conn, owner.principal_id(), owner.role_id()).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM {}",
         owner.owner_sql("slack_channel_permissions")
@@ -1056,7 +1042,6 @@ async fn replace_permissions_in_tx(
             .execute(&mut *conn)
             .await?;
     }
-    invalidate::invalidate(&mut *conn, Scope::Principals(&affected)).await?;
     Ok(desired)
 }
 
@@ -1131,15 +1116,7 @@ pub async fn upsert_slack_channel_permission(
         });
     if !changed {
         let current = current.expect("existing permission");
-        return Ok((
-            PermissionPayload {
-                channel_id: current.channel_id,
-                upload_enabled: current.upload_enabled,
-                download_enabled: current.download_enabled,
-                history_enabled: current.history_enabled,
-            },
-            false,
-        ));
+        return Ok((PermissionPayload::from(&current), false));
     }
     let permission: super::PermissionRow = if was_new {
         let sql = write::insert_returning_sql(
@@ -1181,10 +1158,6 @@ pub async fn upsert_slack_channel_permission(
             .fetch_one(&mut *tx)
             .await?
     };
-    if changed {
-        let affected = grantee_principals(&mut tx, owner.principal_id(), owner.role_id()).await?;
-        invalidate::invalidate(&mut tx, Scope::Principals(&affected)).await?;
-    }
     tx.commit().await?;
     Ok((PermissionPayload::from(&permission), was_new))
 }
@@ -1200,8 +1173,6 @@ pub async fn destroy_slack_channel_permission(
         return Err(model::SlackChannelPermission::not_found().into());
     };
     model::delete::<model::SlackChannelPermission, _>(&mut *tx, permission.id).await?;
-    let affected = grantee_principals(&mut tx, owner.principal_id(), owner.role_id()).await?;
-    invalidate::invalidate(&mut tx, Scope::Principals(&affected)).await?;
     tx.commit().await?;
     Ok(())
 }
