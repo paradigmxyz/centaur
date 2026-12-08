@@ -367,4 +367,21 @@ mod tests {
             "unknown_provider"
         );
     }
+
+    #[test]
+    fn public_client_refresh_omits_client_secret() {
+        let mut cred = credential(Some("custom"));
+        cred.resource = Some("https://api.example.test/mcp".into());
+        let form =
+            oauth_form(&cred, "refresh_token", vec![("refresh_token", "RT".into())]).unwrap();
+        assert_eq!(
+            form,
+            vec![
+                ("grant_type", "refresh_token".into()),
+                ("refresh_token", "RT".into()),
+                ("client_id", "cid".into()),
+                ("resource", "https://api.example.test/mcp".into()),
+            ]
+        );
+    }
 }
