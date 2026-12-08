@@ -86,6 +86,11 @@ spec:
               value: {{ .comment | quote }}
 {{- end }}
 {{- end }}
+{{- if .Values.linearbot.agentSessions }}
+            # Run turns in the agent session view instead of the comment thread.
+            - name: LINEARBOT_AGENT_SESSIONS
+              value: "true"
+{{- end }}
 {{- if .Values.codex.customProviders }}
             - name: CODEX_CUSTOM_PROVIDERS
               value: {{ .Values.codex.customProviders | toJson | quote }}

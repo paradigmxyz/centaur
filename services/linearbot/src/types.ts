@@ -105,6 +105,12 @@ export type LinearbotOptions = {
    */
   reasoningEffort?: ReasoningEffortPolicy;
   /**
+   * Run turns in Linear agent sessions. When true, an agent session that opens
+   * on an issue (an @-mention or a delegation) runs the turn in that session's
+   * view. When false or unset, the bot keeps the comment-thread model.
+   */
+  agentSessions?: boolean;
+  /**
    * Connect the Postgres state (and initialize the adapter) at startup.
    * Defaults to true; tests pass false to skip the live connect against mock
    * backends.
