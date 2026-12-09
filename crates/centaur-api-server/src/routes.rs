@@ -603,6 +603,24 @@ async fn create_or_get_session(
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let harness =
         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
+    let as_of = request
+        .as_of
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|raw| {
+            chrono::DateTime::parse_from_rfc3339(raw)
+                .map(|dt| {
+                    dt.with_timezone(&chrono::Utc)
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                })
+                .map_err(|_| {
+                    ApiError::BadRequest(format!(
+                        "invalid as_of timestamp {raw:?}; expected RFC 3339 (e.g. 2026-06-01T00:00:00Z)"
+                    ))
+                })
+        })
+        .transpose()?;
     let runtime = state.runtime()?;
     let on_harness_conflict = match request.on_harness_conflict {
         Some(OnHarnessConflict::Restart) => HarnessConflictPolicy::Restart,
@@ -626,13 +644,14 @@ async fn create_or_get_session(
             let principal =
                 select_principal(&attached, request.principal.as_deref(), bound.as_deref())?;
             runtime
-                .create_or_get_session_with_principal(
+                .create_or_get_session_with_principal_and_as_of(
                     &thread_key,
                     harness,
                     request.persona_id.as_deref(),
                     Some(api_client_metadata(client.client_id(), request.metadata)),
                     on_harness_conflict,
                     Some(&principal),
+                    as_of.as_deref(),
                 )
                 .await?
         }
@@ -731,12 +750,13 @@ async fn create_or_get_session(
             }
             None => {
                 runtime
-                    .create_or_get_admitted_session(
+                    .create_or_get_admitted_session_with_as_of(
                         &thread_key,
                         harness,
                         request.persona_id.as_deref(),
                         request.metadata,
                         on_harness_conflict,
+                        as_of.as_deref(),
                     )
                     .await?
             }
@@ -888,24 +908,6 @@ async fn execute_session(
     SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
-    let as_of = request
-        .as_of
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(|raw| {
-            chrono::DateTime::parse_from_rfc3339(raw)
-                .map(|dt| {
-                    dt.with_timezone(&chrono::Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                })
-                .map_err(|_| {
-                    ApiError::BadRequest(format!(
-                        "invalid as_of timestamp {raw:?}; expected RFC 3339 (e.g. 2026-06-01T00:00:00Z)"
-                    ))
-                })
-        })
-        .transpose()?;
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
@@ -915,7 +917,6 @@ async fn execute_session(
                 input_lines: request.input_lines,
                 idle_timeout_ms: request.idle_timeout_ms,
                 max_duration_ms: request.max_duration_ms,
-                as_of,
             },
         )
         .await?;

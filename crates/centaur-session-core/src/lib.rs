@@ -497,6 +497,10 @@ pub struct Session {
     /// session's egress proxy is created, repaired, or rebound.
     #[serde(default)]
     pub proxy_labels: BTreeMap<String, String>,
+    /// Optional immutable point-in-time cutoff (RFC 3339 UTC timestamp), pinned
+    /// when the session is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
     /// Last meaningful activity for the currently assigned sandbox. This is
     /// the eviction signal for capacity pressure and intentionally separate
     /// from `updated_at`, which also changes for metadata/status writes.

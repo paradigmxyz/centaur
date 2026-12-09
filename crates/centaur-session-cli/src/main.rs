@@ -117,6 +117,7 @@ async fn main() -> Result<()> {
                 })),
                 on_harness_conflict: None,
                 principal: None,
+                as_of: None,
             },
         )
         .await
@@ -255,7 +256,6 @@ pub(crate) async fn execute_input_lines(
                 input_lines,
                 idle_timeout_ms: Some(idle_timeout_ms),
                 max_duration_ms: Some(max_duration_ms),
-                as_of: None,
             },
         )
         .await?;

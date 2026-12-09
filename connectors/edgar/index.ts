@@ -615,7 +615,16 @@ export async function document(
   const accession = normalizeAccession(args.accession);
   await assertAccessionBeforeCutoff(ctx, cik, accession);
   const filename = args.filename || (await primaryDocument(ctx, cik, accession));
-  const url = archiveUrl(cik, accession, filename);
+  if (
+    !filename ||
+    filename === "." ||
+    filename === ".." ||
+    filename.includes("..") ||
+    /[/\\?#%\s]/.test(filename)
+  ) {
+    throw new Error(`Invalid filing filename: ${JSON.stringify(filename)}`);
+  }
+  const url = archiveUrl(cik, accession, encodeURIComponent(filename));
   const body = (await get(ctx, url)).text;
   const isHtml = /\.(htm|html|xml)$/i.test(filename) && !args.raw;
   const text = isHtml ? htmlToText(body) : body;

@@ -303,6 +303,14 @@ function cutoffSec(ctx: Ctx): number | null {
   return ms === null ? null : Math.floor(ms / 1000);
 }
 
+/** True when the full UTC day containing `ts` (Unix seconds) ends at or before `maxSec`. */
+function dayEndsBeforeCutoff(ts: unknown, maxSec: number): boolean {
+  const sec = Number(ts);
+  if (!Number.isFinite(sec)) return false;
+  const dayEnd = Math.floor(sec / 86_400) * 86_400 + 86_400;
+  return dayEnd <= maxSec;
+}
+
 export async function raw_request(
   args: { endpoint: string; params?: Record<string, string | number | boolean>; pro?: boolean; base?: Base },
   ctx: Ctx,
@@ -346,7 +354,7 @@ export async function get_stablecoin_charts(
   const path = args.chain ? `/stablecoincharts/${encodeURIComponent(args.chain)}` : "/stablecoincharts/all";
   const charts = (await request(ctx, path, { base: "stablecoins" })) as StablecoinChartPoint[];
   const maxSec = cutoffSec(ctx);
-  return { charts: maxSec !== null ? charts.filter((p) => Number(p.date) < maxSec) : charts };
+  return { charts: maxSec !== null ? charts.filter((p) => dayEndsBeforeCutoff(p.date, maxSec)) : charts };
 }
 
 /** Current stablecoin market cap for every chain, as `totalCirculatingUSD` per peg currency. */
@@ -362,7 +370,7 @@ export async function get_stablecoin_chains(args: {}, ctx: Ctx): Promise<{ chain
 export async function get_stablecoin_prices(args: {}, ctx: Ctx): Promise<{ prices: StablecoinPricePoint[] }> {
   const prices = (await request(ctx, "/stablecoinprices", { base: "stablecoins" })) as StablecoinPricePoint[];
   const maxSec = cutoffSec(ctx);
-  return { prices: maxSec !== null ? prices.filter((p) => Number(p.date) < maxSec) : prices };
+  return { prices: maxSec !== null ? prices.filter((p) => dayEndsBeforeCutoff(p.date, maxSec)) : prices };
 }
 
 /**
@@ -400,7 +408,7 @@ export async function get_chain_tvl(
   const path = args.chain ? `/v2/historicalChainTvl/${encodeURIComponent(args.chain)}` : "/v2/historicalChainTvl";
   const history = (await request(ctx, path)) as ChainTvlPoint[];
   const maxSec = cutoffSec(ctx);
-  return { history: maxSec !== null ? history.filter((p) => Number(p.date) < maxSec) : history };
+  return { history: maxSec !== null ? history.filter((p) => dayEndsBeforeCutoff(p.date, maxSec)) : history };
 }
 
 /**
@@ -551,7 +559,7 @@ export async function get_bridge_volumes(
   })) as JsonObject[];
   const maxSec = cutoffSec(ctx);
   return {
-    volumes: maxSec !== null ? volumes.filter((v) => Number(v.date) < maxSec) : volumes,
+    volumes: maxSec !== null ? volumes.filter((v) => dayEndsBeforeCutoff(v.date, maxSec)) : volumes,
   };
 }
 

@@ -4180,7 +4180,6 @@ async fn run_agent_session_turn(
                 )?],
                 idle_timeout_ms: Some(idle_timeout_ms),
                 max_duration_ms: Some(max_duration_ms),
-                as_of: None,
             },
         )
         .await?;

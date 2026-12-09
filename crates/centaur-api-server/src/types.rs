@@ -31,6 +31,10 @@ pub struct CreateSessionRequest {
     /// as. It must be attached to the client; omitted, the client's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Optional immutable point-in-time cutoff (RFC 3339 timestamp), pinned
+    /// when the session is created. Only supported for `nanocode` sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -131,10 +135,6 @@ pub struct ExecuteSessionRequest {
     pub input_lines: Vec<String>,
     pub idle_timeout_ms: Option<u64>,
     pub max_duration_ms: Option<u64>,
-    /// Optional point-in-time cutoff (RFC 3339 timestamp). Only supported for
-    /// `nanocode` sessions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub as_of: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
