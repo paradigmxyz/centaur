@@ -7,8 +7,10 @@
 //! sends. Without one, or without an OTLP endpoint, nothing is exported.
 //!
 //! Spans are built from the host's call records after the cell ends, so no
-//! span state crosses into a QuickJS realm. They carry names, timings and
-//! statuses only: never cell code, arguments, results, logs or query strings.
+//! span state crosses into a QuickJS realm. By default they carry names,
+//! timings and statuses only; bounded tool arguments are included on tool
+//! spans only when `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` is enabled. Cell
+//! code, results, logs and query strings are never exported.
 
 use std::{
     env,
@@ -41,7 +43,39 @@ const DEFAULT_TURN_TRACE_FILE: &str = ".centaur/turn-trace.json";
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Error text on a span.
 const MAX_ERROR_CHARS: usize = 1024;
+/// Tool trace capture is opt-in: bounded tool call arguments are exported on
+/// tool spans only when this env var is set to a truthy value.
+const TOOL_TRACE_CAPTURE_ENV: &str = "CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES";
+const MAX_TOOL_ARGS_BYTES: usize = 8 * 1024;
+const TRUNCATION_SUFFIX: &str = "…[truncated]";
 const LAMINAR_METADATA_PREFIX: &str = "lmnr.association.properties.metadata.";
+
+/// Reads `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` from the process environment.
+pub fn capture_tool_traces_from_env() -> bool {
+    env::var(TOOL_TRACE_CAPTURE_ENV)
+        .ok()
+        .as_deref()
+        .is_some_and(truthy_env_value)
+}
+
+fn truthy_env_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Bounds a tool argument string to `MAX_TOOL_ARGS_BYTES` on a UTF-8 char boundary.
+pub(crate) fn bounded_tool_args(value: &str) -> String {
+    if value.len() <= MAX_TOOL_ARGS_BYTES {
+        return value.to_owned();
+    }
+    let mut end = MAX_TOOL_ARGS_BYTES.saturating_sub(TRUNCATION_SUFFIX.len());
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{TRUNCATION_SUFFIX}", &value[..end])
+}
 
 /// The remote parent of a cell's span, with the session it belongs to.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -60,6 +94,12 @@ impl TraceParent {
             traceparent: traceparent.to_owned(),
             ..Self::default()
         })
+    }
+
+    /// Attaches a Centaur thread key to exported spans.
+    pub fn with_thread_key(mut self, thread_key: &str) -> Self {
+        self.thread_key = Some(thread_key.to_owned());
+        self
     }
 
     /// Attaches Centaur session and execution identifiers to exported spans.
@@ -167,6 +207,8 @@ pub struct CellTrace {
 pub struct CallTrace {
     /// `connector.function`.
     pub tool: String,
+    /// Bounded JSON arguments when `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` is enabled.
+    pub args: Option<String>,
     pub started: Instant,
     pub ended: Instant,
     pub error: Option<String>,
@@ -222,6 +264,7 @@ pub fn record_cell(tracer: &SdkTracer, parent: &TraceParent, cell: &CellTrace) {
 
     for call in &cell.calls {
         let (connector, function) = call.tool.split_once('.').unwrap_or((&call.tool, ""));
+        let mut span_input = json!({ "connector": connector, "function": function });
         let mut attributes = common.clone();
         attributes.extend([
             KeyValue::new("lmnr.span.type", "TOOL"),
@@ -231,11 +274,17 @@ pub fn record_cell(tracer: &SdkTracer, parent: &TraceParent, cell: &CellTrace) {
             KeyValue::new("centaur.codemode.connector", connector.to_owned()),
             KeyValue::new("centaur.codemode.function", function.to_owned()),
             KeyValue::new("centaur.codemode.requests", call.requests.len() as i64),
-            KeyValue::new(
-                "lmnr.span.input",
-                json!({ "connector": connector, "function": function }).to_string(),
-            ),
         ]);
+        if let Some(args) = &call.args {
+            let bounded = bounded_tool_args(args);
+            attributes.push(KeyValue::new("tool.arguments", bounded.clone()));
+            span_input["arguments"] = if args.len() <= MAX_TOOL_ARGS_BYTES {
+                serde_json::from_str(args).unwrap_or(Json::String(bounded))
+            } else {
+                Json::String(bounded)
+            };
+        }
+        attributes.push(KeyValue::new("lmnr.span.input", span_input.to_string()));
         if call.files > 0 {
             attributes.push(KeyValue::new("centaur.codemode.files", call.files as i64));
         }
@@ -519,6 +568,7 @@ mod tests {
             calls: vec![
                 CallTrace {
                     tool: "github.search".to_owned(),
+                    args: None,
                     started: at(5),
                     ended: at(50),
                     error: None,
@@ -534,6 +584,7 @@ mod tests {
                 },
                 CallTrace {
                     tool: "linear.issue".to_owned(),
+                    args: Some(r#"{"id":"ENG-123"}"#.to_owned()),
                     started: at(60),
                     ended: at(90),
                     error: Some("HTTP 404".to_owned()),
@@ -620,6 +671,63 @@ mod tests {
             attribute(get, "http.response.status_code"),
             Some(&opentelemetry::Value::I64(200))
         );
+        assert!(attribute(search, "tool.arguments").is_none());
+        assert_eq!(
+            attribute(search, "lmnr.span.input").map(ToString::to_string),
+            Some(r#"{"connector":"github","function":"search"}"#.to_owned())
+        );
+        assert_eq!(
+            attribute(issue, "tool.arguments").map(ToString::to_string),
+            Some(r#"{"id":"ENG-123"}"#.to_owned())
+        );
+        let issue_input: Json =
+            serde_json::from_str(&attribute(issue, "lmnr.span.input").unwrap().to_string())
+                .unwrap();
+        assert_eq!(
+            issue_input,
+            json!({
+                "connector": "linear",
+                "function": "issue",
+                "arguments": { "id": "ENG-123" }
+            })
+        );
+    }
+
+    #[test]
+    fn bounds_oversized_tool_arguments() {
+        let (exporter, _provider, tracer) = test_tracer();
+        let parent = TraceParent::parse(PARENT).unwrap();
+        let now = Instant::now();
+        let huge = format!(r#"{{"q":"{}"}}"#, "é".repeat(MAX_TOOL_ARGS_BYTES));
+        let cell = CellTrace {
+            started: now,
+            ended: now,
+            error: None,
+            error_tool: None,
+            calls: vec![CallTrace {
+                tool: "github.search".to_owned(),
+                args: Some(huge),
+                started: now,
+                ended: now,
+                error: None,
+                requests: Vec::new(),
+                files: 0,
+            }],
+        };
+
+        record_cell(&tracer, &parent, &cell);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let span = spans
+            .iter()
+            .find(|s| s.name == "codemode.tool.github.search")
+            .unwrap();
+        let raw_args = attribute(span, "tool.arguments").unwrap().to_string();
+        assert!(raw_args.len() <= MAX_TOOL_ARGS_BYTES);
+        assert!(raw_args.ends_with(TRUNCATION_SUFFIX));
+        let input: Json =
+            serde_json::from_str(&attribute(span, "lmnr.span.input").unwrap().to_string()).unwrap();
+        assert_eq!(input["arguments"], Json::String(raw_args));
     }
 
     #[test]

@@ -11,7 +11,6 @@ bytes.workspace = true
 centaur-iron-control.workspace = true
 centaur-iron-proxy.workspace = true
 centaur-sandbox-core.workspace = true
-clap.workspace = true
 jiff.workspace = true
 k8s-openapi.workspace = true
 kube = { workspace = true, features = ["derive", "jsonpatch", "ws"] }

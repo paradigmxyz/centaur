@@ -193,6 +193,8 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_checks == 'true'
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,6 +214,11 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps
 
   harness-server-checks:
     name: Harness server tests
@@ -239,6 +246,8 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
+    env:
+      CARGO_BUILD_WARNINGS: deny
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -756,7 +765,7 @@ jobs:
 
   ci-success:
     name: CI success
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-slim
     if: always()
     needs:
       - ci_changes
@@ -777,7 +786,7 @@ jobs:
       - githubbot-checks
       - teamsbot-checks
       - connector-checks
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - name: Decide whether the needed jobs succeeded or failed
         uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0

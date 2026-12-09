@@ -86,7 +86,7 @@ async fn in_process_client_writes_principal_proxy_and_effective_config() {
     // A second refresh must resolve the same row rather than erroring or
     // creating a duplicate.
     let refreshed = client
-        .refresh_principal(&principal_input)
+        .upsert_principal(&principal_input)
         .await
         .expect("refresh principal in-process");
     assert_eq!(refreshed.id, principal.id);
@@ -102,7 +102,7 @@ async fn in_process_client_writes_principal_proxy_and_effective_config() {
         .await
         .expect("write Slack permission in-process");
     client
-        .refresh_slack_channel_permission(&principal.id, &permission)
+        .upsert_slack_channel_permission(&principal.id, &permission)
         .await
         .expect("refresh Slack permission in-process");
 

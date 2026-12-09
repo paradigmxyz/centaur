@@ -106,7 +106,16 @@ const forms: SecretForm[] = [
     write: "POST /api/v1/console/oauth_apps",
     reads: {
       "GET /api/v1/console/oauth_providers": {
-        data: [{ key: "google", display_name: "Google", presettable: false, config_keys: [], optional_config_keys: [] }],
+        data: [
+          {
+            key: "google",
+            display_name: "Google",
+            presettable: false,
+            client_secret_required: false,
+            config_keys: [],
+            optional_config_keys: [],
+          },
+        ],
       },
     },
     accepted: { data: { id: "oap_new" } },
@@ -118,12 +127,12 @@ const forms: SecretForm[] = [
       }),
     fill: async () => {
       await userEvent.type(await screen.findByLabelText("Slug *"), "new-google");
-      await userEvent.type(screen.getByLabelText("Client secret *"), "oauth-client-secret");
+      await userEvent.type(screen.getByLabelText("Client secret"), "oauth-client-secret");
       await userEvent.type(screen.getByLabelText("Allowed scopes *"), "openid");
     },
     submit: "Create app",
     done: "saved",
-    inputs: () => [screen.getByLabelText("Client secret *")],
+    inputs: () => [screen.getByLabelText("Client secret")],
   },
   {
     name: "SSH private key",

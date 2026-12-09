@@ -283,24 +283,6 @@ pub(crate) fn role_summary(row: &RoleRow) -> RoleSummaryPayload {
     }
 }
 
-/// The distinct principal ids reachable through a grantee's grants.
-pub(crate) async fn grantee_principals(
-    conn: &mut sqlx::PgConnection,
-    principal_id: Option<i64>,
-    role_id: Option<i64>,
-) -> sqlx::Result<Vec<i64>> {
-    if let Some(id) = principal_id {
-        return Ok(vec![id]);
-    }
-    let Some(role_id) = role_id else {
-        return Ok(Vec::new());
-    };
-    sqlx::query_scalar("SELECT principal_id FROM principal_roles WHERE role_id = $1")
-        .bind(role_id)
-        .fetch_all(conn)
-        .await
-}
-
 /// The singleton row a principal write needs, without creating it.
 pub(crate) async fn principal_defaults(
     conn: &mut sqlx::PgConnection,

@@ -6,9 +6,12 @@
 //! session, usage, and tool attributes.
 //!
 //! Transcript capture (user prompt and assistant answer text) is opt-in via
-//! `CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS`, matching `harness-server`.
+//! `CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS`, and tool argument capture is
+//! opt-in via `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES`, matching
+//! `harness-server`.
 
 use std::{
+    collections::HashMap,
     env,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -25,13 +28,54 @@ use serde_json::{Value, json};
 use crate::worker::ModelTelemetry;
 
 const LAMINAR_METADATA_PREFIX: &str = "lmnr.association.properties.metadata.";
+const TURN_METADATA_KEYS: &[&str] = &[
+    "source",
+    "platform",
+    "user_id",
+    "user_name",
+    "slack_team_id",
+    "slack_user_id",
+    "slack_user_name",
+    "slack_user_email",
+    "slack_display_name",
+    "message_id",
+    "console_user_email",
+    "console_user_name",
+];
+
+pub(crate) fn filter_turn_metadata(value: &Value) -> Option<serde_json::Map<String, Value>> {
+    let map = value.as_object()?;
+    let mut filtered = serde_json::Map::new();
+    for key in TURN_METADATA_KEYS {
+        if let Some(text) = map
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            filtered.insert((*key).to_owned(), Value::String(text.to_owned()));
+        }
+    }
+    (!filtered.is_empty()).then_some(filtered)
+}
 const TRANSCRIPT_CAPTURE_ENV: &str = "CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS";
+const TOOL_TRACE_CAPTURE_ENV: &str = "CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES";
 const MAX_SPAN_IO_BYTES: usize = 60 * 1024;
+const MAX_TOOL_ARGS_BYTES: usize = 8 * 1024;
 const TRUNCATION_SUFFIX: &str = "…[truncated]";
 
 /// Reads `CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS` once at startup.
 pub(crate) fn capture_transcripts_from_env() -> bool {
-    env::var(TRANSCRIPT_CAPTURE_ENV).ok().is_some_and(|value| {
+    env_flag_enabled(TRANSCRIPT_CAPTURE_ENV)
+}
+
+/// Reads `CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES` once at startup.
+pub(crate) fn capture_tool_traces_from_env() -> bool {
+    env_flag_enabled(TOOL_TRACE_CAPTURE_ENV)
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    env::var(name).ok().is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "1" | "true" | "yes" | "on"
@@ -51,10 +95,14 @@ pub(crate) fn gen_ai_system(backend: &str) -> &'static str {
 
 /// Bounds a transcript value to `MAX_SPAN_IO_BYTES` on a UTF-8 char boundary.
 pub(crate) fn bounded_span_value(value: &str) -> String {
-    if value.len() <= MAX_SPAN_IO_BYTES {
+    bounded_value(value, MAX_SPAN_IO_BYTES)
+}
+
+fn bounded_value(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
         return value.to_owned();
     }
-    let keep = MAX_SPAN_IO_BYTES.saturating_sub(TRUNCATION_SUFFIX.len());
+    let keep = max_bytes.saturating_sub(TRUNCATION_SUFFIX.len());
     let mut end = keep.min(value.len());
     while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
@@ -64,17 +112,18 @@ pub(crate) fn bounded_span_value(value: &str) -> String {
 
 /// Fast substring pre-filter on raw nanocode log JSON so high-frequency token
 /// delta events are not parsed when only OTLP tracing needs them.
-pub(crate) fn needs_event(raw: &str) -> bool {
+pub(crate) fn needs_event(raw: &str, capture_tool_traces: bool) -> bool {
     raw.contains("\"running\"")
         || raw.contains("\"result\"")
         || raw.contains("\"model.call.")
         || raw.contains("\"tool.result\"")
+        || (capture_tool_traces && raw.contains("\"tool.call\""))
 }
 
 /// Per-thread OTLP span recorder shared between `Host::publish` and Code Mode
 /// tool calls. A nanocode thread runs at most one turn at a time, so the only
 /// in-memory state is `Option<ActiveTurn>`; child LLM and tool spans are emitted
-/// statelessly at completion.
+/// at completion.
 pub(crate) struct ThreadTracer {
     tracer: SdkTracer,
     thread_key: String,
@@ -83,15 +132,23 @@ pub(crate) struct ThreadTracer {
     gen_ai_system: &'static str,
     thinking: String,
     capture_transcripts: bool,
+    capture_tool_traces: bool,
     active: Mutex<Option<ActiveTurn>>,
 }
 
 struct ActiveTurn {
     request_id: String,
     span: SdkSpan,
+    tool_args: HashMap<String, ToolArgs>,
+}
+
+struct ToolArgs {
+    raw: String,
+    input: Value,
 }
 
 impl ThreadTracer {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         tracer: SdkTracer,
         thread_key: impl Into<String>,
@@ -100,6 +157,7 @@ impl ThreadTracer {
         backend: &str,
         thinking: impl Into<String>,
         capture_transcripts: bool,
+        capture_tool_traces: bool,
     ) -> Self {
         Self {
             tracer,
@@ -109,12 +167,17 @@ impl ThreadTracer {
             gen_ai_system: gen_ai_system(backend),
             thinking: thinking.into(),
             capture_transcripts,
+            capture_tool_traces,
             active: Mutex::new(None),
         }
     }
 
     pub(crate) fn capture_transcripts(&self) -> bool {
         self.capture_transcripts
+    }
+
+    pub(crate) fn needs_event(&self, raw: &str) -> bool {
+        needs_event(raw, self.capture_tool_traces)
     }
 
     /// Returns the W3C `traceparent` for the running turn, for propagation to
@@ -136,6 +199,8 @@ impl ThreadTracer {
         created_at_ms: u64,
         traceparent: Option<&str>,
         input: Option<&str>,
+        model: Option<&str>,
+        turn_metadata: Option<&serde_json::Map<String, Value>>,
     ) {
         let at = wall_time(created_at_ms);
         let mut active = self
@@ -153,14 +218,46 @@ impl ThreadTracer {
             .and_then(parse_traceparent)
             .map(|sc| Context::new().with_remote_span_context(sc))
             .unwrap_or_default();
+        let resolved_model = model
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.default_model);
         let mut attributes = self.common_attributes(request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "DEFAULT"),
             KeyValue::new("centaur.harness", "nanocode"),
             KeyValue::new("centaur.turn_id", request_id.to_owned()),
-            KeyValue::new("centaur.model", self.default_model.clone()),
+            KeyValue::new("centaur.model", resolved_model.to_owned()),
             KeyValue::new("centaur.thinking", self.thinking.clone()),
         ]);
+        if let Some(meta) = turn_metadata {
+            for (key, value) in meta {
+                if let Some(text) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    attributes.push(KeyValue::new(
+                        format!("{LAMINAR_METADATA_PREFIX}{key}"),
+                        text.to_owned(),
+                    ));
+                }
+            }
+            if let Some(user_id) = [
+                "slack_user_email",
+                "console_user_email",
+                "slack_user_id",
+                "user_id",
+            ]
+            .into_iter()
+            .find_map(|key| {
+                meta.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            }) {
+                attributes.push(KeyValue::new(
+                    "lmnr.association.properties.user_id",
+                    user_id.to_owned(),
+                ));
+            }
+        }
         if self.capture_transcripts
             && let Some(input) = clean_optional(input)
         {
@@ -179,6 +276,7 @@ impl ThreadTracer {
         *active = Some(ActiveTurn {
             request_id: request_id.to_owned(),
             span,
+            tool_args: HashMap::new(),
         });
     }
 
@@ -204,8 +302,16 @@ impl ThreadTracer {
             self.record_model_call(request_id, telemetry, at);
             return;
         }
-        if body["source"] == "agent" && body["event"]["type"] == "tool.result" {
-            self.record_tool_result(request_id, &body["event"]["payload"], at);
+        if body["source"] == "agent" {
+            match body["event"]["type"].as_str() {
+                Some("tool.call") if self.capture_tool_traces => {
+                    self.record_tool_call(request_id, &body["event"]["payload"]);
+                }
+                Some("tool.result") => {
+                    self.record_tool_result(request_id, &body["event"]["payload"], at);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -314,6 +420,16 @@ impl ThreadTracer {
         let model = model
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.default_model);
+        if let Some(turn) = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .filter(|t| t.request_id == request_id)
+        {
+            turn.span
+                .set_attribute(KeyValue::new("centaur.model", model.to_owned()));
+        }
         let mut attributes = self.common_attributes(request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "LLM"),
@@ -378,12 +494,38 @@ impl ThreadTracer {
         span.end_with_timestamp(end);
     }
 
+    fn record_tool_call(&self, request_id: &str, payload: &Value) {
+        let Some(call_id) = payload["call_id"].as_str() else {
+            return;
+        };
+        let Some(args) = bounded_tool_args(&payload["arguments"]) else {
+            return;
+        };
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(turn) = active.as_mut().filter(|t| t.request_id == request_id) else {
+            return;
+        };
+        turn.tool_args.insert(call_id.to_owned(), args);
+    }
+
     fn record_tool_result(&self, request_id: &str, payload: &Value, end: SystemTime) {
         let Some(call_id) = payload["call_id"].as_str() else {
             return;
         };
-        let Some(parent) = self.parent_context(request_id) else {
-            return;
+        let (parent, args) = {
+            let mut active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(turn) = active.as_mut().filter(|t| t.request_id == request_id) else {
+                return;
+            };
+            let parent = Context::new().with_remote_span_context(turn.span.span_context().clone());
+            let args = turn.tool_args.remove(call_id);
+            (parent, args)
         };
         let tool_name = payload["tool"].as_str().unwrap_or("tool");
         let kind = tool_kind(tool_name);
@@ -396,6 +538,7 @@ impl ThreadTracer {
             .as_u64()
             .and_then(|ns| end.checked_sub(Duration::from_nanos(ns)))
             .unwrap_or(end);
+        let mut span_input = json!({ "kind": kind, "tool": tool_name, "call_id": call_id });
         let mut attributes = self.common_attributes(request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "TOOL"),
@@ -403,10 +546,13 @@ impl ThreadTracer {
             KeyValue::new("tool.name", tool_name.to_owned()),
             KeyValue::new("tool.call_id", call_id.to_owned()),
             KeyValue::new("tool.status", status.to_owned()),
-            KeyValue::new(
-                "lmnr.span.input",
-                json!({ "kind": kind, "tool": tool_name, "call_id": call_id }).to_string(),
-            ),
+        ]);
+        if let Some(args) = args {
+            attributes.push(KeyValue::new("tool.arguments", args.raw));
+            span_input["arguments"] = args.input;
+        }
+        attributes.extend([
+            KeyValue::new("lmnr.span.input", span_input.to_string()),
             KeyValue::new("lmnr.span.output", json!({ "status": status }).to_string()),
         ]);
         let mut span = SpanBuilder::from_name(format!("nanocode.tool.{tool_name}"))
@@ -431,6 +577,27 @@ fn tool_kind(tool_name: &str) -> &'static str {
     } else {
         "nanocode"
     }
+}
+
+fn bounded_tool_args(raw: &Value) -> Option<ToolArgs> {
+    if raw.is_null() {
+        return None;
+    }
+    let normalized = match raw {
+        Value::String(text) => serde_json::from_str::<Value>(text).unwrap_or_else(|_| raw.clone()),
+        other => other.clone(),
+    };
+    let serialized = normalized.to_string();
+    let raw_bounded = bounded_value(&serialized, MAX_TOOL_ARGS_BYTES);
+    let input = if serialized.len() <= MAX_TOOL_ARGS_BYTES {
+        normalized
+    } else {
+        Value::String(raw_bounded.clone())
+    };
+    Some(ToolArgs {
+        raw: raw_bounded,
+        input,
+    })
 }
 
 fn add_usage_attributes(
@@ -501,6 +668,7 @@ mod tests {
     fn test_tracer(
         backend: &str,
         capture_transcripts: bool,
+        capture_tool_traces: bool,
     ) -> (InMemorySpanExporter, SdkTracerProvider, ThreadTracer) {
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
@@ -515,6 +683,7 @@ mod tests {
             backend,
             "low",
             capture_transcripts,
+            capture_tool_traces,
         );
         (exporter, provider, thread)
     }
@@ -528,13 +697,15 @@ mod tests {
 
     #[test]
     fn emits_turn_llm_and_tool_spans_with_laminar_attributes() {
-        let (exporter, _provider, tracer) = test_tracer("codex", false);
+        let (exporter, _provider, tracer) = test_tracer("codex", false, false);
         let parent_tp = "00-0123456789abcdef0123456789abcdef-1111111111111111-01";
         tracer.start_turn(
             "req_1",
             1_700_000_000_000,
             Some(parent_tp),
             Some("check status"),
+            None,
+            None,
         );
         let turn_tp = tracer
             .traceparent("req_1")
@@ -697,8 +868,15 @@ mod tests {
 
     #[test]
     fn captures_transcripts_only_when_enabled_and_marks_failures() {
-        let (exporter, _provider, tracer) = test_tracer("claude", true);
-        tracer.start_turn("req_2", 1_700_000_000_000, None, Some("hello brain"));
+        let (exporter, _provider, tracer) = test_tracer("claude", true, false);
+        tracer.start_turn(
+            "req_2",
+            1_700_000_000_000,
+            None,
+            Some("hello brain"),
+            None,
+            None,
+        );
         tracer.observe_event(
             "req_2",
             1_700_000_001_000,
@@ -769,23 +947,118 @@ mod tests {
     }
 
     #[test]
+    fn captures_tool_arguments_independently_of_transcripts() {
+        let (exporter, _provider, tracer) = test_tracer("codex", false, true);
+        tracer.start_turn(
+            "req_3",
+            1_700_000_000_000,
+            None,
+            Some("secret prompt"),
+            None,
+            None,
+        );
+        tracer.observe_event(
+            "req_3",
+            1_700_000_000_500,
+            &json!({
+                "source": "agent",
+                "event": {
+                    "type": "tool.call",
+                    "payload": {
+                        "call_id": "call_args",
+                        "tool": "centaur_execute",
+                        "arguments": {"code": "return await tools.linear.issue({ id: 'ENG-1' });"}
+                    }
+                }
+            }),
+            None,
+        );
+        tracer.observe_event(
+            "req_3",
+            1_700_000_001_500,
+            &json!({
+                "source": "agent",
+                "event": {
+                    "type": "tool.result",
+                    "payload": {
+                        "call_id": "call_args",
+                        "tool": "centaur_execute",
+                        "status": "completed",
+                        "duration_ns": 1_000_000_000_u64
+                    }
+                }
+            }),
+            None,
+        );
+        tracer.observe_event(
+            "req_3",
+            1_700_000_002_000,
+            &json!({"type": "result", "status": "completed", "ok": {"message": "secret answer"}}),
+            None,
+        );
+
+        let spans = exporter.get_finished_spans().expect("finished spans");
+        let turn = spans
+            .iter()
+            .find(|s| s.name == "centaur.brain.turn")
+            .expect("turn span");
+        assert!(attr(turn, "lmnr.span.input").is_none());
+        assert_eq!(
+            attr(turn, "lmnr.span.output").as_deref(),
+            Some(r#"{"status":"completed"}"#)
+        );
+
+        let tool = spans
+            .iter()
+            .find(|s| s.name == "nanocode.tool.centaur_execute")
+            .expect("tool span");
+        assert_eq!(
+            attr(tool, "tool.arguments").as_deref(),
+            Some(r#"{"code":"return await tools.linear.issue({ id: 'ENG-1' });"}"#)
+        );
+        let input: Value =
+            serde_json::from_str(&attr(tool, "lmnr.span.input").unwrap()).expect("json input");
+        assert_eq!(
+            input,
+            json!({
+                "kind": "codemode",
+                "tool": "centaur_execute",
+                "call_id": "call_args",
+                "arguments": {"code": "return await tools.linear.issue({ id: 'ENG-1' });"}
+            })
+        );
+    }
+
+    #[test]
     fn needs_event_skips_high_frequency_deltas() {
         assert!(!needs_event(
-            r#"{"source":"agent","event":{"type":"assistant.delta","payload":{"text":"hi"}}}"#
+            r#"{"source":"agent","event":{"type":"assistant.delta","payload":{"text":"hi"}}}"#,
+            true,
         ));
         assert!(!needs_event(
-            r#"{"source":"agent","event":{"type":"reasoning.summary.delta","payload":{"text":"..."}}}"#
+            r#"{"source":"agent","event":{"type":"reasoning.summary.delta","payload":{"text":"..."}}}"#,
+            true,
         ));
         assert!(!needs_event(
-            r#"{"source":"agent","event":{"type":"tool.call","payload":{}}}"#
-        ));
-        assert!(needs_event(r#"{"type":"running"}"#));
-        assert!(needs_event(r#"{"type":"result","status":"completed"}"#));
-        assert!(needs_event(
-            r#"{"source":"agent","event":{"type":"model.call.completed","payload":{}}}"#
+            r#"{"source":"agent","event":{"type":"tool.call","payload":{}}}"#,
+            false,
         ));
         assert!(needs_event(
-            r#"{"source":"agent","event":{"type":"tool.result","payload":{}}}"#
+            r#"{"source":"agent","event":{"type":"tool.call","payload":{}}}"#,
+            true,
+        ));
+        assert!(needs_event(r#"{"type":"running"}"#, false));
+        assert!(needs_event(
+            r#"{"type":"result","status":"completed"}"#,
+            false
+        ));
+        assert!(needs_event(
+            r#"{"source":"agent","event":{"type":"model.call.completed","payload":{}}}"#,
+            false,
+        ));
+        assert!(needs_event(
+            r#"{"source":"agent","event":{"type":"tool.result","payload":{}}}"#,
+            false,
         ));
     }
 }

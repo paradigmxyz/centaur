@@ -362,6 +362,7 @@ async fn refresh_rotates_tokens_and_invalidates_grantee_proxy_configs() {
     let [direct, member] = fixture.grantees(id).await;
     let unrelated = fixture.principal().await;
 
+    let before = fixture.cache_versions(&[direct, member, unrelated]).await;
     let stored = fixture.refresh(id).await;
 
     let request = &fixture.requests()[0];
@@ -385,7 +386,7 @@ async fn refresh_rotates_tokens_and_invalidates_grantee_proxy_configs() {
     assert_eq!((stored.failure_count, stored.dead), (0, false));
     assert_eq!(
         fixture.cache_versions(&[direct, member, unrelated]).await,
-        [1, 1, 0]
+        [before[0] + 1, before[1] + 1, before[2]]
     );
 
     // The next refresh is not due yet.
@@ -417,18 +418,19 @@ async fn transient_failures_back_off_and_rejections_mark_the_credential_dead() {
         .credential("refresh_token", &[("refresh_token", "RT")])
         .await;
     let [direct, _] = fixture.grantees(id).await;
+    let before = fixture.cache_versions(&[direct]).await[0];
 
     let stored = fixture.refresh(id).await;
     assert_eq!((stored.failure_count, stored.dead), (1, false));
     assert!(within(stored.next_attempt_in, 5));
-    assert_eq!(fixture.cache_versions(&[direct]).await, [0]);
+    assert_eq!(fixture.cache_versions(&[direct]).await, [before]);
 
     fixture.update(id, "next_attempt_at = now()").await;
     let stored = fixture.refresh(id).await;
     assert!(stored.dead);
     assert_eq!(stored.dead_reason.as_deref(), Some("invalid_grant"));
     assert_eq!(stored.refresh_token.as_deref(), Some("RT"));
-    assert_eq!(fixture.cache_versions(&[direct]).await, [1]);
+    assert_eq!(fixture.cache_versions(&[direct]).await, [before + 1]);
 }
 
 #[tokio::test]

@@ -99,7 +99,7 @@ pub(crate) async fn lock_due_credential(
          FROM broker_credentials \
          LEFT JOIN oauth_apps ON oauth_apps.id = broker_credentials.oauth_app_id \
          WHERE broker_credentials.id = $2 AND {REFRESHABLE} \
-         FOR UPDATE OF broker_credentials SKIP LOCKED"
+         FOR NO KEY UPDATE OF broker_credentials SKIP LOCKED"
     )))
     .bind(now)
     .bind(id)
@@ -110,6 +110,7 @@ pub(crate) async fn lock_due_credential(
     };
     let decrypt = |column: &str| -> Result<Option<String>, Error> {
         row.try_get::<Option<String>, _>(column)?
+            .filter(|value| !value.is_empty())
             .map(|value| encryption.decrypt(&value))
             .transpose()
             .map_err(|error| format!("decrypting {column}: {error}").into())
@@ -213,7 +214,6 @@ pub(crate) async fn record_refresh(
     .bind(refresh_token)
     .execute(&mut *connection)
     .await?;
-    invalidate_proxy_configs(connection, id).await?;
     Ok(())
 }
 
@@ -251,37 +251,6 @@ pub(crate) async fn record_dead(
     .bind(reason)
     .bind(now)
     .execute(&mut *connection)
-    .await?;
-    invalidate_proxy_configs(connection, id).await
-}
-
-/// Bumps the sync config cache version of every principal granted, directly or
-/// through a role, a secret whose `token_broker` source delivers this
-/// credential, so proxy-sync rebuilds their proxy configuration.
-async fn invalidate_proxy_configs(
-    connection: &mut PgConnection,
-    id: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "WITH owner_grants AS ( \
-             SELECT grants.principal_id, grants.role_id \
-             FROM secret_sources sources \
-             JOIN grants ON grants.static_secret_id = sources.static_secret_id \
-                 OR grants.gcp_auth_secret_id = sources.gcp_auth_secret_id \
-                 OR grants.gcp_id_token_secret_id = sources.gcp_id_token_secret_id \
-                 OR grants.aws_auth_secret_id = sources.aws_auth_secret_id \
-                 OR grants.oauth_token_secret_id = sources.oauth_token_secret_id \
-                 OR grants.pg_dsn_secret_id = sources.pg_dsn_secret_id \
-                 OR grants.hmac_secret_id = sources.hmac_secret_id \
-             WHERE sources.source_type = 'token_broker' AND sources.broker_credential_id = $1 \
-         ) \
-         UPDATE principals SET sync_config_cache_version = sync_config_cache_version + 1 \
-         WHERE id IN (SELECT principal_id FROM owner_grants) \
-            OR id IN (SELECT principal_roles.principal_id FROM principal_roles \
-                      JOIN owner_grants ON owner_grants.role_id = principal_roles.role_id)",
-    )
-    .bind(id)
-    .execute(connection)
     .await?;
     Ok(())
 }
