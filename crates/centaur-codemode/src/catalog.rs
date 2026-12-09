@@ -56,6 +56,9 @@ struct Manifest {
     #[serde(default)]
     #[expect(dead_code, reason = "validated here, consumed by the control plane")]
     optional_secrets: Vec<toml::Value>,
+    /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
+    #[serde(default)]
+    as_of: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -82,6 +85,9 @@ pub struct Connector {
     pub functions: Vec<Function>,
     /// `.d.ts` text for the module, with the `ctx` parameter removed.
     pub declarations: String,
+    /// Whether this connector enforces `ctx.asOf` point-in-time cutoffs.
+    #[serde(skip)]
+    pub as_of: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -216,13 +222,17 @@ impl Catalog {
     }
 
     /// Connectors visible under a policy; no policy means all of them.
+    /// When `require_as_of` is true, only connectors declaring `as_of = true`
+    /// in their manifest are included.
     pub fn visible<'a>(
         &'a self,
         policy: Option<&'a Policy>,
+        require_as_of: bool,
     ) -> impl Iterator<Item = &'a Connector> + 'a {
-        self.connectors
-            .values()
-            .filter(move |connector| policy.is_none_or(|policy| policy.allows(&connector.name)))
+        self.connectors.values().filter(move |connector| {
+            (!require_as_of || connector.as_of)
+                && policy.is_none_or(|policy| policy.allows(&connector.name))
+        })
     }
 
     /// The connector a request names exactly, when the policy makes it
@@ -231,15 +241,16 @@ impl Catalog {
         &'a self,
         requested: &str,
         policy: Option<&'a Policy>,
+        require_as_of: bool,
     ) -> Option<&'a Connector> {
-        self.visible(policy)
+        self.visible(policy, require_as_of)
             .find(|connector| connector.name == requested)
     }
 
     /// The brief an agent reads before writing a cell.
-    pub fn brief(&self, policy: Option<&Policy>) -> String {
+    pub fn brief(&self, policy: Option<&Policy>, require_as_of: bool) -> String {
         let mut out = String::new();
-        for connector in self.visible(policy) {
+        for connector in self.visible(policy, require_as_of) {
             out.push_str(&connector_brief(connector));
             out.push('\n');
         }
@@ -248,12 +259,25 @@ impl Catalog {
 
     /// BM25 search over the catalog, keeping only connectors the policy makes
     /// visible, then truncating to `limit`.
-    pub fn search(&self, query: &str, limit: usize, policy: Option<&Policy>) -> Vec<Hit> {
+    pub fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        policy: Option<&Policy>,
+        require_as_of: bool,
+    ) -> Vec<Hit> {
         self.search
             .ranked(query)
             .into_iter()
             .filter_map(|(index, _)| self.search.documents().get(index))
-            .filter(|document| policy.is_none_or(|policy| policy.allows(&document.connector)))
+            .filter(|document| {
+                (!require_as_of
+                    || self
+                        .connectors
+                        .get(&document.connector)
+                        .is_some_and(|connector| connector.as_of))
+                    && policy.is_none_or(|policy| policy.allows(&document.connector))
+            })
             .take(limit)
             .map(Document::hit)
             .collect()
@@ -417,6 +441,7 @@ fn load_connector(dir: &Path, files: bool) -> Result<(Connector, Vec<Import>, St
         bytecode: Arc::from([]),
         functions: compiled.functions,
         declarations: compiled.declarations,
+        as_of: manifest.as_of,
     };
     Ok((connector, compiled.imports, compiled.js))
 }
@@ -948,7 +973,10 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
 
         let with = Catalog::load(&roots, true).unwrap();
         assert_eq!(with.connectors["demo"].functions.len(), 4);
-        assert_eq!(with.search("save something", 8, None)[0].function, "save");
+        assert_eq!(
+            with.search("save something", 8, None, false)[0].function,
+            "save"
+        );
 
         let without = Catalog::load(&roots, false).unwrap();
         let demo = &without.connectors["demo"];
@@ -962,7 +990,7 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
         assert!(demo.declarations.contains("function list"));
         assert!(
             without
-                .search("save something", 8, None)
+                .search("save something", 8, None, false)
                 .iter()
                 .all(|hit| hit.function != "save")
         );
@@ -973,6 +1001,38 @@ export async function untagged(args: {}, ctx: Ctx): Promise<{}> {
         std::fs::write(connector.join(ENTRY), only).unwrap();
         assert!(Catalog::load(&roots, false).unwrap().connectors.is_empty());
         assert_eq!(Catalog::load(&roots, true).unwrap().connectors.len(), 1);
+    }
+
+    #[test]
+    fn as_of_filter_hides_connectors_without_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let supported = dir.path().join("bounded");
+        let unsupported = dir.path().join("live");
+        std::fs::create_dir_all(&supported).unwrap();
+        std::fs::create_dir_all(&unsupported).unwrap();
+        let index = "import type { Ctx } from \"../centaur\";\n\
+                     export async function ping(args: {}, ctx: Ctx): Promise<{ ok: boolean }> { return { ok: true }; }\n";
+        std::fs::write(
+            supported.join(MANIFEST),
+            "description = \"Bounded\"\nas_of = true\n",
+        )
+        .unwrap();
+        std::fs::write(supported.join(ENTRY), index).unwrap();
+        std::fs::write(unsupported.join(MANIFEST), "description = \"Live\"\n").unwrap();
+        std::fs::write(unsupported.join(ENTRY), index).unwrap();
+
+        let catalog = Catalog::load(&[dir.path().to_owned()], false).unwrap();
+        assert_eq!(catalog.visible(None, false).count(), 2);
+        let bounded: Vec<&str> = catalog
+            .visible(None, true)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(bounded, ["bounded"]);
+        assert!(catalog.find("bounded", None, true).is_some());
+        assert!(catalog.find("live", None, true).is_none());
+        let hits = catalog.search("ping", 8, None, true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].tool, "bounded");
     }
 
     fn load_one(index: &str, libs: &[(&str, &str)]) -> Result<Catalog> {

@@ -84,6 +84,10 @@ pub struct TurnGrant {
     pub thread_key: String,
     pub execution_id: String,
     pub tools: ToolPolicy,
+    /// Optional point-in-time cutoff (RFC 3339 UTC timestamp). When set,
+    /// connectors only return data available before this timestamp and
+    /// connectors without cutoff support are hidden.
+    pub as_of: Option<String>,
 }
 
 /// The claims of a turn token.
@@ -101,6 +105,8 @@ pub struct TurnClaims {
     pub execution_id: String,
     #[serde(default)]
     pub tools: ToolPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
     pub iat: i64,
     pub exp: i64,
 }
@@ -197,6 +203,7 @@ impl TurnTokenSigner {
             thread_key: grant.thread_key.clone(),
             execution_id: grant.execution_id.clone(),
             tools: grant.tools.clone(),
+            as_of: grant.as_of.clone(),
             iat: now,
             exp: now + TTL_SECS,
         };
@@ -377,6 +384,7 @@ mod tests {
                 allowlist: Some(vec!["slack".to_owned()]),
                 blocklist: None,
             },
+            as_of: None,
         }
     }
 
@@ -400,10 +408,12 @@ mod tests {
 
         let mut with_fallback = grant();
         with_fallback.fallback_principal = Some("prn_bot".to_owned());
+        with_fallback.as_of = Some("2026-06-01T00:00:00Z".to_owned());
         let (token, claims) = signer.sign(&with_fallback, now()).expect("sign");
         let verified = verifier.verify(&token).expect("verify");
         assert_eq!(verified, claims);
         assert_eq!(verified.fallback_principal.as_deref(), Some("prn_bot"));
+        assert_eq!(verified.as_of.as_deref(), Some("2026-06-01T00:00:00Z"));
     }
 
     #[test]

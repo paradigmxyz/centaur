@@ -3,8 +3,10 @@
 (() => {
   const { host, toBytes, sleep, context } = globalThis.__common;
   const env = Object.freeze({ ...globalThis.__env });
+  const asOf = typeof globalThis.__as_of === "string" ? globalThis.__as_of : null;
   delete globalThis.__common;
   delete globalThis.__env;
+  delete globalThis.__as_of;
 
   class Response {
     #body;
@@ -107,6 +109,7 @@
     websocket,
     env,
     context,
+    asOf,
     sleep,
     base64,
     files,

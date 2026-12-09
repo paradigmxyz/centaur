@@ -539,6 +539,7 @@ mod tests {
                 thread_key: thread_key.into(),
                 execution_id: "exe_1".into(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             };
             let (token, claims) = self.signer.sign(&grant, issued_at).unwrap();
             (token, claims.exp)
@@ -599,6 +600,7 @@ mod tests {
             thread_key: "slack:T:C:1".into(),
             execution_id: "exe_1".into(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         let (token, claims) = signer.sign_for(&grant, now(), HANDS_AUDIENCE).unwrap();
         let (commands, _receiver) = mpsc::unbounded_channel();
@@ -662,6 +664,7 @@ mod tests {
                     thread_key: "slack:T:C:1".into(),
                     execution_id: "exe_1".into(),
                     tools: ToolPolicy::default(),
+                    as_of: None,
                 },
                 now(),
             )

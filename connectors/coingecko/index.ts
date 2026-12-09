@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfMs, rejectLiveEndpoint } from "../_lib/as_of";
 import { query, type Params } from "../_lib/http";
 
 // Results are CoinGecko's own objects, passed through; only the endpoint envelopes are
@@ -237,6 +238,7 @@ export async function price(
   },
   ctx: Ctx,
 ): Promise<{ prices: Record<string, CurrencyValues> }> {
+  rejectLiveEndpoint(ctx, "coingecko.price");
   const body = await request(ctx, "/simple/price", {
     ids: args.ids,
     vs_currencies: args.vs_currencies ?? "usd",
@@ -257,6 +259,7 @@ export async function markets(
   args: { vs_currency?: string; order?: string; per_page?: number; page?: number; sparkline?: boolean },
   ctx: Ctx,
 ): Promise<{ coins: Coin[] }> {
+  rejectLiveEndpoint(ctx, "coingecko.markets");
   const body = await request(ctx, "/coins/markets", {
     vs_currency: args.vs_currency ?? "usd",
     order: args.order ?? "market_cap_desc",
@@ -273,6 +276,7 @@ export async function markets(
  * ATH/ATL and 7d/14d/30d/200d/1y changes. `coin_id` is a CoinGecko id.
  */
 export async function coin(args: { coin_id: string }, ctx: Ctx): Promise<{ coin: CoinDetail }> {
+  rejectLiveEndpoint(ctx, "coingecko.coin");
   const body = await request(ctx, `/coins/${encodeURIComponent(args.coin_id)}`, {
     localization: "false",
     tickers: "false",
@@ -292,6 +296,7 @@ export async function trending(
   _args: Record<string, never>,
   ctx: Ctx,
 ): Promise<{ coins: TrendingCoin[]; nfts: TrendingNft[]; categories: TrendingCategory[] }> {
+  rejectLiveEndpoint(ctx, "coingecko.trending");
   const body = await request(ctx, "/search/trending");
   // `coins` wraps each coin as `{ item }`; the other sections are already flat.
   return {
@@ -337,6 +342,31 @@ export async function market_chart(
   market_caps: [number, number][];
   total_volumes: [number, number][];
 }> {
+  const cutoffMs = asOfMs(ctx);
+  if (cutoffMs !== null) {
+    const to = Math.floor(cutoffMs / 1000) - 1;
+    const days = args.days ?? 30;
+    const from =
+      String(days).toLowerCase() === "max"
+        ? 0
+        : Math.max(0, to - Math.max(1, Number(days) || 30) * 86_400);
+    const body = await request(
+      ctx,
+      `/coins/${encodeURIComponent(args.coin_id)}/market_chart/range`,
+      {
+        vs_currency: args.vs_currency ?? "usd",
+        from,
+        to,
+      },
+    );
+    const keep = (series: [number, number][] | undefined): [number, number][] =>
+      (series ?? []).filter((point) => point[0] < cutoffMs);
+    return {
+      prices: keep(body.prices),
+      market_caps: keep(body.market_caps),
+      total_volumes: keep(body.total_volumes),
+    };
+  }
   const body = await request(ctx, `/coins/${encodeURIComponent(args.coin_id)}/market_chart`, {
     vs_currency: args.vs_currency ?? "usd",
     days: String(args.days ?? 30),
@@ -357,6 +387,7 @@ export async function categories(
   _args: Record<string, never>,
   ctx: Ctx,
 ): Promise<{ categories: Category[] }> {
+  rejectLiveEndpoint(ctx, "coingecko.categories");
   return { categories: await request(ctx, "/coins/categories") };
 }
 
@@ -368,6 +399,7 @@ export async function exchanges(
   args: { per_page?: number; page?: number },
   ctx: Ctx,
 ): Promise<{ exchanges: Exchange[] }> {
+  rejectLiveEndpoint(ctx, "coingecko.exchanges");
   const body = await request(ctx, "/exchanges", {
     per_page: args.per_page ?? 100,
     page: args.page ?? 1,
@@ -384,6 +416,7 @@ export async function raw(
   args: { endpoint: string; params?: Record<string, string | number | boolean> },
   ctx: Ctx,
 ): Promise<{ data: unknown }> {
+  rejectLiveEndpoint(ctx, "coingecko.raw");
   const endpoint = args.endpoint.startsWith("/") ? args.endpoint : `/${args.endpoint}`;
   return { data: await request(ctx, endpoint, args.params ?? {}) };
 }

@@ -1054,6 +1054,7 @@ fn turn_token(
                 thread_key: "slack:T1:C1:1.2".to_owned(),
                 execution_id: "exe_integration".to_owned(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             },
             now,
         )
@@ -1243,6 +1244,7 @@ async fn tenant_config_unions_fallback_principal_with_primary_precedence() {
                 thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
                 execution_id: "exe_dm_union".to_owned(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             },
             now(),
         )
@@ -1425,6 +1427,7 @@ async fn fallback_principal_edge_cases_and_owner_only_isolation() {
                 thread_key: "slack:bot:ea:T1:D123:1.2".to_owned(),
                 execution_id: "exe_edge".to_owned(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             },
             now(),
         )
@@ -1542,6 +1545,7 @@ async fn tenant_config_requires_the_proxy_and_tenant_credentials() {
                     thread_key: "slack:T1:C1:1.2".to_owned(),
                     execution_id: "exe_integration".to_owned(),
                     tools: ToolPolicy::default(),
+                    as_of: None,
                 },
                 now(),
             )
