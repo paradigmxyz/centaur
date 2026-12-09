@@ -51,12 +51,19 @@ class FakeLarkChannel {
     content: string;
     opts?: unknown;
   }> = [];
+  readonly createdCards: Array<Record<string, unknown>> = [];
+  readonly updatedCards: Array<{
+    cardId: string;
+    cardJson: Record<string, unknown>;
+    sequence: number;
+  }> = [];
   readonly reactions: Array<{
     action: "add" | "remove";
     messageId: string;
     emoji: string;
   }> = [];
   failStreamStart = false;
+  enableCardKit = false;
   chatNames = new Map<string, string>([["oc_group_1", "Eng Ops"]]);
   readonly getChatInfoCalls: string[] = [];
   private readonly handlers = new Map<string, (...args: unknown[]) => unknown>();
@@ -88,6 +95,24 @@ class FakeLarkChannel {
     this.messageCounter += 1;
     this.sentMessages.push({ to, input, opts });
     return { messageId: `om_bot_${this.messageCounter}` };
+  }
+
+  async createCard(
+    cardJson: Record<string, unknown>,
+  ): Promise<{ cardId: string }> {
+    if (!this.enableCardKit) {
+      throw new Error("cardkit disabled in fake channel");
+    }
+    this.createdCards.push(cardJson);
+    return { cardId: `card_${this.createdCards.length}` };
+  }
+
+  async updateCardById(
+    cardId: string,
+    cardJson: Record<string, unknown>,
+    sequence: number,
+  ): Promise<void> {
+    this.updatedCards.push({ cardId, cardJson, sequence });
   }
 
   async stream(
@@ -171,6 +196,7 @@ class MockSessionApi {
   readonly executes: Array<RecordedRequest<LarkbotExecuteSessionRequest>> = [];
   eventsCalls = 0;
   failEventsCount = 0;
+  customSseFrames: string[] | null = null;
   private executionCounter = 0;
   private server!: HttpServer;
   url = "";
@@ -181,6 +207,7 @@ class MockSessionApi {
     this.executes.length = 0;
     this.eventsCalls = 0;
     this.failEventsCount = 0;
+    this.customSseFrames = null;
     this.executionCounter = 0;
   }
 
@@ -226,6 +253,14 @@ class MockSessionApi {
         return;
       }
       const execId = parsedUrl.searchParams.get("execution_id") ?? "exec-1";
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      if (this.customSseFrames) {
+        for (const frame of this.customSseFrames) {
+          res.write(frame);
+        }
+        res.end();
+        return;
+      }
       const deltaLine = JSON.stringify({
         method: "item/agentMessage/delta",
         params: {
@@ -239,7 +274,6 @@ class MockSessionApi {
         method: "turn/completed",
         params: { threadId: threadKey, turnId: execId },
       });
-      res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`id: 1\nevent: session.output.line\ndata: ${deltaLine}\n\n`);
       res.write(
         `id: 2\nevent: session.output.line\ndata: ${completedLine}\n\n`,
@@ -957,5 +991,99 @@ describe("larkbot end-to-end", () => {
       "thread-state:lark:oc_group_1:om_alert_root",
     );
     expect(storedState?.pendingContextMessages).toEqual([]);
+  });
+
+  // Verifies SSE reasoning deltas, progress updates, and command tool steps stream into an in-place CardKit 2.0 progress card alongside the final streamed answer.
+  it("streams SSE thinking and tool steps into an in-place CardKit progress card alongside the answer", async () => {
+    channel.enableCardKit = true;
+    const threadKey = "lark:oc_group_1:om_sse_progress";
+    sessionApi.customSseFrames = [
+      `id: 1\nevent: session.progress_update\ndata: ${JSON.stringify({
+        elapsed_secs: 5,
+        text: "Inspecting crash loop events in prod namespace",
+      })}\n\n`,
+      `id: 2\nevent: session.output.line\ndata: ${JSON.stringify({
+        method: "item/reasoning/summaryTextDelta",
+        params: {
+          threadId: threadKey,
+          turnId: "exec-1",
+          itemId: "reason-1",
+          delta: "Checking container exit code and recent OOM events.",
+        },
+      })}\n\n`,
+      `id: 3\nevent: session.output.line\ndata: ${JSON.stringify({
+        method: "item/started",
+        params: {
+          threadId: threadKey,
+          turnId: "exec-1",
+          item: {
+            id: "cmd-1",
+            type: "commandExecution",
+            command: "kubectl describe pod api-0 -n prod",
+            status: "inProgress",
+          },
+        },
+      })}\n\n`,
+      `id: 4\nevent: session.output.line\ndata: ${JSON.stringify({
+        method: "item/completed",
+        params: {
+          threadId: threadKey,
+          turnId: "exec-1",
+          item: {
+            id: "cmd-1",
+            type: "commandExecution",
+            command: "kubectl describe pod api-0 -n prod",
+            status: "completed",
+            exitCode: 0,
+          },
+        },
+      })}\n\n`,
+      `id: 5\nevent: session.output.line\ndata: ${JSON.stringify({
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: threadKey,
+          turnId: "exec-1",
+          itemId: "ans-1",
+          delta: "Root cause: OOMKilled (exit 137).",
+        },
+      })}\n\n`,
+      `id: 6\nevent: session.output.line\ndata: ${JSON.stringify({
+        method: "turn/completed",
+        params: { threadId: threadKey, turnId: "exec-1" },
+      })}\n\n`,
+    ];
+
+    await bootBot();
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "investigate api-0 crash",
+        mentionedBot: true,
+        messageId: "om_sse_progress",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+
+    expect(channel.createdCards).toHaveLength(1);
+    const lastCard = (
+      channel.updatedCards[channel.updatedCards.length - 1]?.cardJson ??
+      channel.createdCards[0]
+    ) as {
+      header: { title: { content: string }; template: string };
+      body: { elements: Array<{ content: string }> };
+    };
+    expect(lastCard.header.template).toBe("green");
+    expect(lastCard.header.title.content).toContain("Done · 1 step");
+    const body = lastCard.body.elements[0]!.content;
+    expect(body).toContain("Inspecting crash loop events in prod namespace");
+    expect(body).toContain("Checking container exit code and recent OOM events.");
+    expect(body).toContain("kubectl describe pod api-0 -n prod");
+    expect(channel.streamedMessages).toHaveLength(1);
+    expect(channel.streamedMessages[0]?.content).toBe(
+      "Root cause: OOMKilled (exit 137).",
+    );
   });
 });

@@ -32,6 +32,7 @@ import {
   LARK_REACTION_CONTENTLESS,
   LARK_REACTION_RATE_LIMITED,
   LarkNarrator,
+  observeLarkProgressSource,
   reactToLarkMessage,
 } from "./lark-narrator";
 import {
@@ -56,6 +57,7 @@ import type {
   LarkbotRenderObligation,
   LarkbotThreadState,
   LarkbotTrace,
+  LarkChannelLike,
 } from "./types";
 import {
   AsyncTextQueue,
@@ -1092,13 +1094,18 @@ async function renderExecutionStream(
   trace?: LarkbotTrace,
 ): Promise<void> {
   const logger = options.logger ?? noopLogger;
+  const channel = getAdapterChannel(thread.adapter);
 
   if (isPlainTextOnlyRequest(message.text)) {
-    const narrator = LarkNarrator.start(thread, message, { logger });
+    const narrator = LarkNarrator.start(thread, message, {
+      channel,
+      logger,
+      useProgressCard: false,
+    });
     try {
       const sawError = await renderPlainTextExecutionStream(
         thread,
-        stream,
+        observeLarkProgressSource(stream, narrator),
         options,
         trace,
       );
@@ -1112,9 +1119,18 @@ async function renderExecutionStream(
     return;
   }
 
-  const narrator = LarkNarrator.start(thread, message, { logger });
+  const narrator = LarkNarrator.start(thread, message, {
+    channel,
+    logger,
+    useProgressCard: options.streamAnswers !== false,
+  });
   try {
-    await renderSplitExecutionStreams(thread, stream, options, narrator);
+    await renderSplitExecutionStreams(
+      thread,
+      observeLarkProgressSource(stream, narrator),
+      options,
+      narrator,
+    );
     await narrator.finish("done");
   } catch (error) {
     await narrator.finish(
@@ -1140,6 +1156,7 @@ async function renderSplitExecutionStreams(
     )) {
       if (chunk.type === "markdown_text") {
         if (!answerPost) {
+          narrator.markAnswerStarted();
           answerPost = streamAnswerToThread(thread, answerText, options);
           answerPost.catch(() => undefined);
         }
@@ -1439,6 +1456,21 @@ function renderRetryDelayMs(attempt: number): number {
     RENDER_RETRY_INITIAL_DELAY_MS * 2 ** attempt,
     RENDER_RETRY_MAX_DELAY_MS,
   );
+}
+
+function getAdapterChannel(adapter: unknown): LarkChannelLike | null {
+  if (
+    adapter &&
+    typeof adapter === "object" &&
+    "_getChannel" in adapter &&
+    typeof (adapter as { _getChannel?: unknown })._getChannel === "function"
+  ) {
+    return (
+      (adapter as { _getChannel: () => LarkChannelLike | null })._getChannel() ??
+      null
+    );
+  }
+  return null;
 }
 
 function mergeContextMessages(

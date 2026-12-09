@@ -134,13 +134,24 @@ export type LarkRawClientLike = {
   };
 };
 
-/** Minimal channel surface used for resource downloads, history inspection, and WebSocket liveness hooks. */
+/** Minimal channel surface used for resource downloads, history inspection, CardKit progress updates, and WebSocket liveness hooks. */
 export type LarkChannelLike = {
   botIdentity?: { openId?: string };
   rawClient?: LarkRawClientLike;
   on?(event: "reconnecting", handler: () => void): (() => void) | void;
   on?(event: "reconnected", handler: () => void): (() => void) | void;
   on?(event: "error", handler: (error: unknown) => void): (() => void) | void;
+  createCard?(cardJson: Record<string, unknown>): Promise<{ cardId: string }>;
+  send?(
+    to: string,
+    input: { cardId: string },
+    opts?: { replyTo?: string; replyInThread?: boolean },
+  ): Promise<{ messageId: string }>;
+  updateCardById?(
+    cardId: string,
+    cardJson: Record<string, unknown>,
+    sequence: number,
+  ): Promise<void>;
   downloadResourceWithMeta?(
     messageId: string,
     fileKey: string,

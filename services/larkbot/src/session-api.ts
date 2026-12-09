@@ -1353,7 +1353,10 @@ async function* parseSessionEventStream(
       if (isTerminalCodexOutputLine(event.data)) return;
       continue;
     }
-    if (event.event === "session.activity_summary") {
+    if (
+      event.event === "session.activity_summary" ||
+      event.event === "session.progress_update"
+    ) {
       yield {
         data: sessionEventData(event),
         event: event.event,
