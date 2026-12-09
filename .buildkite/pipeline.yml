@@ -7,7 +7,9 @@
 # from prod ECR, so the agsbx-inttls-use1 cluster needs the images there. Pull
 # request builds publish to eng and dev only.
 env:
-  AWS_ECR_LOGIN_REGISTRY_IDS: "340433579684,439508887365"
+  # eng, dev and prod. Docker must be logged in to every registry a step pushes to;
+  # without the prod ID the push on main fails with "no basic auth credentials".
+  AWS_ECR_LOGIN_REGISTRY_IDS: "340433579684,439508887365,368154587575"
   DOCKER_BUILDKIT: "1"
 
 # agent-k-dev runs x86 nodes.
