@@ -1,4 +1,5 @@
 description = "Web search: Parallel (default, free tier), Exa, or Tako"
+as_of = true
 
 optional_secrets = [
   {type = "http", name = "PARALLEL_API_KEY", mode = "inject", inject_header = "x-api-key", hosts = ["api.parallel.ai"]},
