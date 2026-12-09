@@ -138,10 +138,15 @@ export function useDirectGrants(id: string, page: number) {
   });
 }
 
-export function useEffectiveGrants(id: string, page: number) {
+export function useEffectiveGrants(id: string, params: { q: string; page: number }) {
   return useQuery({
-    queryKey: principalKeys.sub(id, "effective_grants", { page }),
-    queryFn: ({ signal }) => api.get<ListEnvelope<EffectiveGrant>>(`${base}/${id}/effective_grants`, { page }, signal),
+    queryKey: principalKeys.sub(id, "effective_grants", params),
+    queryFn: ({ signal }) =>
+      api.get<ListEnvelope<EffectiveGrant>>(
+        `${base}/${id}/effective_grants`,
+        { q: params.q, page: params.page },
+        signal,
+      ),
     placeholderData: keepPreviousData,
   });
 }

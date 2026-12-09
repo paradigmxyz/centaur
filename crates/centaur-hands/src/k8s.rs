@@ -21,7 +21,7 @@ use k8s_openapi::{
 };
 use kube::{
     Api, Client,
-    api::{DeleteParams, ListParams, PostParams},
+    api::{DeleteParams, ListParams, Patch, PatchParams, PostParams},
 };
 use tokio::time::{Instant, sleep};
 use tracing::{info, warn};
@@ -36,6 +36,14 @@ const HAND_LABEL_VALUE: &str = "hand";
 const HAND_ID_LABEL: &str = "centaur.ai/hand-id";
 const MANAGED_BY_LABEL: &str = "centaur.ai/managed-by";
 const MANAGED_BY_VALUE: &str = "api-rs";
+
+/// Cluster Autoscaler treats bare pods and pods with `emptyDir` volumes as
+/// unsafe to evict unless this annotation is `"true"`. Warm-pool hands set it
+/// while unleased and clear/restore it when leased.
+const SAFE_TO_EVICT_ANNOTATION: &str = "cluster-autoscaler.kubernetes.io/safe-to-evict";
+/// Karpenter disruption-blocking annotation; held back while a hand is in the
+/// warm pool and applied from `pod_annotations` once leased.
+const KARPENTER_DO_NOT_DISRUPT_ANNOTATION: &str = "karpenter.sh/do-not-disrupt";
 
 const HAND_PORT: u16 = 7070;
 const HAND_HEALTH_PORT: u16 = 7071;
@@ -282,6 +290,12 @@ impl HandInfra for KubernetesHandInfra {
             .iron_proxy_id
             .as_deref()
             .ok_or_else(|| HandsError::Backend("hand has no iron-proxy".to_owned()))?;
+        let pod_name = pod_name_for_hand(&hand.id);
+        let patch = lease_pod_annotation_patch(&self.config.pod_annotations);
+        self.pods()
+            .patch(&pod_name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map_err(|error| backend("patch hand pod annotations for lease", error))?;
         let labels = Self::labels(&hand.id);
         self.iron_control
             .assign_proxy_principal(proxy_id, principal, None, &labels)
@@ -433,12 +447,12 @@ impl KubernetesHandInfra {
         secret_name: &str,
         labels: &BTreeMap<String, String>,
     ) -> Pod {
-        let annotations = self.config.pod_annotations.clone();
+        let annotations = warm_pod_annotations(&self.config.pod_annotations);
         Pod {
             metadata: ObjectMeta {
                 name: Some(pod_name.to_owned()),
                 labels: Some(labels.clone()),
-                annotations: (!annotations.is_empty()).then_some(annotations),
+                annotations: Some(annotations),
                 ..Default::default()
             },
             spec: Some(PodSpec {
@@ -889,6 +903,46 @@ fn secret_projection(secret_name: &str, key: &str, path: &str) -> VolumeProjecti
     }
 }
 
+/// Annotations for an unleased warm-pool hand pod: keeps non-autoscaler
+/// operator annotations, omits `karpenter.sh/do-not-disrupt`, and marks the
+/// pod `cluster-autoscaler.kubernetes.io/safe-to-evict: "true"` so autoscalers
+/// can consolidate idle warm-pool nodes.
+fn warm_pod_annotations(configured: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut annotations = configured.clone();
+    annotations.remove(KARPENTER_DO_NOT_DISRUPT_ANNOTATION);
+    annotations.insert(SAFE_TO_EVICT_ANNOTATION.to_owned(), "true".to_owned());
+    annotations
+}
+
+/// Merge patch applied to a hand pod when it transitions from the warm pool to
+/// a lease: removes `safe-to-evict: "true"` (or restores the operator's
+/// configured value) and applies `karpenter.sh/do-not-disrupt` if configured.
+fn lease_pod_annotation_patch(configured: &BTreeMap<String, String>) -> serde_json::Value {
+    let mut annotations = serde_json::Map::new();
+    match configured.get(SAFE_TO_EVICT_ANNOTATION) {
+        Some(value) => {
+            annotations.insert(
+                SAFE_TO_EVICT_ANNOTATION.to_owned(),
+                serde_json::Value::String(value.clone()),
+            );
+        }
+        None => {
+            annotations.insert(SAFE_TO_EVICT_ANNOTATION.to_owned(), serde_json::Value::Null);
+        }
+    }
+    if let Some(value) = configured.get(KARPENTER_DO_NOT_DISRUPT_ANNOTATION) {
+        annotations.insert(
+            KARPENTER_DO_NOT_DISRUPT_ANNOTATION.to_owned(),
+            serde_json::Value::String(value.clone()),
+        );
+    }
+    serde_json::json!({
+        "metadata": {
+            "annotations": annotations,
+        }
+    })
+}
+
 /// Whether any container of the pod has terminated.
 fn any_container_terminated(status: &k8s_openapi::api::core::v1::PodStatus) -> bool {
     status.container_statuses.as_ref().is_some_and(|statuses| {
@@ -958,5 +1012,62 @@ mod tests {
         let id = new_hand_id();
         let labels = KubernetesHandInfra::labels(&id);
         assert_eq!(labels.get(HAND_ID_LABEL), Some(&id));
+    }
+
+    #[test]
+    fn warm_pool_hands_are_safe_to_evict_and_leased_hands_restore_protection() {
+        let empty = BTreeMap::new();
+        let warm_default = warm_pod_annotations(&empty);
+        assert_eq!(
+            warm_default
+                .get(SAFE_TO_EVICT_ANNOTATION)
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!warm_default.contains_key(KARPENTER_DO_NOT_DISRUPT_ANNOTATION));
+        assert_eq!(
+            lease_pod_annotation_patch(&empty),
+            serde_json::json!({
+                "metadata": {
+                    "annotations": {
+                        "cluster-autoscaler.kubernetes.io/safe-to-evict": null
+                    }
+                }
+            })
+        );
+
+        let configured = BTreeMap::from([
+            ("example.com/custom".to_owned(), "keep".to_owned()),
+            (SAFE_TO_EVICT_ANNOTATION.to_owned(), "false".to_owned()),
+            (
+                KARPENTER_DO_NOT_DISRUPT_ANNOTATION.to_owned(),
+                "true".to_owned(),
+            ),
+        ]);
+        let warm_configured = warm_pod_annotations(&configured);
+        assert_eq!(
+            warm_configured
+                .get("example.com/custom")
+                .map(String::as_str),
+            Some("keep")
+        );
+        assert_eq!(
+            warm_configured
+                .get(SAFE_TO_EVICT_ANNOTATION)
+                .map(String::as_str),
+            Some("true")
+        );
+        assert!(!warm_configured.contains_key(KARPENTER_DO_NOT_DISRUPT_ANNOTATION));
+        assert_eq!(
+            lease_pod_annotation_patch(&configured),
+            serde_json::json!({
+                "metadata": {
+                    "annotations": {
+                        "cluster-autoscaler.kubernetes.io/safe-to-evict": "false",
+                        "karpenter.sh/do-not-disrupt": "true"
+                    }
+                }
+            })
+        );
     }
 }

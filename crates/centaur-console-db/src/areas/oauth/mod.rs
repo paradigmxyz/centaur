@@ -27,7 +27,6 @@ use sqlx::{PgPool, types::Json};
 use time::{Duration, PrimitiveDateTime};
 
 use crate::Result;
-use crate::invalidate::{self, Scope};
 use crate::model::{
     self, BrokerCredential as BrokerCredentialModel, ConsoleModel, OauthApp as OauthAppModel,
     SecretSource as SecretSourceModel, StaticSecret as StaticSecretModel,
@@ -219,7 +218,7 @@ pub struct NewOauthApp {
     pub labels: Map<String, Value>,
     pub provider: String,
     pub client_id: String,
-    pub client_secret: String,
+    pub client_secret: Option<String>,
     pub allowed_scopes: Vec<String>,
     pub provider_config: Map<String, Value>,
     pub enabled: bool,
@@ -589,13 +588,7 @@ pub async fn update_broker_credential(
     values: &BrokerCredentialWrite,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let was_dead: Option<bool> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT dead FROM {} WHERE id = $1 FOR UPDATE",
-        BrokerCredentialModel::TABLE
-    )))
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await?;
+
     let sql = write::update_sql(
         BrokerCredentialModel::TABLE,
         &[
@@ -656,11 +649,6 @@ pub async fn update_broker_credential(
             .bind(id)
             .execute(&mut *tx)
             .await?;
-    }
-    // Reviving a dead credential changes `dead`, which is a sync-config
-    // relevant change, so the credential's scope is invalidated.
-    if values.reset_refresh_state && was_dead == Some(true) {
-        invalidate::invalidate(&mut tx, Scope::BrokerCredential(id)).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -743,9 +731,6 @@ pub async fn disconnect_broker_credential(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    // Clearing the tokens under the lock always changes `access_token`, `dead`,
-    // and `expires_at`, so the credential's scope is always invalidated.
-    invalidate::invalidate(&mut tx, Scope::BrokerCredential(id)).await?;
     tx.commit().await?;
     Ok(Some(tokens))
 }

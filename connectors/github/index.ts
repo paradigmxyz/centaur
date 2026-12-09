@@ -6,8 +6,8 @@ import { query } from "../_lib/http";
 // pr, issue, run, release, api) and leaves out everything that needs a local
 // checkout or files (clone, checkout, push, uploads, downloads). Responses are
 // GitHub's own objects, passed through unchanged; `request` reaches any endpoint
-// not wrapped here. Behind iron-proxy, the GITHUB_TOKEN placeholder in the
-// environment is swapped for the real token on the wire.
+// not wrapped here. Sends the GITHUB_TOKEN placeholder (or ctx.env.GITHUB_TOKEN
+// locally) in Authorization; iron-proxy swaps it for the real token on the wire.
 
 const DEFAULT_BASE = "https://api.github.com";
 const API_VERSION = "2022-11-28";
@@ -34,15 +34,16 @@ function base(ctx: Ctx): string {
 }
 
 function headers(ctx: Ctx, accept: string | undefined): Record<string, string> {
-  const value: Record<string, string> = {
+  // Always send the GITHUB_TOKEN replace placeholder (or a real token locally);
+  // iron-proxy swaps it on the wire.
+  const token = ctx.env.GITHUB_TOKEN || "GITHUB_TOKEN";
+  return {
     accept: accept ?? "application/vnd.github+json",
     "x-github-api-version": API_VERSION,
     // api.github.com rejects requests without a User-Agent.
     "user-agent": "centaur-codemode",
+    authorization: `Bearer ${token}`,
   };
-  // The placeholder (or, locally, a real token); iron-proxy replaces it on the wire.
-  if (ctx.env.GITHUB_TOKEN) value.authorization = `Bearer ${ctx.env.GITHUB_TOKEN}`;
-  return value;
 }
 
 /** `owner/name`, validated and URL-encoded per segment. */

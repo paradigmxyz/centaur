@@ -33,7 +33,6 @@ use super::{
     RuleRow, SecretDocumentPayload, SecretFields, SecretKind, SecretRow, SourceDocument,
     WriteDocument, WriteError, WriteOptions, WriteTarget, decrypt, load_secret,
 };
-use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel};
 use crate::write;
 
@@ -316,7 +315,6 @@ pub(super) async fn run_write(
             .execute(&mut *transaction)
             .await?;
     }
-    invalidate::invalidate(&mut transaction, Scope::Secret { kind, id }).await?;
     transaction.commit().await?;
     let row = reload(pool, kind, id).await?;
     Ok(WriteResult {
@@ -1016,29 +1014,6 @@ pub async fn delete_secret(
         return Err(not_found(kind));
     }
 
-    // The four kinds this module's document writes serve bump the owner while
-    // its grants still exist; the bearer-only kinds defer to commit. Both are
-    // the behavior the two areas shipped with, keyed by kind here.
-    if kind.editable() {
-        invalidate::invalidate(&mut transaction, Scope::Secret { kind, id }).await?;
-    }
-    let grants: Vec<GranteeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT principal_id, role_id FROM grants WHERE {} = $1",
-        kind.grant_column()
-    )))
-    .bind(id)
-    .fetch_all(&mut *transaction)
-    .await?;
-    for grant in grants {
-        invalidate::invalidate(
-            &mut transaction,
-            Scope::Grantee {
-                principal_id: grant.principal_id,
-                role_id: grant.role_id,
-            },
-        )
-        .await?;
-    }
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DELETE FROM grants WHERE {} = $1",
         kind.grant_column()
@@ -1069,13 +1044,6 @@ pub async fn delete_secret(
     .await?;
     transaction.commit().await?;
     Ok(())
-}
-
-/// A grant's grantee columns, for the invalidation the destroy performs.
-#[derive(Debug, sqlx::FromRow)]
-struct GranteeRow {
-    principal_id: Option<i64>,
-    role_id: Option<i64>,
 }
 
 pub async fn create_role_grant(
@@ -1116,14 +1084,6 @@ pub async fn create_role_grant(
             .bind(role_id)
             .fetch_one(&mut *transaction)
             .await?;
-            invalidate::invalidate(
-                &mut transaction,
-                Scope::Grantee {
-                    principal_id: None,
-                    role_id: Some(role_id),
-                },
-            )
-            .await?;
             (id, true)
         }
     };
@@ -1159,8 +1119,8 @@ pub async fn delete_role_grant(
     grant_id: i64,
 ) -> std::result::Result<(), WriteError> {
     let mut transaction = pool.begin().await?;
-    let row: Option<GranteeRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT principal_id, role_id FROM grants WHERE id = $1 AND {} = $2 \
+    let exists: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM grants WHERE id = $1 AND {} = $2 \
          AND role_id IS NOT NULL FOR UPDATE",
         kind.grant_column()
     )))
@@ -1168,17 +1128,9 @@ pub async fn delete_role_grant(
     .bind(secret_id)
     .fetch_optional(&mut *transaction)
     .await?;
-    let Some(row) = row else {
+    if exists.is_none() {
         return Err(WriteError::NotFound("Grant not found".to_owned()));
-    };
-    invalidate::invalidate(
-        &mut transaction,
-        Scope::Grantee {
-            principal_id: row.principal_id,
-            role_id: row.role_id,
-        },
-    )
-    .await?;
+    }
     sqlx::query("DELETE FROM grants WHERE id = $1")
         .bind(grant_id)
         .execute(&mut *transaction)

@@ -1,0 +1,5 @@
+description = "Google Cloud (gcloud): projects, services, IAM policy bindings, Cloud Storage, Cloud Run, Cloud Logging, Cloud Monitoring, BigQuery, Cloud Build, Artifact Registry, Compute Engine, GKE, Cloud SQL, Pub/Sub, Secret Manager metadata, and generic googleapis.com REST calls"
+
+secrets = [
+  { type = "gcp_auth", name = "GCP_CREDENTIALS", hosts = ["*.googleapis.com"] },
+]

@@ -437,6 +437,10 @@ impl Provider {
         }
     }
 
+    pub(crate) fn requires_client_secret(&self) -> bool {
+        self.token_endpoint_auth_method() == "client_secret_basic"
+    }
+
     pub(crate) fn parse_granted_scopes(&self, scope: &Value) -> Vec<String> {
         match self.kind {
             "linear" => match scope {

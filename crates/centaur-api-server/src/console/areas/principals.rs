@@ -87,6 +87,14 @@ struct RoleListQuery {
     q: Option<String>,
 }
 
+/// The endpoint-specific scalar query parameters of a principal's effective grants.
+#[derive(Debug, Default, Deserialize)]
+struct EffectiveGrantsQuery {
+    /// A free-text search filter, not a rule of the record.
+    #[serde(default)]
+    q: Option<String>,
+}
+
 /// The scalar query parameters of the Slack channel picker. `ids[]` is an
 /// array parameter, so it stays on the raw query string.
 #[derive(Debug, Default, Deserialize)]
@@ -463,8 +471,9 @@ async fn console_effective_grants(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
+    ConsoleQuery(query): ConsoleQuery<EffectiveGrantsQuery>,
 ) -> Result<Response, ConsoleError> {
-    effective_grants_response(&state, &id, &raw).await
+    effective_grants_response(&state, &id, &raw, &query).await
 }
 
 async fn console_replace_principal_permissions(
@@ -1030,12 +1039,19 @@ async fn effective_grants_response(
     state: &AppState,
     id: &str,
     raw: &HashMap<String, String>,
+    query: &EffectiveGrantsQuery,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(state)?;
     let view = find_principal_by_oid(&pool, id).await?;
     let pagination = Pagination::from_query(raw)?;
-    let (data, page, total) =
-        effective_grants(&pool, view.row.id, pagination.page, pagination.limit).await?;
+    let (data, page, total) = effective_grants(
+        &pool,
+        view.row.id,
+        pagination.page,
+        pagination.limit,
+        query.q.as_deref(),
+    )
+    .await?;
     // An empty page renders `total_pages = 0`, unlike the page
     // clamp, which always allows page 1.
     let total_pages = if total == 0 {

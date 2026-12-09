@@ -1646,7 +1646,6 @@ dependencies = [
 name = "harness-server"
 version = "0.1.0"
 dependencies = [
- "allocative",
  "base64 0.23.1",
  "clap",
  "image",

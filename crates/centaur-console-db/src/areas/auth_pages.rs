@@ -9,7 +9,7 @@
 //!
 //! Projections derive [`sqlx::FromRow`] and are read with `query_as`; the MCP
 //! client and the console-user principal are addressed through their
-//! [`model`] descriptors, and timestamped inserts go through [`write`]. A
+//! [`model`] descriptors, and timestamped inserts go through [`mod@write`]. A
 //! statement that assigns a server clock to another column (`approved_at`,
 //! `consumed_at`, `expires_at`, `last_used_at`, `revoked_at`), merges JSONB, or
 //! needs `ON CONFLICT`/a conditional `WHERE` stays plain SQL.
@@ -23,7 +23,6 @@ use sqlx::{FromRow, PgConnection, PgPool};
 use url::Url;
 
 use crate::areas::automation::principal_labels;
-use crate::invalidate::{self, Scope};
 use crate::model::{self, ConsoleModel, McpOauthClient, Principal, PrincipalRole, Role};
 use crate::write;
 use crate::{ConsoleUser, Result, find_console_user};
@@ -644,9 +643,6 @@ async fn provision_principal_in_tx(
                 .bind(&labels)
                 .execute(&mut *tx)
                 .await?;
-                // A sync-config field change bumps the principal's own cache
-                // version.
-                invalidate::invalidate(&mut *tx, Scope::Principal(id)).await?;
             }
             (id, saved_foreign_id, false)
         }
@@ -749,18 +745,11 @@ async fn seed_user_mcp_role(tx: &mut PgConnection, user_id: i64, principal_id: i
         "{} ON CONFLICT (principal_id, role_id) DO NOTHING",
         write::insert_sql(PrincipalRole::TABLE, &["principal_id", "role_id"])
     );
-    let assigned = sqlx::query(sqlx::AssertSqlSafe(assignment_sql))
+    sqlx::query(sqlx::AssertSqlSafe(assignment_sql))
         .bind(principal_id)
         .bind(role_id)
         .execute(&mut *tx)
-        .await?
-        .rows_affected()
-        > 0;
-    if assigned {
-        // `PrincipalRole` includes `SyncConfigCacheInvalidation`, so creating
-        // the assignment bumps the principal once.
-        invalidate::invalidate(&mut *tx, Scope::Principal(principal_id)).await?;
-    }
+        .await?;
     Ok(())
 }
 

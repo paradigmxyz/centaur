@@ -5,8 +5,6 @@
 //! `cargo run -p centaur-console-db --example migrate -- <url>`. Each test inserts uniquely named rows, so tests can
 //! share one database and run in parallel.
 
-use centaur_console_db::areas::secrets::SecretKind;
-use centaur_console_db::invalidate::{self, Scope};
 use centaur_console_db::model::{self, ApiKey, ConsoleModel, StaticSecret};
 use centaur_console_db::write;
 use sqlx::PgPool;
@@ -162,98 +160,128 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn invalidate_bumps_the_versions_rails_would() {
+async fn triggers_bump_sync_config_cache_version_automatically() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
     let direct = fixture.principal("direct").await;
     let in_role = fixture.principal("in-role").await;
     let role = fixture.role("example").await;
-    fixture.assign(in_role, role).await;
-    let secret = fixture.static_secret("secret").await;
-    fixture.grant(Some(direct), None, secret).await;
-    fixture.grant(None, Some(role), secret).await;
-    let credential = fixture.broker_credential("credential").await;
-    fixture.token_broker_source(secret, credential).await;
-
-    let mut conn = fixture.pool.acquire().await.unwrap();
-
-    // One principal, one increment.
-    invalidate::invalidate(&mut conn, Scope::Principal(direct))
-        .await
-        .unwrap();
-    assert_eq!(fixture.version(direct).await, 1);
+    assert_eq!(fixture.version(direct).await, 0);
     assert_eq!(fixture.version(in_role).await, 0);
 
-    // A set is deduplicated: each principal moves once.
-    invalidate::invalidate(&mut conn, Scope::Principals(&[direct, direct, in_role]))
+    // Assigning a role bumps the principal.
+    fixture.assign(in_role, role).await;
+    assert_eq!(fixture.version(in_role).await, 1);
+
+    // Granting a secret bumps direct and role-held principals.
+    let secret = fixture.static_secret("secret").await;
+    fixture.grant(Some(direct), None, secret).await;
+    assert_eq!(fixture.version(direct).await, 1);
+    fixture.grant(None, Some(role), secret).await;
+    assert_eq!(fixture.version(in_role).await, 2);
+
+    // Adding a secret_source bumps both grantees.
+    let credential = fixture.broker_credential("credential").await;
+    fixture.token_broker_source(secret, credential).await;
+    assert_eq!(fixture.version(direct).await, 2);
+    assert_eq!(fixture.version(in_role).await, 3);
+
+    // Updating a sync-relevant principal column bumps in-place; a non-sync
+    // column (sandbox_observability_enabled) does not.
+    sqlx::query("UPDATE principals SET sandbox_observability_enabled = false WHERE id = $1")
+        .bind(direct)
+        .execute(&fixture.pool)
         .await
         .unwrap();
     assert_eq!(fixture.version(direct).await, 2);
-    assert_eq!(fixture.version(in_role).await, 1);
-
-    // A grant reaches its direct principal or every holder of its role.
-    invalidate::invalidate(
-        &mut conn,
-        Scope::Grantee {
-            principal_id: Some(direct),
-            role_id: None,
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(fixture.version(direct).await, 3);
-    invalidate::invalidate(
-        &mut conn,
-        Scope::Grantee {
-            principal_id: None,
-            role_id: Some(role),
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(fixture.version(in_role).await, 2);
-
-    // A role change reaches every principal that holds it.
-    invalidate::invalidate(&mut conn, Scope::Role(role))
+    sqlx::query("UPDATE principals SET name = 'Renamed' WHERE id = $1")
+        .bind(direct)
+        .execute(&fixture.pool)
         .await
         .unwrap();
-    assert_eq!(fixture.version(in_role).await, 3);
+    assert_eq!(fixture.version(direct).await, 3);
 
-    // A secret write bumps each grantee once and reaches both the direct
-    // grantee and the role's holders.
-    invalidate::invalidate(
-        &mut conn,
-        Scope::Secret {
-            kind: SecretKind::Static,
-            id: secret,
-        },
-    )
-    .await
-    .unwrap();
+    // Updating the secret bumps both grantees once.
+    sqlx::query("UPDATE static_secrets SET name = 'Renamed secret' WHERE id = $1")
+        .bind(secret)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     assert_eq!(fixture.version(direct).await, 4);
     assert_eq!(fixture.version(in_role).await, 4);
 
-    // A delete bumps the same grantees while the grants still exist.
-    invalidate::invalidate(
-        &mut conn,
-        Scope::Secret {
-            kind: SecretKind::Static,
-            id: secret,
-        },
-    )
-    .await
-    .unwrap();
+    // Retry-only update on broker_credentials does NOT bump; refreshing
+    // access_token DOES bump both grantees.
+    sqlx::query("UPDATE broker_credentials SET failure_count = 1 WHERE id = $1")
+        .bind(credential)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(direct).await, 4);
+    assert_eq!(fixture.version(in_role).await, 4);
+    sqlx::query("UPDATE broker_credentials SET dead = true WHERE id = $1")
+        .bind(credential)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     assert_eq!(fixture.version(direct).await, 5);
     assert_eq!(fixture.version(in_role).await, 5);
 
-    // A broker credential reaches every principal granted a secret its
-    // `token_broker` source delivers.
-    invalidate::invalidate(&mut conn, Scope::BrokerCredential(credential))
+    // Flipping oauth_apps.owner_only bumps both direct and role-held principals;
+    // changing a cosmetic field like description does not.
+    let app: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_apps (slug, description, provider, client_id, client_secret, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'App', 'custom', 'cid', 'csec', $2, now(), now()) RETURNING id",
+    )
+    .bind(fixture.name("app"))
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE broker_credentials SET oauth_app_id = $1 WHERE id = $2")
+        .bind(app)
+        .bind(credential)
+        .execute(&fixture.pool)
         .await
         .unwrap();
     assert_eq!(fixture.version(direct).await, 6);
     assert_eq!(fixture.version(in_role).await, 6);
+    sqlx::query("UPDATE oauth_apps SET description = 'Renamed App' WHERE id = $1")
+        .bind(app)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(direct).await, 6);
+    assert_eq!(fixture.version(in_role).await, 6);
+    sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
+        .bind(app)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(direct).await, 7);
+    assert_eq!(fixture.version(in_role).await, 7);
+
+    // Statement-level fan-out: inserting/deleting multiple permissions for a role
+    // in one statement bumps its members only once per statement.
+    sqlx::query(
+        "INSERT INTO slack_channel_permissions \
+             (role_id, channel_id, upload_enabled, download_enabled, history_enabled, created_at, updated_at) \
+         VALUES ($1, 'C00000001', true, true, true, now(), now()), \
+                ($1, 'C00000002', true, true, true, now(), now()), \
+                ($1, 'C00000003', true, true, true, now(), now())",
+    )
+    .bind(role)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(fixture.version(in_role).await, 8);
+    sqlx::query("DELETE FROM slack_channel_permissions WHERE role_id = $1")
+        .bind(role)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(fixture.version(in_role).await, 9);
 }
 
 #[tokio::test]

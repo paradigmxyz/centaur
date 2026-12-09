@@ -65,17 +65,14 @@ ratatui = "0.30"
 rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 opentelemetry = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
-opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["trace", "gen-tonic-messages"] }
 opentelemetry_sdk = { version = "0.33.0", features = ["trace"] }
-prost = "0.14"
-metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 sqlx = { version = "0.9.1", default-features = false, features = ["derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "time"] }
 ssh-key = { version = "0.6.7", features = ["ed25519", "rsa", "p256", "p384", "p521"] }
 strum = { version = "0.28", features = ["derive"] }
 subtle = "2"
 standardwebhooks = "1.0.1"
-test-case = "3.3.1"
 thiserror = "2"
 tempfile = "3"
 url = "2"

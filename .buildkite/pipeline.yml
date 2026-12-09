@@ -1,116 +1,88 @@
-# Klaviyo build for the klaviyo/k fork. Upstream publishes with
-# .github/workflows/publish-images.yml (GHCR + Depot). This file replaces that
-# for Klaviyo and is the only Klaviyo-specific file in the fork.
-#
-# Images are tagged with the commit SHA. On main they go to prod ECR and dev
-# ECR; on other branches only to dev ECR. The internaltooling account pulls
-# through its ROOT ECR pull-through cache, which reads from prod ECR. kbc
-# creates missing repositories on first publish.
+# Publishes the agent-k images to Klaviyo's ECR, tagged with the commit SHA.
+# The image list mirrors .github/workflows/publish-images.yml; keep the two in step.
+# Every build publishes, so the Buildkite pipeline must only build trusted branches.
 env:
-  # The one place for the image-name prefix: <prefix><service>, for example
-  # klaviyo-agent-k-api-rs.
-  IMAGE_PREFIX: "klaviyo-agent-k-"
-  # prod (368154587575) and dev (439508887365).
-  AWS_ECR_LOGIN_REGISTRY_IDS: "368154587575,439508887365"
+  AWS_ECR_LOGIN_REGISTRY_IDS: "340433579684,439508887365"
   DOCKER_BUILDKIT: "1"
 
-# AMD64 only for now.
+# agent-k-dev runs x86 nodes.
 agents:
   queue: default-large-amd
 
 steps:
-  - group: "Publish klaviyo/k images (AMD64)"
+  - group: "Publish images to eng and dev ECR"
     steps:
-      # Rust workspace services: targets of the shared Dockerfile.rust.
-      - label: "Publish api-rs"
+      - label: "Publish api-rs (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: api-rs, DOCKERFILE: Dockerfile.rust, TARGET: api-rs }
-        # Shared by every step below through the *publish alias.
-        command: &publish |
-          set -euo pipefail
-          accounts=(-a dev)
-          if [[ "$${BUILDKITE_BRANCH}" == "main" ]]; then
-            accounts=(-a prod -a dev)
-          fi
-          target_args=()
-          if [[ -n "$${TARGET:-}" ]]; then
-            target_args=(--target "$${TARGET}")
-          fi
-          kbc docker-utils build-and-publish \
-            -f "$${DOCKERFILE}" "$${target_args[@]}" \
-            -i "$${IMAGE_PREFIX}$${SERVICE}" \
-            -t "$${BUILDKITE_COMMIT}" \
-            -b RUST_BUILD_PROFILE=release \
-            "$${accounts[@]}"
+        command: |
+          kbc docker-utils build-and-publish -f Dockerfile.rust --target api-rs -i klaviyo-agent-k-api-rs -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish company-context"
+      - label: "Publish company-context (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: company-context, DOCKERFILE: Dockerfile.rust, TARGET: company-context }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f Dockerfile.rust --target company-context -i klaviyo-agent-k-company-context -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish proxy-sync"
+      - label: "Publish proxy-sync (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: proxy-sync, DOCKERFILE: Dockerfile.rust, TARGET: proxy-sync }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f Dockerfile.rust --target proxy-sync -i klaviyo-agent-k-proxy-sync -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish codemode"
+      - label: "Publish codemode (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: codemode, DOCKERFILE: Dockerfile.rust, TARGET: codemode }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f Dockerfile.rust --target codemode -i klaviyo-agent-k-codemode -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish token-broker"
+      - label: "Publish token-broker (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: token-broker, DOCKERFILE: Dockerfile.rust, TARGET: token-broker }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f Dockerfile.rust --target token-broker -i klaviyo-agent-k-token-broker -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish brain"
+      - label: "Publish brain (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: brain, DOCKERFILE: Dockerfile.rust, TARGET: brain }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f Dockerfile.rust --target brain -i klaviyo-agent-k-brain -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish hand"
+      - label: "Publish hand (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: hand, DOCKERFILE: Dockerfile.rust, TARGET: hand }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f Dockerfile.rust --target hand -i klaviyo-agent-k-hand -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      # Services with their own Dockerfile.
-      - label: "Publish chart-renderer"
+      - label: "Publish chart-renderer (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: chart-renderer, DOCKERFILE: services/chart-renderer/Dockerfile }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/chart-renderer/Dockerfile -i klaviyo-agent-k-chart-renderer -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish slackbotv2"
+      - label: "Publish slackbotv2 (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: slackbotv2, DOCKERFILE: services/slackbotv2/Dockerfile }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/slackbotv2/Dockerfile -i klaviyo-agent-k-slackbotv2 -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish linearbot"
+      - label: "Publish linearbot (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: linearbot, DOCKERFILE: services/linearbot/Dockerfile }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/linearbot/Dockerfile -i klaviyo-agent-k-linearbot -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish discordbot"
+      - label: "Publish discordbot (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: discordbot, DOCKERFILE: services/discordbot/Dockerfile }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/discordbot/Dockerfile -i klaviyo-agent-k-discordbot -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish githubbot"
+      - label: "Publish githubbot (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: githubbot, DOCKERFILE: services/githubbot/Dockerfile }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/githubbot/Dockerfile -i klaviyo-agent-k-githubbot -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish teamsbot"
+      - label: "Publish teamsbot (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: teamsbot, DOCKERFILE: services/teamsbot/Dockerfile }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/teamsbot/Dockerfile -i klaviyo-agent-k-teamsbot -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      - label: "Publish iron-proxy"
+      - label: "Publish agent (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: iron-proxy, DOCKERFILE: services/iron-proxy/Dockerfile }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/sandbox/Dockerfile --target sandbox -i klaviyo-agent-k-agent -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
 
-      # The sandbox image. The chart calls it centaur-agent.
-      - label: "Publish agent"
+      - label: "Publish iron-proxy (AMD64)"
         timeout_in_minutes: 120
-        env: { SERVICE: agent, DOCKERFILE: services/sandbox/Dockerfile, TARGET: sandbox }
-        command: *publish
+        command: |
+          kbc docker-utils build-and-publish -f services/iron-proxy/Dockerfile -i klaviyo-agent-k-iron-proxy -t ${BUILDKITE_COMMIT} -b RUST_BUILD_PROFILE=release -a eng -a dev
