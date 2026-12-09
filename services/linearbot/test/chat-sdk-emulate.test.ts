@@ -1142,6 +1142,30 @@ describe("linearbot agent sessions", () => {
     expect(responses(sessionId)[0]).toContain("Checked staging first.");
   });
 
+  it("runs a follow-up as its own turn when handing it to the running turn fails", async () => {
+    const sessionId = "sess-retry";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-t");
+    codexApi.steerAppends(threadKey, "delivered");
+    codexApi.failNextAppend();
+    const res = await postWebhook(
+      agentSessionPromptedPayload({
+        body: "one more thing",
+        rootCommentId: "comment-t",
+        sessionId,
+        sourceCommentId: "comment-t2",
+      }),
+    );
+    expect(res.status).toBe(200);
+    // The message is not lost: it runs as a turn of its own.
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
+    );
+    expect(
+      executeInputTexts(threadKey).some((t) => t.includes("one more thing")),
+    ).toBe(true);
+  });
+
   it("stops the running turn when the person presses stop, and settles the session", async () => {
     const sessionId = "sess-stop";
     const threadKey = sessionKey(sessionId);
@@ -2172,6 +2196,8 @@ type MockSessionApi = {
   executes: MockSessionRequest<LinearbotExecuteSessionRequest>[];
   /** Interrupt requests received, in order. */
   interrupts: Array<{ reason?: string; threadKey: string }>;
+  /** Fail the next append to any thread with a retryable 503. */
+  failNextAppend(): void;
   /** Report this steering status for appends to the thread (a running turn). */
   steerAppends(threadKey: string, status: string): void;
   /** Answer this thread's executes like api-rs refusing an unlinked requester. */
@@ -2193,6 +2219,7 @@ function startMockCodexApi(): MockSessionApi {
   const refusedThreads = new Set<string>();
   const interrupts: Array<{ reason?: string; threadKey: string }> = [];
   const steeringStatuses = new Map<string, string>();
+  let failNextAppend = false;
   type StreamHandle = {
     controller: ReadableStreamDefaultController<Uint8Array>;
     executionId?: string;
@@ -2255,6 +2282,10 @@ function startMockCodexApi(): MockSessionApi {
       }
       if (request.method === "POST" && suffix === "messages") {
         const body = (await request.json()) as LinearbotAppendMessagesRequest;
+        if (failNextAppend) {
+          failNextAppend = false;
+          return Response.json({ error: "unavailable" }, { status: 503 });
+        }
         appends.push({ body, threadKey });
         const steering = steeringStatuses.get(threadKey);
         return Response.json({
@@ -2337,6 +2368,9 @@ function startMockCodexApi(): MockSessionApi {
     eventRequests,
     executes,
     interrupts,
+    failNextAppend() {
+      failNextAppend = true;
+    },
     steerAppends(threadKey, status) {
       steeringStatuses.set(threadKey, status);
     },
@@ -2362,6 +2396,7 @@ function startMockCodexApi(): MockSessionApi {
       executes.length = 0;
       idempotentExecutions.clear();
       interrupts.length = 0;
+      failNextAppend = false;
       steeringStatuses.clear();
       refusedThreads.clear();
       pendingEvents.clear();

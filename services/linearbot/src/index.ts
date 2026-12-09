@@ -556,7 +556,9 @@ async function handleSessionMessage(
         return;
       }
     } catch (error) {
-      if (isRetryableSessionApiError(error)) throw error;
+      // Not handed over: fall through and run the message as its own turn,
+      // which retries transient failures itself. Asking Linear to redeliver
+      // would not help, because the chat SDK drops a redelivered message id.
       logger.warn("linearbot_session_steer_failed", {
         error: errorMessage(error),
       });
