@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfMs, rejectLiveEndpoint } from "../_lib/as_of";
 import { query, readJson } from "../_lib/http";
 
 // Results are DefiLlama's own objects, passed through. Endpoints are grouped by
@@ -297,10 +298,16 @@ async function request(ctx: Ctx, endpoint: string, options: RequestOptions = {})
  * `pro` routes through pro-api.llama.fi with the key in the path. Returns `{ data }` exactly as
  * the API sends it.
  */
+function cutoffSec(ctx: Ctx): number | null {
+  const ms = asOfMs(ctx);
+  return ms === null ? null : Math.floor(ms / 1000);
+}
+
 export async function raw_request(
   args: { endpoint: string; params?: Record<string, string | number | boolean>; pro?: boolean; base?: Base },
   ctx: Ctx,
 ): Promise<{ data: unknown }> {
+  rejectLiveEndpoint(ctx, "defillama.raw_request");
   const data = await request(ctx, args.endpoint, { params: args.params, pro: args.pro, base: args.base });
   return { data };
 }
@@ -311,6 +318,7 @@ export async function raw_request(
  * or filter client-side.
  */
 export async function list_stablecoins(args: {}, ctx: Ctx): Promise<{ stablecoins: Stablecoin[] }> {
+  rejectLiveEndpoint(ctx, "defillama.list_stablecoins");
   const body = await request(ctx, "/stablecoins", { base: "stablecoins" });
   return { stablecoins: body.peggedAssets ?? [] };
 }
@@ -322,6 +330,7 @@ export async function list_stablecoins(args: {}, ctx: Ctx): Promise<{ stablecoin
  * call then fails. Use `list_stablecoins` for current sizes.
  */
 export async function get_stablecoin(args: { asset_id: string }, ctx: Ctx): Promise<StablecoinDetail> {
+  rejectLiveEndpoint(ctx, "defillama.get_stablecoin");
   return request(ctx, `/stablecoin/${encodeURIComponent(args.asset_id)}`, { base: "stablecoins" });
 }
 
@@ -335,11 +344,14 @@ export async function get_stablecoin_charts(
   ctx: Ctx,
 ): Promise<{ charts: StablecoinChartPoint[] }> {
   const path = args.chain ? `/stablecoincharts/${encodeURIComponent(args.chain)}` : "/stablecoincharts/all";
-  return { charts: await request(ctx, path, { base: "stablecoins" }) };
+  const charts = (await request(ctx, path, { base: "stablecoins" })) as StablecoinChartPoint[];
+  const maxSec = cutoffSec(ctx);
+  return { charts: maxSec !== null ? charts.filter((p) => Number(p.date) < maxSec) : charts };
 }
 
 /** Current stablecoin market cap for every chain, as `totalCirculatingUSD` per peg currency. */
 export async function get_stablecoin_chains(args: {}, ctx: Ctx): Promise<{ chains: StablecoinChain[] }> {
+  rejectLiveEndpoint(ctx, "defillama.get_stablecoin_chains");
   return { chains: await request(ctx, "/stablecoinchains", { base: "stablecoins" }) };
 }
 
@@ -348,7 +360,9 @@ export async function get_stablecoin_chains(args: {}, ctx: Ctx): Promise<{ chain
  * id or slug to its USD price. Several MB of history.
  */
 export async function get_stablecoin_prices(args: {}, ctx: Ctx): Promise<{ prices: StablecoinPricePoint[] }> {
-  return { prices: await request(ctx, "/stablecoinprices", { base: "stablecoins" }) };
+  const prices = (await request(ctx, "/stablecoinprices", { base: "stablecoins" })) as StablecoinPricePoint[];
+  const maxSec = cutoffSec(ctx);
+  return { prices: maxSec !== null ? prices.filter((p) => Number(p.date) < maxSec) : prices };
 }
 
 /**
@@ -359,16 +373,19 @@ export async function get_stablecoin_prices(args: {}, ctx: Ctx): Promise<{ price
  * 10 MiB and exceed this runtime's result limit; use `get_tvl` for their current TVL.
  */
 export async function get_protocol(args: { slug: string }, ctx: Ctx): Promise<ProtocolDetail> {
+  rejectLiveEndpoint(ctx, "defillama.get_protocol");
   return request(ctx, `/protocol/${encodeURIComponent(args.slug.trim())}`);
 }
 
 /** Current TVL of a protocol in USD, from `/tvl/{slug}` (a single number upstream). */
 export async function get_tvl(args: { protocol: string }, ctx: Ctx): Promise<{ tvl: number }> {
+  rejectLiveEndpoint(ctx, "defillama.get_tvl");
   return { tvl: await request(ctx, `/tvl/${encodeURIComponent(args.protocol.trim())}`) };
 }
 
 /** Every chain with its current DeFi TVL in USD, gas token symbol and chain id. */
 export async function list_chains(args: {}, ctx: Ctx): Promise<{ chains: ChainSummary[] }> {
+  rejectLiveEndpoint(ctx, "defillama.list_chains");
   return { chains: await request(ctx, "/v2/chains") };
 }
 
@@ -381,7 +398,9 @@ export async function get_chain_tvl(
   ctx: Ctx,
 ): Promise<{ history: ChainTvlPoint[] }> {
   const path = args.chain ? `/v2/historicalChainTvl/${encodeURIComponent(args.chain)}` : "/v2/historicalChainTvl";
-  return { history: await request(ctx, path) };
+  const history = (await request(ctx, path)) as ChainTvlPoint[];
+  const maxSec = cutoffSec(ctx);
+  return { history: maxSec !== null ? history.filter((p) => Number(p.date) < maxSec) : history };
 }
 
 /**
@@ -392,7 +411,12 @@ export async function get_protocol_inflows(
   args: { protocol: string; timestamp: number },
   ctx: Ctx,
 ): Promise<JsonObject> {
-  return request(ctx, `/api/inflows/${encodeURIComponent(args.protocol.trim())}/${Math.trunc(args.timestamp)}`, {
+  const ts = Math.trunc(args.timestamp);
+  const maxSec = cutoffSec(ctx);
+  if (maxSec !== null && ts >= maxSec) {
+    throw new Error(`defillama.get_protocol_inflows timestamp ${ts} is not before as_of (${ctx.asOf})`);
+  }
+  return request(ctx, `/api/inflows/${encodeURIComponent(args.protocol.trim())}/${ts}`, {
     pro: true,
   });
 }
@@ -408,6 +432,7 @@ export async function get_dex_volumes(
   args: { chain?: string; include_chart?: boolean },
   ctx: Ctx,
 ): Promise<DimensionsOverview> {
+  rejectLiveEndpoint(ctx, "defillama.get_dex_volumes");
   const path = args.chain ? `/overview/dexs/${encodeURIComponent(args.chain)}` : "/overview/dexs";
   return request(ctx, path, { params: args.include_chart ? {} : CHART_EXCLUDED });
 }
@@ -418,6 +443,7 @@ export async function get_dex_volumes(
  * `get_derivatives_summary` instead (the error says so when the slug is a known perp venue).
  */
 export async function get_dex_summary(args: { protocol: string }, ctx: Ctx): Promise<DimensionSummary> {
+  rejectLiveEndpoint(ctx, "defillama.get_dex_summary");
   const slug = args.protocol.trim();
   try {
     return await request(ctx, `/summary/dexs/${encodeURIComponent(slug)}`);
@@ -443,6 +469,7 @@ export async function get_derivatives_volumes(
   args: { chain?: string; include_chart?: boolean },
   ctx: Ctx,
 ): Promise<DimensionsOverview> {
+  rejectLiveEndpoint(ctx, "defillama.get_derivatives_volumes");
   const path = args.chain
     ? `/overview/derivatives/${encodeURIComponent(args.chain)}`
     : "/overview/derivatives";
@@ -457,6 +484,7 @@ export async function get_derivatives_summary(
   args: { protocol: string },
   ctx: Ctx,
 ): Promise<DimensionSummary> {
+  rejectLiveEndpoint(ctx, "defillama.get_derivatives_summary");
   return request(ctx, `/summary/derivatives/${encodeURIComponent(args.protocol.trim())}`);
 }
 
@@ -469,6 +497,7 @@ export async function get_open_interest_overview(
   args: { chain?: string; include_chart?: boolean },
   ctx: Ctx,
 ): Promise<DimensionsOverview> {
+  rejectLiveEndpoint(ctx, "defillama.get_open_interest_overview");
   const path = args.chain
     ? `/overview/open-interest/${encodeURIComponent(args.chain)}`
     : "/overview/open-interest";
@@ -483,6 +512,7 @@ export async function get_open_interest_summary(
   args: { protocol: string },
   ctx: Ctx,
 ): Promise<DimensionSummary> {
+  rejectLiveEndpoint(ctx, "defillama.get_open_interest_summary");
   return request(ctx, `/summary/open-interest/${encodeURIComponent(args.protocol.trim())}`);
 }
 
@@ -492,6 +522,7 @@ export async function get_open_interest_summary(
  * bridge endpoints with HTTP 402.
  */
 export async function list_bridges(args: {}, ctx: Ctx): Promise<{ bridges: Bridge[] }> {
+  rejectLiveEndpoint(ctx, "defillama.list_bridges");
   const body = await request(ctx, "/bridges", { base: "bridges" });
   return { bridges: body.bridges ?? [] };
 }
@@ -501,6 +532,7 @@ export async function list_bridges(args: {}, ctx: Ctx): Promise<{ bridges: Bridg
  * currently answers the bridge endpoints with HTTP 402.
  */
 export async function get_bridge(args: { bridge_id: string }, ctx: Ctx): Promise<Bridge> {
+  rejectLiveEndpoint(ctx, "defillama.get_bridge");
   return request(ctx, `/bridge/${encodeURIComponent(args.bridge_id.trim())}`, { base: "bridges" });
 }
 
@@ -514,8 +546,12 @@ export async function get_bridge_volumes(
   args: { chain: string },
   ctx: Ctx,
 ): Promise<{ volumes: JsonObject[] }> {
+  const volumes = (await request(ctx, `/bridgevolume/${encodeURIComponent(args.chain.trim())}`, {
+    base: "bridges",
+  })) as JsonObject[];
+  const maxSec = cutoffSec(ctx);
   return {
-    volumes: await request(ctx, `/bridgevolume/${encodeURIComponent(args.chain.trim())}`, { base: "bridges" }),
+    volumes: maxSec !== null ? volumes.filter((v) => Number(v.date) < maxSec) : volumes,
   };
 }
 
@@ -528,9 +564,16 @@ export async function get_bridge_day_stats(
   args: { timestamp: number; chain: string },
   ctx: Ctx,
 ): Promise<JsonObject> {
+  const ts = Math.trunc(args.timestamp);
+  const maxSec = cutoffSec(ctx);
+  // The endpoint summarizes the full UTC day containing `timestamp`; require the whole day to end before as_of.
+  const dayEnd = Math.floor(ts / 86_400) * 86_400 + 86_400;
+  if (maxSec !== null && dayEnd > maxSec) {
+    throw new Error(`defillama.get_bridge_day_stats day for ${ts} extends past as_of (${ctx.asOf})`);
+  }
   return request(
     ctx,
-    `/bridgedaystats/${Math.trunc(args.timestamp)}/${encodeURIComponent(args.chain.trim())}`,
+    `/bridgedaystats/${ts}/${encodeURIComponent(args.chain.trim())}`,
     { base: "bridges" },
   );
 }
@@ -543,6 +586,7 @@ export async function get_bridge_transactions(
   args: { bridge_id: string },
   ctx: Ctx,
 ): Promise<JsonObject> {
+  rejectLiveEndpoint(ctx, "defillama.get_bridge_transactions");
   return request(ctx, `/transactions/${encodeURIComponent(args.bridge_id.trim())}`, {
     base: "bridges",
     pro: true,
@@ -559,6 +603,7 @@ export async function get_fees(
   args: { chain?: string; include_chart?: boolean },
   ctx: Ctx,
 ): Promise<DimensionsOverview> {
+  rejectLiveEndpoint(ctx, "defillama.get_fees");
   const path = args.chain ? `/overview/fees/${encodeURIComponent(args.chain)}` : "/overview/fees";
   return request(ctx, path, { params: args.include_chart ? {} : CHART_EXCLUDED });
 }
@@ -571,5 +616,6 @@ export async function get_protocol_fees(
   args: { protocol: string },
   ctx: Ctx,
 ): Promise<DimensionSummary> {
+  rejectLiveEndpoint(ctx, "defillama.get_protocol_fees");
   return request(ctx, `/summary/fees/${encodeURIComponent(args.protocol.trim())}`);
 }

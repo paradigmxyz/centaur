@@ -1,3 +1,4 @@
 description = "NewsAPI.ai (Event Registry): search articles by keyword, concept, category, source, author, location or sentiment"
+as_of = true
 
 secrets = [{type = "http", name = "EVENTREGISTRY_API_KEY", mode = "inject", inject_query_param = "apiKey", hosts = ["eventregistry.org"]}]

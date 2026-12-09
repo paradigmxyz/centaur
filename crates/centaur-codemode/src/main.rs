@@ -77,6 +77,10 @@ struct Common {
     /// instead.
     #[arg(long, value_delimiter = ',', global = true)]
     tools: Option<Vec<String>>,
+    /// Point-in-time cutoff (RFC 3339 UTC timestamp, e.g. `2026-06-01T00:00:00Z`).
+    /// Exposes `ctx.asOf` to connectors and hides connectors without `as_of = true`.
+    #[arg(long, global = true)]
+    as_of: Option<String>,
 }
 
 impl Common {
@@ -217,23 +221,25 @@ async fn run(cli: Cli) -> Result<()> {
     // shows the whole catalog (failing with a clear error without `--files-dir`).
     let files = !matches!(command, Command::Serve { .. }) || common.files_dir.is_some();
     let catalog = Arc::new(Catalog::load(&common.roots, files)?);
+    let require_as_of = common.as_of.is_some();
     match command {
         Command::List => {
             let policy = common.policy();
-            for connector in catalog.visible(policy.as_ref()) {
+            for connector in catalog.visible(policy.as_ref(), require_as_of) {
                 println!("{}: {}", connector.name, connector.description);
             }
             Ok(())
         }
         Command::Search { query, limit } => {
             let policy = common.policy();
-            let results = catalog.search(&query, search::limit(limit), policy.as_ref());
+            let results =
+                catalog.search(&query, search::limit(limit), policy.as_ref(), require_as_of);
             println!("{}", serde_json::to_string_pretty(&results)?);
             Ok(())
         }
         Command::Load { connector } => {
             let policy = common.policy();
-            let Some(found) = catalog.find(&connector, policy.as_ref()) else {
+            let Some(found) = catalog.find(&connector, policy.as_ref(), require_as_of) else {
                 eprintln!("unknown connector {connector}; run `centaur-codemode list`");
                 std::process::exit(1);
             };
@@ -241,7 +247,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Brief => {
-            print!("{}", catalog.brief(common.policy().as_ref()));
+            print!("{}", catalog.brief(common.policy().as_ref(), require_as_of));
             Ok(())
         }
         Command::Exec { code, result_only } => {
@@ -264,6 +270,7 @@ async fn run(cli: Cli) -> Result<()> {
                     context: None,
                     hand: None,
                     files: None,
+                    as_of: common.as_of.clone(),
                 })
                 .await;
             // Before any exit: the process ends right after this.

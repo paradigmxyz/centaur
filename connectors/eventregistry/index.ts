@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfDate, asOfMs, clampDate, dayBefore, isBeforeCutoff } from "../_lib/as_of";
 import { query, readJson } from "../_lib/http";
 
 // Results are the newsapi.ai `getArticles` response, passed through: each article
@@ -223,7 +224,14 @@ export async function get_articles(
     throw new Error("action must be getArticles");
   }
 
+  const cutoffDate = asOfDate(ctx);
+  const cutoffMs = asOfMs(ctx);
   const body: GetArticlesRequest = { ...DEFAULTS, ...args, action: "getArticles" };
+  if (cutoffDate) {
+    body.dateEnd = clampDate(body.dateEnd, dayBefore(cutoffDate));
+    // Default forceMaxDataTimeWindow (31 days from now) would exclude older cutoffs.
+    delete body.forceMaxDataTimeWindow;
+  }
   const url =
     (ctx.env.EVENTREGISTRY_API_URL || DEFAULT_URL) +
     // Behind iron-proxy the key is injected on the wire; locally it comes from the env.
@@ -242,5 +250,15 @@ export async function get_articles(
   }
   // getArticles reports errors in a 200 body.
   if (data.error) throw new Error(`Event Registry error: ${data.error}`);
+  if (cutoffMs !== null && data.articles && Array.isArray(data.articles.results)) {
+    data.articles.results = data.articles.results.filter((article: Record<string, unknown>) => {
+      const ts =
+        (typeof article.dateTimePub === "string" && article.dateTimePub) ||
+        (typeof article.dateTime === "string" && article.dateTime) ||
+        (typeof article.date === "string" && `${article.date}T00:00:00Z`) ||
+        null;
+      return isBeforeCutoff(ts, cutoffMs);
+    });
+  }
   return { articles: data.articles };
 }

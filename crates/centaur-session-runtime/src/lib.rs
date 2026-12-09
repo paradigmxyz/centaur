@@ -546,6 +546,8 @@ pub struct ExecuteSessionInput {
     pub input_lines: Vec<String>,
     pub idle_timeout_ms: Option<u64>,
     pub max_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
 }
 
 /// Whether appended user messages reached a running execution as a steer.
@@ -1875,6 +1877,7 @@ impl SessionRuntime {
             input_lines,
             idle_timeout_ms,
             max_duration_ms,
+            as_of,
         } = input;
         let input_line_count = input_lines.len();
         let idempotency_key_present = idempotency_key.is_some();
@@ -1926,9 +1929,15 @@ impl SessionRuntime {
                             input_lines,
                             idle_timeout_ms,
                             max_duration_ms,
+                            as_of,
                         },
                     )
                     .await;
+            }
+            if as_of.is_some() {
+                return Err(SessionRuntimeError::BadRequest(
+                    "as_of is only supported for nanocode sessions".to_owned(),
+                ));
             }
             let requester_metadata = metadata.clone();
             let persona_model = self.persona_model(&session);
@@ -2357,9 +2366,16 @@ impl SessionRuntime {
                 &request_id,
                 input.metadata.as_ref(),
                 fallback_principal,
+                input.as_of.as_deref(),
             )
             .await;
-        let hands_token = self.brain_hands_token(thread_key, session, &request_id);
+        // Time-bounded turns do not lease hands: a hand has shell and network
+        // access outside the Code Mode cutoff boundary.
+        let hands_token = if input.as_of.is_some() {
+            None
+        } else {
+            self.brain_hands_token(thread_key, session, &request_id)
+        };
         let system_prompt = self
             .brain_system_prompt(
                 thread_key,
@@ -2541,6 +2557,7 @@ impl SessionRuntime {
         execution_id: &str,
         metadata: Option<&Value>,
         fallback_principal: Option<&str>,
+        as_of: Option<&str>,
     ) -> Option<(String, TurnGrant)> {
         let signer = self.codemode_token_signer.as_ref()?;
         let principal = session
@@ -2576,6 +2593,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: codemode_tool_policy(policy.tool_filter()),
+            as_of: as_of.map(ToOwned::to_owned),
         };
         match signer.sign(&grant, unix_now_secs()) {
             Ok((token, _)) => Some((token, grant)),
@@ -2622,6 +2640,7 @@ impl SessionRuntime {
             thread_key: thread_key.as_str().to_owned(),
             execution_id: execution_id.to_owned(),
             tools: ToolPolicy::default(),
+            as_of: None,
         };
         match signer.sign_for(&grant, unix_now_secs(), HANDS_AUDIENCE) {
             Ok((token, _)) => Some(token),
@@ -8217,6 +8236,7 @@ mod tests {
             ],
             idle_timeout_ms: None,
             max_duration_ms: None,
+            as_of: None,
         }
     }
 
@@ -8613,6 +8633,7 @@ mod tests {
             ],
             idle_timeout_ms: None,
             max_duration_ms: None,
+            as_of: None,
         };
         nanocode_test_runtime(&brain)
             .with_system_prompt_source(Some(Arc::new(BotPrompts)))
@@ -8772,6 +8793,7 @@ mod tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    as_of: None,
                 },
             )
             .await
@@ -8797,6 +8819,7 @@ mod tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    as_of: None,
                 },
             )
             .await
@@ -8866,6 +8889,7 @@ mod tests {
                         input_lines,
                         idle_timeout_ms: None,
                         max_duration_ms: None,
+                        as_of: None,
                     },
                 )
                 .await
@@ -11423,6 +11447,7 @@ mod adoption_tests {
                         ],
                         idle_timeout_ms: None,
                         max_duration_ms: None,
+                        as_of: None,
                     })
                     .expect("serialize execution request"),
                 )
@@ -11807,6 +11832,7 @@ mod adoption_tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    as_of: None,
                 },
             )
             .await
@@ -11986,6 +12012,7 @@ mod adoption_tests {
             ],
             idle_timeout_ms: None,
             max_duration_ms: None,
+            as_of: None,
         };
 
         let execution = timeout(
@@ -12903,6 +12930,7 @@ mod adoption_tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    as_of: None,
                 },
             )
             .await
@@ -14618,6 +14646,7 @@ mod adoption_tests {
                     ],
                     idle_timeout_ms: None,
                     max_duration_ms: None,
+                    as_of: None,
                 },
             )
             .await

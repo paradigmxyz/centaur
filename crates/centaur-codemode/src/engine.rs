@@ -125,6 +125,11 @@ pub struct ExecRequest {
     /// `serve-executor` to give each cell an isolated ephemeral scratch dir).
     #[serde(skip)]
     pub files: Option<Files>,
+    /// Optional point-in-time cutoff (RFC 3339 UTC timestamp), exposed to
+    /// connectors as `ctx.asOf`. When set, only connectors declaring
+    /// `as_of = true` in their manifest are visible or callable.
+    #[serde(skip)]
+    pub as_of: Option<String>,
 }
 
 /// The HTTP clients a cell's connectors use: one for requests, one
@@ -372,7 +377,7 @@ impl Engine {
     async fn cell(&self, request: &ExecRequest, policy: Option<&Policy>, started: Instant) -> Cell {
         let catalog = self.catalog();
         let allowed = catalog
-            .visible(policy)
+            .visible(policy, request.as_of.is_some())
             .map(|connector| connector.name.clone())
             .collect();
         let context = match &request.context {
@@ -387,6 +392,7 @@ impl Engine {
             catalog,
             allowed,
             context,
+            as_of: request.as_of.clone(),
             http: egress.http,
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
@@ -436,7 +442,7 @@ impl Engine {
         let cell = Arc::new(self.cell(&request, filter.as_ref(), started).await);
         let connectors: BTreeMap<&str, Vec<&str>> = cell
             .catalog
-            .visible(filter.as_ref())
+            .visible(filter.as_ref(), cell.as_of.is_some())
             .map(|connector| {
                 let functions = connector.functions.iter().map(|f| f.name.as_str());
                 (connector.name.as_str(), functions.collect())
@@ -764,6 +770,9 @@ struct Cell {
     allowed: Vec<String>,
     /// The sandbox context file as JSON text, or `null`.
     context: String,
+    /// Optional point-in-time cutoff (RFC 3339 UTC timestamp), exposed to
+    /// connectors as `ctx.asOf`.
+    as_of: Option<String>,
     http: reqwest::Client,
     ws_http: reqwest::Client,
     hand_http: reqwest::Client,
@@ -1083,7 +1092,13 @@ impl Cell {
                 sockets: sockets.clone(),
             },
             prelude: connector_prelude(),
-            globals: vec![("__env", environment().to_owned())],
+            globals: vec![
+                ("__env", environment().to_owned()),
+                (
+                    "__as_of",
+                    serde_json::to_string(&self.as_of).expect("as_of json"),
+                ),
+            ],
             entry: Entry::Function {
                 bytecode: &connector.bytecode,
                 function,
@@ -2567,6 +2582,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: None,
                 files: None,
+                as_of: None,
             })
             .await
     }
@@ -2938,6 +2954,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: None,
                 files: None,
+                as_of: None,
             })
             .await;
         assert!(response.ok, "{:?}", response.error);
@@ -3002,6 +3019,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: None,
                 files: None,
+                as_of: None,
             })
             .await;
         assert!(response.ok, "{:?}", response.error);
@@ -3222,6 +3240,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             catalog: engine.catalog(),
             allowed: Vec::new(),
             context: "null".to_owned(),
+            as_of: None,
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
@@ -3366,6 +3385,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             catalog: engine.catalog(),
             allowed: vec!["other".to_owned()],
             context: "null".to_owned(),
+            as_of: None,
             http: engine.http.clone(),
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
@@ -3464,6 +3484,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             context: None,
             hand: None,
             files: None,
+            as_of: None,
         };
         let response = engine
             .exec(request(
@@ -3580,6 +3601,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: Some(hand),
                 files: None,
+                as_of: None,
             })
             .await;
         assert!(response.ok, "{response:?}");
@@ -3661,6 +3683,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     context: None,
                     hand: Some(hand),
                     files: None,
+                    as_of: None,
                 })
                 .await
         });
@@ -3786,6 +3809,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: Some(hand.clone()),
                 files: None,
+                as_of: None,
             })
             .await;
         assert!(!no_files.ok);
@@ -3813,6 +3837,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 context: None,
                 hand: Some(hand),
                 files: Some(cell_files),
+                as_of: None,
             })
             .await;
 
@@ -3858,5 +3883,82 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         assert_eq!(response.calls[1].files[0].bytes, Some(12 * 1024 * 1024));
 
         server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn as_of_exposes_cutoff_and_hides_unsupported_connectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let bounded = dir.path().join("bounded");
+        let live = dir.path().join("live");
+        std::fs::create_dir_all(&bounded).unwrap();
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(
+            bounded.join("connector.toml"),
+            "description = \"Bounded\"\nas_of = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            bounded.join("index.ts"),
+            "import type { Ctx } from \"../centaur\";\n\
+             export async function cutoff(args: {}, ctx: Ctx): Promise<{ asOf: string | null }> {\n\
+               return { asOf: ctx.asOf };\n\
+             }\n",
+        )
+        .unwrap();
+        std::fs::write(live.join("connector.toml"), "description = \"Live\"\n").unwrap();
+        std::fs::write(
+            live.join("index.ts"),
+            "import type { Ctx } from \"../centaur\";\n\
+             export async function now(args: {}, ctx: Ctx): Promise<{ ok: boolean }> {\n\
+               return { ok: true };\n\
+             }\n",
+        )
+        .unwrap();
+
+        let catalog = Arc::new(Catalog::load(&[dir.path().to_owned()], false).unwrap());
+        let engine = Engine::new(catalog, None, None, None).unwrap();
+
+        // Without as_of, both connectors are visible and ctx.asOf is null.
+        let unbounded = engine
+            .exec(ExecRequest {
+                code: "return { keys: Object.keys(tools).sort(), res: await tools.bounded.cutoff({}) };"
+                    .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+                as_of: None,
+            })
+            .await;
+        assert!(unbounded.ok, "{unbounded:?}");
+        assert_eq!(
+            unbounded.result.unwrap(),
+            serde_json::json!({ "keys": ["bounded", "live"], "res": { "asOf": null } })
+        );
+
+        // With as_of, only `bounded` is visible and ctx.asOf receives the timestamp.
+        let cutoff = "2026-06-01T00:00:00Z";
+        let bounded_resp = engine
+            .exec(ExecRequest {
+                code: "return { keys: Object.keys(tools).sort(), res: await tools.bounded.cutoff({}) };"
+                    .to_owned(),
+                tools: None,
+                policy: None,
+                trace: None,
+                egress: None,
+                context: None,
+                hand: None,
+                files: None,
+                as_of: Some(cutoff.to_owned()),
+            })
+            .await;
+        assert!(bounded_resp.ok, "{bounded_resp:?}");
+        assert_eq!(
+            bounded_resp.result.unwrap(),
+            serde_json::json!({ "keys": ["bounded"], "res": { "asOf": cutoff } })
+        );
     }
 }

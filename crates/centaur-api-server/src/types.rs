@@ -131,6 +131,10 @@ pub struct ExecuteSessionRequest {
     pub input_lines: Vec<String>,
     pub idle_timeout_ms: Option<u64>,
     pub max_duration_ms: Option<u64>,
+    /// Optional point-in-time cutoff (RFC 3339 timestamp). Only supported for
+    /// `nanocode` sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

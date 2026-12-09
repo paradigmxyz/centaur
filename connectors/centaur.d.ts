@@ -193,6 +193,12 @@ export interface Ctx {
    * has no Console permissions.
    */
   readonly context: Readonly<CallingContext> | null;
+  /**
+   * Optional point-in-time cutoff as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`), or `null`
+   * when no cutoff is active. Connectors declaring `as_of = true` in `connector.toml` must restrict
+   * results to data available strictly before this timestamp.
+   */
+  readonly asOf: string | null;
   sleep(ms: number): Promise<void>;
   /**
    * The files capability, or `null` when the runner has none (outside a Centaur sandbox).

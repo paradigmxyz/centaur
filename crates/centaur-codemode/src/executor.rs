@@ -265,8 +265,13 @@ async fn exec(
             trace,
             egress: Some(egress),
             context: Some(context.to_string()),
-            hand: request.hand,
+            hand: if turn.claims.as_of.is_some() {
+                None
+            } else {
+                request.hand
+            },
             files: Some(files),
+            as_of: turn.claims.as_of.clone(),
         })
         .await;
     drop(scratch);
@@ -293,7 +298,12 @@ async fn search_tools(
     let policy = policy(&turn.claims);
     let catalog = state.engine.catalog();
     let limit = search::limit(request.limit.map(|limit| limit as usize));
-    let results = catalog.search(&request.query, limit, Some(&policy));
+    let results = catalog.search(
+        &request.query,
+        limit,
+        Some(&policy),
+        turn.claims.as_of.is_some(),
+    );
     tracing::info!(route = SEARCH_PATH, principal = %turn.claims.sub, limit, results = results.len(), "request");
     Json(json!({ "results": results, "catalog_revision": catalog.revision })).into_response()
 }
@@ -305,7 +315,7 @@ async fn load(
 ) -> Response {
     let policy = policy(&turn.claims);
     let catalog = state.engine.catalog();
-    let connector = catalog.find(&request.tool, Some(&policy));
+    let connector = catalog.find(&request.tool, Some(&policy), turn.claims.as_of.is_some());
     tracing::info!(route = LOAD_PATH, principal = %turn.claims.sub, tool = %request.tool, found = connector.is_some(), "request");
     let Some(connector) = connector else {
         return (

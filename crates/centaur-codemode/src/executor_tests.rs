@@ -155,6 +155,7 @@ impl Fixture {
                     thread_key: format!("slack:T1:C1:{principal}"),
                     execution_id: "exe_1".to_owned(),
                     tools,
+                    as_of: None,
                 },
                 now,
             )
@@ -205,6 +206,7 @@ async fn nothing_runs_without_a_valid_turn_token() {
                 thread_key: "t".to_owned(),
                 execution_id: "e".to_owned(),
                 tools: ToolPolicy::default(),
+                as_of: None,
             },
             0,
         )
