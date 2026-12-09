@@ -146,15 +146,18 @@ class FakeLarkChannel {
     };
   }
 
+  rawListItems: Array<Record<string, unknown>> = [];
+  rawMessagesById = new Map<string, Record<string, unknown>>();
   readonly rawClient = {
     im: {
       v1: {
         message: {
-          async list() {
-            return { data: { items: [], has_more: false } };
-          },
-          async get() {
-            return { data: { items: [] } };
+          list: async () => ({
+            data: { items: this.rawListItems, has_more: false },
+          }),
+          get: async (req: { path: { message_id: string } }) => {
+            const item = this.rawMessagesById.get(req.path.message_id);
+            return { data: { items: item ? [item] : [] } };
           },
         },
       },
@@ -848,5 +851,111 @@ describe("larkbot end-to-end", () => {
     expect(hasLiveActiveExecution({ activeExecution: true }, 500, 1600)).toBe(
       false,
     );
+  });
+
+  // Verifies replying with @bot to a topic interactive alert card forwards the hydrated card text in POST /execute input_lines on the first turn, buffers subsequent non-mention appends into the next @bot execution, and clears pending context once executed.
+  it("forwards hydrated alert card context on first mention and buffered non-mention appends on next mention", async () => {
+    const alertCardJson = JSON.stringify({
+      title: "NodeDown-P1",
+      elements: [
+        [{ tag: "text", text: "Target: 10.0.0.1:9100" }],
+        [{ tag: "text", text: "Summary: Node is unreachable for 30s" }],
+      ],
+    });
+    channel.rawListItems = [
+      {
+        message_id: "om_alert_root",
+        msg_type: "interactive",
+        create_time: String(Date.parse("2026-12-01T00:00:00.000Z")),
+        body: { content: alertCardJson },
+        sender: { id: "cli_alert", sender_type: "app", sender_name: "Alert Bot" },
+      },
+    ];
+    const { state } = await bootBot();
+
+    // Turn 1: mention replying inside the topic thread includes the root alert card in execute input_lines.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "please check this alert",
+        createTime: Date.parse("2026-12-01T00:01:00.000Z"),
+        mentionedBot: true,
+        messageId: "om_mention_1",
+        replyToMessageId: "om_alert_root",
+        rootId: "om_alert_root",
+        threadId: "omt_alert_topic",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 1,
+    );
+
+    expect(sessionApi.executes).toHaveLength(1);
+    const firstExecPayload = JSON.parse(
+      sessionApi.executes[0]!.body.input_lines[0]!,
+    ) as { message: { content: Array<{ text?: string }> } };
+    expect(firstExecPayload.message.content[0]?.text).toContain(
+      "# Lark Thread Context",
+    );
+    expect(firstExecPayload.message.content[0]?.text).toContain("NodeDown-P1");
+    expect(firstExecPayload.message.content[0]?.text).toContain(
+      "Target: 10.0.0.1:9100",
+    );
+    expect(firstExecPayload.message.content[1]?.text).toBe(
+      "please check this alert",
+    );
+
+    // Non-mention follow-up in the subscribed thread is appended and buffered as pending context.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "extra note: host rebooted at 10:40",
+        createTime: Date.parse("2026-12-01T00:02:00.000Z"),
+        mentionedBot: false,
+        messageId: "om_append_1",
+        replyToMessageId: "om_alert_root",
+        rootId: "om_alert_root",
+        threadId: "omt_alert_topic",
+      }),
+    );
+    await waitFor(() => sessionApi.appends.length === 2);
+    expect(sessionApi.executes).toHaveLength(1);
+
+    // Turn 2: next @bot mention receives the buffered non-mention note (not the initial card again), then clears pendingContextMessages.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "re-check with the reboot note",
+        createTime: Date.parse("2026-12-01T00:03:00.000Z"),
+        mentionedBot: true,
+        messageId: "om_mention_2",
+        replyToMessageId: "om_alert_root",
+        rootId: "om_alert_root",
+        threadId: "omt_alert_topic",
+      }),
+    );
+    await waitFor(
+      () =>
+        channel.reactions.filter((r) => r.emoji === LARK_REACTION_DONE)
+          .length === 2,
+    );
+
+    expect(sessionApi.executes).toHaveLength(2);
+    const secondExecPayload = JSON.parse(
+      sessionApi.executes[1]!.body.input_lines[0]!,
+    ) as { message: { content: Array<{ text?: string }> } };
+    expect(secondExecPayload.message.content[0]?.text).toContain(
+      "extra note: host rebooted at 10:40",
+    );
+    expect(secondExecPayload.message.content[0]?.text).not.toContain(
+      "NodeDown-P1",
+    );
+    expect(secondExecPayload.message.content[1]?.text).toBe(
+      "re-check with the reboot note",
+    );
+
+    const storedState = await state.get<{ pendingContextMessages?: unknown[] }>(
+      "thread-state:lark:oc_group_1:om_alert_root",
+    );
+    expect(storedState?.pendingContextMessages).toEqual([]);
   });
 });

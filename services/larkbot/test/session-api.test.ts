@@ -3,6 +3,8 @@ import type { Message } from "chat";
 import {
   collectInitialContext,
   executeSessionTurn,
+  extractLarkInteractiveCardText,
+  extractLarkRawMessageText,
   forwardToSessionApi,
   isContentlessApiMessage,
   SessionApiError,
@@ -10,7 +12,12 @@ import {
   serializeMessage,
   toCodexInputLines,
 } from "../src/session-api";
-import type { LarkbotFetch, LarkbotOptions, LarkChannelLike } from "../src/types";
+import type {
+  LarkbotFetch,
+  LarkbotOptions,
+  LarkChannelLike,
+  LarkRawMessageItem,
+} from "../src/types";
 import { noopLogger } from "../src/utils";
 
 function makeMessage(input: {
@@ -18,6 +25,9 @@ function makeMessage(input: {
   text: string;
   threadId?: string;
   rootId?: string;
+  parentId?: string;
+  larkThreadId?: string;
+  rawContentType?: string;
   dateSent?: string;
   resources?: Array<{ type: string; fileKey: string; fileName?: string }>;
 }): Message {
@@ -42,7 +52,10 @@ function makeMessage(input: {
       chatId: "oc_group_1",
       chatType: "group",
       messageId: input.id,
+      rawContentType: input.rawContentType,
+      replyToMessageId: input.parentId,
       rootId: input.rootId,
+      threadId: input.larkThreadId,
       resources: input.resources ?? [],
       senderId: "ou_alice",
       senderType: "user",
@@ -197,6 +210,243 @@ describe("collectInitialContext", () => {
 
     expect(context.map((m) => m.id)).toEqual(["om_reply_2"]);
   });
+
+  // Verifies topic-group threads fetch messages via im.v1.message.list(container_id_type="thread"), extract downgraded interactive card text, and backfill a missing root message via message.get.
+  it("fetches topic-group thread history via rawClient and backfills missing root card", async () => {
+    const listCalls: Array<Record<string, unknown>> = [];
+    const getCalls: string[] = [];
+    const cardJson = JSON.stringify({
+      title: "NodeDown-P1",
+      elements: [
+        [{ tag: "text", text: "Cluster: prometheus-main" }],
+        [{ tag: "text", text: "Target: 10.0.0.1:9100" }],
+        [
+          { tag: "a", text: "Details", href: "https://alerts.example.com/1" },
+          { tag: "text", text: " | " },
+          { tag: "a", text: "Silence", href: "https://alerts.example.com/1/silence" },
+        ],
+      ],
+    });
+    const rawReply: LarkRawMessageItem = {
+      message_id: "om_reply_1",
+      msg_type: "text",
+      create_time: String(Date.parse("2026-12-01T00:02:00.000Z")),
+      body: { content: JSON.stringify({ text: "@_user_1 checking metrics" }) },
+      mentions: [{ key: "@_user_1", name: "Bob" }],
+      sender: { id: "ou_bob", sender_type: "user", sender_name: "Bob" },
+    };
+    const rawRootCard: LarkRawMessageItem = {
+      message_id: "om_root",
+      msg_type: "interactive",
+      create_time: String(Date.parse("2026-12-01T00:00:00.000Z")),
+      body: { content: cardJson },
+      sender: { id: "cli_alertbot", id_type: "app_id", sender_type: "app", sender_name: "Alert Bot" },
+    };
+
+    const channel: LarkChannelLike = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              async list(req) {
+                if (req?.params) listCalls.push(req.params);
+                return { data: { items: [rawReply], has_more: false } };
+              },
+              async get(req) {
+                const id = req?.path?.message_id ?? "";
+                getCalls.push(id);
+                return {
+                  data: {
+                    items: id === "om_root" ? [rawRootCard] : [],
+                  },
+                };
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const currentReply = makeMessage({
+      id: "om_reply_2",
+      rootId: "om_root",
+      parentId: "om_root",
+      larkThreadId: "omt_topic_1",
+      text: "please investigate",
+      dateSent: "2026-12-01T00:03:00.000Z",
+    });
+
+    let adapterFetchCalled = false;
+    const context = await collectInitialContext(
+      {
+        id: "lark:oc_group_1:om_root",
+        adapter: {
+          async fetchMessages() {
+            adapterFetchCalled = true;
+            return { messages: [] };
+          },
+        },
+      },
+      currentReply,
+      baseOptions,
+      channel,
+    );
+
+    expect(adapterFetchCalled).toBe(false);
+    expect(listCalls).toEqual([
+      {
+        container_id: "omt_topic_1",
+        container_id_type: "thread",
+        page_size: 50,
+        sort_type: "ByCreateTimeDesc",
+      },
+    ]);
+    expect(getCalls).toEqual(["om_root"]);
+    expect(context.map((m) => m.id)).toEqual([
+      "om_root",
+      "om_reply_1",
+      "om_reply_2",
+    ]);
+    expect(context[0]?.text).toBe(
+      "NodeDown-P1\nCluster: prometheus-main\nTarget: 10.0.0.1:9100\n[Details](https://alerts.example.com/1) | [Silence](https://alerts.example.com/1/silence)",
+    );
+    expect(context[1]?.text).toBe("@Bob checking metrics");
+  });
+
+  // Verifies normal-group history fallback hydrates collapsed interactive cards via message.get and still backfills root/parent when fetchMessages fails.
+  it("hydrates collapsed interactive cards and backfills root/parent when fetchMessages fails", async () => {
+    const collapsedRoot = makeMessage({
+      id: "om_root",
+      text: "[interactive card]",
+      rawContentType: "interactive",
+      dateSent: "2026-12-01T00:00:00.000Z",
+    });
+    const currentReply = makeMessage({
+      id: "om_reply_1",
+      rootId: "om_root",
+      parentId: "om_root",
+      text: "investigate this alert",
+      dateSent: "2026-12-01T00:01:00.000Z",
+    });
+    const rawCardItem: LarkRawMessageItem = {
+      message_id: "om_root",
+      msg_type: "interactive",
+      create_time: String(Date.parse("2026-12-01T00:00:00.000Z")),
+      body: {
+        content: JSON.stringify({
+          title: "KubePodCrashLooping-S1",
+          elements: [[{ tag: "text", text: "Pod api-0 is restarting" }]],
+        }),
+      },
+      sender: { id: "cli_alert", sender_type: "app", sender_name: "Alert Bot" },
+    };
+    const channel: LarkChannelLike = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              async get(req) {
+                return {
+                  data: {
+                    items: req?.path?.message_id === "om_root" ? [rawCardItem] : [],
+                  },
+                };
+              },
+            },
+          },
+        },
+      },
+    };
+
+    // Case 1: adapter returns collapsed placeholder text; rawClient.message.get hydrates it.
+    const hydrated = await collectInitialContext(
+      {
+        id: "lark:oc_group_1:om_root",
+        adapter: {
+          async fetchMessages() {
+            return { messages: [collapsedRoot, currentReply] };
+          },
+        },
+      },
+      currentReply,
+      baseOptions,
+      channel,
+    );
+    expect(hydrated[0]?.text).toBe(
+      "KubePodCrashLooping-S1\nPod api-0 is restarting",
+    );
+
+    // Case 2: chat history fetch fails, but rawClient.message.get still backfills the quoted root card.
+    const backfilled = await collectInitialContext(
+      {
+        id: "lark:oc_group_1:om_root",
+        adapter: {
+          async fetchMessages() {
+            throw new Error("chat history unavailable");
+          },
+        },
+      },
+      currentReply,
+      baseOptions,
+      channel,
+    );
+    expect(backfilled.map((m) => m.id)).toEqual(["om_root", "om_reply_1"]);
+    expect(backfilled[0]?.text).toBe(
+      "KubePodCrashLooping-S1\nPod api-0 is restarting",
+    );
+  });
+});
+
+describe("extractLarkInteractiveCardText and extractLarkRawMessageText", () => {
+  // Validates extracting readable lines from both downgraded Lark History card JSON and native Card 1.0/2.0 payloads without collapsing separate markdown blocks onto one line.
+  it("extracts readable text from downgraded history cards and native Card 1.0/2.0 JSON", () => {
+    const card2 = JSON.stringify({
+      schema: "2.0",
+      header: {
+        title: { tag: "plain_text", content: "Deployment Alert" },
+        subtitle: { tag: "plain_text", content: "us-east-1" },
+      },
+      body: {
+        elements: [
+          { tag: "markdown", content: "**Service**: payments-api" },
+          { tag: "markdown", content: "**Error rate**: 12.4%" },
+          {
+            tag: "div",
+            fields: [
+              { text: { tag: "lark_md", content: "**Env**\nprod" } },
+              { text: { tag: "lark_md", content: "**Severity**\nP1" } },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(extractLarkInteractiveCardText(card2)).toBe(
+      [
+        "Deployment Alert",
+        "us-east-1",
+        "**Service**: payments-api",
+        "**Error rate**: 12.4%",
+        "**Env**\nprod",
+        "**Severity**\nP1",
+      ].join("\n"),
+    );
+
+    const postJson = JSON.stringify({
+      zh_cn: {
+        title: "Incident Notes",
+        content: [
+          [
+            { tag: "text", text: "See " },
+            { tag: "a", text: "runbook", href: "https://docs.example.com/rb" },
+          ],
+        ],
+      },
+    });
+    expect(extractLarkRawMessageText("post", postJson)).toBe(
+      "Incident Notes\nSee [runbook](https://docs.example.com/rb)",
+    );
+  });
 });
 
 describe("serializeMessage and attachments", () => {
@@ -341,5 +591,86 @@ describe("forwardToSessionApi and executeSessionTurn", () => {
     const apiErr = caught as SessionApiError;
     expect(apiErr.retryable).toBe(true);
     expect(apiErr.message).not.toContain("10.0.0.5");
+  });
+
+  // Verifies toCodexInputLines and executeSessionTurn prepend chronological Lark thread context and earlier attachments ahead of the current user request.
+  it("injects prior thread context and attachments into execute input_lines", async () => {
+    let executeBody: { input_lines: string[] } | undefined;
+    const fakeFetch: LarkbotFetch = async (input, init) => {
+      if (String(input).endsWith("/execute")) {
+        executeBody = JSON.parse(String(init?.body)) as { input_lines: string[] };
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            execution_id: "exec-ctx-1",
+            status: "running",
+            thread_key: "lark:oc_group_1:om_root",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const priorCard = await serializeMessage(
+      makeMessage({
+        id: "om_root",
+        text: "NodeDown-P1\nTarget: 10.0.0.1:9100",
+        dateSent: "2026-12-01T00:00:00.000Z",
+      }),
+    );
+    priorCard.author.fullName = "Alert Bot";
+    priorCard.attachments = [
+      {
+        dataBase64: Buffer.from("png-bytes").toString("base64"),
+        mimeType: "image/png",
+        name: "graph.png",
+        size: 9,
+        type: "image",
+      },
+    ];
+    const currentMsg = await serializeMessage(
+      makeMessage({
+        id: "om_reply_1",
+        rootId: "om_root",
+        text: "please triage this alert",
+        dateSent: "2026-12-01T00:01:00.000Z",
+      }),
+    );
+
+    const lines = toCodexInputLines(currentMsg, "lark:oc_group_1:om_root", [
+      priorCard,
+      currentMsg,
+    ]);
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as {
+      message: { content: Array<{ type: string; text?: string; url?: string }> };
+    };
+    expect(parsed.message.content[0]?.text).toContain("# Lark Thread Context");
+    expect(parsed.message.content[0]?.text).toContain("1. Alert Bot:");
+    expect(parsed.message.content[0]?.text).toContain("NodeDown-P1");
+    expect(parsed.message.content[0]?.text).toContain("Target: 10.0.0.1:9100");
+    expect(parsed.message.content[0]?.text).toContain("# Current Request");
+    expect(parsed.message.content[1]?.text).toContain(
+      "Earlier Lark thread attachment from Alert Bot",
+    );
+    expect(parsed.message.content[2]?.url).toContain(
+      "data:image/png;base64,",
+    );
+    expect(parsed.message.content[3]?.text).toBe("please triage this alert");
+
+    await executeSessionTurn(
+      { ...baseOptions, fetch: fakeFetch },
+      {
+        actorUserId: "ou_alice",
+        afterEventId: 0,
+        executeContextMessages: [priorCard],
+        executeMessage: currentMsg,
+        messages: [priorCard, currentMsg],
+        onEventId: () => {},
+        threadId: "lark:oc_group_1:om_root",
+      },
+    );
+    expect(executeBody?.input_lines).toEqual(lines);
   });
 });

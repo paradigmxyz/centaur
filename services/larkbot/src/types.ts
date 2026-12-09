@@ -89,8 +89,55 @@ export type LarkResourceDescriptor = {
   fileName?: string;
 };
 
-/** Minimal channel surface used for resource downloads and WebSocket liveness hooks. */
+export type LarkRawMessageMention = {
+  id?: string;
+  key?: string;
+  name?: string;
+};
+
+export type LarkRawMessageItem = {
+  body?: { content?: string };
+  chat_id?: string;
+  create_time?: string;
+  deleted?: boolean;
+  mentions?: LarkRawMessageMention[];
+  message_id?: string;
+  msg_type?: string;
+  parent_id?: string;
+  root_id?: string;
+  sender?: {
+    id?: string;
+    id_type?: string;
+    sender_name?: string;
+    sender_type?: string;
+  };
+  thread_id?: string;
+};
+
+export type LarkRawClientLike = {
+  im?: {
+    v1?: {
+      message?: {
+        get?(payload?: {
+          path: { message_id: string };
+        }): Promise<{ data?: { items?: LarkRawMessageItem[] } }>;
+        list?(payload?: {
+          params: {
+            container_id: string;
+            container_id_type: string;
+            page_size?: number;
+            sort_type?: "ByCreateTimeAsc" | "ByCreateTimeDesc";
+          };
+        }): Promise<{ data?: { items?: LarkRawMessageItem[] } }>;
+      };
+    };
+  };
+};
+
+/** Minimal channel surface used for resource downloads, history inspection, and WebSocket liveness hooks. */
 export type LarkChannelLike = {
+  botIdentity?: { openId?: string };
+  rawClient?: LarkRawClientLike;
   on?(event: "reconnecting", handler: () => void): (() => void) | void;
   on?(event: "reconnected", handler: () => void): (() => void) | void;
   on?(event: "error", handler: (error: unknown) => void): (() => void) | void;
@@ -160,6 +207,8 @@ export type LarkbotThreadState = {
   forwardedMessageIds?: string[];
   historyForwarded?: boolean;
   lastEventId?: number;
+  /** Non-mention messages appended since the last executed turn, replayed on the next execute turn. */
+  pendingContextMessages?: LarkbotApiMessage[];
   renderObligation?: LarkbotRenderObligation | null;
 };
 
@@ -190,6 +239,8 @@ export type ForwardSessionInput = {
   chatType?: "p2p" | "group";
   /** Human-readable chat name carried as `lark_conversation_name` for principal display naming. */
   conversationName?: string;
+  /** Prior thread messages included in the execute turn's codex input lines. */
+  executeContextMessages?: LarkbotApiMessage[];
   executionId?: string;
   executeMessage?: LarkbotApiMessage;
   messages: LarkbotApiMessage[];

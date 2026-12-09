@@ -1,6 +1,6 @@
 import type { RustSessionStreamEvent } from "@centaur/harness-events";
 import { isRetryableCodexErrorNotification } from "@centaur/rendering";
-import type { Adapter, Attachment, Message } from "chat";
+import type { Adapter, Attachment, Logger, Message } from "chat";
 import { extractLarkMessageMeta, parseLarkThreadKey } from "./lark-allowlist";
 import type {
   ForwardSessionInput,
@@ -16,6 +16,8 @@ import type {
   LarkbotRendererSource,
   LarkbotSessionMessage,
   LarkChannelLike,
+  LarkRawMessageItem,
+  LarkRawMessageMention,
   LarkResourceDescriptor,
 } from "./types";
 import {
@@ -86,15 +88,324 @@ type ContextFetchThread = {
   };
 };
 
+const PLACEHOLDER_INTERACTIVE_TEXT = "[interactive card]";
+
+/**
+ * Extract readable text from a Lark `interactive` card JSON string.
+ *
+ * Handles both the downgraded history-API card shape (`{ title, elements: [[{ tag: "text"|"a", text, href }]] }`)
+ * returned by `im.v1.message.get`/`list` and native Card 1.0/2.0 payloads (`header.title`, `lark_md`, `markdown`, `fields`).
+ */
+export function extractLarkInteractiveCardText(rawContent: string): string {
+  const trimmed = rawContent.trim();
+  if (!trimmed) return "";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return "";
+  }
+  const lines: string[] = [];
+  collectLarkCardLines(parsed, lines);
+  const out: string[] = [];
+  for (const line of lines) {
+    const cleaned = line.trim();
+    if (!cleaned) continue;
+    if (out.length > 0 && out[out.length - 1] === cleaned) continue;
+    out.push(cleaned);
+  }
+  return out.join("\n");
+}
+
+function collectLarkCardLines(node: unknown, lines: string[]): void {
+  if (node == null || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    if (isInlineLarkElementRow(node)) {
+      const rendered = node.map(renderInlineLarkElement).filter(Boolean).join("");
+      if (rendered.trim()) lines.push(rendered.trim());
+      return;
+    }
+    for (const child of node) {
+      collectLarkCardLines(child, lines);
+    }
+    return;
+  }
+
+  const obj = node as Record<string, unknown>;
+  const tag = typeof obj.tag === "string" ? obj.tag : undefined;
+  if (
+    tag === "plain_text" ||
+    tag === "lark_md" ||
+    tag === "markdown" ||
+    tag === "md" ||
+    tag === "text" ||
+    tag === "a" ||
+    tag === "at" ||
+    tag === "img"
+  ) {
+    const inline = renderInlineLarkElement(obj);
+    if (inline.trim()) lines.push(inline.trim());
+    return;
+  }
+
+  if (typeof obj.title === "string" && obj.title.trim()) {
+    lines.push(obj.title.trim());
+  } else if (obj.title && typeof obj.title === "object") {
+    collectLarkCardLines(obj.title, lines);
+  }
+
+  if (obj.header && typeof obj.header === "object") {
+    const header = obj.header as Record<string, unknown>;
+    if (header.title) collectLarkCardLines(header.title, lines);
+    if (header.subtitle) collectLarkCardLines(header.subtitle, lines);
+  }
+
+  if (typeof obj.text === "string" && obj.text.trim()) {
+    lines.push(obj.text.trim());
+  } else if (obj.text && typeof obj.text === "object") {
+    collectLarkCardLines(obj.text, lines);
+  }
+
+  if (obj.label) collectLarkCardLines(obj.label, lines);
+  if (obj.body) collectLarkCardLines(obj.body, lines);
+  if (Array.isArray(obj.elements)) collectLarkCardLines(obj.elements, lines);
+  if (Array.isArray(obj.fields)) collectLarkCardLines(obj.fields, lines);
+  if (Array.isArray(obj.columns)) collectLarkCardLines(obj.columns, lines);
+  if (Array.isArray(obj.actions)) collectLarkCardLines(obj.actions, lines);
+  if (Array.isArray(obj.content)) collectLarkCardLines(obj.content, lines);
+}
+
+function isInlineLarkElementRow(items: unknown[]): boolean {
+  if (items.length === 0) return false;
+  return items.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const tag = (item as Record<string, unknown>).tag;
+    return (
+      tag === "text" ||
+      tag === "a" ||
+      tag === "at" ||
+      tag === "img" ||
+      tag === "media" ||
+      tag === "emotion"
+    );
+  });
+}
+
+function renderInlineLarkElement(node: unknown): string {
+  if (!node || typeof node !== "object") return "";
+  const obj = node as Record<string, unknown>;
+  const tag = typeof obj.tag === "string" ? obj.tag : undefined;
+  if (tag === "a") {
+    const text = stringValue(obj.text) ?? stringValue(obj.content);
+    const href = stringValue(obj.href);
+    if (text && href) return `[${text}](${href})`;
+    return text ?? href ?? "";
+  }
+  if (tag === "at") {
+    const name = stringValue(obj.user_name) ?? stringValue(obj.user_id);
+    return name ? `@${name}` : "";
+  }
+  if (tag === "img") {
+    const altObj =
+      obj.alt && typeof obj.alt === "object"
+        ? (obj.alt as Record<string, unknown>)
+        : undefined;
+    const alt = stringValue(altObj?.content) ?? stringValue(obj.image_key);
+    return alt ? `[image: ${alt}]` : "[image]";
+  }
+  if (tag === "text") {
+    return typeof obj.text === "string"
+      ? obj.text
+      : typeof obj.content === "string"
+        ? obj.content
+        : "";
+  }
+  if (tag === "plain_text" || tag === "lark_md" || tag === "markdown" || tag === "md") {
+    return typeof obj.content === "string"
+      ? obj.content
+      : typeof obj.text === "string"
+        ? obj.text
+        : "";
+  }
+  return "";
+}
+
+/** Extract readable text from a raw Lark `im.v1.message` body (`text`, `interactive`, `post`, etc.). */
+export function extractLarkRawMessageText(
+  msgType: string | undefined,
+  rawContent: string | undefined,
+  mentions?: readonly LarkRawMessageMention[],
+): string {
+  const raw = rawContent?.trim();
+  if (!raw) return "";
+  if (msgType === "interactive") {
+    return extractLarkInteractiveCardText(raw);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (!parsed || typeof parsed !== "object") return raw;
+  const obj = parsed as Record<string, unknown>;
+
+  if (msgType === "text" && typeof obj.text === "string") {
+    let text = obj.text;
+    for (const mention of mentions ?? []) {
+      if (mention.key && mention.name) {
+        text = text.replaceAll(mention.key, `@${mention.name}`);
+      }
+    }
+    return text.trim();
+  }
+
+  if (msgType === "post") {
+    const localized =
+      Array.isArray(obj.content) || typeof obj.title === "string"
+        ? obj
+        : Object.values(obj).find(
+            (value) =>
+              value &&
+              typeof value === "object" &&
+              (Array.isArray((value as Record<string, unknown>).content) ||
+                typeof (value as Record<string, unknown>).title === "string"),
+          );
+    if (localized) {
+      const lines: string[] = [];
+      collectLarkCardLines(localized, lines);
+      return lines.join("\n").trim();
+    }
+  }
+
+  return extractLarkInteractiveCardText(raw);
+}
+
+function extractRawResources(
+  msgType: string | undefined,
+  rawContent: string | undefined,
+): LarkResourceDescriptor[] {
+  if (!rawContent) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return [];
+  }
+  if (!parsed || typeof parsed !== "object") return [];
+  const obj = parsed as Record<string, unknown>;
+  if (msgType === "image") {
+    const fileKey = stringValue(obj.image_key);
+    return fileKey ? [{ type: "image", fileKey }] : [];
+  }
+  if (msgType === "file" || msgType === "audio" || msgType === "video") {
+    const fileKey = stringValue(obj.file_key);
+    return fileKey
+      ? [{ type: msgType, fileKey, fileName: stringValue(obj.file_name) }]
+      : [];
+  }
+  return [];
+}
+
+async function serializeRawMessageItem(
+  item: LarkRawMessageItem,
+  threadId: string,
+  options: LarkbotOptions,
+  channel?: LarkChannelLike | null,
+): Promise<LarkbotApiMessage> {
+  const messageId = item.message_id ?? "";
+  const resources = extractRawResources(item.msg_type, item.body?.content);
+  const maxBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+  const attachments: LarkbotApiAttachment[] = [];
+  for (const resource of resources) {
+    attachments.push(
+      await serializeLarkResource(messageId, resource, {
+        channel,
+        download: options.downloadAttachments !== false,
+        maxBytes,
+      }),
+    );
+  }
+  const senderId = item.sender?.id ?? "";
+  const isMe =
+    Boolean(channel?.botIdentity?.openId && senderId === channel.botIdentity.openId) ||
+    (item.sender?.id_type === "app_id" && senderId === options.appId);
+  const senderType = item.sender?.sender_type;
+  const isBot =
+    isMe || senderType === "app" || senderType === "bot"
+      ? true
+      : senderType === "user"
+        ? false
+        : "unknown";
+  const senderName =
+    stringValue(item.sender?.sender_name) ??
+    senderId ??
+    (isBot === true ? "bot" : "user");
+  const createMs = item.create_time
+    ? Number.parseInt(String(item.create_time), 10)
+    : 0;
+  const timestamp = Number.isFinite(createMs) && createMs > 0
+    ? new Date(createMs).toISOString()
+    : new Date(0).toISOString();
+  const text = extractLarkRawMessageText(
+    item.msg_type,
+    item.body?.content,
+    item.mentions,
+  );
+  return {
+    attachments,
+    author: {
+      fullName: senderName,
+      isBot,
+      isMe,
+      userId: senderId,
+      userName: senderName,
+    },
+    id: messageId,
+    isMention: false,
+    raw: item,
+    text,
+    threadId,
+    timestamp,
+  };
+}
+
+async function fetchRawMessageText(
+  channel: LarkChannelLike | null | undefined,
+  messageId: string,
+  logger: Logger,
+): Promise<string | undefined> {
+  const getMessage = channel?.rawClient?.im?.v1?.message?.get;
+  if (typeof getMessage !== "function") return undefined;
+  try {
+    const res = await getMessage({ path: { message_id: messageId } });
+    const item = res.data?.items?.[0];
+    if (!item) return undefined;
+    const text = extractLarkRawMessageText(
+      item.msg_type,
+      item.body?.content,
+      item.mentions,
+    );
+    return text || undefined;
+  } catch (error) {
+    logger.debug("larkbot_context_raw_message_fetch_failed", {
+      error: errorMessage(error),
+      message_id: messageId,
+    });
+    return undefined;
+  }
+}
+
 /**
  * Collect initial thread context for a Lark session.
  *
- * Unlike Discord (where a thread is its own channel), `LarkAdapter.fetchMessages`
- * lists messages for the entire chat (`oc_*`). We therefore:
- * - skip history fetching altogether when `currentMessage` is itself the thread root;
- * - otherwise fetch a single bounded recent page, filter strictly to messages
- *   belonging to `rootId`, backfill the root message if it predates the page,
- *   and gracefully fall back to `[currentMessage]` if history scopes are absent.
+ * - Skips history fetching when `currentMessage` is itself a standalone thread root.
+ * - For Lark topic groups (`thread_id: omt_*`), prefers `im.v1.message.list` with
+ *   `container_id_type: "thread"` so the root card and all replies are retrieved directly
+ *   with raw `body.content` intact.
+ * - Otherwise fetches a bounded chat page filtered to `rootId`, backfills missing root
+ *   and direct-reply parent messages, and hydrates downgraded `interactive` card text via
+ *   `im.v1.message.get` when the adapter collapsed a card into `"[interactive card]"`.
  */
 export async function collectInitialContext(
   thread: ContextFetchThread,
@@ -107,43 +418,155 @@ export async function collectInitialContext(
     serializedCurrentMessage ??
     serializeMessage(currentMessage, options, channel);
   const { rootId } = parseLarkThreadKey(thread.id);
-  if (!rootId || rootId === currentMessage.id) {
+  const currentMeta = extractLarkMessageMeta(currentMessage);
+  const effectiveRootId = rootId || currentMeta.rootId;
+  const effectiveParentId = currentMeta.parentId;
+  const larkThreadId = currentMeta.larkThreadId;
+  const isStandaloneRoot =
+    (!effectiveRootId || effectiveRootId === currentMessage.id) &&
+    !effectiveParentId &&
+    !larkThreadId;
+  if (isStandaloneRoot) {
     return [await serializeCurrent()];
   }
 
   const logger = options.logger ?? noopLogger;
+  const listMessages = channel?.rawClient?.im?.v1?.message?.list;
+  if (larkThreadId && typeof listMessages === "function") {
+    try {
+      const res = await listMessages({
+        params: {
+          container_id: larkThreadId,
+          container_id_type: "thread",
+          page_size: INITIAL_CONTEXT_PAGE_LIMIT,
+          sort_type: "ByCreateTimeDesc",
+        },
+      });
+      const rawItems = (res.data?.items ?? []).filter(
+        (item) => item.message_id && item.deleted !== true,
+      );
+      if (rawItems.length > 0) {
+        const byId = new Map<string, LarkbotApiMessage>();
+        const currentSerialized = await serializeCurrent();
+        for (const item of rawItems) {
+          const id = item.message_id!;
+          if (id === currentMessage.id) {
+            byId.set(id, currentSerialized);
+          } else {
+            byId.set(
+              id,
+              await serializeRawMessageItem(item, thread.id, options, channel),
+            );
+          }
+        }
+        byId.set(currentMessage.id, currentSerialized);
+        // If a long topic exceeded page_size or Lark omitted the root card from
+        // the thread container listing, backfill root/parent via message.get.
+        const getMessage = channel?.rawClient?.im?.v1?.message?.get;
+        if (typeof getMessage === "function") {
+          for (const targetId of new Set(
+            [effectiveRootId, effectiveParentId].filter(
+              (id): id is string => typeof id === "string" && id.length > 0 && !byId.has(id),
+            ),
+          )) {
+            try {
+              const single = await getMessage({ path: { message_id: targetId } });
+              const rawItem = single.data?.items?.[0];
+              if (rawItem?.message_id) {
+                byId.set(
+                  rawItem.message_id,
+                  await serializeRawMessageItem(rawItem, thread.id, options, channel),
+                );
+              }
+            } catch (error) {
+              logger.debug("larkbot_context_raw_root_fetch_failed", {
+                error: errorMessage(error),
+                root_id: targetId,
+                thread_id: thread.id,
+              });
+            }
+          }
+        }
+        return Array.from(byId.values()).sort(
+          (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+        );
+      }
+    } catch (error) {
+      logger.warn("larkbot_context_topic_fetch_failed", {
+        error: errorMessage(error),
+        lark_thread_id: larkThreadId,
+        thread_id: thread.id,
+      });
+    }
+  }
+
   let threadMessages: Message[] = [];
   try {
     const page = await thread.adapter.fetchMessages(thread.id, {
       direction: "backward",
       limit: INITIAL_CONTEXT_PAGE_LIMIT,
     });
-    threadMessages = page.messages.filter(
-      (item) => deriveMessageRootId(item) === rootId,
-    );
+    threadMessages = page.messages.filter((item) => {
+      const itemRootId = deriveMessageRootId(item);
+      return (
+        (effectiveRootId && itemRootId === effectiveRootId) ||
+        (effectiveParentId && item.id === effectiveParentId)
+      );
+    });
   } catch (error) {
     logger.warn("larkbot_context_history_fetch_failed", {
       error: errorMessage(error),
       thread_id: thread.id,
     });
-    return [await serializeCurrent()];
   }
 
-  if (
-    !threadMessages.some((item) => item.id === rootId) &&
-    typeof thread.adapter.fetchMessage === "function"
-  ) {
-    try {
-      const rootMessage = await thread.adapter.fetchMessage(thread.id, rootId);
-      if (rootMessage) {
-        threadMessages.push(rootMessage);
+  const backfillIds = Array.from(
+    new Set(
+      [effectiveRootId, effectiveParentId].filter(
+        (id): id is string =>
+          Boolean(id) &&
+          id !== currentMessage.id &&
+          !threadMessages.some((item) => item.id === id),
+      ),
+    ),
+  );
+  const rawBackfilledById = new Map<string, LarkbotApiMessage>();
+  for (const targetId of backfillIds) {
+    let fetched = false;
+    if (typeof thread.adapter.fetchMessage === "function") {
+      try {
+        const backfilled = await thread.adapter.fetchMessage(thread.id, targetId);
+        if (backfilled) {
+          threadMessages.push(backfilled);
+          fetched = true;
+        }
+      } catch (error) {
+        logger.debug("larkbot_context_root_fetch_failed", {
+          error: errorMessage(error),
+          root_id: targetId,
+          thread_id: thread.id,
+        });
       }
-    } catch (error) {
-      logger.debug("larkbot_context_root_fetch_failed", {
-        error: errorMessage(error),
-        root_id: rootId,
-        thread_id: thread.id,
-      });
+    }
+    if (!fetched && typeof channel?.rawClient?.im?.v1?.message?.get === "function") {
+      try {
+        const res = await channel.rawClient.im.v1.message.get({
+          path: { message_id: targetId },
+        });
+        const rawItem = res.data?.items?.[0];
+        if (rawItem?.message_id) {
+          rawBackfilledById.set(
+            rawItem.message_id,
+            await serializeRawMessageItem(rawItem, thread.id, options, channel),
+          );
+        }
+      } catch (error) {
+        logger.debug("larkbot_context_raw_root_fetch_failed", {
+          error: errorMessage(error),
+          root_id: targetId,
+          thread_id: thread.id,
+        });
+      }
     }
   }
 
@@ -157,15 +580,31 @@ export async function collectInitialContext(
     (a, b) => a.metadata.dateSent.getTime() - b.metadata.dateSent.getTime(),
   );
 
-  const serialized: LarkbotApiMessage[] = [];
+  const serializedById = new Map<string, LarkbotApiMessage>(rawBackfilledById);
   for (const item of ordered) {
     if (item.id === currentMessage.id && serializedCurrentMessage) {
-      serialized.push(serializedCurrentMessage);
+      serializedById.set(item.id, serializedCurrentMessage);
       continue;
     }
-    serialized.push(await serializeMessage(item, options, channel));
+    const serializedItem = await serializeMessage(item, options, channel);
+    const itemMeta = extractLarkMessageMeta(item);
+    const needsCardHydration =
+      item.id !== currentMessage.id &&
+      (itemMeta.rawContentType === "interactive" ||
+        serializedItem.text.trim() === "" ||
+        serializedItem.text.trim() === PLACEHOLDER_INTERACTIVE_TEXT);
+    if (needsCardHydration) {
+      const hydrated = await fetchRawMessageText(channel, item.id, logger);
+      if (hydrated) {
+        serializedItem.text = hydrated;
+      }
+    }
+    serializedById.set(item.id, serializedItem);
   }
-  return serialized;
+
+  return Array.from(serializedById.values()).sort(
+    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+  );
 }
 
 function deriveMessageRootId(message: Message): string {
@@ -371,6 +810,7 @@ export async function executeSessionTurn(
     options,
     input.threadId,
     input.executeMessage,
+    input.executeContextMessages,
   );
   traceLog(options, "larkbot_session_execute_complete", input.trace, {
     execution_id: execution.execution_id,
@@ -483,12 +923,13 @@ async function executeSession(
   options: LarkbotOptions,
   threadId: string,
   message: LarkbotApiMessage,
+  contextMessages?: LarkbotApiMessage[],
 ): Promise<LarkbotExecuteSessionResponse> {
   const fetchFn = options.fetch ?? fetch;
   const body: LarkbotExecuteSessionRequest = {
     idempotency_key: message.id,
     metadata: sessionMetadata(message, { action: "execute" }),
-    input_lines: toCodexInputLines(message, threadId),
+    input_lines: toCodexInputLines(message, threadId, contextMessages),
     ...(options.idleTimeoutMs === undefined
       ? {}
       : { idle_timeout_ms: options.idleTimeoutMs }),
@@ -642,12 +1083,18 @@ function sessionMetadata(
 export function toCodexInputLines(
   message: LarkbotApiMessage,
   threadId: string,
+  contextMessages?: LarkbotApiMessage[],
 ): string[] {
   const staged = new Map<LarkbotApiAttachment, string>();
   const lines: string[] = [];
-  for (const attachment of message.attachments) {
+  for (const attachment of executableAttachments(message, contextMessages)) {
     if (!attachment.dataBase64) continue;
-    const inlineLine = toCodexInputLineWithStaged(message, threadId, staged);
+    const inlineLine = toCodexInputLineWithStaged(
+      message,
+      threadId,
+      staged,
+      contextMessages,
+    );
     if (
       inlineLine.length <= MAX_CODEX_INPUT_LINE_CHARS &&
       attachment.dataBase64.length <= MAX_CODEX_INPUT_LINE_CHARS
@@ -658,14 +1105,30 @@ export function toCodexInputLines(
     staged.set(attachment, stagedAttachmentId);
     lines.push(...stagedAttachmentInputLines(attachment, stagedAttachmentId));
   }
-  lines.push(toCodexInputLineWithStaged(message, threadId, staged));
+  lines.push(
+    toCodexInputLineWithStaged(message, threadId, staged, contextMessages),
+  );
   return lines;
+}
+
+function executableAttachments(
+  message: LarkbotApiMessage,
+  contextMessages?: LarkbotApiMessage[],
+): LarkbotApiAttachment[] {
+  const attachments: LarkbotApiAttachment[] = [];
+  for (const item of contextMessages ?? []) {
+    if (item.id === message.id) continue;
+    attachments.push(...item.attachments);
+  }
+  attachments.push(...message.attachments);
+  return attachments;
 }
 
 function toCodexInputLineWithStaged(
   message: LarkbotApiMessage,
   threadId: string,
   staged: Map<LarkbotApiAttachment, string>,
+  contextMessages?: LarkbotApiMessage[],
 ): string {
   return JSON.stringify({
     type: "user",
@@ -673,7 +1136,7 @@ function toCodexInputLineWithStaged(
     trace_metadata: sessionMetadata(message, { action: "execute" }),
     message: {
       role: "user",
-      content: codexInputContent(message, staged),
+      content: codexInputContent(message, staged, contextMessages),
     },
   });
 }
@@ -712,8 +1175,30 @@ function stagedAttachmentInputLines(
 function codexInputContent(
   message: LarkbotApiMessage,
   staged: Map<LarkbotApiAttachment, string> = new Map(),
+  contextMessages?: LarkbotApiMessage[],
 ): JsonValue[] {
   const content: JsonValue[] = [];
+  const threadContext = larkThreadContext(message, contextMessages);
+  if (threadContext) {
+    content.push({ type: "text", text: threadContext });
+  }
+  for (const contextAttachment of larkThreadContextAttachments(
+    message,
+    contextMessages,
+  )) {
+    content.push({
+      type: "text",
+      text:
+        `Earlier Lark thread attachment from ${larkContextAuthor(contextAttachment.message)}: ` +
+        attachmentDescription(contextAttachment.attachment),
+    });
+    content.push(
+      codexAttachmentInput(
+        contextAttachment.attachment,
+        staged.get(contextAttachment.attachment),
+      ),
+    );
+  }
   if (message.text.trim()) {
     content.push({ type: "text", text: message.text });
   }
@@ -721,6 +1206,73 @@ function codexInputContent(
     content.push(codexAttachmentInput(attachment, staged.get(attachment)));
   }
   return content.length > 0 ? content : [{ type: "text", text: "continue" }];
+}
+
+function larkThreadContext(
+  currentMessage: LarkbotApiMessage,
+  contextMessages: LarkbotApiMessage[] | undefined,
+): string | undefined {
+  const priorMessages = (contextMessages ?? []).filter(
+    (item) => item.id !== currentMessage.id,
+  );
+  if (priorMessages.length === 0) return undefined;
+
+  const lines = [
+    "# Lark Thread Context",
+    "",
+    "Earlier messages in this Lark thread, in chronological order:",
+  ];
+  for (const [index, item] of priorMessages.entries()) {
+    const author = larkContextAuthor(item);
+    const text = item.text.trim();
+    const body =
+      text ||
+      (item.attachments.length > 0
+        ? item.attachments.map(attachmentDescription).join("\n")
+        : "[no text]");
+    lines.push("", `${index + 1}. ${author}:`, indentContextText(body));
+  }
+  lines.push(
+    "",
+    "# Current Request",
+    "",
+    "The user message follows in the next content block.",
+    "---",
+  );
+  return lines.join("\n");
+}
+
+function larkThreadContextAttachments(
+  currentMessage: LarkbotApiMessage,
+  contextMessages: LarkbotApiMessage[] | undefined,
+): Array<{ attachment: LarkbotApiAttachment; message: LarkbotApiMessage }> {
+  const results: Array<{
+    attachment: LarkbotApiAttachment;
+    message: LarkbotApiMessage;
+  }> = [];
+  for (const item of contextMessages ?? []) {
+    if (item.id === currentMessage.id) continue;
+    for (const attachment of item.attachments) {
+      results.push({ attachment, message: item });
+    }
+  }
+  return results;
+}
+
+function larkContextAuthor(message: LarkbotApiMessage): string {
+  return (
+    stringValue(message.author.fullName) ??
+    stringValue(message.author.userName) ??
+    stringValue(message.author.userId) ??
+    (message.author.isBot === true ? "bot" : "user")
+  );
+}
+
+function indentContextText(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => `  ${line}`)
+    .join("\n");
 }
 
 export function codexAttachmentInput(

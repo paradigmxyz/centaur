@@ -4,6 +4,9 @@ import type { LarkbotOptions, LarkResourceDescriptor } from "./types";
 export type LarkMessageMeta = {
   chatId?: string;
   chatType?: "p2p" | "group";
+  larkThreadId?: string;
+  parentId?: string;
+  rawContentType?: string;
   resources: LarkResourceDescriptor[];
   rootId?: string;
   senderIsBot?: boolean;
@@ -51,6 +54,20 @@ export function extractLarkMessageMeta(
     typeof raw.rootId === "string" && raw.rootId.trim()
       ? raw.rootId.trim()
       : undefined;
+  const larkThreadId =
+    typeof raw.threadId === "string" && raw.threadId.trim()
+      ? raw.threadId.trim()
+      : undefined;
+  const parentId =
+    typeof raw.replyToMessageId === "string" && raw.replyToMessageId.trim()
+      ? raw.replyToMessageId.trim()
+      : typeof raw.parentId === "string" && raw.parentId.trim()
+        ? raw.parentId.trim()
+        : undefined;
+  const rawContentType =
+    typeof raw.rawContentType === "string" && raw.rawContentType.trim()
+      ? raw.rawContentType.trim()
+      : undefined;
   const resources: LarkResourceDescriptor[] = [];
   if (Array.isArray(raw.resources)) {
     for (const entry of raw.resources) {
@@ -79,7 +96,17 @@ export function extractLarkMessageMeta(
       });
     }
   }
-  return { chatId, chatType, resources, rootId, senderIsBot, senderType };
+  return {
+    chatId,
+    chatType,
+    larkThreadId,
+    parentId,
+    rawContentType,
+    resources,
+    rootId,
+    senderIsBot,
+    senderType,
+  };
 }
 
 /** True when a message belongs to a 1:1 Lark DM (`p2p` chat or `ou_*` DM placeholder). */

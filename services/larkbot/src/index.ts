@@ -99,6 +99,7 @@ const ACTIVE_EXECUTION_TTL_MS = 30 * 60 * 1000;
 const FORWARD_RETRY_DELAYS_MS = [1_000, 3_000];
 const DEFAULT_MAX_CONCURRENT_EXECUTIONS_PER_CHAT = 3;
 const LARK_PLAIN_TEXT_MAX_CHARS = 30_000;
+const MAX_PENDING_CONTEXT_MESSAGES = 20;
 
 const CONVERSATION_NAME_CACHE_SUCCESS_TTL_MS = 6 * 60 * 60 * 1000;
 const CONVERSATION_NAME_CACHE_MISS_TTL_MS = 10 * 60 * 1000;
@@ -443,11 +444,20 @@ async function syncThreadMessageToSession(
         undefined
       : await resolveLarkConversationName(input.adapter, thread.id, logger);
 
+    const executeContextMessages = shouldStartExecution
+      ? mergeContextMessages(serializedMessage.id, [
+          shouldIncludeContext ? candidateMessages : [],
+          state.pendingContextMessages ?? [],
+        ])
+      : [];
+
     const forwardInput: ForwardSessionInput = {
       actorUserId: message.author.userId,
       afterEventId: lastEventId,
       chatType: meta.chatType,
       conversationName,
+      executeContextMessages:
+        executeContextMessages.length > 0 ? executeContextMessages : undefined,
       executeMessage: shouldStartExecution ? serializedMessage : undefined,
       messages: messagesToAppend,
       onEventId: (eventId) => {
@@ -462,10 +472,20 @@ async function syncThreadMessageToSession(
       const latest = (await thread.state) ?? {};
       const latestMessageIds = new Set(latest.forwardedMessageIds ?? []);
       for (const item of messagesToAppend) latestMessageIds.add(item.id);
+      const pendingContextUpdate =
+        !shouldStartExecution && messagesToAppend.length > 0
+          ? {
+              pendingContextMessages: mergeContextMessages("", [
+                latest.pendingContextMessages ?? [],
+                messagesToAppend.map(stripContextMessagePayloads),
+              ]).slice(-MAX_PENDING_CONTEXT_MESSAGES),
+            }
+          : {};
       await thread.setState({
         forwardedMessageIds: Array.from(latestMessageIds).slice(-1000),
         historyForwarded: latest.historyForwarded || shouldIncludeContext,
         lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
+        ...pendingContextUpdate,
       });
       traceLog(input.options, "larkbot_forward_messages_committed", trace, {
         appended_message_count: messagesToAppend.length,
@@ -493,6 +513,7 @@ async function syncThreadMessageToSession(
         activeExecutionStartedAt: Date.now(),
         executedMessageIds: Array.from(latestExecutedMessageIds).slice(-1000),
         lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
+        pendingContextMessages: [],
         renderObligation: {
           afterEventId: lastEventId,
           executionId: execution.execution_id,
@@ -1359,6 +1380,7 @@ async function* streamSessionAfterHandoff(
         input.executionId = execution.execution_id;
         await onExecutionStarted?.(execution);
         input.executeMessage = undefined;
+        input.executeContextMessages = undefined;
       }
     } catch (error) {
       traceLog(options, "larkbot_forward_failed", input.trace, {
@@ -1417,6 +1439,32 @@ function renderRetryDelayMs(attempt: number): number {
     RENDER_RETRY_INITIAL_DELAY_MS * 2 ** attempt,
     RENDER_RETRY_MAX_DELAY_MS,
   );
+}
+
+function mergeContextMessages(
+  excludeMessageId: string,
+  groups: ReadonlyArray<readonly LarkbotApiMessage[]>,
+): LarkbotApiMessage[] {
+  const byId = new Map<string, LarkbotApiMessage>();
+  for (const group of groups) {
+    for (const item of group) {
+      if (!item.id || item.id === excludeMessageId) continue;
+      if (!byId.has(item.id)) byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+  );
+}
+
+function stripContextMessagePayloads(
+  message: LarkbotApiMessage,
+): LarkbotApiMessage {
+  return {
+    ...message,
+    attachments: message.attachments.map(({ dataBase64: _, ...rest }) => rest),
+    raw: undefined,
+  };
 }
 
 async function sleep(ms: number): Promise<void> {
