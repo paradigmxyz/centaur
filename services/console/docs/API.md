@@ -2061,7 +2061,7 @@ Console-only actions:
 | `POST` | `/api/v1/console/principals` | Create, as the bearer `POST`. |
 | `PUT`/`PATCH` | `/api/v1/console/principals/:id` | [Upsert](#upsert-put--patch), as the bearer endpoint (the SPA sends only the changed fields, e.g. sandbox access). |
 | `DELETE` | `/api/v1/console/principals/:id` | Delete by OID. Removes direct grants, role assignments, Slack channel permissions, scheduled tasks, MCP OAuth codes and refresh tokens, and sync snapshots; assigned proxies are unassigned. Returns `204`. |
-| `GET` | `/api/v1/console/principals/:id/effective_grants` | Paginated secrets the principal resolves to, directly or through roles (below). |
+| `GET` | `/api/v1/console/principals/:id/effective_grants` | Paginated secrets the principal resolves to, directly or through roles (below). `q` matches secret `name` or `foreign_id` case-insensitively. |
 | `GET`/`POST`/`DELETE` | `/api/v1/console/principals/:principal_id/roles[/:id]` | [Role assignments](#role-assignments). |
 | `GET` | `/api/v1/console/principals/:principal_id/grants` | [Direct grants](#list-by-grantee), with `grantable`. |
 | `PUT` | `/api/v1/console/principals/:id/slack_channel_permissions` | Replace the direct Slack channel permissions with `data.slack_channel_permissions`. DM rows (`D…`) are API-managed: stored DM rows are kept and submitted DM rows ignored. An unchanged submission writes nothing. Returns the stored rows. |

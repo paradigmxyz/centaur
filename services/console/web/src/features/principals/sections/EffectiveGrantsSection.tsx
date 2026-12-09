@@ -1,3 +1,5 @@
+import { useSearchParams } from "react-router";
+
 import { ErrorAlert } from "@/components/alerts";
 import { AppLink } from "@/components/app-link";
 import { ResourceBadge } from "@/components/badges";
@@ -5,6 +7,7 @@ import { DataTable, type Column } from "@/components/data-table";
 import { EmptyState } from "@/components/empty-state";
 import { SectionHeading } from "@/components/page-header";
 import { usePageParam } from "@/components/pagination";
+import { SearchBox } from "@/components/search-box";
 import { errorMessage } from "@/lib/api";
 import { displayLabel } from "@/lib/format";
 import { secretKindLabel } from "@/lib/secret-kinds";
@@ -81,8 +84,11 @@ const columns: Column<EffectiveGrant>[] = [
 ];
 
 export function EffectiveGrantsSection({ principal }: { principal: Principal }) {
+  const [params] = useSearchParams();
+  const q = params.get("effective_grants_q") ?? "";
   const [page, setPage] = usePageParam("effective_grants_page");
-  const grants = useEffectiveGrants(principal.id, page);
+  const grants = useEffectiveGrants(principal.id, { q, page });
+  const emptyMessage = q ? `No effective grants match “${q}”.` : "This principal has no effective grants.";
 
   return (
     <section id="effective-grants">
@@ -90,10 +96,16 @@ export function EffectiveGrantsSection({ principal }: { principal: Principal }) 
       <p className="mb-4 text-sm text-muted-foreground">
         Every secret this principal resolves to: the direct grants above plus grants inherited from its roles. Read-only.
       </p>
+      <SearchBox
+        param="effective_grants_q"
+        pageParam="effective_grants_page"
+        placeholder="Search names or foreign IDs"
+        label="Search effective grants"
+      />
       {grants.isError ? (
         <ErrorAlert>Could not load effective grants: {errorMessage(grants.error)}</ErrorAlert>
       ) : grants.data && grants.data.meta.total === 0 ? (
-        <EmptyState className="py-10 text-center">This principal has no effective grants.</EmptyState>
+        <EmptyState className="py-10 text-center">{emptyMessage}</EmptyState>
       ) : (
         <DataTable
           fixed
@@ -102,7 +114,7 @@ export function EffectiveGrantsSection({ principal }: { principal: Principal }) 
           rows={grants.data?.data}
           loading={grants.isLoading}
           rowKey={(row) => `${row.kind}:${row.id}`}
-          empty="This principal has no effective grants."
+          empty={emptyMessage}
           pagination={grants.data ? { meta: grants.data.meta, unit: "effective grant", onPageChange: setPage } : undefined}
         />
       )}
