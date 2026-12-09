@@ -8,9 +8,7 @@
 //! owns the database, so every write goes through `centaur_console_db`.
 
 mod client;
-mod database;
 mod error;
-mod in_process;
 mod models;
 mod principal;
 mod registry;

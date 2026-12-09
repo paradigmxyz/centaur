@@ -161,6 +161,10 @@ async fn mcp_tool_call_result(
     params: McpToolCallParams,
 ) -> Result<Value, ApiError> {
     let thread_key = tool_host_thread_key(&principal.principal_id)?;
+    let lmnr_user_id = principal
+        .console_user_email
+        .as_deref()
+        .unwrap_or(principal.principal_id.as_str());
     let span = info_span!(
         parent: None,
         "centaur.api_rs.mcp.tool",
@@ -170,9 +174,14 @@ async fn mcp_tool_call_result(
         "lmnr.span.input" = tracing::field::Empty,
         "lmnr.span.output" = tracing::field::Empty,
         "lmnr.association.properties.session_id" = thread_key.as_str(),
+        "lmnr.association.properties.user_id" = lmnr_user_id,
         "lmnr.association.properties.metadata.thread_key" = thread_key.as_str(),
         "otel.status_code" = tracing::field::Empty,
         "centaur.thread_key" = thread_key.as_str(),
+        "centaur.principal_id" = principal.principal_id.as_str(),
+        "centaur.token_id" = principal.token_id.as_str(),
+        "centaur.console_user_email" = tracing::field::Empty,
+        "centaur.console_user_name" = tracing::field::Empty,
         "centaur.sandbox_id" = tracing::field::Empty,
         "tool.kind" = "centaur",
         "centaur.tool.entry_point" = "mcp",
@@ -180,6 +189,12 @@ async fn mcp_tool_call_result(
         "tool.method" = tracing::field::Empty,
         "tool.status" = tracing::field::Empty,
     );
+    if let Some(email) = principal.console_user_email.as_deref() {
+        span.record("centaur.console_user_email", email);
+    }
+    if let Some(name) = principal.console_user_name.as_deref() {
+        span.record("centaur.console_user_name", name);
+    }
 
     async move {
         let outcome = match params.name.as_str() {

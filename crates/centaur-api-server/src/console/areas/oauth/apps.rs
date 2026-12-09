@@ -219,6 +219,7 @@ pub(super) struct ProviderPayload {
     key: &'static str,
     display_name: String,
     presettable: bool,
+    client_secret_required: bool,
     config_keys: Vec<&'static str>,
     optional_config_keys: Vec<&'static str>,
 }
@@ -425,12 +426,18 @@ impl AppWrite {
         }
 
         // client_secret is write-only: a blank or omitted value leaves the
-        // stored secret in place.
-        if let Patch::Value(secret) = &data.client_secret
-            && !blank(secret)
-        {
-            self.client_secret_plain = Some(secret.clone());
-            self.client_secret_stored = encryption.encrypt(secret).ok();
+        // stored secret in place, while an explicit null clears it (for public
+        // clients using PKCE without a client secret).
+        match &data.client_secret {
+            Patch::Value(secret) if !blank(secret) => {
+                self.client_secret_plain = Some(secret.clone());
+                self.client_secret_stored = encryption.encrypt(secret).ok();
+            }
+            Patch::Null => {
+                self.client_secret_plain = None;
+                self.client_secret_stored = None;
+            }
+            Patch::Value(_) | Patch::Missing => {}
         }
 
         if let Some(scopes) = &data.allowed_scopes {
@@ -462,7 +469,7 @@ impl AppWrite {
             labels: self.labels.clone(),
             provider: self.provider.clone(),
             client_id: self.client_id.clone(),
-            client_secret: self.client_secret_stored.clone().unwrap_or_default(),
+            client_secret: self.client_secret_stored.clone(),
             allowed_scopes: self.allowed_scopes.clone(),
             provider_config: self.provider_config.clone(),
             enabled: self.enabled,
@@ -535,7 +542,9 @@ fn app_validation(
                 .as_deref()
                 .filter(|secret| !secret.is_empty())
         });
-    if secret.is_none() {
+    let secret_required = Provider::registry(&write.provider)
+        .is_some_and(|provider| provider.requires_client_secret());
+    if secret_required && secret.is_none() {
         validation.add("client_secret", "can't be blank");
     }
     if existing_shared.is_some_and(|existing| {
@@ -816,6 +825,7 @@ pub(super) async fn console_providers() -> Json<DataPayload<Vec<ProviderPayload>
                 key: provider.key(),
                 display_name: provider.display_name(),
                 presettable: provider.key() == providers::MERCATOR_KEY,
+                client_secret_required: provider.requires_client_secret(),
                 config_keys: if custom {
                     CUSTOM_CONFIG_KEYS.to_vec()
                 } else {
@@ -972,7 +982,7 @@ pub(super) async fn console_preset(
                 labels: attributes.labels.clone(),
                 provider: attributes.provider.to_owned(),
                 client_id,
-                client_secret: secret,
+                client_secret: Some(secret),
                 allowed_scopes: attributes.allowed_scopes.clone(),
                 provider_config: setup.provider_config.clone(),
                 enabled: true,
@@ -1195,10 +1205,12 @@ pub(super) async fn console_disconnect(
             let client_secret = app
                 .client_secret
                 .as_deref()
+                .filter(|secret| !secret.is_empty())
                 .map(|secret| encryption.decrypt(secret))
                 .transpose()
                 .ok()
-                .flatten();
+                .flatten()
+                .filter(|secret| !secret.is_empty());
             let mut requests = Vec::new();
             for (token, hint) in [
                 (tokens.refresh_token.as_deref(), "refresh_token"),
@@ -1265,6 +1277,58 @@ mod tests {
     }
 
     #[test]
+    fn app_validation_accepts_public_client_without_secret() {
+        let mut write = app_write();
+        write.provider = "custom".to_owned();
+        write.client_secret_stored = None;
+        write.provider_config.insert(
+            "authorization_endpoint".to_owned(),
+            Value::String("https://auth.example.test/authorize".to_owned()),
+        );
+        write.provider_config.insert(
+            "token_endpoint".to_owned(),
+            Value::String("https://auth.example.test/token".to_owned()),
+        );
+        write.provider_config.insert(
+            "resource".to_owned(),
+            Value::String("https://api.example.test/mcp".to_owned()),
+        );
+        assert!(app_validation(&write, None, None, false).is_empty());
+
+        let mut google = app_write();
+        google.client_secret_stored = None;
+        assert!(app_validation(&google, None, None, false).is_empty());
+    }
+
+    #[test]
+    fn app_validation_requires_client_secret_for_basic_auth_providers() {
+        let mut write = app_write();
+        write.provider = "zoom".to_owned();
+        write.client_secret_stored = None;
+        assert_eq!(
+            keys(app_validation(&write, None, None, false)),
+            ["client_secret"]
+        );
+    }
+
+    #[test]
+    fn app_write_null_clears_stored_client_secret() {
+        let encryption = OauthEncryption::new(
+            "test-primary-key-00000000000000000000000000000000",
+            "test-salt-00000000000000000000000000000000",
+        );
+        let mut write = app_write();
+        let input = OauthAppInput {
+            client_secret: Patch::Null,
+            ..Default::default()
+        };
+        write.apply(&input, &encryption);
+        assert!(write.client_secret_plain.is_none());
+        assert!(write.client_secret_stored.is_none());
+        assert!(write.new_app().client_secret.is_none());
+    }
+
+    #[test]
     fn app_validation_rejects_invalid_fields() {
         let mut config = Map::new();
         config.insert(
@@ -1286,7 +1350,6 @@ mod tests {
             [
                 "allowed_scopes",
                 "client_id",
-                "client_secret",
                 "provider",
                 "provider_config",
                 "slug",

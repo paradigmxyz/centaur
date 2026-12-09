@@ -48,6 +48,7 @@ export interface OauthProvider {
   key: string;
   display_name: string;
   presettable: boolean;
+  client_secret_required?: boolean;
   config_keys: string[];
   optional_config_keys: string[];
 }
@@ -103,7 +104,7 @@ export interface OauthAppInput {
   description: string;
   provider: string;
   client_id: string;
-  client_secret?: string;
+  client_secret?: string | null;
   provider_config: Record<string, string>;
   allowed_scopes: string[];
   enabled: boolean;

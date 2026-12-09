@@ -103,7 +103,7 @@ impl SessionRegistrar {
         let slack_permission = session_slack_permission(thread_key, &input, existing.is_some());
         let record = match principal_write(existing, create_if_missing) {
             PrincipalWrite::UseExisting(record) => record,
-            PrincipalWrite::Upsert => self.client.refresh_principal(&input).await?,
+            PrincipalWrite::Upsert => self.client.upsert_principal(&input).await?,
             PrincipalWrite::Reject => {
                 return Err(IronControlError::SessionPrincipalNotPreapproved {
                     foreign_id: input.foreign_id,
@@ -112,14 +112,14 @@ impl SessionRegistrar {
         };
         if let Some(permission) = slack_permission {
             self.client
-                .refresh_slack_channel_permission(&record.id, &permission)
+                .upsert_slack_channel_permission(&record.id, &permission)
                 .await?;
         }
         Ok(record)
     }
 
     /// Bind the principal of the human requesting this turn, resolved from the
-    /// execute metadata (see [`requester_plan`]): fetched for authenticated
+    /// execute metadata (see `requester_plan`): fetched for authenticated
     /// Console executions and upserted for Slack channel and GitHub turns.
     /// Returns ``Ok(None)`` when the metadata carries no eligible requester.
     /// For Slack that includes DM threads (the conversation principal already
@@ -166,9 +166,7 @@ impl SessionRegistrar {
                 let existing = self.merge_existing_labels(&mut input).await?;
                 match principal_write(existing, create_if_missing) {
                     PrincipalWrite::UseExisting(principal) => Ok(Some(principal)),
-                    PrincipalWrite::Upsert => {
-                        Ok(Some(self.client.refresh_principal(&input).await?))
-                    }
+                    PrincipalWrite::Upsert => Ok(Some(self.client.upsert_principal(&input).await?)),
                     PrincipalWrite::Reject => Ok(None),
                 }
             }

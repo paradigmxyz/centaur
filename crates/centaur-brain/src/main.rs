@@ -112,6 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             activity_events,
             tracer: telemetry.tracer("centaur-brain"),
             capture_transcripts: otel::capture_transcripts_from_env(),
+            capture_tool_traces: otel::capture_tool_traces_from_env(),
         },
         receiver,
     )?;

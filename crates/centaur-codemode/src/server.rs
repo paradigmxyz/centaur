@@ -215,10 +215,19 @@ async fn exec(
 ) -> Response {
     let started = Instant::now();
     // api-rs sends the MCP tool call's trace context; the cell's spans join it.
+    let mcp_thread_key = std::env::var("CENTAUR_MCP_PRINCIPAL_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(|principal| format!("mcp:{principal}"));
     request.trace = headers
         .get("traceparent")
         .and_then(|value| value.to_str().ok())
-        .and_then(TraceParent::parse);
+        .and_then(TraceParent::parse)
+        .map(|trace| match mcp_thread_key.as_deref() {
+            Some(thread_key) => trace.with_thread_key(thread_key),
+            None => trace,
+        });
     let Ok(_permit) = state.permits.clone().try_acquire_owned() else {
         tracing::warn!(route = "/exec", "busy");
         return busy();

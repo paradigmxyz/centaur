@@ -833,9 +833,13 @@ async fn callback_inner(
 
     let code = query.code.clone().unwrap_or_default();
     let redirect_uri = super::oauth_callback_redirect_uri(&context.config, &app.slug);
-    let client_secret = app.client_secret.as_deref().and_then(|ciphertext| {
-        OauthEncryption::from_env().and_then(|encryption| encryption.decrypt(ciphertext).ok())
-    });
+    let client_secret = app
+        .client_secret
+        .as_deref()
+        .filter(|ciphertext| !ciphertext.is_empty())
+        .and_then(|ciphertext| {
+            OauthEncryption::from_env().and_then(|encryption| encryption.decrypt(ciphertext).ok())
+        });
     let result = exchange_code(
         &provider,
         &app,
@@ -1112,5 +1116,74 @@ mod tests {
             provider_config_digest(&right)
         );
         assert_eq!(provider_config_digest(&left).len(), 64);
+    }
+
+    #[test]
+    fn authorization_url_includes_pkce_s256_for_public_clients() {
+        let mut provider_config = Map::new();
+        provider_config.insert(
+            "authorization_endpoint".to_owned(),
+            json!("https://auth.example.test/authorize"),
+        );
+        provider_config.insert(
+            "token_endpoint".to_owned(),
+            json!("https://auth.example.test/token"),
+        );
+        provider_config.insert("resource".to_owned(), json!("https://api.example.test/mcp"));
+        let now = centaur_console_db::timestamp::now();
+        let app = DbOauthApp {
+            id: 1,
+            slug: "public-app".to_owned(),
+            description: None,
+            labels: Map::new(),
+            provider: "custom".to_owned(),
+            client_id: "public-client-id".to_owned(),
+            client_secret: None,
+            allowed_scopes: vec!["mcp:tools".to_owned()],
+            provider_config,
+            enabled: true,
+            always_available: false,
+            shared: false,
+            owner_only: false,
+            created_by_id: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let provider = Provider::from_app(&app).unwrap();
+        let verifier = "test-pkce-verifier";
+        let expected_challenge = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(verifier.as_bytes()));
+        let url = Url::parse(
+            &authorization_url(
+                &provider,
+                &app,
+                &app.allowed_scopes,
+                "signed-state",
+                verifier,
+                "https://console.example.test/oauth/public-app/callback",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let params: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            params.get("client_id").map(String::as_str),
+            Some("public-client-id")
+        );
+        assert_eq!(
+            params.get("response_type").map(String::as_str),
+            Some("code")
+        );
+        assert_eq!(
+            params.get("code_challenge_method").map(String::as_str),
+            Some("S256")
+        );
+        assert_eq!(
+            params.get("code_challenge").map(String::as_str),
+            Some(expected_challenge.as_str())
+        );
+        assert_eq!(
+            params.get("resource").map(String::as_str),
+            Some("https://api.example.test/mcp")
+        );
     }
 }
