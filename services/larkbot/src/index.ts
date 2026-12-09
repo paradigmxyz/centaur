@@ -26,11 +26,15 @@ import {
   extractLarkMessageMeta,
   isAllowedLarkMessage,
   isLarkDmMessage,
+  isLarkStopCommand,
   parseLarkThreadKey,
 } from "./lark-allowlist";
 import {
   LARK_REACTION_CONTENTLESS,
+  LARK_REACTION_DONE,
+  LARK_REACTION_FAILED,
   LARK_REACTION_RATE_LIMITED,
+  LARK_REACTION_STEERED,
   LarkNarrator,
   observeLarkProgressSource,
   reactToLarkMessage,
@@ -39,6 +43,7 @@ import {
   collectInitialContext,
   executeSessionTurn,
   forwardToSessionApi,
+  interruptSessionExecution,
   isContentlessApiMessage,
   isRetryableSessionApiError,
   openSessionEventStream,
@@ -50,6 +55,7 @@ import type {
   ForwardSessionInput,
   Larkbot,
   LarkbotApiMessage,
+  LarkbotAppendSteering,
   LarkbotExecuteSessionResponse,
   LarkbotMessageMode,
   LarkbotOptions,
@@ -76,14 +82,17 @@ export type {
   LarkbotApiAuthor,
   LarkbotApiMessage,
   LarkbotAppendMessagesRequest,
+  LarkbotAppendSteering,
   LarkbotCreateSessionRequest,
   LarkbotExecuteSessionRequest,
   LarkbotExecuteSessionResponse,
   LarkbotFetch,
+  LarkbotInterruptSessionResponse,
   LarkbotOptions,
   LarkbotSessionMessage,
   LarkbotSessionMessageRole,
 } from "./types";
+export { isLarkStopCommand } from "./lark-allowlist";
 
 const RENDER_OBLIGATION_INDEX_KEY = "larkbot:render:index";
 const RENDER_OBLIGATION_INDEX_MAX_LENGTH = 2000;
@@ -334,12 +343,60 @@ async function syncThreadMessageToSession(
   const messageIds = new Set(state.forwardedMessageIds ?? []);
   const executedMessageIds = new Set(state.executedMessageIds ?? []);
 
+  const activeExecutionLive = hasLiveActiveExecution(
+    state,
+    input.options.activeExecutionTtlMs ?? ACTIVE_EXECUTION_TTL_MS,
+  );
+  if (
+    input.mode === "execute" &&
+    activeExecutionLive &&
+    isLarkStopCommand(message.text)
+  ) {
+    const trace: LarkbotTrace = {
+      includeContext: false,
+      messageId: message.id,
+      mode: input.mode,
+      openStream: false,
+      startedAtMs: traceStartedAtMs,
+      threadId: thread.id,
+    };
+    try {
+      const result = await interruptSessionExecution(
+        input.options,
+        thread.id,
+        `Interrupted by Lark user ${message.author.userId}`,
+      );
+      await thread.setState({
+        activeExecution: false,
+        activeExecutionStartedAt: null,
+      });
+      await reactToLarkMessage(
+        thread,
+        { emoji: LARK_REACTION_DONE, messageId: message.id },
+        logger,
+      );
+      traceLog(input.options, "larkbot_execution_interrupted", trace, {
+        execution_id: result.execution_id ?? undefined,
+        interrupted: result.interrupted,
+      });
+    } catch (error) {
+      logger.warn("larkbot_execution_interrupt_failed", {
+        error: errorMessage(error),
+        message_id: message.id,
+        thread_id: thread.id,
+      });
+      await reactToLarkMessage(
+        thread,
+        { emoji: LARK_REACTION_FAILED, messageId: message.id },
+        logger,
+      );
+    }
+    return;
+  }
+
   let shouldStartExecution =
     input.mode === "execute" &&
-    !hasLiveActiveExecution(
-      state,
-      input.options.activeExecutionTtlMs ?? ACTIVE_EXECUTION_TTL_MS,
-    ) &&
+    !activeExecutionLive &&
     !executedMessageIds.has(message.id);
 
   let releaseExecutionSlot: (() => void) | null = null;
@@ -470,12 +527,15 @@ async function syncThreadMessageToSession(
       trace,
     };
 
-    const commitMessagesAppended = async (): Promise<void> => {
+    const commitMessagesAppended = async (
+      result: { steering?: LarkbotAppendSteering } = {},
+    ): Promise<void> => {
       const latest = (await thread.state) ?? {};
       const latestMessageIds = new Set(latest.forwardedMessageIds ?? []);
       for (const item of messagesToAppend) latestMessageIds.add(item.id);
+      const steeredLive = result.steering?.status === "delivered";
       const pendingContextUpdate =
-        !shouldStartExecution && messagesToAppend.length > 0
+        !shouldStartExecution && messagesToAppend.length > 0 && !steeredLive
           ? {
               pendingContextMessages: mergeContextMessages("", [
                 latest.pendingContextMessages ?? [],
@@ -489,9 +549,17 @@ async function syncThreadMessageToSession(
         lastEventId: Math.max(latest.lastEventId ?? 0, lastEventId),
         ...pendingContextUpdate,
       });
+      if (steeredLive) {
+        await reactToLarkMessage(
+          thread,
+          { emoji: LARK_REACTION_STEERED, messageId: serializedMessage.id },
+          logger,
+        );
+      }
       traceLog(input.options, "larkbot_forward_messages_committed", trace, {
         appended_message_count: messagesToAppend.length,
         forwarded_message_count: Math.min(latestMessageIds.size, 1000),
+        steered_live: steeredLive,
       });
     };
 

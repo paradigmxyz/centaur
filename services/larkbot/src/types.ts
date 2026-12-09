@@ -58,6 +58,24 @@ export type LarkbotAppendMessagesRequest = {
   messages: LarkbotSessionMessage[];
 };
 
+export type LarkbotAppendSteeringStatus =
+  | "delivered"
+  | "delivery_unknown"
+  | "no_active_execution"
+  | "not_delivered";
+
+export type LarkbotAppendSteering = {
+  execution_id?: string;
+  status: LarkbotAppendSteeringStatus;
+};
+
+export type LarkbotInterruptSessionResponse = {
+  execution_id?: string | null;
+  interrupted: boolean;
+  ok: boolean;
+  thread_key: string;
+};
+
 export type LarkbotCreateSessionRequest = {
   harness_type: string;
   metadata: JsonObject;
@@ -112,6 +130,7 @@ export type LarkRawMessageItem = {
     sender_type?: string;
   };
   thread_id?: string;
+  upper_message_id?: string;
 };
 
 export type LarkRawClientLike = {
@@ -189,6 +208,8 @@ export type LarkbotOptions = {
   maxDurationMs?: number;
   postgresUrl?: string;
   recoverRenderObligationsOnStart?: boolean;
+  /** Timeout in ms for Centaur session API HTTP calls (and opening SSE headers). Defaults to 30000. */
+  sessionApiTimeoutMs?: number;
   state?: StateAdapter;
   stateKeyPrefix?: string;
   /** Stream answers via Lark CardKit 2.0 streaming before falling back to markdown posts. Defaults to true. */

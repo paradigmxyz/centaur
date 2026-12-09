@@ -27,6 +27,7 @@ import {
 import {
   LARK_REACTION_DONE,
   LARK_REACTION_RATE_LIMITED,
+  LARK_REACTION_STEERED,
   LARK_REACTION_WORKING,
 } from "../src/lark-narrator";
 import { noopLogger } from "../src/utils";
@@ -194,6 +195,9 @@ class MockSessionApi {
   readonly creates: Array<RecordedRequest<LarkbotCreateSessionRequest>> = [];
   readonly appends: Array<RecordedRequest<LarkbotAppendMessagesRequest>> = [];
   readonly executes: Array<RecordedRequest<LarkbotExecuteSessionRequest>> = [];
+  readonly interrupts: Array<RecordedRequest<{ reason?: string }>> = [];
+  appendSteeringResponse: { status: string; execution_id?: string } | null =
+    null;
   eventsCalls = 0;
   failEventsCount = 0;
   customSseFrames: string[] | null = null;
@@ -205,6 +209,8 @@ class MockSessionApi {
     this.creates.length = 0;
     this.appends.length = 0;
     this.executes.length = 0;
+    this.interrupts.length = 0;
+    this.appendSteeringResponse = null;
     this.eventsCalls = 0;
     this.failEventsCount = 0;
     this.customSseFrames = null;
@@ -234,9 +240,10 @@ class MockSessionApi {
     res: ServerResponse,
   ): Promise<void> {
     const parsedUrl = new URL(req.url ?? "/", this.url);
-    const match = /^\/api\/session\/([^/]+)(?:\/(messages|execute|events))?$/.exec(
-      parsedUrl.pathname,
-    );
+    const match =
+      /^\/api\/session\/([^/]+)(?:\/(messages|execute|events|interrupt))?$/.exec(
+        parsedUrl.pathname,
+      );
     if (!match) {
       res.writeHead(404).end("not found");
       return;
@@ -294,7 +301,28 @@ class MockSessionApi {
     if (suffix === "messages") {
       this.appends.push({ threadKey, body });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, message_ids: [] }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          message_ids: [],
+          ...(this.appendSteeringResponse
+            ? { steering: this.appendSteeringResponse }
+            : {}),
+        }),
+      );
+      return;
+    }
+    if (suffix === "interrupt") {
+      this.interrupts.push({ threadKey, body });
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          interrupted: true,
+          execution_id: "exec-1",
+          thread_key: threadKey,
+        }),
+      );
       return;
     }
     if (suffix === "execute") {
@@ -1085,5 +1113,65 @@ describe("larkbot end-to-end", () => {
     expect(channel.streamedMessages[0]?.content).toBe(
       "Root cause: OOMKilled (exit 137).",
     );
+  });
+
+  // Verifies stop commands interrupt an active execution via POST /interrupt and live-steered appends add an OK reaction without duplicating into pendingContextMessages.
+  it("interrupts active executions on stop commands and acknowledges steered follow-ups without duplicate replay", async () => {
+    const { state } = await bootBot();
+    const threadKey = "lark:oc_group_1:om_live_run";
+    await state.subscribe(threadKey);
+    await state.set(`thread-state:${threadKey}`, {
+      activeExecution: true,
+      activeExecutionStartedAt: Date.now(),
+      forwardedMessageIds: ["om_live_run"],
+      historyForwarded: true,
+    });
+
+    // Case 1: non-mention follow-up while running is steered live -> OK reaction, NOT buffered in pendingContextMessages.
+    sessionApi.appendSteeringResponse = {
+      status: "delivered",
+      execution_id: "exec-live-1",
+    };
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "also check redis memory usage",
+        mentionedBot: false,
+        messageId: "om_steer_1",
+        rootId: "om_live_run",
+      }),
+    );
+    await waitFor(() =>
+      channel.reactions.some(
+        (r) =>
+          r.messageId === "om_steer_1" && r.emoji === LARK_REACTION_STEERED,
+      ),
+    );
+    expect(sessionApi.executes).toHaveLength(0);
+    const stateAfterSteer = await state.get<{
+      pendingContextMessages?: unknown[];
+    }>(`thread-state:${threadKey}`);
+    expect(stateAfterSteer?.pendingContextMessages ?? []).toEqual([]);
+
+    // Case 2: @bot stop command interrupts the live execution, clears activeExecution, and reacts DONE.
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "停止",
+        mentionedBot: true,
+        messageId: "om_stop_1",
+        rootId: "om_live_run",
+      }),
+    );
+    await waitFor(() => sessionApi.interrupts.length === 1);
+    expect(sessionApi.interrupts[0]?.threadKey).toBe(threadKey);
+    expect(sessionApi.executes).toHaveLength(0);
+    await waitFor(() =>
+      channel.reactions.some(
+        (r) => r.messageId === "om_stop_1" && r.emoji === LARK_REACTION_DONE,
+      ),
+    );
+    const stateAfterStop = await state.get<{ activeExecution?: boolean }>(
+      `thread-state:${threadKey}`,
+    );
+    expect(stateAfterStop?.activeExecution).toBe(false);
   });
 });

@@ -280,6 +280,36 @@ export function resolveTriggerBotAllowlist(options: LarkbotOptions): string[] {
   ];
 }
 
+const STOP_COMMAND_EN_PATTERN = new RegExp(
+  [
+    String.raw`^`,
+    String.raw`(?:(?:please|pls)\s+)?`,
+    String.raw`(?:(?:can|could|would|will)\s+you\s+)?`,
+    String.raw`(?:stop+|kill(?:ed|ing|s)?|end(?:ed|ing|s)?|cancell?(?:ed|ing|s)?|abort(?:ed|ing|s)?)`,
+    String.raw`(?:\s+(?:it|this|that|now|please|pls|the\s+(?:run|execution|request|job|thread|turn)))*`,
+    String.raw`[.!?。！？]*$`,
+  ].join(""),
+  "i",
+);
+
+const STOP_COMMAND_ZH_PATTERN =
+  /^(?:(?:请|麻烦|帮我|先)\s*)?(?:停止(?:运行|执行|排查|分析)?|取消(?:运行|执行|排查|分析)?|中断(?:运行|执行)?|停一下|停掉|别跑了|不用查了)(?:\s*(?:一下|吧|了|哈))?[.!?。！？]*$/;
+
+/** True when a Lark message asks the bot to interrupt an active execution. */
+export function isLarkStopCommand(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const withoutMentions = trimmed
+    .replace(/(^|\s)@[^\s]+/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!withoutMentions) return false;
+  return (
+    STOP_COMMAND_EN_PATTERN.test(withoutMentions) ||
+    STOP_COMMAND_ZH_PATTERN.test(withoutMentions)
+  );
+}
+
 function splitEnvList(value: string | undefined): string[] {
   return (value ?? "")
     .split(/[\s,]+/)

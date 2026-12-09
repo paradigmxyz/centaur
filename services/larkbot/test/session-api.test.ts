@@ -4,9 +4,13 @@ import {
   collectInitialContext,
   executeSessionTurn,
   extractLarkInteractiveCardText,
+  extractLarkMergeForwardText,
   extractLarkRawMessageText,
+  fetchWithTimeout,
   forwardToSessionApi,
+  interruptSessionExecution,
   isContentlessApiMessage,
+  isRetryableSessionApiError,
   SessionApiError,
   serializeAttachment,
   serializeMessage,
@@ -447,6 +451,90 @@ describe("extractLarkInteractiveCardText and extractLarkRawMessageText", () => {
       "Incident Notes\nSee [runbook](https://docs.example.com/rb)",
     );
   });
+
+  // Verifies merge_forward message bundles expand child text and interactive cards chronologically via extractLarkMergeForwardText and collectInitialContext.
+  it("expands merge_forward bundles including forwarded interactive cards", async () => {
+    const mergeItems: LarkRawMessageItem[] = [
+      {
+        message_id: "om_mf_root",
+        msg_type: "merge_forward",
+        create_time: String(Date.parse("2026-12-01T00:00:00.000Z")),
+        body: { content: "Merged and Forwarded Message" },
+        sender: { id: "ou_alice", sender_type: "user", sender_name: "Alice" },
+      },
+      {
+        message_id: "om_mf_child_2",
+        upper_message_id: "om_mf_root",
+        msg_type: "text",
+        create_time: String(Date.parse("2026-12-01T00:00:10.000Z")),
+        body: { content: JSON.stringify({ text: "restart happened twice" }) },
+        sender: { id: "ou_bob", sender_type: "user", sender_name: "Bob" },
+      },
+      {
+        message_id: "om_mf_child_1",
+        upper_message_id: "om_mf_root",
+        msg_type: "interactive",
+        create_time: String(Date.parse("2026-12-01T00:00:05.000Z")),
+        body: {
+          content: JSON.stringify({
+            title: "HighLatency-P1",
+            elements: [[{ tag: "text", text: "p99 > 2s on checkout" }]],
+          }),
+        },
+        sender: { id: "cli_alert", sender_type: "app", sender_name: "Alert Bot" },
+      },
+    ];
+
+    const expanded = extractLarkMergeForwardText(mergeItems, "om_mf_root");
+    expect(expanded).toContain("<forwarded_messages>");
+    expect(expanded.indexOf("HighLatency-P1")).toBeLessThan(
+      expanded.indexOf("restart happened twice"),
+    );
+
+    const channel: LarkChannelLike = {
+      rawClient: {
+        im: {
+          v1: {
+            message: {
+              async get(req) {
+                return {
+                  data: {
+                    items:
+                      req?.path?.message_id === "om_mf_root" ? mergeItems : [],
+                  },
+                };
+              },
+            },
+          },
+        },
+      },
+    };
+    const currentReply = makeMessage({
+      id: "om_reply_mf",
+      rootId: "om_mf_root",
+      parentId: "om_mf_root",
+      text: "check these forwarded logs",
+      dateSent: "2026-12-01T00:01:00.000Z",
+    });
+
+    const context = await collectInitialContext(
+      {
+        id: "lark:oc_group_1:om_mf_root",
+        adapter: {
+          async fetchMessages() {
+            return { messages: [] };
+          },
+        },
+      },
+      currentReply,
+      baseOptions,
+      channel,
+    );
+    expect(context[0]?.id).toBe("om_mf_root");
+    expect(context[0]?.text).toContain("HighLatency-P1");
+    expect(context[0]?.text).toContain("p99 > 2s on checkout");
+    expect(context[0]?.text).toContain("restart happened twice");
+  });
 });
 
 describe("serializeMessage and attachments", () => {
@@ -672,5 +760,72 @@ describe("forwardToSessionApi and executeSessionTurn", () => {
       },
     );
     expect(executeBody?.input_lines).toEqual(lines);
+  });
+
+  // Verifies requester identity is injected on standalone turns, fetchWithTimeout aborts stalled HTTP requests into retryable AbortErrors, and interruptSessionExecution calls POST /interrupt.
+  it("injects requester identity, enforces fetchWithTimeout, and posts /interrupt", async () => {
+    const soloMsg = await serializeMessage(
+      makeMessage({ id: "om_solo", text: "status check" }),
+    );
+    const soloLines = toCodexInputLines(soloMsg, "lark:oc_group_1:om_solo");
+    const parsedSolo = JSON.parse(soloLines[0]!) as {
+      message: { content: Array<{ text?: string }> };
+    };
+    expect(parsedSolo.message.content[0]?.text).toContain(
+      "From: Alice (ou_alice)",
+    );
+    expect(parsedSolo.message.content[1]?.text).toBe("status check");
+
+    const hungFetch: LarkbotFetch = (_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+
+    let timeoutErr: unknown;
+    try {
+      await fetchWithTimeout(
+        hungFetch,
+        "http://centaur.test/api/session/x",
+        { method: "POST" },
+        20,
+        "create session",
+      );
+    } catch (error) {
+      timeoutErr = error;
+    }
+    expect(timeoutErr).toBeInstanceOf(Error);
+    expect((timeoutErr as Error).name).toBe("AbortError");
+    expect((timeoutErr as Error).message).toContain("timed out after 20ms");
+    expect(isRetryableSessionApiError(timeoutErr)).toBe(true);
+
+    let interruptUrl = "";
+    let interruptBody: unknown;
+    const okFetch: LarkbotFetch = async (input, init) => {
+      interruptUrl = String(input);
+      interruptBody = init?.body ? JSON.parse(String(init.body)) : null;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          interrupted: true,
+          execution_id: "exec-9",
+          thread_key: "lark:oc_group_1:om_solo",
+        }),
+        { status: 200 },
+      );
+    };
+    const interrupted = await interruptSessionExecution(
+      { ...baseOptions, fetch: okFetch },
+      "lark:oc_group_1:om_solo",
+      "user stop",
+    );
+    expect(new URL(interruptUrl).pathname).toBe(
+      "/api/session/lark%3Aoc_group_1%3Aom_solo/interrupt",
+    );
+    expect(interruptBody).toEqual({ reason: "user stop" });
+    expect(interrupted.interrupted).toBe(true);
   });
 });

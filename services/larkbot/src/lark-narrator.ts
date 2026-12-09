@@ -28,6 +28,7 @@ export const LARK_REACTION_DONE = "DONE";
 export const LARK_REACTION_FAILED = "CrossMark";
 export const LARK_REACTION_RATE_LIMITED = "OneSecond";
 export const LARK_REACTION_CONTENTLESS = "WHAT";
+export const LARK_REACTION_STEERED = "OK";
 
 const NARRATOR_MESSAGE_MAX_CHARS = 3_500;
 const NARRATOR_BLURB_MAX_CHARS = 600;
@@ -624,6 +625,16 @@ function observeSingleSourceEvent(
       const text = stringValue(data.text) ?? stringValue(data.summary);
       if (text) narrator.status(text);
     }
+    return;
+  }
+
+  if (eventKind === "session.steering_delivered") {
+    narrator.status("Received follow-up guidance; updating run");
+    return;
+  }
+
+  if (eventKind === "session.steering_failed") {
+    narrator.status("Follow-up guidance could not reach the active run");
     return;
   }
 

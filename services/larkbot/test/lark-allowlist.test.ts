@@ -5,6 +5,7 @@ import {
   extractLarkMessageMeta,
   isAllowedLarkMessage,
   isLarkDmMessage,
+  isLarkStopCommand,
   parseLarkThreadKey,
 } from "../src/lark-allowlist";
 import type { LarkbotOptions } from "../src/types";
@@ -281,5 +282,21 @@ describe("isAllowedLarkMessage", () => {
         noopLogger,
       ),
     ).toBe(false);
+  });
+});
+
+describe("isLarkStopCommand", () => {
+  // Validates English and Chinese stop/cancel phrasings (with optional @mentions) match while normal troubleshooting prompts do not.
+  it("matches English and Chinese interrupt directives and ignores ordinary prompts", () => {
+    expect(isLarkStopCommand("stop")).toBe(true);
+    expect(isLarkStopCommand("@Centaur please cancel the run!")).toBe(true);
+    expect(isLarkStopCommand("kill it now")).toBe(true);
+    expect(isLarkStopCommand("停止")).toBe(true);
+    expect(isLarkStopCommand("@Centaur机器人 帮我取消执行吧")).toBe(true);
+    expect(isLarkStopCommand("别跑了！")).toBe(true);
+
+    expect(isLarkStopCommand("")).toBe(false);
+    expect(isLarkStopCommand("stop pod crash loop in prod")).toBe(false);
+    expect(isLarkStopCommand("怎么停止这个服务")).toBe(false);
   });
 });

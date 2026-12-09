@@ -9,9 +9,12 @@ import type {
   LarkbotApiAttachment,
   LarkbotApiMessage,
   LarkbotAppendMessagesRequest,
+  LarkbotAppendSteering,
   LarkbotCreateSessionRequest,
   LarkbotExecuteSessionRequest,
   LarkbotExecuteSessionResponse,
+  LarkbotFetch,
+  LarkbotInterruptSessionResponse,
   LarkbotOptions,
   LarkbotRendererSource,
   LarkbotSessionMessage,
@@ -33,6 +36,12 @@ import {
 
 /** Default maximum size for a single downloaded/inlined Lark attachment (25 MB). */
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+/** Default timeout for Centaur session API HTTP calls and opening SSE headers (30s). */
+export const DEFAULT_SESSION_API_TIMEOUT_MS = 30_000;
+
+/** Maximum sub-messages expanded from a Lark `merge_forward` bundle. */
+const MAX_MERGE_FORWARD_ITEMS = 50;
 
 /** Maximum page size fetched when backfilling a Lark reply thread's initial context. */
 const INITIAL_CONTEXT_PAGE_LIMIT = 50;
@@ -78,8 +87,15 @@ export function isRetryableSessionApiError(error: unknown): boolean {
 }
 
 type ForwardSessionApiCallbacks = {
-  onMessagesAppended?(): Promise<void>;
+  onMessagesAppended?(result: { steering?: LarkbotAppendSteering }): Promise<void>;
 };
+
+const APPEND_STEERING_STATUSES = new Set([
+  "delivered",
+  "delivery_unknown",
+  "no_active_execution",
+  "not_delivered",
+]);
 
 type ContextFetchThread = {
   id: string;
@@ -307,11 +323,74 @@ function extractRawResources(
   return [];
 }
 
+/**
+ * Expand a Lark `merge_forward` message bundle returned by `im.v1.message.get`
+ * into chronologically ordered readable lines (handling nested forwards).
+ */
+export function extractLarkMergeForwardText(
+  items: readonly LarkRawMessageItem[],
+  rootMessageId: string,
+): string {
+  const capped = items.slice(0, MAX_MERGE_FORWARD_ITEMS + 1);
+  const childrenByParent = new Map<string, LarkRawMessageItem[]>();
+  for (const item of capped) {
+    if (!item.message_id) continue;
+    if (item.message_id === rootMessageId && !item.upper_message_id) continue;
+    const parentId = item.upper_message_id ?? rootMessageId;
+    const list = childrenByParent.get(parentId) ?? [];
+    list.push(item);
+    childrenByParent.set(parentId, list);
+  }
+  for (const list of childrenByParent.values()) {
+    list.sort(
+      (a, b) =>
+        Number.parseInt(String(a.create_time ?? "0"), 10) -
+        Number.parseInt(String(b.create_time ?? "0"), 10),
+    );
+  }
+
+  const renderTree = (
+    parentId: string,
+    visited: Set<string>,
+  ): string => {
+    const children = childrenByParent.get(parentId);
+    if (!children || children.length === 0) return "";
+    const parts: string[] = [];
+    for (const child of children) {
+      const childId = child.message_id ?? "";
+      if (!childId || visited.has(childId)) continue;
+      visited.add(childId);
+      const author =
+        stringValue(child.sender?.sender_name) ??
+        stringValue(child.sender?.id) ??
+        "unknown";
+      const body =
+        child.msg_type === "merge_forward"
+          ? renderTree(childId, visited)
+          : extractLarkRawMessageText(
+              child.msg_type,
+              child.body?.content,
+              child.mentions,
+            );
+      if (!body.trim()) continue;
+      parts.push(`${author}:\n${indentContextText(body.trim())}`);
+    }
+    return parts.join("\n");
+  };
+
+  const rendered = renderTree(rootMessageId, new Set([rootMessageId]));
+  if (!rendered) return "";
+  const suffix =
+    items.length > MAX_MERGE_FORWARD_ITEMS + 1 ? "\n... (truncated)" : "";
+  return `<forwarded_messages>\n${rendered}${suffix}\n</forwarded_messages>`;
+}
+
 async function serializeRawMessageItem(
   item: LarkRawMessageItem,
   threadId: string,
   options: LarkbotOptions,
   channel?: LarkChannelLike | null,
+  subItems?: readonly LarkRawMessageItem[],
 ): Promise<LarkbotApiMessage> {
   const messageId = item.message_id ?? "";
   const resources = extractRawResources(item.msg_type, item.body?.content);
@@ -347,11 +426,27 @@ async function serializeRawMessageItem(
   const timestamp = Number.isFinite(createMs) && createMs > 0
     ? new Date(createMs).toISOString()
     : new Date(0).toISOString();
-  const text = extractLarkRawMessageText(
-    item.msg_type,
-    item.body?.content,
-    item.mentions,
-  );
+  let text: string;
+  if (item.msg_type === "merge_forward") {
+    text =
+      (subItems && subItems.length > 1
+        ? extractLarkMergeForwardText(subItems, messageId)
+        : undefined) ??
+      (messageId
+        ? await fetchRawMessageText(
+            channel,
+            messageId,
+            options.logger ?? noopLogger,
+          )
+        : undefined) ??
+      "";
+  } else {
+    text = extractLarkRawMessageText(
+      item.msg_type,
+      item.body?.content,
+      item.mentions,
+    );
+  }
   return {
     attachments,
     author: {
@@ -379,8 +474,13 @@ async function fetchRawMessageText(
   if (typeof getMessage !== "function") return undefined;
   try {
     const res = await getMessage({ path: { message_id: messageId } });
-    const item = res.data?.items?.[0];
+    const items = res.data?.items ?? [];
+    const item = items[0];
     if (!item) return undefined;
+    if (item.msg_type === "merge_forward" && items.length > 1) {
+      const merged = extractLarkMergeForwardText(items, messageId);
+      if (merged) return merged;
+    }
     const text = extractLarkRawMessageText(
       item.msg_type,
       item.body?.content,
@@ -471,11 +571,18 @@ export async function collectInitialContext(
           )) {
             try {
               const single = await getMessage({ path: { message_id: targetId } });
-              const rawItem = single.data?.items?.[0];
+              const rawItemsList = single.data?.items ?? [];
+              const rawItem = rawItemsList[0];
               if (rawItem?.message_id) {
                 byId.set(
                   rawItem.message_id,
-                  await serializeRawMessageItem(rawItem, thread.id, options, channel),
+                  await serializeRawMessageItem(
+                    rawItem,
+                    thread.id,
+                    options,
+                    channel,
+                    rawItemsList,
+                  ),
                 );
               }
             } catch (error) {
@@ -553,11 +660,18 @@ export async function collectInitialContext(
         const res = await channel.rawClient.im.v1.message.get({
           path: { message_id: targetId },
         });
-        const rawItem = res.data?.items?.[0];
+        const rawItemsList = res.data?.items ?? [];
+        const rawItem = rawItemsList[0];
         if (rawItem?.message_id) {
           rawBackfilledById.set(
             rawItem.message_id,
-            await serializeRawMessageItem(rawItem, thread.id, options, channel),
+            await serializeRawMessageItem(
+              rawItem,
+              thread.id,
+              options,
+              channel,
+              rawItemsList,
+            ),
           );
         }
       } catch (error) {
@@ -588,12 +702,13 @@ export async function collectInitialContext(
     }
     const serializedItem = await serializeMessage(item, options, channel);
     const itemMeta = extractLarkMessageMeta(item);
-    const needsCardHydration =
+    const needsRawHydration =
       item.id !== currentMessage.id &&
       (itemMeta.rawContentType === "interactive" ||
+        itemMeta.rawContentType === "merge_forward" ||
         serializedItem.text.trim() === "" ||
         serializedItem.text.trim() === PLACEHOLDER_INTERACTIVE_TEXT);
-    if (needsCardHydration) {
+    if (needsRawHydration) {
       const hydrated = await fetchRawMessageText(channel, item.id, logger);
       if (hydrated) {
         serializedItem.text = hydrated;
@@ -786,17 +901,45 @@ export async function forwardToSessionApi(
   });
   if (input.messages.length > 0) {
     const appendStartedAtMs = nowMs();
-    await appendSessionMessages(options, input.threadId, input.messages);
+    const steering = await appendSessionMessages(
+      options,
+      input.threadId,
+      input.messages,
+    );
     traceLog(options, "larkbot_session_append_complete", input.trace, {
       message_count: input.messages.length,
       phase_ms: elapsedMs(appendStartedAtMs),
+      steering_execution_id: steering?.execution_id,
+      steering_status: steering?.status,
     });
-    await callbacks.onMessagesAppended?.();
+    await callbacks.onMessagesAppended?.({ steering });
   } else {
     traceLog(options, "larkbot_session_append_skipped", input.trace, {
       message_count: 0,
     });
   }
+}
+
+/** Interrupt the active execution on a Lark session thread. */
+export async function interruptSessionExecution(
+  options: LarkbotOptions,
+  threadId: string,
+  reason: string,
+): Promise<LarkbotInterruptSessionResponse> {
+  const fetchFn = options.fetch ?? fetch;
+  const response = await fetchWithTimeout(
+    fetchFn,
+    apiSessionUrl(options.apiUrl, threadId, "interrupt"),
+    {
+      method: "POST",
+      headers: apiHeaders(options),
+      body: JSON.stringify({ reason }),
+    },
+    sessionApiTimeoutMs(options),
+    "interrupt session",
+  );
+  await ensureApiOk(response, "interrupt session", options);
+  return (await response.json()) as LarkbotInterruptSessionResponse;
 }
 
 /** Execute the session turn on its own (idempotent via `idempotency_key`). */
@@ -891,11 +1034,17 @@ async function createSession(
       ...(name ? { lark_conversation_name: name } : {}),
     },
   };
-  const response = await fetchFn(apiSessionUrl(options.apiUrl, input.threadId), {
-    method: "POST",
-    headers: apiHeaders(options),
-    body: JSON.stringify(body),
-  });
+  const response = await fetchWithTimeout(
+    fetchFn,
+    apiSessionUrl(options.apiUrl, input.threadId),
+    {
+      method: "POST",
+      headers: apiHeaders(options),
+      body: JSON.stringify(body),
+    },
+    sessionApiTimeoutMs(options),
+    "create session",
+  );
   await ensureApiOk(response, "create session", options);
 }
 
@@ -903,20 +1052,35 @@ async function appendSessionMessages(
   options: LarkbotOptions,
   threadId: string,
   messages: LarkbotApiMessage[],
-): Promise<void> {
+): Promise<LarkbotAppendSteering | undefined> {
   const fetchFn = options.fetch ?? fetch;
   const body: LarkbotAppendMessagesRequest = {
     messages: messages.map(toSessionMessage),
   };
-  const response = await fetchFn(
+  const response = await fetchWithTimeout(
+    fetchFn,
     apiSessionUrl(options.apiUrl, threadId, "messages"),
     {
       method: "POST",
       headers: apiHeaders(options),
       body: JSON.stringify(body),
     },
+    sessionApiTimeoutMs(options),
+    "append session messages",
   );
   await ensureApiOk(response, "append session messages", options);
+  return parseAppendSteering(await response.json().catch(() => undefined));
+}
+
+function parseAppendSteering(body: unknown): LarkbotAppendSteering | undefined {
+  if (!isJsonObject(body) || !isJsonObject(body.steering)) return undefined;
+  const status = stringValue(body.steering.status);
+  if (!status || !APPEND_STEERING_STATUSES.has(status)) return undefined;
+  const executionId = stringValue(body.steering.execution_id);
+  return {
+    status: status as LarkbotAppendSteering["status"],
+    ...(executionId ? { execution_id: executionId } : {}),
+  };
 }
 
 async function executeSession(
@@ -937,13 +1101,16 @@ async function executeSession(
       ? {}
       : { max_duration_ms: options.maxDurationMs }),
   };
-  const response = await fetchFn(
+  const response = await fetchWithTimeout(
+    fetchFn,
     apiSessionUrl(options.apiUrl, threadId, "execute"),
     {
       method: "POST",
       headers: apiHeaders(options),
       body: JSON.stringify(body),
     },
+    sessionApiTimeoutMs(options),
+    "execute session",
   );
   await ensureApiOk(response, "execute session", options);
   return (await response.json()) as LarkbotExecuteSessionResponse;
@@ -993,19 +1160,66 @@ async function streamSessionNotifications(
   const url = new URL(apiSessionUrl(options.apiUrl, threadId, "events"));
   url.searchParams.set("after_event_id", String(afterEventId));
   if (executionId) url.searchParams.set("execution_id", executionId);
-  const response = await fetchFn(url.toString(), {
-    method: "GET",
-    headers: apiHeaders(options, false),
-  });
+  const response = await fetchWithTimeout(
+    fetchFn,
+    url.toString(),
+    {
+      method: "GET",
+      headers: apiHeaders(options, false),
+    },
+    sessionApiTimeoutMs(options),
+    "stream events",
+  );
   await ensureApiOk(response, "stream events", options);
   if (!response.body) return toAsyncIterable([]);
   return parseSessionEventStream(response.body, onEventId);
 }
 
+function sessionApiTimeoutMs(options: LarkbotOptions): number {
+  return options.sessionApiTimeoutMs ?? DEFAULT_SESSION_API_TIMEOUT_MS;
+}
+
+/**
+ * Bound a fetch call with an AbortController timeout (applied to response
+ * headers so long-lived SSE bodies remain open once connected).
+ */
+export async function fetchWithTimeout(
+  fetchFn: LarkbotFetch,
+  input: RequestInfo | URL,
+  init: RequestInit,
+  timeoutMs: number,
+  action: string,
+): Promise<Response> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return fetchFn(input, init);
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  timer.unref?.();
+  try {
+    return await fetchFn(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (timedOut) {
+      const abortErr = new Error(
+        `Centaur session ${action} timed out after ${timeoutMs}ms`,
+      );
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function apiSessionUrl(
   apiUrl: string,
   threadId: string,
-  suffix?: "messages" | "execute" | "events",
+  suffix?: "messages" | "execute" | "events" | "interrupt",
 ): string {
   const path = `/api/session/${encodeURIComponent(threadId)}${suffix ? `/${suffix}` : ""}`;
   return new URL(path, ensureTrailingSlash(apiUrl)).toString();
@@ -1215,7 +1429,12 @@ function larkThreadContext(
   const priorMessages = (contextMessages ?? []).filter(
     (item) => item.id !== currentMessage.id,
   );
-  if (priorMessages.length === 0) return undefined;
+  const requester = formatLarkRequester(currentMessage);
+  if (priorMessages.length === 0) {
+    return requester
+      ? `# Current Request\nFrom: ${requester}\n---`
+      : undefined;
+  }
 
   const lines = [
     "# Lark Thread Context",
@@ -1232,14 +1451,23 @@ function larkThreadContext(
         : "[no text]");
     lines.push("", `${index + 1}. ${author}:`, indentContextText(body));
   }
+  lines.push("", "# Current Request");
+  if (requester) lines.push(`From: ${requester}`);
   lines.push(
-    "",
-    "# Current Request",
     "",
     "The user message follows in the next content block.",
     "---",
   );
   return lines.join("\n");
+}
+
+function formatLarkRequester(message: LarkbotApiMessage): string | undefined {
+  const name =
+    stringValue(message.author.fullName) ??
+    stringValue(message.author.userName);
+  const userId = stringValue(message.author.userId);
+  if (name && userId && name !== userId) return `${name} (${userId})`;
+  return name ?? userId;
 }
 
 function larkThreadContextAttachments(
@@ -1355,7 +1583,9 @@ async function* parseSessionEventStream(
     }
     if (
       event.event === "session.activity_summary" ||
-      event.event === "session.progress_update"
+      event.event === "session.progress_update" ||
+      event.event === "session.steering_delivered" ||
+      event.event === "session.steering_failed"
     ) {
       yield {
         data: sessionEventData(event),
