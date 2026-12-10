@@ -371,8 +371,7 @@ pub(crate) fn server_error_page(
 </html>
 "##,
         stylesheet = escape_html(&assets::path("oauth.css").expect("bundled oauth.css")),
-        logo =
-            escape_html(&assets::path("agent-k-lockup.svg").expect("bundled lockup asset")),
+        logo = escape_html(&assets::path("agent-k-lockup.svg").expect("bundled lockup asset")),
         heading = escape_html(heading),
         message = escape_html(message),
     );
@@ -544,8 +543,7 @@ fn login_html(alert: Option<&str>) -> String {
 </html>
 "##,
         stylesheet = escape_html(&assets::path("oauth.css").expect("bundled oauth.css")),
-        logo =
-            escape_html(&assets::path("agent-k-mark.png").expect("bundled mark asset")),
+        logo = escape_html(&assets::path("agent-k-mark.png").expect("bundled mark asset")),
     )
 }
 
@@ -588,8 +586,7 @@ fn pending_html(email: &str) -> String {
 </html>
 "##,
         stylesheet = escape_html(&assets::path("oauth.css").expect("bundled oauth.css")),
-        logo =
-            escape_html(&assets::path("agent-k-mark.png").expect("bundled mark asset")),
+        logo = escape_html(&assets::path("agent-k-mark.png").expect("bundled mark asset")),
         email = escape_html(email),
     )
 }

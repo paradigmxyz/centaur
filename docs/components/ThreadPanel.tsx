@@ -606,7 +606,7 @@ function StreamingBubble({
 }
 
 function renderSlackInline(text: string, keyPrefix: string): ReactNode[] {
-  const tokenPattern = /(<https?:\/\/[^|>]+(?:\|[^>]+)?>|@[a-z0-9_]+|\*[^*\n]+\*|_[^_\n]+_)/gi
+  const tokenPattern = /(<https?:\/\/[^|>]+(?:\|[^>]+)?>|@Agent K(?![a-z0-9_])|@[a-z0-9_]+|\*[^*\n]+\*|_[^_\n]+_)/gi
   const nodes: ReactNode[] = []
   let lastIndex = 0
 
