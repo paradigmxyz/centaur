@@ -15,6 +15,8 @@ import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCaption, TableCell, TableRow } from "@/components/ui/table";
 import { errorMessage } from "@/lib/api";
 import { useSubmit } from "@/lib/use-submit";
+import { TeamBadge } from "@/features/teams/sections/TeamBadge";
+import { UserTeamsPicker } from "@/features/teams/sections/UserTeamsPicker";
 
 import { runUserAction, useUsers, type ConsoleUser, type UserAction } from "../api";
 
@@ -99,6 +101,20 @@ function UsersPage() {
       className: "whitespace-nowrap text-muted-foreground",
       cell: (user) => (user.admin ? "admin" : "operator"),
     },
+    {
+      id: "teams",
+      header: "Teams",
+      cell: (user) =>
+        user.teams.length === 0 ? (
+          <span className="text-xs text-muted-foreground">None</span>
+        ) : (
+          <div className="flex flex-wrap gap-1">
+            {user.teams.map((team) => (
+              <TeamBadge key={team.id} team={team} />
+            ))}
+          </div>
+        ),
+    },
     { id: "idps", header: "IdPs", cell: (user) => <IdpChips user={user} /> },
     {
       id: "actions",
@@ -106,6 +122,7 @@ function UsersPage() {
       className: "whitespace-nowrap",
       cell: (user) => (
         <div className="flex items-center justify-end gap-2">
+          {user.status === "active" && <UserTeamsPicker user={user} />}
           {user.admin && !user.current && (
             <ConfirmDialog
               title={`Make ${user.email} a user?`}
@@ -150,7 +167,7 @@ function UsersPage() {
   return (
     <>
       <ControlTabs />
-      <PageHeader title="Users" subtitle="Operator accounts. Approve pending sign-ins, change roles, or disable access." />
+      <PageHeader title="Users" subtitle="Operator accounts. Approve pending sign-ins, change roles, assign teams, or disable access." />
 
       {users.isError && <ErrorAlert>{errorMessage(users.error)}</ErrorAlert>}
 

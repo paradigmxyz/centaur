@@ -191,6 +191,23 @@ async fn console_me(
     } else {
         false
     };
+    let teams = if admin {
+        true
+    } else if active {
+        match state.console_session_db() {
+            Ok(pool) => {
+                centaur_console_db::areas::teams::has_membership(&pool, user.id)
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(error = %error, user_id = user.id, "failed to check team membership");
+                        false
+                    })
+            }
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     let body = json!({
         "data": {
             "user": {
@@ -211,6 +228,7 @@ async fn console_me(
                 "principals": admin,
                 "bots": bots,
                 "roles": admin,
+                "teams": teams,
                 "secrets": admin,
                 "credentials": admin,
                 "oauth_apps": admin,

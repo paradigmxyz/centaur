@@ -8,14 +8,28 @@ pub(crate) mod bots;
 pub(crate) mod oauth;
 pub(crate) mod principals;
 pub(crate) mod secrets;
+pub(crate) mod teams;
 
 use axum::Router;
 
-use crate::{AppState, console::guard::GuardedRoutes};
+use crate::{
+    AppState,
+    console::{guard::GuardedRoutes, http::ConsoleError},
+};
+
+fn pool(state: &AppState) -> Result<sqlx::PgPool, ConsoleError> {
+    state.console_session_db().map_err(|_| {
+        ConsoleError::new(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "the console database is not configured",
+        )
+    })
+}
 
 pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = principals::console(routes);
     let routes = bots::console(routes);
+    let routes = teams::console(routes);
     let routes = secrets::console(routes);
     let routes = oauth::console(routes);
     let routes = admin::console(routes);

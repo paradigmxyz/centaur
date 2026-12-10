@@ -11,7 +11,7 @@ use centaur_console_db::areas::admin::{
     RoleRow, SYSTEM_PROMPT_MAX_BYTES, SystemSettingValues, existing_role_ids, roles,
     system_setting, write_system_settings,
 };
-use centaur_console_db::model::{ConsoleModel, Role as RoleModel};
+use centaur_console_db::model::{ConsoleModel, Role as RoleModel, Team};
 use centaur_console_db::validation::{ValidateFields, rules};
 use centaur_session_sqlx::PgSessionStore;
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,7 @@ struct SettingsRole {
     foreign_id: Option<String>,
     name: Option<String>,
     assign_by_default: bool,
+    team_id: Option<String>,
 }
 
 impl From<&RoleRow> for SettingsRole {
@@ -116,6 +117,7 @@ impl From<&RoleRow> for SettingsRole {
             foreign_id: role.foreign_id.clone(),
             name: role.name.clone(),
             assign_by_default: role.assign_by_default,
+            team_id: role.team_id.map(Team::oid),
         }
     }
 }

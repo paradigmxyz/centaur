@@ -7,7 +7,7 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 
 use super::read::{load_principal_view, load_role_view, principal_roles, role_payload};
-use super::request::{PermissionWrite, PrincipalWrite, RoleWrite};
+use super::request::{ConsoleRoleWrite, PermissionWrite, PrincipalWrite, RoleWrite};
 use super::{
     PERMISSION_ATTRIBUTES, PRINCIPAL_COLUMNS, PRINCIPAL_RESERVED_PREFIX, PermissionPayload,
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
@@ -701,14 +701,38 @@ async fn persist_role(
     mut draft: RoleDraft,
     write: &RoleWrite,
     was_new: bool,
+    team: Option<&Option<String>>,
 ) -> Result<RoleRow> {
     draft.apply(write);
     validate_role(conn, &draft).await?;
-    let row = if was_new {
+    let mut row = if was_new {
         insert_role(conn, &draft).await?
     } else {
         update_role(conn, &draft).await?
     };
+    if let Some(team) = team {
+        let team_id = match team {
+            Some(oid) => Some(crate::areas::teams::resolve_team(conn, oid).await?),
+            None => None,
+        };
+        let sql = format!("UPDATE roles SET team_id = $1 WHERE id = $2 RETURNING {ROLE_COLUMNS}");
+        row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(team_id)
+            .bind(row.id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(|error| {
+                if error.as_database_error().and_then(|err| err.constraint())
+                    == Some("roles_team_not_default")
+                {
+                    let mut errors = crate::FieldErrors::new();
+                    errors.add("team_id", "default roles cannot belong to a team");
+                    PrincipalError::Validation(errors)
+                } else {
+                    error.into()
+                }
+            })?;
+    }
     if let Some(permissions) = &write.slack_channel_permissions {
         replace_permissions_in_tx(
             conn,
@@ -726,9 +750,26 @@ pub async fn create_role(
     write: &RoleWrite,
     created_by: i64,
 ) -> Result<super::RoleView> {
+    create_role_with_team(pool, write, created_by, None).await
+}
+
+pub async fn create_console_role(
+    pool: &PgPool,
+    write: &ConsoleRoleWrite,
+    created_by: i64,
+) -> Result<super::RoleView> {
+    create_role_with_team(pool, &write.role, created_by, write.team_id.as_ref()).await
+}
+
+async fn create_role_with_team(
+    pool: &PgPool,
+    write: &RoleWrite,
+    created_by: i64,
+    team: Option<&Option<String>>,
+) -> Result<super::RoleView> {
     let draft = RoleDraft::new(write.foreign_id.clone(), created_by);
     let mut tx = pool.begin().await?;
-    let row = persist_role(&mut tx, draft, write, true).await?;
+    let row = persist_role(&mut tx, draft, write, true, team).await?;
     tx.commit().await?;
     load_role_view(pool, row.id)
         .await?
@@ -741,10 +782,10 @@ pub async fn upsert_role(
     write: &RoleWrite,
     created_by: i64,
 ) -> Result<(super::RoleView, bool)> {
-    let (row, was_new) = match upsert_role_once(pool, identifier, write, created_by).await {
+    let (row, was_new) = match upsert_role_once(pool, identifier, write, created_by, None).await {
         // As for principals: the loser of a first-insert race retries once.
         Err(error) if lost_insert_race(&error, identifier, ROLE_RESERVED_PREFIX) => {
-            upsert_role_once(pool, identifier, write, created_by).await?
+            upsert_role_once(pool, identifier, write, created_by, None).await?
         }
         result => result?,
     };
@@ -774,11 +815,31 @@ fn lost_insert_race(error: &PrincipalError, identifier: &str, reserved_prefix: &
     }
 }
 
+pub async fn update_console_role(
+    pool: &PgPool,
+    id: i64,
+    write: &ConsoleRoleWrite,
+    actor: i64,
+) -> Result<super::RoleView> {
+    let (row, _) = upsert_role_once(
+        pool,
+        &model::Role::oid(id),
+        &write.role,
+        actor,
+        write.team_id.as_ref(),
+    )
+    .await?;
+    load_role_view(pool, row.id)
+        .await?
+        .ok_or_else(|| model::Role::not_found().into())
+}
+
 async fn upsert_role_once(
     pool: &PgPool,
     identifier: &str,
     write: &RoleWrite,
     created_by: i64,
+    team: Option<&Option<String>>,
 ) -> Result<(RoleRow, bool)> {
     let mut tx = pool.begin().await?;
     let (draft, was_new) = if identifier.starts_with(ROLE_RESERVED_PREFIX) {
@@ -795,7 +856,7 @@ async fn upsert_role_once(
             ),
         }
     };
-    let row = persist_role(&mut tx, draft, write, was_new).await?;
+    let row = persist_role(&mut tx, draft, write, was_new, team).await?;
     tx.commit().await?;
     Ok((row, was_new))
 }

@@ -1,8 +1,9 @@
-// Role changes also refresh cached principal pages, which show role names,
-// inherited Slack permissions, and effective grants.
+// Role changes also refresh cached principal and team pages, which show role
+// names, inherited Slack permissions, effective grants, and team role lists.
 import { keepPreviousData, useQuery, useSuspenseQuery, type QueryClient } from "@tanstack/react-query";
 
 import type { SlackChannelPermissionRow } from "@/components/slack-channel-permissions-editor";
+import type { TeamSummary } from "@/features/teams/api";
 import { api, type DataEnvelope, type ListEnvelope } from "@/lib/api";
 import { createQueryKeys, sharedKeys } from "@/lib/query-keys";
 import { grantKey, type GrantableSummary } from "@/lib/secret-kinds";
@@ -12,15 +13,18 @@ export const roleKeys = createQueryKeys("roles");
 /** Root of the shared secrets-list keys (grant picker, assignable count). */
 const SECRETS_ROOT = sharedKeys.secrets().slice(0, 1);
 
-/** Root key of the principals slice, whose pages embed role data. */
+/** Root keys of sibling features that embed or list role records. */
 const PRINCIPALS_ROOT = ["principals"] as const;
+const TEAMS_ROOT = ["teams"] as const;
 
 export interface Role {
   id: string;
+  team: TeamSummary | null;
   foreign_id: string | null;
   name: string | null;
   labels: Record<string, string>;
   slack_channel_permissions: SlackChannelPermissionRow[];
+  assign_by_default: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -34,8 +38,9 @@ export interface RoleGrant {
 
 export interface RoleFormData {
   foreign_id?: string | null;
-  name: string;
-  labels: Record<string, string>;
+  name?: string | null;
+  labels?: Record<string, string>;
+  team_id?: string | null;
 }
 
 const base = "/api/v1/console/roles";
@@ -70,37 +75,42 @@ export function useRoleGrants(id: string, page: number) {
 }
 
 /** How many secrets can still be granted to the role (all kinds, excluding existing grants). */
-export function useAssignableSecretCount(id: string) {
+export function useAssignableSecretCount(id: string, enabled = true) {
   const params = { exclude_grantee: `role:${id}`, limit: 1 };
   return useQuery({
     queryKey: sharedKeys.secrets(params),
     queryFn: ({ signal }) => api.get<ListEnvelope<GrantableSummary>>("/api/v1/console/secrets", params, signal),
     select: (body) => body.meta.total,
+    enabled,
   });
 }
 
-/** Refreshes one role and cached principal pages (which embed role data). */
+/** Refreshes one role and sibling views that embed role data. */
 function refreshRole(queryClient: QueryClient, id: string) {
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: roleKeys.detail(id) }),
+    queryClient.invalidateQueries({ queryKey: roleKeys.lists() }),
     queryClient.invalidateQueries({ queryKey: PRINCIPALS_ROOT }),
+    queryClient.invalidateQueries({ queryKey: TEAMS_ROOT }),
   ]);
 }
 
-/** Grant changes also change which secrets the picker may offer. */
 function refreshRoleGrants(queryClient: QueryClient, id: string) {
   return Promise.all([refreshRole(queryClient, id), queryClient.invalidateQueries({ queryKey: SECRETS_ROOT })]);
 }
 
 export async function createRole(queryClient: QueryClient, data: RoleFormData) {
   const body = await api.post<DataEnvelope<Role>>(base, { data });
-  await queryClient.invalidateQueries({ queryKey: roleKeys.lists() });
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: roleKeys.lists() }),
+    queryClient.invalidateQueries({ queryKey: TEAMS_ROOT }),
+  ]);
   return body;
 }
 
 export async function updateRole(queryClient: QueryClient, id: string, data: RoleFormData) {
   const body = await api.patch<DataEnvelope<Role>>(`${base}/${id}`, { data });
-  await Promise.all([refreshRole(queryClient, id), queryClient.invalidateQueries({ queryKey: roleKeys.lists() })]);
+  await refreshRole(queryClient, id);
   return body;
 }
 

@@ -2,13 +2,14 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use time::PrimitiveDateTime;
 
 use super::{
     PERMISSION_COLUMNS, PrincipalRow, ROLE_COLUMNS, Result, RoleRow, like_pattern,
     merge_permissions, role_summary,
 };
+use crate::areas::teams::{RoleTeamSummary, role_is_visible, team_summary};
 use crate::model::{self, ConsoleModel};
 
 /// A principal with the permissions and roles every payload needs.
@@ -25,6 +26,7 @@ pub struct PrincipalView {
 #[derive(Clone, Debug)]
 pub struct RoleView {
     pub row: RoleRow,
+    pub team: Option<RoleTeamSummary>,
     pub permissions: Vec<super::PermissionRow>,
 }
 
@@ -57,14 +59,14 @@ pub async fn find_role_by_oid(pool: &PgPool, oid: &str) -> Result<RoleView> {
     let row = model::find_by_oid::<model::Role, RoleRow, _>(pool, oid)
         .await?
         .ok_or_else(model::Role::not_found)?;
-    role_view_for(pool, row).await
+    role_view_for(&mut *pool.acquire().await?, row).await
 }
 
 pub async fn find_role_by_foreign_id(pool: &PgPool, foreign_id: &str) -> Result<RoleView> {
     let row = model::find_by_foreign_id::<model::Role, RoleRow, _>(pool, foreign_id)
         .await?
         .ok_or_else(model::Role::not_found)?;
-    role_view_for(pool, row).await
+    role_view_for(&mut *pool.acquire().await?, row).await
 }
 
 pub async fn load_principal_view(pool: &PgPool, id: i64) -> Result<Option<PrincipalView>> {
@@ -78,7 +80,9 @@ pub async fn load_role_view(pool: &PgPool, id: i64) -> Result<Option<RoleView>> 
     let Some(row) = model::find_by_id::<model::Role, RoleRow, _>(pool, id).await? else {
         return Ok(None);
     };
-    role_view_for(pool, row).await.map(Some)
+    role_view_for(&mut *pool.acquire().await?, row)
+        .await
+        .map(Some)
 }
 
 async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<PrincipalView> {
@@ -104,15 +108,37 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
     })
 }
 
-async fn role_view_for(pool: &PgPool, row: RoleRow) -> Result<RoleView> {
+/// Authorizes and loads a Console role from one consistent snapshot.
+pub async fn show_console_role(pool: &PgPool, id: i64, viewer_id: Option<i64>) -> Result<RoleView> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    if !role_is_visible(&mut *tx, id, viewer_id).await? {
+        return Err(model::Role::not_found().into());
+    }
+    let row = model::find_by_id::<model::Role, RoleRow, _>(&mut *tx, id)
+        .await?
+        .ok_or_else(model::Role::not_found)?;
+    let view = role_view_for(&mut tx, row).await?;
+    tx.commit().await?;
+    Ok(view)
+}
+
+async fn role_view_for(conn: &mut PgConnection, row: RoleRow) -> Result<RoleView> {
     let permissions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
          WHERE role_id = $1 ORDER BY channel_id, id"
     )))
     .bind(row.id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await?;
-    Ok(RoleView { row, permissions })
+    let team = team_summary(&mut *conn, row.team_id).await?;
+    Ok(RoleView {
+        row,
+        team,
+        permissions,
+    })
 }
 
 pub(crate) async fn direct_permissions(
@@ -234,6 +260,7 @@ pub fn console_principal_payload(view: &PrincipalView) -> ConsolePrincipalPayloa
 #[derive(Clone, Debug, Serialize)]
 pub struct RolePayload {
     pub id: String,
+    pub team: Option<RoleTeamSummary>,
     pub foreign_id: Option<String>,
     pub name: Option<String>,
     pub labels: Value,
@@ -247,6 +274,7 @@ pub struct RolePayload {
 pub fn role_payload(view: &RoleView) -> RolePayload {
     RolePayload {
         id: model::Role::oid(view.row.id),
+        team: view.team.clone(),
         foreign_id: view.row.foreign_id.clone(),
         name: view.row.name.clone(),
         labels: view.row.labels.clone(),

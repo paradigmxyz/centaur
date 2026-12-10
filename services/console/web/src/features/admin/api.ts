@@ -23,6 +23,8 @@ export interface ConsoleUser {
   admin: boolean;
   current: boolean;
   identity_providers: string[];
+  /** Teams the user is a member of. */
+  teams: { id: string; slug: string; name: string }[];
   approved_at: string | null;
   approved_by: { id: string; email: string } | null;
   created_at: string;
@@ -194,6 +196,7 @@ export interface SettingsRole {
   foreign_id: string | null;
   name: string | null;
   assign_by_default: boolean;
+  team_id: string | null;
 }
 
 export interface SystemSettings {

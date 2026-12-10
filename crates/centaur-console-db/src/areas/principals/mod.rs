@@ -26,16 +26,18 @@ pub use read::{
     SlackChannelOption, SlackChannelOptionPayload, console_principal_payload,
     find_principal_by_foreign_id, find_principal_by_oid, find_role_by_foreign_id, find_role_by_oid,
     load_principal_view, load_role_view, permission_channel_ids, principal_payload,
-    principal_roles, role_payload, slack_catalog_configured, slack_catalog_error,
-    slack_channel_option, slack_channels,
+    principal_roles, role_payload, show_console_role, slack_catalog_configured,
+    slack_catalog_error, slack_channel_option, slack_channels,
 };
+pub(crate) use request::present;
 pub use request::{
-    AssignRole, GrantWrite, PermissionSetWrite, PermissionWrite, PrincipalWrite, RoleWrite,
+    AssignRole, ConsoleRoleWrite, GrantWrite, PermissionSetWrite, PermissionWrite, PrincipalWrite,
+    RoleWrite,
 };
 pub use write::{
-    assign_role, create_principal, create_role, delete_principal, delete_role,
+    assign_role, create_console_role, create_principal, create_role, delete_principal, delete_role,
     destroy_slack_channel_permission, principal_roles_payload, remove_role,
-    replace_slack_channel_permissions, upsert_principal, upsert_role,
+    replace_slack_channel_permissions, update_console_role, upsert_principal, upsert_role,
     upsert_slack_channel_permission,
 };
 pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx};
@@ -99,7 +101,7 @@ pub const PRINCIPAL_COLUMNS: &str = "id, foreign_id, name, kind, labels, slack_u
      sandbox_workflows_read_enabled, sandbox_workflows_write_enabled, default_bot_id, \
      sync_config_cache_version, created_by_id, created_at, updated_at";
 
-pub const ROLE_COLUMNS: &str = "id, foreign_id, name, labels, assign_by_default, \
+pub const ROLE_COLUMNS: &str = "id, foreign_id, name, labels, assign_by_default, team_id, \
      created_by_id, created_at, updated_at";
 
 pub(crate) const PERMISSION_COLUMNS: &str = "id, principal_id, role_id, channel_id, \
@@ -167,6 +169,7 @@ pub struct RoleRow {
     pub name: Option<String>,
     pub labels: Value,
     pub assign_by_default: bool,
+    pub team_id: Option<i64>,
     pub created_by_id: i64,
     pub created_at: PrimitiveDateTime,
     pub updated_at: PrimitiveDateTime,

@@ -26,8 +26,18 @@ pub struct UserRow {
     pub approved_by: Option<ApproverRow>,
     /// Identity providers, de-duplicated and sorted.
     pub identity_providers: Vec<String>,
+    /// Teams the user is a member of, by name.
+    pub teams: Vec<UserTeamRow>,
     pub created_at: PrimitiveDateTime,
     pub updated_at: PrimitiveDateTime,
+}
+
+/// A team a user belongs to.
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct UserTeamRow {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,6 +76,7 @@ impl UserRecord {
                 _ => None,
             },
             identity_providers: Vec::new(),
+            teams: Vec::new(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
@@ -93,9 +104,13 @@ pub async fn admin_users(pool: &PgPool, status: Option<&str>) -> Result<Vec<User
         .collect::<Vec<_>>();
     let ids = users.iter().map(|user| user.id).collect::<Vec<_>>();
     let mut providers = identity_providers(pool, &ids).await?;
+    let mut teams = user_teams(pool, &ids).await?;
     for user in &mut users {
         if let Some(providers) = providers.remove(&user.id) {
             user.identity_providers = providers;
+        }
+        if let Some(teams) = teams.remove(&user.id) {
+            user.teams = teams;
         }
     }
     Ok(users)
@@ -121,6 +136,10 @@ pub async fn admin_user(pool: &PgPool, id: i64) -> Result<Option<UserRow>> {
     };
     let mut user = record.into_row();
     user.identity_providers = identity_providers(pool, &[id])
+        .await?
+        .remove(&id)
+        .unwrap_or_default();
+    user.teams = user_teams(pool, &[id])
         .await?
         .remove(&id)
         .unwrap_or_default();
@@ -192,6 +211,33 @@ pub async fn demote_user(pool: &PgPool, id: i64) -> Result<()> {
     .execute(pool)
     .await?;
     Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct UserTeamRecord {
+    user_id: i64,
+    #[sqlx(flatten)]
+    team: UserTeamRow,
+}
+
+/// The teams each user is a member of, ordered by name.
+async fn user_teams(pool: &PgPool, user_ids: &[i64]) -> Result<BTreeMap<i64, Vec<UserTeamRow>>> {
+    if user_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let records: Vec<UserTeamRecord> = sqlx::query_as(
+        "SELECT tm.user_id, t.id, t.slug, t.name FROM team_members tm \
+         JOIN teams t ON t.id = tm.team_id WHERE tm.user_id = ANY($1) \
+         ORDER BY tm.user_id, lower(t.name), t.id",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut teams: BTreeMap<i64, Vec<UserTeamRow>> = BTreeMap::new();
+    for record in records {
+        teams.entry(record.user_id).or_default().push(record.team);
+    }
+    Ok(teams)
 }
 
 #[derive(sqlx::FromRow)]

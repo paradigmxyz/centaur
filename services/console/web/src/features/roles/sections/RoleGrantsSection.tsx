@@ -24,7 +24,7 @@ function secretPath(secret: Pick<GrantableSummary, "kind" | "id">) {
   return `/console/secrets/${secret.kind}/${secret.id}`;
 }
 
-export function RoleGrantsSection({ role }: SectionProps) {
+export function RoleGrantsSection({ role, readOnly = false }: SectionProps & { readOnly?: boolean }) {
   const queryClient = useQueryClient();
   const grantSecret = useSubmit((secret: GrantableSummary) => grantRoleSecret(queryClient, role.id, secret));
   const [page, setPage] = usePageParam("grants_page");
@@ -32,8 +32,8 @@ export function RoleGrantsSection({ role }: SectionProps) {
   const [selected, setSelected] = useState<GrantableSummary | null>(null);
   // The server leaves secrets already granted to the role out of the picker;
   // the form is hidden once nothing is left to grant.
-  const assignable = useAssignableSecretCount(role.id);
-  const showGrantForm = assignable.isError || (assignable.data ?? 0) > 0;
+  const assignable = useAssignableSecretCount(role.id, !readOnly);
+  const showGrantForm = !readOnly && (assignable.isError || (assignable.data ?? 0) > 0);
 
   const grant = async () => {
     if (!selected) {
@@ -49,8 +49,8 @@ export function RoleGrantsSection({ role }: SectionProps) {
     }
   };
 
-  const columns = useMemo<Column<RoleGrant>[]>(
-    () => [
+  const columns = useMemo<Column<RoleGrant>[]>(() => {
+    const baseColumns: Column<RoleGrant>[] = [
       {
         id: "type",
         header: "Type",
@@ -61,11 +61,14 @@ export function RoleGrantsSection({ role }: SectionProps) {
         id: "id",
         header: "ID",
         className: "font-mono text-xs w-32 whitespace-nowrap",
-        cell: (row) => (
-          <AppLink to={secretPath(row.grantable)} className="text-primary hover:underline">
-            {row.grantable.id}
-          </AppLink>
-        ),
+        cell: (row) =>
+          readOnly ? (
+            <span>{row.grantable.id}</span>
+          ) : (
+            <AppLink to={secretPath(row.grantable)} className="text-primary hover:underline">
+              {row.grantable.id}
+            </AppLink>
+          ),
       },
       {
         id: "foreign_id",
@@ -93,7 +96,9 @@ export function RoleGrantsSection({ role }: SectionProps) {
             <span className="text-muted-foreground">unnamed</span>
           ),
       },
-      {
+    ];
+    if (!readOnly) {
+      baseColumns.push({
         id: "actions",
         header: <span className="sr-only">Actions</span>,
         className: "w-28 whitespace-nowrap text-right",
@@ -116,10 +121,10 @@ export function RoleGrantsSection({ role }: SectionProps) {
             }
           />
         ),
-      },
-    ],
-    [queryClient, role.id],
-  );
+      });
+    }
+    return baseColumns;
+  }, [queryClient, readOnly, role.id]);
 
   return (
     <section id="secrets">

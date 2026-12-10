@@ -9,12 +9,14 @@ import principals from "@/features/principals";
 import roles from "@/features/roles";
 import secrets from "@/features/secrets";
 import skills from "@/features/skills";
+import teams from "@/features/teams";
 
 export const features: FeatureModule[] = [
   authPages,
   principals,
   bots,
   roles,
+  teams,
   secrets,
   credentials,
   oauthApps,

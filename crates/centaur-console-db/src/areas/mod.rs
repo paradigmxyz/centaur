@@ -9,3 +9,4 @@ pub mod oauth;
 pub mod principals;
 pub mod reconciliation;
 pub mod secrets;
+pub mod teams;

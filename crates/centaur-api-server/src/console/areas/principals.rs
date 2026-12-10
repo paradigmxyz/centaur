@@ -11,27 +11,29 @@ use std::collections::{BTreeMap, HashMap};
 use axum::{
     Json,
     extract::{Path, Query, RawQuery, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
 use centaur_console_db::{
     ConsoleUser,
     areas::principals::{
-        AssignRole, ConsolePrincipalPayload, EffectiveGrantPayload, GRANT_COLUMNS, GrantPayload,
-        GrantWrite, Grantee, PRINCIPAL_COLUMNS, PermissionSetWrite, PermissionWrite,
-        PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite, ROLE_COLUMNS, RolePayload,
-        RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload, assign_role,
-        console_grant_payload, console_principal_payload,
-        console_show_grant as console_grant_by_oid, create_grant, create_principal, create_role,
-        delete_principal, delete_role, destroy_grant, destroy_slack_channel_permission,
-        effective_grants, find_principal_by_foreign_id, find_principal_by_oid,
-        find_role_by_foreign_id, find_role_by_oid, grant_payload, like_pattern,
-        load_principal_view, load_role_view, permission_channel_ids, principal_payload,
-        principal_roles_payload, replace_slack_channel_permissions, role_payload, show_grant,
-        slack_catalog_error, slack_channel_option, slack_channels, upsert_principal, upsert_role,
+        AssignRole, ConsolePrincipalPayload, ConsoleRoleWrite, EffectiveGrantPayload,
+        GRANT_COLUMNS, GrantPayload, GrantWrite, Grantee, PRINCIPAL_COLUMNS, PermissionSetWrite,
+        PermissionWrite, PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite,
+        ROLE_COLUMNS, RolePayload, RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload,
+        assign_role, console_grant_payload, console_principal_payload,
+        console_show_grant as console_grant_by_oid, create_console_role, create_grant,
+        create_principal, create_role, delete_principal, delete_role, destroy_grant,
+        destroy_slack_channel_permission, effective_grants, find_principal_by_foreign_id,
+        find_principal_by_oid, find_role_by_foreign_id, find_role_by_oid, grant_payload,
+        like_pattern, load_principal_view, load_role_view, permission_channel_ids,
+        principal_payload, principal_roles_payload, replace_slack_channel_permissions,
+        role_payload, show_console_role, show_grant, slack_catalog_error, slack_channel_option,
+        slack_channels, update_console_role, upsert_principal, upsert_role,
         upsert_slack_channel_permission,
     },
+    areas::teams::role_is_visible,
     effective_config,
     model::{self, ConsoleModel},
 };
@@ -40,6 +42,7 @@ use serde_json::Value;
 
 use crate::{
     AppState,
+    auth::Capability::{ConsoleAdmin, ConsoleUser as ConsoleUserAccess},
     console::{
         guard::{BearerUser, GuardedRoutes},
         http::{
@@ -61,7 +64,9 @@ const ROLE_LIST_FROM: &str = "FROM roles \
      WHERE ($1::bigint IS NULL OR roles.id NOT IN \
             (SELECT role_id FROM principal_roles WHERE principal_id = $1)) \
        AND ($2::jsonb IS NULL OR labels @> $2::jsonb) \
-       AND ($3::text IS NULL OR roles.name ILIKE $3 OR roles.foreign_id ILIKE $3)";
+       AND ($3::text IS NULL OR roles.name ILIKE $3 OR roles.foreign_id ILIKE $3) \
+       AND ($4::bigint IS NULL OR EXISTS (\
+            SELECT 1 FROM team_members m WHERE m.team_id = roles.team_id AND m.user_id = $4))";
 const ROLE_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
 
 const GRANT_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
@@ -193,14 +198,28 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
             "/principals/{id}/slack_channel_permissions/{channel_id}",
             delete(console_destroy_principal_permission),
         )
-        .console_admin("/roles", get(console_list_roles).post(console_create_role))
-        .console_admin(
+        .methods(
+            "/roles",
+            get(console_list_roles).post(console_create_role),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::POST, ConsoleAdmin),
+            ],
+        )
+        .methods(
             "/roles/{id}",
             get(console_show_role)
                 .patch(console_update_role)
                 .delete(console_delete_role),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::PATCH, ConsoleAdmin),
+                (Method::DELETE, ConsoleAdmin),
+            ],
         )
-        .console_admin("/roles/{role_id}/grants", get(console_role_grants))
+        .console_user("/roles/{role_id}/grants", get(console_role_grants))
         .console_admin(
             "/roles/{id}/slack_channel_permissions",
             put(console_replace_role_permissions),
@@ -318,7 +337,7 @@ fn role_list_source() -> ListSource {
         format!("SELECT {ROLE_COLUMNS}"),
         ROLE_LIST_FROM,
         ROLE_LIST_ORDER,
-        3,
+        4,
     )
 }
 
@@ -464,7 +483,7 @@ async fn console_principal_grants(
     Path(id): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
-    grantee_grants(&state, GranteeKind::Principal, &id, &raw, true).await
+    grantee_grants(&state, GranteeKind::Principal, &id, &raw, true, None).await
 }
 
 async fn console_effective_grants(
@@ -493,38 +512,65 @@ async fn console_destroy_principal_permission(
 
 // --- console roles ---------------------------------------------------------
 
+#[derive(Serialize)]
+struct ConsoleRolePayload {
+    #[serde(flatten)]
+    role: RolePayload,
+    assign_by_default: bool,
+}
+
+fn console_role_payload(view: &RoleView) -> ConsoleRolePayload {
+    ConsoleRolePayload {
+        role: role_payload(view),
+        assign_by_default: view.row.assign_by_default,
+    }
+}
+
+fn decode_role_id(oid: &str) -> Result<i64, ConsoleError> {
+    Ok(model::Role::decode_oid(oid).ok_or_else(model::Role::not_found)?)
+}
+
+fn viewer(user: &ConsoleUser) -> Option<i64> {
+    (!user.admin).then_some(user.id)
+}
+
 async fn console_list_roles(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Query(raw): Query<HashMap<String, String>>,
     ConsoleQuery(query): ConsoleQuery<RoleListQuery>,
 ) -> Result<Response, ConsoleError> {
-    role_list_response(&state, &raw, &query).await
+    role_list_response(&state, &raw, &query, &user).await
 }
 
 async fn console_create_role(
     State(state): State<AppState>,
     user: ConsoleUser,
-    ConsoleData(write): ConsoleData<RoleWrite>,
+    ConsoleData(write): ConsoleData<ConsoleRoleWrite>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let view = create_role(&pool, &write, user.id).await?;
-    Ok(created_data(role_payload(&view)))
+    let view = create_console_role(&pool, &write, user.id).await?;
+    Ok(created_data(console_role_payload(&view)))
 }
 
 async fn console_update_role(
     State(state): State<AppState>,
     Path(id): Path<String>,
     user: ConsoleUser,
-    ConsoleData(write): ConsoleData<RoleWrite>,
+    ConsoleData(write): ConsoleData<ConsoleRoleWrite>,
 ) -> Result<Response, ConsoleError> {
-    update_role_response(&state, &id, user.id, &write).await
+    let pool = pool(&state)?;
+    let view = update_console_role(&pool, decode_role_id(&id)?, &write, user.id).await?;
+    Ok(json_data(console_role_payload(&view)))
 }
 
 async fn console_show_role(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
-    role_show_response(&state, &id).await
+    let view = show_console_role(&pool(&state)?, decode_role_id(&id)?, viewer(&user)).await?;
+    Ok(json_data(console_role_payload(&view)))
 }
 
 async fn console_delete_role(
@@ -558,10 +604,15 @@ async fn console_destroy_grant(
 
 async fn console_role_grants(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Path(id): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
-    grantee_grants(&state, GranteeKind::Role, &id, &raw, true).await
+    let viewer_id = viewer(&user);
+    if !role_is_visible(&pool(&state)?, decode_role_id(&id)?, viewer_id).await? {
+        return Err(model::Role::not_found().into());
+    }
+    grantee_grants(&state, GranteeKind::Role, &id, &raw, true, viewer_id).await
 }
 
 async fn console_replace_role_permissions(
@@ -776,7 +827,15 @@ async fn bearer_principal_grants(
     Path(principal_id): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
-    grantee_grants(&state, GranteeKind::Principal, &principal_id, &raw, false).await
+    grantee_grants(
+        &state,
+        GranteeKind::Principal,
+        &principal_id,
+        &raw,
+        false,
+        None,
+    )
+    .await
 }
 
 async fn bearer_list_roles(
@@ -841,7 +900,7 @@ async fn bearer_role_grants(
     Path(role_id): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
-    grantee_grants(&state, GranteeKind::Role, &role_id, &raw, false).await
+    grantee_grants(&state, GranteeKind::Role, &role_id, &raw, false, None).await
 }
 
 async fn bearer_create_grant(
@@ -878,7 +937,8 @@ async fn principal_list_response(
     let (rows, total) =
         list_rows::<PrincipalRow, _>(&pool, &params, principal_list_source(false), |arguments| {
             bind(arguments, labels.clone())?;
-            bind(arguments, Option::<String>::None)
+            bind(arguments, Option::<String>::None)?;
+            bind(arguments, Option::<i64>::None)
         })
         .await?;
     let views = principal_views(&pool, &rows).await?;
@@ -928,6 +988,7 @@ async fn role_list_response(
     state: &AppState,
     raw: &HashMap<String, String>,
     query: &RoleListQuery,
+    user: &ConsoleUser,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(state)?;
     let params = ListParams::from_query(raw)?;
@@ -937,8 +998,8 @@ async fn role_list_response(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        Some(value) => Some(find_principal_by_oid(&pool, value).await?.row.id),
-        None => None,
+        Some(value) if user.admin => Some(find_principal_by_oid(&pool, value).await?.row.id),
+        _ => None,
     };
     let labels = label_binding(&params);
     let q = query
@@ -950,11 +1011,18 @@ async fn role_list_response(
     let (rows, total) = list_rows::<RoleRow, _>(&pool, &params, role_list_source(), |arguments| {
         bind(arguments, exclude)?;
         bind(arguments, labels.clone())?;
-        bind(arguments, q.clone())
+        bind(arguments, q.clone())?;
+        bind(arguments, viewer(user))
     })
     .await?;
-    let views = role_views(&pool, &rows).await?;
-    let data: Vec<RolePayload> = views.iter().map(role_payload).collect();
+    let mut data = Vec::with_capacity(rows.len());
+    for row in rows {
+        match show_console_role(&pool, row.id, viewer(user)).await {
+            Ok(view) => data.push(console_role_payload(&view)),
+            Err(centaur_console_db::areas::principals::PrincipalError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(Json(list_response(params.pagination, &data, total)).into_response())
 }
 
@@ -968,7 +1036,8 @@ async fn bearer_role_list_response(
     let (rows, total) = list_rows::<RoleRow, _>(&pool, &params, role_list_source(), |arguments| {
         bind(arguments, Option::<i64>::None)?;
         bind(arguments, labels.clone())?;
-        bind(arguments, Option::<String>::None)
+        bind(arguments, Option::<String>::None)?;
+        bind(arguments, Option::<i64>::None)
     })
     .await?;
     let views = role_views(&pool, &rows).await?;
@@ -1006,6 +1075,7 @@ async fn grantee_grants(
     id: &str,
     raw: &HashMap<String, String>,
     console: bool,
+    viewer_id: Option<i64>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(state)?;
     let pagination = Pagination::from_query(raw)?;
@@ -1017,11 +1087,28 @@ async fn grantee_grants(
         GranteeKind::Principal => find_principal_by_oid(&pool, id).await?.row.id,
         GranteeKind::Role => find_role_by_oid(&pool, id).await?.row.id,
     });
+    let source = if viewer_id.is_some() {
+        ListSource::owned(
+            format!("SELECT {GRANT_COLUMNS}"),
+            "FROM grants WHERE role_id = $1 AND EXISTS (SELECT 1 FROM roles r \
+             JOIN team_members m ON m.team_id = r.team_id WHERE r.id = $1 AND m.user_id = $2)",
+            GRANT_LIST_ORDER,
+            2,
+        )
+    } else {
+        grant_list_source(grantee)
+    };
     let (rows, total) = list_rows::<centaur_console_db::areas::principals::GrantRow, _>(
         &pool,
         &params,
-        grant_list_source(grantee),
-        |arguments| bind(arguments, resolved.id()),
+        source,
+        |arguments| {
+            bind(arguments, resolved.id())?;
+            if let Some(viewer_id) = viewer_id {
+                bind(arguments, viewer_id)?;
+            }
+            Ok(())
+        },
     )
     .await?;
     let mut data: Vec<GrantPayload> = Vec::with_capacity(rows.len());

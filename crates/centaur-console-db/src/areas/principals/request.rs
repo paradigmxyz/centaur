@@ -127,6 +127,15 @@ pub struct RoleWrite {
     pub slack_channel_permissions: Option<Option<Vec<PermissionWrite>>>,
 }
 
+/// Console role writes additionally support assigning or clearing ownership.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ConsoleRoleWrite {
+    #[serde(flatten)]
+    pub role: RoleWrite,
+    #[serde(default, deserialize_with = "present")]
+    pub team_id: Option<Option<String>>,
+}
+
 /// Body of `PUT /principals|roles/:id/slack_channel_permissions`.
 ///
 /// An absent or null list is an empty replacement.
