@@ -447,7 +447,11 @@ function issueCommentMessage(
     metadata: {
       dateSent: event.createdAt ? new Date(event.createdAt) : new Date(),
     },
-    raw: { linearbotIssueComment: true, url: event.url },
+    raw: {
+      linearbotIssueComment: true,
+      url: event.url,
+      ...(event.authorEmail ? { userEmail: event.authorEmail } : {}),
+    },
     text: event.body,
     threadId,
   } as unknown as ChatMessage;
@@ -1620,14 +1624,16 @@ function assignmentInstructionMessage(
   event: IssueAssignmentEvent,
   threadKey: string,
 ): LinearbotApiMessage {
+  const actorName = event.actorName ?? "Linear";
   return {
     attachments: [],
     author: {
-      fullName: "Linear",
+      ...(event.actorEmail ? { email: event.actorEmail } : {}),
+      fullName: actorName,
       isBot: false,
       isMe: false,
-      userId: "linear-assignment",
-      userName: "linear-assignment",
+      userId: event.actorId ?? "linear-assignment",
+      userName: event.actorName ?? "linear-assignment",
     },
     id: `assign-${event.issueId}-${event.updatedAt}`,
     isMention: true,

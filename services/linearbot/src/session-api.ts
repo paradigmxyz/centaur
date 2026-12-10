@@ -117,6 +117,19 @@ function isLinearThreadNotFoundError(error: unknown): boolean {
   );
 }
 
+function extractAuthorEmail(message: Message): string | undefined {
+  const authorEmail = stringValue(
+    (message.author as { email?: unknown }).email,
+  );
+  if (authorEmail) return authorEmail;
+  if (!isJsonObject(message.raw)) return undefined;
+  const comment = isJsonObject(message.raw.comment)
+    ? message.raw.comment
+    : undefined;
+  const user = isJsonObject(comment?.user) ? comment.user : undefined;
+  return stringValue(user?.email) ?? stringValue(message.raw.userEmail);
+}
+
 export async function serializeMessage(
   message: Message,
 ): Promise<LinearbotApiMessage> {
@@ -124,10 +137,12 @@ export async function serializeMessage(
   for (const attachment of message.attachments) {
     attachments.push(await serializeAttachment(attachment));
   }
+  const email = extractAuthorEmail(message);
 
   return {
     attachments,
     author: {
+      ...(email ? { email } : {}),
       fullName: message.author.fullName,
       isBot: message.author.isBot,
       isMe: message.author.isMe,
@@ -753,6 +768,7 @@ function sessionMetadata(
   message: LinearbotApiMessage,
   extra: JsonObject = {},
 ): JsonObject {
+  const email = stringValue(message.author.email);
   return {
     source: "linearbot",
     platform: "linear",
@@ -762,6 +778,7 @@ function sessionMetadata(
     timestamp: message.timestamp,
     user_id: message.author.userId,
     user_name: message.author.userName,
+    ...(email ? { linear_user_email: email } : {}),
     ...extra,
   };
 }

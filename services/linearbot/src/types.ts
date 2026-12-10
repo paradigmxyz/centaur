@@ -14,6 +14,7 @@ export type JsonValue = JsonPrimitive | JsonObject | JsonValue[];
 export type JsonObject = { [key: string]: JsonValue | undefined };
 
 export type LinearbotApiAuthor = {
+  email?: string;
   fullName: string;
   isBot: boolean | "unknown";
   isMe: boolean;

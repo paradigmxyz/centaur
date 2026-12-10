@@ -11,6 +11,7 @@ import { isJsonObject, stringValue } from "./utils";
 
 /** A comment-created webhook, reduced to the fields the forwarder needs. */
 export type IssueCommentEvent = {
+  authorEmail?: string;
   authorId: string;
   authorName: string;
   body: string;
@@ -46,7 +47,9 @@ export function parseIssueCommentWebhook(
   const user = isJsonObject(data.user) ? data.user : undefined;
   const authorId = stringValue(user?.id);
   if (!issueId || !commentId || !authorId || !body.trim()) return null;
+  const authorEmail = stringValue(user?.email);
   return {
+    ...(authorEmail ? { authorEmail } : {}),
     authorId,
     authorName: stringValue(user?.name) ?? "unknown",
     body,
@@ -60,6 +63,13 @@ export function parseIssueCommentWebhook(
 
 /** An issue handed to the bot, reduced to what the assignment turn needs. */
 export type IssueAssignmentEvent = {
+  /**
+   * The Linear user who assigned or delegated the issue (the webhook `actor`),
+   * when present and a user (not an automation/integration).
+   */
+  actorEmail?: string;
+  actorId?: string;
+  actorName?: string;
   issueId: string;
   /** True when the bot is the issue's delegate (vs. plain assignee). */
   delegated: boolean;
@@ -122,7 +132,17 @@ export function parseIssueAssignmentWebhook(
       if (!assigneeChanged && !delegateChanged) return null;
     }
   }
+  const userActor =
+    actor && stringValue(actor.type)?.toLowerCase() === "user"
+      ? actor
+      : undefined;
+  const actorId = stringValue(userActor?.id);
+  const actorName = actorId ? stringValue(userActor?.name) : undefined;
+  const actorEmail = actorId ? stringValue(userActor?.email) : undefined;
   return {
+    ...(actorEmail ? { actorEmail } : {}),
+    ...(actorId ? { actorId } : {}),
+    ...(actorName ? { actorName } : {}),
     issueId,
     delegated: delegatedToBot,
     updatedAt:

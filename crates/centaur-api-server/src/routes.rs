@@ -21,6 +21,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose};
 use centaur_console_db::areas::surface_links::{
     LinkOutcome, VerifiedSurfaceClaim, ensure_verified_surface_link,
+    resolve_verified_linear_requester,
 };
 use centaur_session_core::{ChatDestination, ThreadKey};
 use centaur_session_runtime::{
@@ -942,6 +943,23 @@ async fn execute_session(
             );
         }
     }
+    if let Some((subject, email)) = verified_linear_claim(&caller, &thread_key, metadata.as_ref())
+        && let Some(pool) = state.console_db_optional()
+        && let Some((foreign_id, refresh)) =
+            link_linear_actor(&pool, &thread_key, subject, email).await
+        && let Some(Value::Object(fields)) = metadata.as_mut()
+    {
+        fields.insert(
+            "requester_principal_foreign_id".to_owned(),
+            Value::String(foreign_id),
+        );
+        if refresh {
+            fields.insert(
+                centaur_session_runtime::REFRESH_PROXY_CONFIG.to_owned(),
+                Value::Bool(true),
+            );
+        }
+    }
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
@@ -982,12 +1000,75 @@ fn authenticated_slackbot(caller: &AuthenticatedCaller) -> bool {
     caller.class() == CallerClass::Ingress && caller.identity() == "slackbot"
 }
 
+fn authenticated_linearbot(caller: &AuthenticatedCaller) -> bool {
+    caller.class() == CallerClass::Ingress && caller.identity() == "linearbot"
+}
+
 fn sanitize_slack_evidence(caller: &AuthenticatedCaller, metadata: &mut Option<Value>) {
     if let Some(Value::Object(fields)) = metadata.as_mut() {
         fields.remove(centaur_session_runtime::REFRESH_PROXY_CONFIG);
         if !authenticated_slackbot(caller) {
             fields.remove("slack_user_email");
             fields.remove("slack_home_team_id");
+        }
+        if !authenticated_linearbot(caller) {
+            fields.remove("linear_user_email");
+        }
+    }
+}
+
+fn verified_linear_claim<'a>(
+    caller: &AuthenticatedCaller,
+    thread_key: &ThreadKey,
+    metadata: Option<&'a Value>,
+) -> Option<(&'a str, &'a str)> {
+    if !authenticated_linearbot(caller) || !thread_key.as_str().starts_with("linear:") {
+        return None;
+    }
+    let metadata = metadata?;
+    let subject = metadata
+        .get("user_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let email = metadata
+        .get("linear_user_email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    Some((subject, email))
+}
+
+async fn link_linear_actor(
+    pool: &PgPool,
+    thread_key: &ThreadKey,
+    subject: &str,
+    email: &str,
+) -> Option<(String, bool)> {
+    let domains = crate::console::areas::auth_pages::sso_email_domains();
+    match resolve_verified_linear_requester(pool, subject, email, &domains).await {
+        Ok(resolved) => {
+            let refresh = matches!(
+                resolved.outcome,
+                LinkOutcome::Linked | LinkOutcome::AlreadyLinked { repaired: true }
+            );
+            if resolved.outcome == LinkOutcome::Conflict {
+                tracing::warn!(
+                    thread_key = %thread_key,
+                    "Linear actor conflicts with an existing Console identity"
+                );
+            }
+            resolved
+                .principal
+                .map(|principal| (principal.foreign_id, refresh))
+        }
+        Err(error) => {
+            tracing::warn!(
+                thread_key = %thread_key,
+                %error,
+                "failed to link Linear actor; proceeding without requester"
+            );
+            None
         }
     }
 }
@@ -1511,6 +1592,56 @@ mod session_authorization_tests {
         let mut mismatched = metadata;
         mismatched["slack_home_team_id"] = json!("T000000002");
         assert!(verified_surface_claim(&caller, &thread, Some(&mismatched)).is_none());
+    }
+
+    #[test]
+    fn linear_surface_claim_requires_authenticated_linear_ingress() {
+        use super::{
+            AuthenticatedCaller, ThreadKey, sanitize_slack_evidence, verified_linear_claim,
+        };
+
+        let linear_thread = ThreadKey::parse("linear:issue-1:s:sess-1").unwrap();
+        let slack_thread = ThreadKey::parse("slack:T000000001:C000000001:1.0").unwrap();
+        let metadata = json!({
+            "user_id": "38fc13f9-5b16-4351-b081-598d361449d8",
+            "linear_user_email": "person@example.com",
+            "refresh_proxy_config": true
+        });
+        let linearbot = AuthenticatedCaller::new(CallerClass::Ingress, "linearbot", [], None, None);
+        assert_eq!(
+            verified_linear_claim(&linearbot, &linear_thread, Some(&metadata)),
+            Some(("38fc13f9-5b16-4351-b081-598d361449d8", "person@example.com"))
+        );
+        assert!(verified_linear_claim(&linearbot, &slack_thread, Some(&metadata)).is_none());
+
+        let mut linearbot_sanitized = Some(metadata.clone());
+        sanitize_slack_evidence(&linearbot, &mut linearbot_sanitized);
+        assert_eq!(
+            linearbot_sanitized.as_ref().and_then(|m| m.get("linear_user_email")),
+            Some(&json!("person@example.com"))
+        );
+        assert!(
+            linearbot_sanitized
+                .as_ref()
+                .and_then(|m| m.get("refresh_proxy_config"))
+                .is_none()
+        );
+
+        for (class, identity) in [
+            (CallerClass::Ingress, "slackbot"),
+            (CallerClass::Admin, "linearbot"),
+            (CallerClass::Console, "console"),
+            (CallerClass::Principal, "workflow"),
+            (CallerClass::ApiClient, "client"),
+        ] {
+            let caller = AuthenticatedCaller::new(class, identity, [], None, None);
+            assert!(verified_linear_claim(&caller, &linear_thread, Some(&metadata)).is_none());
+            let mut sanitized = Some(metadata.clone());
+            sanitize_slack_evidence(&caller, &mut sanitized);
+            let sanitized = sanitized.unwrap();
+            assert!(sanitized.get("linear_user_email").is_none());
+            assert!(sanitized.get("refresh_proxy_config").is_none());
+        }
     }
 
     #[test]
