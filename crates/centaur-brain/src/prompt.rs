@@ -34,14 +34,26 @@ pub fn custom(prompt: Option<&str>) -> Option<String> {
 }
 
 /// The instructions for a thread.
-pub fn compose(custom: Option<&str>, hands: bool) -> String {
+pub fn compose(custom: Option<&str>, hands: bool, as_of: Option<&str>) -> String {
     let base = base(hands);
+    let cutoff = as_of.map(|as_of| {
+        format!(
+            "[Point-in-time cutoff]\n\
+             This session is pinned to {as_of}. Treat {as_of} as the current date/time, \
+             ignore any later date reported by the harness environment, and do not rely on \
+             knowledge of events after {as_of}. Available connectors are restricted to data \
+             before {as_of}."
+        )
+    });
     let mut parts = vec![
         base.as_str(),
         centaur_codemode_protocol::tools::INSTRUCTIONS,
     ];
     if hands {
         parts.push(crate::hands::INSTRUCTIONS);
+    }
+    if let Some(cutoff) = cutoff.as_deref() {
+        parts.push(cutoff);
     }
     if let Some(custom) = custom {
         parts.push(custom);
@@ -60,7 +72,7 @@ mod tests {
         }
         assert_eq!(custom(Some("  Be terse.\n")), Some("Be terse.".to_owned()));
         assert_eq!(
-            compose(None, false),
+            compose(None, false, None),
             format!(
                 "{}\n\n---\n\n{}",
                 base(false),
@@ -71,7 +83,7 @@ mod tests {
 
     #[test]
     fn the_custom_prompt_follows_the_base_and_the_tools() {
-        let composed = compose(Some("Be terse."), false);
+        let composed = compose(Some("Be terse."), false, None);
         let base = composed.find("[Identity]").unwrap();
         let connectors = composed.find("[Connectors]").unwrap();
         let tools = composed
@@ -84,14 +96,14 @@ mod tests {
 
     #[test]
     fn hands_instructions_follow_the_tools_and_precede_the_custom_prompt() {
-        let composed = compose(Some("Be terse."), true);
+        let composed = compose(Some("Be terse."), true, None);
         let tools = composed
             .find(centaur_codemode_protocol::tools::INSTRUCTIONS)
             .unwrap();
         let hands = composed.find(crate::hands::INSTRUCTIONS).unwrap();
         let custom = composed.find("Be terse.").unwrap();
         assert!(tools < hands && hands < custom);
-        assert!(!compose(None, false).contains(crate::hands::INSTRUCTIONS));
+        assert!(!compose(None, false, None).contains(crate::hands::INSTRUCTIONS));
     }
 
     /// The base prompt says the model has no machine unless hands are on, and
@@ -99,10 +111,18 @@ mod tests {
     #[test]
     fn the_workspace_line_follows_hands() {
         assert!(!BASE.contains(NO_WORKSPACE) && BASE.contains("{workspace}"));
-        let without = compose(None, false);
+        let without = compose(None, false, None);
         assert!(without.contains(NO_WORKSPACE) && !without.contains("[Hands]"));
-        let with = compose(None, true);
+        let with = compose(None, true, None);
         assert!(with.contains(HAND_WORKSPACE) && with.contains("[Hands]"));
         assert!(!with.contains("{workspace}") && !with.contains(NO_WORKSPACE));
+    }
+
+    #[test]
+    fn as_of_cutoff_appears_in_composed_prompt() {
+        let composed = compose(Some("Be terse."), false, Some("2025-06-15T00:00:00Z"));
+        assert!(composed.contains("[Point-in-time cutoff]"));
+        assert!(composed.contains("2025-06-15T00:00:00Z"));
+        assert!(!compose(None, false, None).contains("[Point-in-time cutoff]"));
     }
 }
