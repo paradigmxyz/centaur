@@ -6,14 +6,6 @@ import type { Ctx } from "../centaur";
 
 const DEFAULT_CENTAUR_API = "http://api:8000";
 
-export type WatchSignalKind =
-  | "ci_failed"
-  | "ci_passed"
-  | "review_submitted"
-  | "comment"
-  | "pr_closed"
-  | "fallback";
-
 export type WatchStatus = "active" | "paused" | "released" | "expired";
 
 /** A durable session watch subscription. */
@@ -26,7 +18,9 @@ export interface SessionWatch {
   requester_id: string | null;
   status: WatchStatus;
   head_sha: string | null;
-  pending_kinds: WatchSignalKind[];
+  /** Pending namespaced `<source>.<event>` signal tokens (e.g. `github.ci_failed`, `watch.fallback`). */
+  pending_kinds: string[];
+  expire_on_dispatch: boolean;
   not_before: string | null;
   fallback_at: string;
   expires_at: string;

@@ -4,7 +4,7 @@
 use std::{collections::BTreeSet, fmt, str::FromStr};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -16,6 +16,10 @@ pub const MIN_TTL_SECS: i64 = 60;
 pub const MAX_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 /// Default fallback reconciliation interval (15 minutes).
 pub const DEFAULT_FALLBACK_SECS: i64 = 15 * 60;
+/// Default coalescing debounce window for non-terminal wake signals (10 seconds).
+pub const DEFAULT_DEBOUNCE_SECS: i64 = 10;
+/// Maximum allowed coalescing debounce window for an inbound signal (5 minutes).
+pub const MAX_DEBOUNCE_SECS: i64 = 300;
 /// Default worker lease duration while preparing/submitting a dispatch (60 seconds).
 pub const DEFAULT_DISPATCH_LEASE_SECS: i64 = 60;
 /// Default retry delay when the target session is already running another turn.
@@ -47,41 +51,63 @@ pub enum WatchError {
     Database(#[from] sqlx::Error),
 }
 
-/// Closed vocabulary of wake signal kinds stored in `watch.session_watches.pending_kinds`
-/// and `watch.watch_dispatches.kinds`.
+/// Validated, namespaced signal kind token (`<source>.<event>`), e.g.
+/// `github.ci_failed`, `github.pr_closed`, `linear.state_changed`, `watch.fallback`.
 ///
-/// Keeping this strictly enum-valued ensures untrusted webhook bodies can never
-/// inject arbitrary text into woken session prompts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SignalKind {
-    CiFailed,
-    CiPassed,
-    ReviewSubmitted,
-    Comment,
-    PrClosed,
-    Fallback,
-}
+/// Enforcing a strict ASCII identifier grammar prevents untrusted webhook bodies
+/// from injecting arbitrary text into woken session prompts while letting new
+/// signal sources add events in their own namespace without modifying `centaur-watch`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SignalKind(String);
 
 impl SignalKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::CiFailed => "ci_failed",
-            Self::CiPassed => "ci_passed",
-            Self::ReviewSubmitted => "review_submitted",
-            Self::Comment => "comment",
-            Self::PrClosed => "pr_closed",
-            Self::Fallback => "fallback",
-        }
+    /// Built-in signal emitted when a watch's fallback reconciliation timer fires.
+    pub const FALLBACK: &'static str = "watch.fallback";
+
+    pub fn fallback() -> Self {
+        Self(Self::FALLBACK.to_owned())
     }
 
-    /// Coalescing debounce window in seconds before preparing a wake dispatch.
-    pub const fn debounce_secs(self) -> i64 {
-        match self {
-            Self::CiFailed | Self::CiPassed => 30,
-            Self::ReviewSubmitted | Self::Comment => 5,
-            Self::PrClosed | Self::Fallback => 0,
+    /// Parses and canonicalizes a `<namespace>.<event>` signal kind token.
+    pub fn parse(raw: &str) -> Result<Self, WatchError> {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        let Some((namespace, event)) = trimmed.split_once('.') else {
+            return Err(WatchError::InvalidSignal(
+                "signal kind must be namespaced as '<source>.<event>'".into(),
+            ));
+        };
+        if namespace.is_empty()
+            || namespace.len() > 32
+            || !is_identifier_start(namespace.as_bytes()[0])
+            || !namespace.bytes().all(is_namespace_char)
+        {
+            return Err(WatchError::InvalidSignal(
+                "signal kind namespace must match [a-z][a-z0-9_-]{0,31}".into(),
+            ));
         }
+        if event.is_empty()
+            || event.len() > 64
+            || !is_identifier_start(event.as_bytes()[0])
+            || event.ends_with('.')
+            || event.contains("..")
+            || !event.bytes().all(is_event_char)
+        {
+            return Err(WatchError::InvalidSignal(
+                "signal kind event must match [a-z][a-z0-9_.-]{0,63} without empty segments"
+                    .into(),
+            ));
+        }
+        Ok(Self(trimmed))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SignalKind {
+    fn as_ref(&self) -> &str {
+        self.as_str()
     }
 }
 
@@ -95,46 +121,20 @@ impl FromStr for SignalKind {
     type Err = WatchError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "ci_failed" => Ok(Self::CiFailed),
-            "ci_passed" => Ok(Self::CiPassed),
-            "review_submitted" => Ok(Self::ReviewSubmitted),
-            "comment" => Ok(Self::Comment),
-            "pr_closed" => Ok(Self::PrClosed),
-            "fallback" => Ok(Self::Fallback),
-            other => Err(WatchError::InvalidSignal(format!(
-                "unsupported signal kind '{other}'"
-            ))),
-        }
+        Self::parse(s)
     }
 }
 
-/// Inbound signal kind accepted by `POST /api/internal/watch/signals`.
-///
-/// Includes `PrSync`, which silently updates `head_sha` on matching watches
-/// without scheduling a wake turn (avoiding push self-echo loops while keeping
-/// commit-SHA matching fresh for Buildkite / GitHub `status` webhooks).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InboundSignalKind {
-    PrSync,
-    CiFailed,
-    CiPassed,
-    ReviewSubmitted,
-    Comment,
-    PrClosed,
+impl Serialize for SignalKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
 }
 
-impl InboundSignalKind {
-    pub const fn as_wake_kind(self) -> Option<SignalKind> {
-        match self {
-            Self::PrSync => None,
-            Self::CiFailed => Some(SignalKind::CiFailed),
-            Self::CiPassed => Some(SignalKind::CiPassed),
-            Self::ReviewSubmitted => Some(SignalKind::ReviewSubmitted),
-            Self::Comment => Some(SignalKind::Comment),
-            Self::PrClosed => Some(SignalKind::PrClosed),
-        }
+impl<'de> Deserialize<'de> for SignalKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
     }
 }
 
@@ -225,6 +225,7 @@ pub struct SessionWatch {
     pub status: WatchStatus,
     pub head_sha: Option<String>,
     pub pending_kinds: Vec<SignalKind>,
+    pub expire_on_dispatch: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     pub not_before: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
@@ -248,6 +249,7 @@ pub struct WatchDispatch {
     pub resource_key: String,
     pub role: String,
     pub kinds: Vec<SignalKind>,
+    pub terminal: bool,
     pub prepared_input: Option<serde_json::Value>,
     pub execution_id: Option<String>,
     pub phase: DispatchPhase,
@@ -290,10 +292,15 @@ pub struct PatchWatchInput {
     pub resume: bool,
 }
 
-/// Pointer-only inbound signal relayed by an ingress bot (`githubbot`, etc.).
+fn default_wake() -> bool {
+    true
+}
+
+/// Pointer-only inbound signal relayed by a trusted ingress bot (`githubbot`, etc.).
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboundSignal {
-    pub kind: InboundSignalKind,
+    /// Namespaced signal kind token (e.g. `github.ci_failed`, `linear.comment`).
+    pub kind: SignalKind,
     /// Canonical resource key when known (e.g. `github:pr:org/repo#42`).
     #[serde(default)]
     pub resource_key: Option<String>,
@@ -301,9 +308,35 @@ pub struct InboundSignal {
     /// (such as GitHub `status`) does not include PR numbers.
     #[serde(default)]
     pub repo: Option<String>,
-    /// Commit SHA associated with the event (`pr_sync` updates this; `status` matches by it).
+    /// Commit SHA associated with the event (silent sync updates this; `status` matches by it).
     #[serde(default)]
     pub head_sha: Option<String>,
+    /// Whether this signal should schedule a wake turn. Defaults to `true`.
+    /// Set `false` for silent metadata syncs (e.g. `github.pr_sync` updating `head_sha`).
+    #[serde(default = "default_wake")]
+    pub wake: bool,
+    /// Whether this signal marks a terminal resource state (e.g. `github.pr_closed`)
+    /// that should auto-expire the watch once dispatched.
+    #[serde(default)]
+    pub terminal: bool,
+    /// Coalescing debounce window in seconds (`0..=300`; defaults to `0` when
+    /// `terminal` is true, else `DEFAULT_DEBOUNCE_SECS`).
+    #[serde(default)]
+    pub debounce_seconds: Option<i64>,
+}
+
+impl InboundSignal {
+    /// Effective coalescing debounce window in seconds, clamped to `0..=MAX_DEBOUNCE_SECS`.
+    pub fn effective_debounce_secs(&self) -> i64 {
+        let default = if self.terminal {
+            0
+        } else {
+            DEFAULT_DEBOUNCE_SECS
+        };
+        self.debounce_seconds
+            .unwrap_or(default)
+            .clamp(0, MAX_DEBOUNCE_SECS)
+    }
 }
 
 /// Result of applying an inbound signal against active watches.
@@ -327,7 +360,7 @@ pub trait ResourceAuthorizer: Send + Sync {
 }
 
 /// Default no-op authorizer that relies on principal-scoped watch isolation,
-/// verified session ownership, closed signal enums, and ingress repo filters.
+/// verified session ownership, validated signal tokens, and ingress repo filters.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AllowAllAuthorizer;
 
@@ -453,24 +486,19 @@ pub fn validate_ttl_seconds(ttl_seconds: Option<i64>) -> Result<i64, WatchError>
     Ok(ttl)
 }
 
-/// Deterministic, closed-vocabulary prompt delivered to the woken session.
+/// Deterministic prompt delivered to the woken session.
 ///
-/// Contains only canonical resource key, role, and closed `SignalKind` tokens —
-/// never untrusted webhook payloads, comment text, or build logs.
-pub fn format_wake_prompt(resource_key: &str, role: &str, kinds: &[SignalKind]) -> String {
-    let ordered: BTreeSet<SignalKind> = kinds.iter().copied().collect();
-    let kinds_csv = if ordered.is_empty() {
-        SignalKind::Fallback.as_str().to_string()
-    } else {
-        ordered
-            .iter()
-            .map(|k| k.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    let closed_note = if ordered.contains(&SignalKind::PrClosed) {
-        " The resource is now closed/merged, so this watch has been automatically expired."
+/// Contains only canonical resource key, role, and validated `<source>.<event>`
+/// `SignalKind` tokens — never untrusted webhook payloads, comment text, or logs.
+pub fn format_wake_prompt(
+    resource_key: &str,
+    role: &str,
+    kinds: &[SignalKind],
+    terminal: bool,
+) -> String {
+    let kinds_csv = format_kinds_csv(kinds);
+    let lifecycle_note = if terminal {
+        " The resource reached a terminal state, so this watch has been automatically expired."
     } else {
         " If no further follow-up is needed, release this watch; if you push a new commit, update the watch head_sha."
     };
@@ -478,23 +506,35 @@ pub fn format_wake_prompt(resource_key: &str, role: &str, kinds: &[SignalKind]) 
     format!(
         "[centaur-watch] Signal received for {resource_key} (role: {role}): {kinds_csv}.\n\
          Inspect the current live state of {resource_key} directly with your tools (do not rely on cached state), \
-         take the appropriate next step or update the user concisely.{closed_note}"
+         take the appropriate next step or update the user concisely.{lifecycle_note}"
     )
 }
 
 /// Compact summary recorded in `session_messages.metadata` for transcripts and UI.
 pub fn format_wake_summary(resource_key: &str, role: &str, kinds: &[SignalKind]) -> String {
-    let ordered: BTreeSet<SignalKind> = kinds.iter().copied().collect();
-    let kinds_csv = if ordered.is_empty() {
-        SignalKind::Fallback.as_str().to_string()
-    } else {
-        ordered
-            .iter()
-            .map(|k| k.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    let kinds_csv = format_kinds_csv(kinds);
     format!("Watch wake for {resource_key} ({role}): {kinds_csv}")
+}
+
+fn format_kinds_csv(kinds: &[SignalKind]) -> String {
+    let ordered: BTreeSet<&str> = kinds.iter().map(SignalKind::as_str).collect();
+    if ordered.is_empty() {
+        SignalKind::FALLBACK.to_owned()
+    } else {
+        ordered.into_iter().collect::<Vec<_>>().join(", ")
+    }
+}
+
+fn is_identifier_start(byte: u8) -> bool {
+    byte.is_ascii_lowercase()
+}
+
+fn is_namespace_char(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+}
+
+fn is_event_char(byte: u8) -> bool {
+    is_namespace_char(byte) || byte == b'.'
 }
 
 fn is_slug(value: &str) -> bool {

@@ -36,7 +36,7 @@ describe('createWatchDispatchPoller', () => {
         execution_id: 'exe_1',
         resource_key: 'github:pr:org/repo#42',
         role: 'pr-shepherd',
-        kinds: ['ci_failed']
+        kinds: ['github.ci_failed']
       },
       {
         id: 'wd_2',
@@ -44,7 +44,7 @@ describe('createWatchDispatchPoller', () => {
         execution_id: 'exe_2',
         resource_key: 'github:pr:org/repo#43',
         role: 'reviewer',
-        kinds: ['review_submitted']
+        kinds: ['github.review_submitted']
       }
     ]
 
@@ -85,7 +85,7 @@ describe('createWatchDispatchPoller', () => {
       {
         dispatchId: 'wd_1',
         executionId: 'exe_1',
-        summary: 'Watch wake for github:pr:org/repo#42 (pr-shepherd): ci_failed',
+        summary: 'Watch wake for github:pr:org/repo#42 (pr-shepherd): github.ci_failed',
         threadId: 'slack:C123:111.222'
       }
     ])
@@ -93,7 +93,7 @@ describe('createWatchDispatchPoller', () => {
       {
         dispatchId: 'wd_2',
         executionId: 'exe_2',
-        summary: 'Watch wake for github:pr:org/repo#43 (reviewer): review_submitted',
+        summary: 'Watch wake for github:pr:org/repo#43 (reviewer): github.review_submitted',
         threadId: 'slack:C999:333.444'
       }
     ])
@@ -116,7 +116,7 @@ describe('createWatchDispatchPoller', () => {
                   execution_id: 'exe_defer',
                   resource_key: 'github:pr:org/repo#1',
                   role: 'default',
-                  kinds: ['comment']
+                  kinds: ['github.comment']
                 }
               ]
             }

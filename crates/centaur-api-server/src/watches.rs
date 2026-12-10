@@ -86,7 +86,12 @@ struct FrozenWakeInput {
 
 impl FrozenWakeInput {
     fn build(dispatch: &WatchDispatch) -> Self {
-        let prompt = format_wake_prompt(&dispatch.resource_key, &dispatch.role, &dispatch.kinds);
+        let prompt = format_wake_prompt(
+            &dispatch.resource_key,
+            &dispatch.role,
+            &dispatch.kinds,
+            dispatch.terminal,
+        );
         let summary = format_wake_summary(&dispatch.resource_key, &dispatch.role, &dispatch.kinds);
         let input_line = json!({
             "type": "user",
@@ -849,7 +854,11 @@ mod tests {
             requester_id: Some("42".to_owned()),
             resource_key: "github:pr:org/repo#99".to_owned(),
             role: "pr-shepherd".to_owned(),
-            kinds: vec![SignalKind::Comment, SignalKind::CiFailed],
+            kinds: vec![
+                SignalKind::parse("github.comment").unwrap(),
+                SignalKind::parse("github.ci_failed").unwrap(),
+            ],
+            terminal: false,
             prepared_input: None,
             execution_id: None,
             phase: DispatchPhase::Prepared,
@@ -878,7 +887,7 @@ mod tests {
             line["message"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("ci_failed, comment")
+                .contains("github.ci_failed, github.comment")
         );
     }
 
@@ -892,7 +901,7 @@ mod tests {
             (
                 Method::POST,
                 "/api/internal/watch/signals",
-                r#"{"kind":"ci_failed","resource_key":"github:pr:org/repo#1"}"#,
+                r#"{"kind":"github.ci_failed","resource_key":"github:pr:org/repo#1"}"#,
             ),
             (
                 Method::PUT,
@@ -929,7 +938,7 @@ mod tests {
                     .header(header::AUTHORIZATION, "Bearer slack-key")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        r#"{"kind":"ci_failed","resource_key":"github:pr:org/repo#1"}"#,
+                        r#"{"kind":"github.ci_failed","resource_key":"github:pr:org/repo#1"}"#,
                     ))
                     .unwrap(),
             )

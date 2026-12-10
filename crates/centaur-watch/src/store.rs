@@ -7,16 +7,17 @@ use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use crate::domain::{
-    ClaimWatchInput, DEFAULT_FALLBACK_SECS, DispatchPhase, InboundSignal, InboundSignalKind,
-    PatchWatchInput, SessionWatch, SignalApplyResult, SignalKind, WatchDispatch, WatchError,
-    WatchStatus, normalize_head_sha, normalize_repo, normalize_resource_key, normalize_role,
+    ClaimWatchInput, DEFAULT_FALLBACK_SECS, DispatchPhase, InboundSignal, PatchWatchInput,
+    SessionWatch, SignalApplyResult, SignalKind, WatchDispatch, WatchError, WatchStatus,
+    normalize_head_sha, normalize_repo, normalize_resource_key, normalize_role,
     validate_ttl_seconds,
 };
 
 macro_rules! watch_columns {
     () => {
         "id, principal, resource_key, role, thread_key, requester_id, status, head_sha, \
-         pending_kinds, not_before, fallback_at, expires_at, created_at, updated_at"
+         pending_kinds, expire_on_dispatch, not_before, fallback_at, expires_at, created_at, \
+         updated_at"
     };
 }
 
@@ -70,9 +71,10 @@ impl WatchStore {
         let row = sqlx::query(concat!(
             "INSERT INTO watch.session_watches (
                 id, principal, resource_key, role, thread_key, requester_id,
-                status, head_sha, pending_kinds, not_before, fallback_at, expires_at
+                status, head_sha, pending_kinds, expire_on_dispatch, not_before,
+                fallback_at, expires_at
              )
-             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, '{}', NULL, $8, $9)
+             VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, '{}', false, NULL, $8, $9)
              ON CONFLICT (principal, resource_key, role)
              WHERE status IN ('active', 'paused')
              DO UPDATE SET
@@ -200,6 +202,7 @@ impl WatchStore {
             "UPDATE watch.session_watches
              SET status = 'released',
                  pending_kinds = '{}',
+                 expire_on_dispatch = false,
                  not_before = NULL,
                  updated_at = now()
              WHERE id = $1
@@ -218,28 +221,33 @@ impl WatchStore {
 
     /// Applies an inbound pointer signal against matching active watches.
     ///
-    /// - `InboundSignalKind::PrSync` updates `head_sha` silently without touching
-    ///   `pending_kinds` or `not_before`.
-    /// - Other kinds merge into `pending_kinds` and schedule `not_before` using
-    ///   the kind's debounce window, matching either by canonical `resource_key`
+    /// - When `signal.wake == false` (e.g. `github.pr_sync`), silently updates
+    ///   `head_sha` without touching `pending_kinds`, `expire_on_dispatch`, or `not_before`.
+    /// - When `signal.wake == true`, merges `signal.kind` into `pending_kinds`, ORs
+    ///   `signal.terminal` into `expire_on_dispatch`, and schedules `not_before` using
+    ///   `signal.effective_debounce_secs()`, matching either by canonical `resource_key`
     ///   or by `(repo, head_sha)` for commit-level webhooks such as GitHub `status`.
     pub async fn apply_signal(
         &self,
         signal: &InboundSignal,
     ) -> Result<SignalApplyResult, WatchError> {
-        if signal.kind == InboundSignalKind::PrSync {
+        let head_sha = signal
+            .head_sha
+            .as_deref()
+            .map(normalize_head_sha)
+            .transpose()?;
+
+        if !signal.wake {
             let resource_key = signal
                 .resource_key
                 .as_deref()
                 .ok_or_else(|| {
-                    WatchError::InvalidSignal("pr_sync requires resource_key".into())
+                    WatchError::InvalidSignal("non-waking sync signal requires resource_key".into())
                 })?;
             let resource_key = normalize_resource_key(resource_key)?;
-            let head_sha = signal
-                .head_sha
-                .as_deref()
-                .ok_or_else(|| WatchError::InvalidSignal("pr_sync requires head_sha".into()))?;
-            let head_sha = normalize_head_sha(head_sha)?;
+            let sha = head_sha.ok_or_else(|| {
+                WatchError::InvalidSignal("non-waking sync signal requires head_sha".into())
+            })?;
 
             let result = sqlx::query(
                 "UPDATE watch.session_watches
@@ -248,7 +256,7 @@ impl WatchStore {
                  WHERE status = 'active'
                    AND resource_key = $2",
             )
-            .bind(&head_sha)
+            .bind(&sha)
             .bind(&resource_key)
             .execute(&self.pool)
             .await?;
@@ -258,17 +266,8 @@ impl WatchStore {
             });
         }
 
-        let wake_kind = signal
-            .kind
-            .as_wake_kind()
-            .ok_or_else(|| WatchError::InvalidSignal("signal kind is not wakeable".into()))?;
-        let kind_str = wake_kind.as_str();
-        let debounce_secs = wake_kind.debounce_secs() as f64;
-        let head_sha = signal
-            .head_sha
-            .as_deref()
-            .map(normalize_head_sha)
-            .transpose()?;
+        let kind_str = signal.kind.as_str();
+        let debounce_secs = signal.effective_debounce_secs() as f64;
 
         if let Some(raw_key) = signal.resource_key.as_deref() {
             let resource_key = normalize_resource_key(raw_key)?;
@@ -278,6 +277,7 @@ impl WatchStore {
                          WHEN $1 = ANY(pending_kinds) THEN pending_kinds
                          ELSE array_append(pending_kinds, $1)
                      END,
+                     expire_on_dispatch = expire_on_dispatch OR $5,
                      not_before = LEAST(
                          COALESCE(not_before, now() + make_interval(secs => $2)),
                          now() + make_interval(secs => $2)
@@ -291,6 +291,7 @@ impl WatchStore {
             .bind(debounce_secs)
             .bind(head_sha.as_deref())
             .bind(&resource_key)
+            .bind(signal.terminal)
             .execute(&self.pool)
             .await?;
 
@@ -323,6 +324,7 @@ impl WatchStore {
                      WHEN $1 = ANY(pending_kinds) THEN pending_kinds
                      ELSE array_append(pending_kinds, $1)
                  END,
+                 expire_on_dispatch = expire_on_dispatch OR $5,
                  not_before = LEAST(
                      COALESCE(not_before, now() + make_interval(secs => $2)),
                      now() + make_interval(secs => $2)
@@ -336,6 +338,7 @@ impl WatchStore {
         .bind(debounce_secs)
         .bind(&sha)
         .bind(&prefix)
+        .bind(signal.terminal)
         .execute(&self.pool)
         .await?;
 
@@ -350,6 +353,7 @@ impl WatchStore {
             "UPDATE watch.session_watches w
              SET status = 'expired',
                  pending_kinds = '{}',
+                 expire_on_dispatch = false,
                  not_before = NULL,
                  updated_at = now()
              WHERE w.status IN ('active', 'paused')
@@ -404,23 +408,23 @@ impl WatchStore {
         for row in &rows {
             let watch = watch_from_row(row)?;
             let kinds: Vec<String> = if watch.pending_kinds.is_empty() {
-                vec![SignalKind::Fallback.as_str().to_string()]
+                vec![SignalKind::FALLBACK.to_owned()]
             } else {
                 watch
                     .pending_kinds
                     .iter()
-                    .map(|k| k.as_str().to_string())
+                    .map(|k| k.as_str().to_owned())
                     .collect()
             };
-            let is_closed = watch.pending_kinds.contains(&SignalKind::PrClosed);
+            let is_terminal = watch.expire_on_dispatch;
             let dispatch_id = new_dispatch_id();
 
             sqlx::query(
                 "INSERT INTO watch.watch_dispatches (
                     id, watch_id, thread_key, principal, requester_id,
-                    resource_key, role, kinds, phase, next_try_at
+                    resource_key, role, kinds, terminal, phase, next_try_at
                  )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'prepared', now())",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'prepared', now())",
             )
             .bind(&dispatch_id)
             .bind(&watch.id)
@@ -430,12 +434,14 @@ impl WatchStore {
             .bind(&watch.resource_key)
             .bind(&watch.role)
             .bind(&kinds)
+            .bind(is_terminal)
             .execute(&mut *tx)
             .await?;
 
             sqlx::query(
                 "UPDATE watch.session_watches
                  SET pending_kinds = '{}',
+                     expire_on_dispatch = false,
                      not_before = NULL,
                      fallback_at = now() + make_interval(secs => $2),
                      status = CASE WHEN $3 THEN 'expired' ELSE status END,
@@ -444,7 +450,7 @@ impl WatchStore {
             )
             .bind(&watch.id)
             .bind(fallback_interval)
-            .bind(is_closed)
+            .bind(is_terminal)
             .execute(&mut *tx)
             .await?;
 
@@ -481,10 +487,10 @@ impl WatchStore {
              FROM claimed
              WHERE d.id = claimed.id
              RETURNING d.id, d.watch_id, d.thread_key, d.principal, d.requester_id,
-                       d.resource_key, d.role, d.kinds, d.prepared_input, d.execution_id,
-                       d.phase, d.attempts, d.next_try_at, d.lease_token, d.lease_until,
-                       d.last_error, d.provider_message_id, d.delivery_lease_until,
-                       d.delivered_at, d.created_at, d.updated_at",
+                       d.resource_key, d.role, d.kinds, d.terminal, d.prepared_input,
+                       d.execution_id, d.phase, d.attempts, d.next_try_at, d.lease_token,
+                       d.lease_until, d.last_error, d.provider_message_id,
+                       d.delivery_lease_until, d.delivered_at, d.created_at, d.updated_at",
         )
         .bind(limit)
         .bind(&lease_token)
@@ -728,6 +734,7 @@ impl WatchStore {
             "UPDATE watch.session_watches
              SET status = 'expired',
                  pending_kinds = '{}',
+                 expire_on_dispatch = false,
                  not_before = NULL,
                  updated_at = now()
              WHERE id = $1
@@ -759,7 +766,7 @@ fn watch_from_row(row: &PgRow) -> Result<SessionWatch, WatchError> {
     let pending_raw: Vec<String> = row.try_get("pending_kinds")?;
     let pending_kinds = pending_raw
         .iter()
-        .map(|s| SignalKind::from_str(s))
+        .map(|s| SignalKind::parse(s))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(SessionWatch {
@@ -772,6 +779,7 @@ fn watch_from_row(row: &PgRow) -> Result<SessionWatch, WatchError> {
         status: WatchStatus::from_str(&status_raw)?,
         head_sha: row.try_get("head_sha")?,
         pending_kinds,
+        expire_on_dispatch: row.try_get("expire_on_dispatch")?,
         not_before: row.try_get("not_before")?,
         fallback_at: row.try_get("fallback_at")?,
         expires_at: row.try_get("expires_at")?,
@@ -785,7 +793,7 @@ fn dispatch_from_row(row: &PgRow) -> Result<WatchDispatch, WatchError> {
     let kinds_raw: Vec<String> = row.try_get("kinds")?;
     let kinds = kinds_raw
         .iter()
-        .map(|s| SignalKind::from_str(s))
+        .map(|s| SignalKind::parse(s))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(WatchDispatch {
@@ -797,6 +805,7 @@ fn dispatch_from_row(row: &PgRow) -> Result<WatchDispatch, WatchError> {
         resource_key: row.try_get("resource_key")?,
         role: row.try_get("role")?,
         kinds,
+        terminal: row.try_get("terminal")?,
         prepared_input: row.try_get("prepared_input")?,
         execution_id: row.try_get("execution_id")?,
         phase: DispatchPhase::from_str(&phase_raw)?,

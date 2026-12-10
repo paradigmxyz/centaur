@@ -12,6 +12,7 @@ create table if not exists watch.session_watches (
         check (status in ('active', 'paused', 'released', 'expired')),
     head_sha text,
     pending_kinds text[] not null default '{}',
+    expire_on_dispatch boolean not null default false,
     not_before timestamptz,
     fallback_at timestamptz not null,
     expires_at timestamptz not null,
@@ -51,6 +52,7 @@ create table if not exists watch.watch_dispatches (
     resource_key text not null,
     role text not null,
     kinds text[] not null,
+    terminal boolean not null default false,
     prepared_input jsonb,
     execution_id text,
     phase text not null default 'prepared'

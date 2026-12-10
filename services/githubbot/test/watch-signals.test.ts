@@ -14,7 +14,7 @@ function signBody(body: string, secret: string): string {
 }
 
 describe("watch-signals mapper", () => {
-  test("maps pull_request synchronize to silent pr_sync even from bot sender", () => {
+  test("maps pull_request synchronize to silent github.pr_sync even from bot sender", () => {
     const signals = mapGithubWebhookToWatchSignals(
       "pull_request",
       {
@@ -30,21 +30,27 @@ describe("watch-signals mapper", () => {
     );
     expect(signals).toEqual([
       {
-        kind: "pr_sync",
+        kind: "github.pr_sync",
         resource_key: "github:pr:org/repo#42",
         head_sha: "abcdef0123456789",
+        wake: false,
       },
     ]);
   });
 
-  test("maps pull_request closed to pr_closed", () => {
+  test("maps pull_request closed to terminal github.pr_closed", () => {
     const signals = mapGithubWebhookToWatchSignals("pull_request", {
       action: "closed",
       repository: { full_name: "org/repo" },
       pull_request: { number: 7 },
     });
     expect(signals).toEqual([
-      { kind: "pr_closed", resource_key: "github:pr:org/repo#7" },
+      {
+        kind: "github.pr_closed",
+        resource_key: "github:pr:org/repo#7",
+        terminal: true,
+        debounce_seconds: 0,
+      },
     ]);
   });
 
@@ -62,7 +68,11 @@ describe("watch-signals mapper", () => {
         { botUserId: "99", botUserName: "centaur-bot" },
       ),
     ).toEqual([
-      { kind: "review_submitted", resource_key: "github:pr:org/repo#12" },
+      {
+        kind: "github.review_submitted",
+        resource_key: "github:pr:org/repo#12",
+        debounce_seconds: 5,
+      },
     ]);
 
     // Bot's own review is skipped.
@@ -79,7 +89,7 @@ describe("watch-signals mapper", () => {
       ),
     ).toEqual([]);
 
-    // Plain issue comment (no issue.pull_request) is ignored; PR comment emits comment.
+    // Plain issue comment (no issue.pull_request) is ignored; PR comment emits github.comment.
     expect(
       mapGithubWebhookToWatchSignals("issue_comment", {
         action: "created",
@@ -96,7 +106,13 @@ describe("watch-signals mapper", () => {
         sender: { id: 10, login: "alice" },
         issue: { number: 5, pull_request: { url: "https://example.test/pr/5" } },
       }),
-    ).toEqual([{ kind: "comment", resource_key: "github:pr:org/repo#5" }]);
+    ).toEqual([
+      {
+        kind: "github.comment",
+        resource_key: "github:pr:org/repo#5",
+        debounce_seconds: 5,
+      },
+    ]);
   });
 
   test("maps Buildkite / GitHub status events by repo + head_sha without PR numbers", () => {
@@ -116,7 +132,12 @@ describe("watch-signals mapper", () => {
         description: "sensitive build text never forwarded",
       }),
     ).toEqual([
-      { kind: "ci_failed", repo: "org/repo", head_sha: "deadbeef01" },
+      {
+        kind: "github.ci_failed",
+        repo: "org/repo",
+        head_sha: "deadbeef01",
+        debounce_seconds: 30,
+      },
     ]);
 
     expect(
@@ -126,7 +147,12 @@ describe("watch-signals mapper", () => {
         repository: { full_name: "org/repo" },
       }),
     ).toEqual([
-      { kind: "ci_passed", repo: "org/repo", head_sha: "deadbeef01" },
+      {
+        kind: "github.ci_passed",
+        repo: "org/repo",
+        head_sha: "deadbeef01",
+        debounce_seconds: 30,
+      },
     ]);
   });
 
@@ -143,14 +169,16 @@ describe("watch-signals mapper", () => {
       }),
     ).toEqual([
       {
-        kind: "ci_failed",
+        kind: "github.ci_failed",
         resource_key: "github:pr:org/repo#3",
         head_sha: "1122334455",
+        debounce_seconds: 30,
       },
       {
-        kind: "ci_failed",
+        kind: "github.ci_failed",
         resource_key: "github:pr:org/repo#4",
         head_sha: "1122334455",
+        debounce_seconds: 30,
       },
     ]);
 
@@ -165,7 +193,12 @@ describe("watch-signals mapper", () => {
         },
       }),
     ).toEqual([
-      { kind: "ci_passed", repo: "org/repo", head_sha: "1122334455" },
+      {
+        kind: "github.ci_passed",
+        repo: "org/repo",
+        head_sha: "1122334455",
+        debounce_seconds: 30,
+      },
     ]);
   });
 
@@ -183,7 +216,7 @@ describe("watch-signals mapper", () => {
 });
 
 describe("watch-signals synchronous webhook relay", () => {
-  test("relays synchronously before returning 200 and returns 502 on relay failure", async () => {
+  test("relays synchronously before returning 200 and returns 503 on upstream 503", async () => {
     const secret = "test-webhook-secret";
     const posted: Array<{ url: string; auth: string | null; body: unknown }> =
       [];
@@ -241,7 +274,12 @@ describe("watch-signals synchronous webhook relay", () => {
       {
         url: "http://api.test/api/internal/watch/signals",
         auth: "Bearer githubbot-secret",
-        body: { kind: "ci_failed", repo: "org/repo", head_sha: "aabbccdd11" },
+        body: {
+          kind: "github.ci_failed",
+          repo: "org/repo",
+          head_sha: "aabbccdd11",
+          debounce_seconds: 30,
+        },
       },
     ]);
 

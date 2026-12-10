@@ -64,7 +64,8 @@ function isUndefinedTableError(error: unknown): boolean {
 }
 
 function formatDispatchSummary(row: WatchDispatchRow): string {
-  const kinds = Array.isArray(row.kinds) && row.kinds.length > 0 ? row.kinds.join(', ') : 'fallback'
+  const kinds =
+    Array.isArray(row.kinds) && row.kinds.length > 0 ? row.kinds.join(', ') : 'watch.fallback'
   return `Watch wake for ${row.resource_key} (${row.role}): ${kinds}`
 }
 

@@ -1,18 +1,30 @@
 import type { GithubbotFetch } from "./types";
 
-export type WatchSignalKind =
-  | "pr_sync"
-  | "ci_failed"
-  | "ci_passed"
-  | "review_submitted"
-  | "comment"
-  | "pr_closed";
+/**
+ * Signal kinds emitted by `githubbot` under the `github.*` namespace.
+ * Each ingress bot owns its own `<source>.<event>` literals locally alongside
+ * its webhook mapper; `centaur-watch` validates the namespaced grammar without
+ * hardcoding provider event names.
+ */
+export type GithubWatchSignalKind =
+  | "github.pr_sync"
+  | "github.ci_failed"
+  | "github.ci_passed"
+  | "github.review_submitted"
+  | "github.comment"
+  | "github.pr_closed";
 
 export type WatchSignalPayload = {
-  kind: WatchSignalKind;
+  kind: GithubWatchSignalKind;
   resource_key?: string;
   repo?: string;
   head_sha?: string;
+  /** Set `false` for silent metadata syncs (e.g. `github.pr_sync` updating `head_sha`). */
+  wake?: boolean;
+  /** Set `true` when the resource reached a terminal state and the watch should auto-expire. */
+  terminal?: boolean;
+  /** Coalescing debounce window in seconds before preparing a wake dispatch. */
+  debounce_seconds?: number;
 };
 
 export type WatchRelayConfig = {
@@ -47,6 +59,8 @@ export const WATCH_SIGNAL_EVENTS = new Set([
 ]);
 
 const DEFAULT_RELAY_TIMEOUT_MS = 2_000;
+const CI_DEBOUNCE_SECONDS = 30;
+const HUMAN_DEBOUNCE_SECONDS = 5;
 const FAILURE_CONCLUSIONS = new Set([
   "failure",
   "timed_out",
@@ -116,11 +130,11 @@ function isBotSender(
 
 function mapConclusionToCiKind(
   conclusion: unknown,
-): "ci_passed" | "ci_failed" | undefined {
+): "github.ci_passed" | "github.ci_failed" | undefined {
   const value = asNonEmptyString(conclusion)?.toLowerCase();
   if (!value) return undefined;
-  if (value === "success") return "ci_passed";
-  if (FAILURE_CONCLUSIONS.has(value)) return "ci_failed";
+  if (value === "success") return "github.ci_passed";
+  if (FAILURE_CONCLUSIONS.has(value)) return "github.ci_failed";
   return undefined;
 }
 
@@ -129,7 +143,7 @@ function prKey(repo: string, prNumber: number): string {
 }
 
 function mapPrListOrSha(
-  kind: "ci_passed" | "ci_failed",
+  kind: "github.ci_passed" | "github.ci_failed",
   repo: string,
   pullRequests: unknown,
   headSha: string | undefined,
@@ -145,12 +159,20 @@ function mapPrListOrSha(
         kind,
         resource_key: prKey(repo, prNumber),
         ...(headSha ? { head_sha: headSha } : {}),
+        debounce_seconds: CI_DEBOUNCE_SECONDS,
       });
     }
     if (signals.length > 0) return signals;
   }
   if (headSha) {
-    return [{ kind, repo, head_sha: headSha }];
+    return [
+      {
+        kind,
+        repo,
+        head_sha: headSha,
+        debounce_seconds: CI_DEBOUNCE_SECONDS,
+      },
+    ];
   }
   return [];
 }
@@ -194,14 +216,22 @@ export function mapGithubWebhookToWatchSignals(
         if (!headSha) return [];
         return [
           {
-            kind: "pr_sync",
+            kind: "github.pr_sync",
             resource_key: prKey(repo, prNumber),
             head_sha: headSha,
+            wake: false,
           },
         ];
       }
       if (action === "closed") {
-        return [{ kind: "pr_closed", resource_key: prKey(repo, prNumber) }];
+        return [
+          {
+            kind: "github.pr_closed",
+            resource_key: prKey(repo, prNumber),
+            terminal: true,
+            debounce_seconds: 0,
+          },
+        ];
       }
       return [];
     }
@@ -214,7 +244,11 @@ export function mapGithubWebhookToWatchSignals(
       const prNumber = asPositiveInt(asRecord(payload.pull_request)?.number);
       if (!prNumber) return [];
       return [
-        { kind: "review_submitted", resource_key: prKey(repo, prNumber) },
+        {
+          kind: "github.review_submitted",
+          resource_key: prKey(repo, prNumber),
+          debounce_seconds: HUMAN_DEBOUNCE_SECONDS,
+        },
       ];
     }
 
@@ -225,7 +259,13 @@ export function mapGithubWebhookToWatchSignals(
       }
       const prNumber = asPositiveInt(asRecord(payload.pull_request)?.number);
       if (!prNumber) return [];
-      return [{ kind: "comment", resource_key: prKey(repo, prNumber) }];
+      return [
+        {
+          kind: "github.comment",
+          resource_key: prKey(repo, prNumber),
+          debounce_seconds: HUMAN_DEBOUNCE_SECONDS,
+        },
+      ];
     }
 
     case "issue_comment": {
@@ -238,7 +278,13 @@ export function mapGithubWebhookToWatchSignals(
       if (!issue || !issue.pull_request) return [];
       const prNumber = asPositiveInt(issue.number);
       if (!prNumber) return [];
-      return [{ kind: "comment", resource_key: prKey(repo, prNumber) }];
+      return [
+        {
+          kind: "github.comment",
+          resource_key: prKey(repo, prNumber),
+          debounce_seconds: HUMAN_DEBOUNCE_SECONDS,
+        },
+      ];
     }
 
     case "check_suite": {
@@ -263,14 +309,21 @@ export function mapGithubWebhookToWatchSignals(
       const state = asNonEmptyString(payload.state)?.toLowerCase();
       const kind =
         state === "success"
-          ? "ci_passed"
+          ? "github.ci_passed"
           : state === "failure" || state === "error"
-            ? "ci_failed"
+            ? "github.ci_failed"
             : undefined;
       if (!kind) return [];
       const headSha = asNonEmptyString(payload.sha)?.toLowerCase();
       if (!headSha) return [];
-      return [{ kind, repo, head_sha: headSha }];
+      return [
+        {
+          kind,
+          repo,
+          head_sha: headSha,
+          debounce_seconds: CI_DEBOUNCE_SECONDS,
+        },
+      ];
     }
 
     default:
