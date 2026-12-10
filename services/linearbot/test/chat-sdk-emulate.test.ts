@@ -1223,6 +1223,92 @@ describe("linearbot agent sessions", () => {
     ).toBe(false);
   });
 
+  it("passes an ordinary issue comment to the issue's session as context when no turn is running", async () => {
+    const sessionId = "sess-ctx-idle";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-i");
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Done."));
+    await waitFor(() => responses(sessionId).length === 1);
+
+    await postWebhook(
+      commentCreatedPayload({
+        id: "comment-i-plain",
+        body: "fyi the design changed yesterday",
+        user: { id: "user-grace", name: "Grace Hopper" },
+      }),
+    );
+    await waitFor(() => appendCount(threadKey, "the design changed") === 1);
+    await Bun.sleep(50);
+    // Context only: no new turn and no reply.
+    expect(
+      codexApi.executes.filter((e) => e.threadKey === threadKey),
+    ).toHaveLength(1);
+    expect(responses(sessionId)).toHaveLength(1);
+    expect(linearApi.botComments).toHaveLength(0);
+  });
+
+  it("passes the requester's own issue comment to their running turn", async () => {
+    const sessionId = "sess-ctx-owner";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-w");
+    codexApi.steerAppends(threadKey, "delivered");
+
+    await postWebhook(
+      commentCreatedPayload({
+        id: "comment-w-plain",
+        body: "hold off on the deploy",
+      }),
+    );
+    await waitFor(() => appendCount(threadKey, "hold off on the deploy") === 1);
+  });
+
+  it("holds another person's issue comment until the running turn finishes", async () => {
+    const sessionId = "sess-ctx-held";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-h");
+    codexApi.steerAppends(threadKey, "delivered");
+
+    const plain = () =>
+      commentCreatedPayload({
+        id: "comment-h-plain",
+        body: "this ticket is cancelled",
+        user: { id: "user-grace", name: "Grace Hopper" },
+      });
+    await postWebhook(plain());
+    await postWebhook(plain());
+    await Bun.sleep(100);
+    // Not handed to the running turn, which holds the opener's credentials.
+    expect(appendCount(threadKey, "this ticket is cancelled")).toBe(0);
+
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Done."));
+    await waitFor(() => responses(sessionId).length === 1);
+    // Added as context once the turn is over, once despite the redelivery.
+    await waitFor(() => appendCount(threadKey, "this ticket is cancelled") === 1);
+    await Bun.sleep(50);
+    expect(appendCount(threadKey, "this ticket is cancelled")).toBe(1);
+    expect(
+      codexApi.executes.filter((e) => e.threadKey === threadKey),
+    ).toHaveLength(1);
+  });
+
+  it("leaves a reply in the session's own comment thread to the session event", async () => {
+    const sessionId = "sess-ctx-own";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-n");
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines("Done."));
+    await waitFor(() => responses(sessionId).length === 1);
+
+    await postWebhook(
+      commentCreatedPayload({
+        id: "comment-n-reply",
+        parentId: "comment-n",
+        body: "typed into the session thread",
+      }),
+    );
+    await Bun.sleep(100);
+    expect(appendCount(threadKey, "typed into the session thread")).toBe(0);
+  });
+
   it("runs a follow-up as its own turn when handing it to the running turn fails", async () => {
     const sessionId = "sess-retry";
     const threadKey = sessionKey(sessionId);
@@ -1521,7 +1607,8 @@ function commentCreatedPayload(input: {
   body: string;
   id: string;
   parentId?: string;
-  user?: null;
+  /** null omits the author; an object overrides the default person. */
+  user?: { id: string; name: string } | null;
 }) {
   return {
     action: "create",
@@ -1542,8 +1629,8 @@ function commentCreatedPayload(input: {
         ? {}
         : {
             user: {
-              id: USER_ID,
-              name: "Ada Lovelace",
+              id: input.user?.id ?? USER_ID,
+              name: input.user?.name ?? "Ada Lovelace",
               email: "ada@example.com",
               url: "https://linear.app/acme/profiles/ada",
               avatarUrl: null,

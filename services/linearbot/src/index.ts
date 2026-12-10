@@ -225,6 +225,15 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     const sessionEvent = options.agentSessions
       ? parseAgentSessionWebhook(rawBody)
       : null;
+    if (sessionEvent) {
+      // Index the session under its issue so ordinary comments on the issue
+      // can find it (routeIssueCommentToSession).
+      await recordIssueSession(
+        chat.thread(`linear:${sessionEvent.issueId}`),
+        sessionEvent,
+        options.logger ?? noopLogger,
+      );
+    }
     const context: LinearbotRequestContext = {
       sessionEvent,
       retryableErrors: [],
@@ -597,8 +606,150 @@ async function handleSessionMessage(
       thread,
       threadKey,
       trace,
-    }).finally(() => unregisterSessionTurn(thread, message.id, logger)),
+    }).finally(() => finishSessionTurn(thread, message.id, options)),
   );
+}
+
+const ISSUE_SESSIONS_MAX = 20;
+const HELD_ISSUE_COMMENTS_MAX = 20;
+
+/** Records an agent session under its issue (best-effort). */
+async function recordIssueSession(
+  issueThread: Thread<LinearbotThreadState>,
+  event: { commentId?: string; threadKey: string },
+  logger: Logger,
+): Promise<void> {
+  try {
+    const sessions = ((await issueThread.state) ?? {}).issueSessions ?? [];
+    const known = sessions.find((s) => s.threadKey === event.threadKey);
+    if (known && (known.rootCommentId || !event.commentId)) return;
+    const entry = {
+      threadKey: event.threadKey,
+      ...(event.commentId ? { rootCommentId: event.commentId } : {}),
+    };
+    await issueThread.setState({
+      issueSessions: known
+        ? sessions.map((s) => (s === known ? entry : s))
+        : [...sessions, entry].slice(-ISSUE_SESSIONS_MAX),
+    });
+  } catch (error) {
+    logger.warn("linearbot_issue_session_record_failed", {
+      error: errorMessage(error),
+    });
+  }
+}
+
+/**
+ * Agent-session model: an ordinary comment on an issue (no mention, not typed
+ * into a session) is passed to the issue's newest agent session as context, so
+ * the agent knows about it. No turn runs and nothing is posted.
+ *
+ * Appending to a thread with a running turn steers that turn, and the turn
+ * holds its requester's credentials. So the comment is appended right away
+ * only when no turn is in flight or its author is the person the running turn
+ * runs as; otherwise it is held until the session has no turn in flight.
+ */
+async function routeIssueCommentToSession(
+  event: IssueCommentEvent,
+  rootCommentId: string,
+  input: ThreadHandlerInput,
+): Promise<void> {
+  const { chat, options } = input;
+  const issueState =
+    (await chat.thread(`linear:${event.issueId}`).state) ?? {};
+  const sessions = issueState.issueSessions ?? [];
+  // A comment in a session's own comment thread arrives as that session's
+  // `prompted` event.
+  if (sessions.some((s) => s.rootCommentId === rootCommentId)) return;
+  const target = sessions.at(-1);
+  if (!target) return;
+  const threadKey = target.threadKey;
+  const trace: LinearbotTrace = {
+    includeContext: false,
+    messageId: event.commentId,
+    mode: "execute",
+    openStream: false,
+    startedAtMs: nowMs(),
+    threadId: threadKey,
+  };
+  const thread = chat.thread(threadKey);
+  const state = (await thread.state) ?? {};
+  if ((state.ingestedCommentIds ?? []).includes(event.commentId)) {
+    traceLog(options, "linearbot_followup_duplicate_skipped", trace, {
+      comment_id: event.commentId,
+    });
+    return;
+  }
+  const serialized = await serializeMessage(
+    issueCommentMessage(event, threadKey),
+  );
+  const turns = state.activeSessionTurns ?? [];
+  const hold =
+    turns.length > 0 && !turns.every((turn) => turn.userId === event.authorId);
+  // Claim before the background append so a redelivery never double-appends.
+  await thread.setState({
+    ingestedCommentIds: [
+      ...(state.ingestedCommentIds ?? []),
+      event.commentId,
+    ].slice(-200),
+    ...(hold
+      ? {
+          heldIssueComments: [
+            ...(state.heldIssueComments ?? []),
+            serialized,
+          ].slice(-HELD_ISSUE_COMMENTS_MAX),
+        }
+      : {}),
+  });
+  if (hold) {
+    traceLog(options, "linearbot_issue_comment_held", trace, {
+      comment_id: event.commentId,
+    });
+    return;
+  }
+  backgroundWaitUntil(
+    appendThreadFollowup({ options, serialized, threadKey, trace }),
+  );
+}
+
+/**
+ * A session turn ended: drop it from the turns in flight and, once none are
+ * left, append the issue comments that were held while one ran.
+ */
+async function finishSessionTurn(
+  thread: Thread<LinearbotThreadState>,
+  messageId: string,
+  options: LinearbotOptions,
+): Promise<void> {
+  const logger = options.logger ?? noopLogger;
+  await unregisterSessionTurn(thread, messageId, logger);
+  try {
+    const state = (await thread.state) ?? {};
+    const held = state.heldIssueComments ?? [];
+    if (held.length === 0 || (state.activeSessionTurns ?? []).length > 0) {
+      return;
+    }
+    await thread.setState({ heldIssueComments: [] });
+    for (const serialized of held) {
+      await appendThreadFollowup({
+        options,
+        serialized,
+        threadKey: thread.id,
+        trace: {
+          includeContext: false,
+          messageId: serialized.id,
+          mode: "execute",
+          openStream: false,
+          startedAtMs: nowMs(),
+          threadId: thread.id,
+        },
+      });
+    }
+  } catch (error) {
+    logger.warn("linearbot_held_issue_comments_flush_failed", {
+      error: errorMessage(error),
+    });
+  }
 }
 
 /**
@@ -830,6 +981,10 @@ function handleThreadFollowup(
       threadState.historyForwarded === true ||
       (threadState.repliedCommentIds ?? []).length > 0;
     if (!isActiveThread) {
+      if (options.agentSessions) {
+        await routeIssueCommentToSession(event, rootCommentId, input);
+        return;
+      }
       traceLog(options, "linearbot_followup_inactive_thread_skipped", trace, {
         comment_id: event.commentId,
       });

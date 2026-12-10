@@ -74,9 +74,24 @@ describe("parseAgentSessionWebhook", () => {
   it("reads a created event", () => {
     expect(parseAgentSessionWebhook(event({}))).toEqual({
       action: "created",
+      issueId: "issue-1",
       stop: false,
       threadKey: "linear:issue-1:s:sess-1",
     });
+  });
+
+  it("reads the root comment of the session's comment thread", () => {
+    expect(
+      parseAgentSessionWebhook(
+        event({
+          agentSession: {
+            id: "sess-1",
+            issueId: "issue-1",
+            comment: { id: "comment-1" },
+          },
+        }),
+      )?.commentId,
+    ).toBe("comment-1");
   });
 
   it("reads the issue id from the nested issue", () => {

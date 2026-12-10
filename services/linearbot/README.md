@@ -77,6 +77,10 @@ webhook must subscribe to **Agent session events**, or mentions and delegations 
   new turn on the same session.
 - **Pressing stop** in the session interrupts the running turn, and the session settles with
   "Stopped."
+- **An ordinary comment on the issue** (no mention, not typed into a session) is passed to the
+  issue's newest session as context: no turn runs and nothing is posted. If a turn is running for
+  someone other than the commenter, the comment is held and added when that turn finishes, so it
+  never redirects work that runs with another person's credentials.
 - **The turn runs as the person** who opened the session or typed the message, the same as a
   comment or assignment turn. A session opened by an automation runs without a requester. The
   "connect your Linear account" note and the `required` refusal are posted in the session.

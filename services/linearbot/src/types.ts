@@ -189,6 +189,20 @@ export type LinearbotThreadState = {
    */
   handledSessionMessageIds?: string[];
   /**
+   * Agent-session model, on the issue-level thread (`linear:{issueId}`): the
+   * agent sessions opened on the issue, oldest first, each with the root
+   * comment of its own comment thread once known. An ordinary comment on the
+   * issue is passed to the newest one as context. Capped FIFO.
+   */
+  issueSessions?: { rootCommentId?: string; threadKey: string }[];
+  /**
+   * Agent-session model: ordinary issue comments waiting for this session's
+   * running turn to finish, because their author is not the person that turn
+   * runs as and an append would steer it. Appended as context once no turn is
+   * in flight. Capped FIFO.
+   */
+  heldIssueComments?: LinearbotApiMessage[];
+  /**
    * Agent-session model: the turns this thread has started and not yet
    * finished, each with the Linear user it runs as. A message typed into the
    * session is handed to the running turn only when every turn here belongs to

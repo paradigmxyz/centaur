@@ -55,6 +55,9 @@ export function parseSessionThreadKey(
  */
 export function parseAgentSessionWebhook(rawBody: string): {
   action: "created" | "prompted";
+  /** Root comment of the session's own comment thread, when it has one. */
+  commentId?: string;
+  issueId: string;
   stop: boolean;
   threadKey: string;
 } | null {
@@ -69,6 +72,7 @@ export function parseAgentSessionWebhook(rawBody: string): {
     action?: unknown;
     agentActivity?: { signal?: unknown } | null;
     agentSession?: {
+      comment?: { id?: unknown } | null;
       id?: unknown;
       issue?: { id?: unknown } | null;
       issueId?: unknown;
@@ -80,8 +84,11 @@ export function parseAgentSessionWebhook(rawBody: string): {
   const sessionId = event.agentSession?.id;
   const issueId = event.agentSession?.issueId ?? event.agentSession?.issue?.id;
   if (typeof sessionId !== "string" || typeof issueId !== "string") return null;
+  const commentId = event.agentSession?.comment?.id;
   return {
     action: event.action,
+    ...(typeof commentId === "string" && commentId ? { commentId } : {}),
+    issueId,
     stop: event.action === "prompted" && event.agentActivity?.signal === "stop",
     threadKey: `linear:${issueId}:s:${sessionId}`,
   };
