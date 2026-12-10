@@ -92,7 +92,7 @@ impl Provider {
     }
 
     fn scopes(&self) -> &'static str {
-        "openid email profile"
+        scopes_for(&self.kind, !okta_admin_groups().is_empty())
     }
 
     fn pkce(&self) -> bool {
@@ -296,17 +296,23 @@ pub(super) async fn callback(
     }
     let bootstrap =
         identity.email_verified && identity.email.as_deref().is_some_and(bootstrap_admin);
+    let promote_admin = matches!(provider.kind, ProviderKind::Okta { .. })
+        && identity.email_verified
+        && okta_admin_group_match(&identity.groups, &okta_admin_groups());
     let pool = match state.console_session_db() {
         Ok(pool) => pool,
         Err(error) => return error.into_response(),
     };
-    let user = match link_or_provision_user(&pool, &provider.key, &identity, bootstrap).await {
-        Ok(user) => user,
-        Err(error) => {
-            tracing::error!("console login provisioning failed: {error}");
-            return failed(&config, &headers, PROVISION_FAILED_ALERT);
-        }
-    };
+    let user =
+        match link_or_provision_user(&pool, &provider.key, &identity, bootstrap, promote_admin)
+            .await
+        {
+            Ok(user) => user,
+            Err(error) => {
+                tracing::error!("console login provisioning failed: {error}");
+                return failed(&config, &headers, PROVISION_FAILED_ALERT);
+            }
+        };
     if user.status == ConsoleUserStatus::Disabled {
         return failed(&config, &headers, DISABLED_ALERT);
     }
@@ -609,6 +615,7 @@ fn id_token_identity(
         email_verified,
         name,
         team_id: None,
+        groups: Vec::new(),
     })
 }
 
@@ -652,6 +659,67 @@ fn env_list(name: &str) -> Vec<String> {
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .collect()
+}
+
+/// A comma-separated environment list preserving case and internal spaces
+/// (for exact Okta group names).
+fn parse_comma_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn okta_admin_groups() -> Vec<String> {
+    console_env("OKTA_ADMIN_GROUPS")
+        .as_deref()
+        .map(parse_comma_list)
+        .unwrap_or_default()
+}
+
+fn scopes_for(kind: &ProviderKind, request_okta_groups: bool) -> &'static str {
+    if matches!(kind, ProviderKind::Okta { .. }) && request_okta_groups {
+        "openid email profile groups"
+    } else {
+        "openid email profile"
+    }
+}
+
+fn okta_admin_group_match(groups: &[String], allowed: &[String]) -> bool {
+    !allowed.is_empty()
+        && groups
+            .iter()
+            .any(|group| allowed.iter().any(|a| a == group))
+}
+
+fn claim_groups(object: &Map<String, Value>) -> Vec<String> {
+    object
+        .get("groups")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_okta_groups(claims: &Map<String, Value>, profile: &Map<String, Value>) -> Vec<String> {
+    let mut groups = Vec::new();
+    for group in claim_groups(profile)
+        .into_iter()
+        .chain(claim_groups(claims))
+    {
+        if !groups.contains(&group) {
+            groups.push(group);
+        }
+    }
+    groups
 }
 
 /// Configured SSO providers in Console's display order.
@@ -832,11 +900,80 @@ async fn okta_identity(
                 .filter(|value| !value.trim().is_empty())
         })
         .map(str::to_owned);
+    let groups = extract_okta_groups(claims, profile);
     Ok(SsoIdentity {
         subject: subject.to_owned(),
         email: Some(email),
         email_verified: true,
         name,
         team_id: None,
+        groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_comma_list_preserves_case_and_internal_spaces() {
+        assert!(parse_comma_list("").is_empty());
+        assert!(parse_comma_list(" ,  , ").is_empty());
+        assert_eq!(
+            parse_comma_list("console-admins, Platform Admins ,"),
+            vec!["console-admins", "Platform Admins"]
+        );
+    }
+
+    #[test]
+    fn okta_scopes_include_groups_only_when_configured() {
+        let okta = ProviderKind::Okta {
+            issuer: "https://id.example.com".to_owned(),
+        };
+        assert_eq!(scopes_for(&okta, false), "openid email profile");
+        assert_eq!(scopes_for(&okta, true), "openid email profile groups");
+        assert_eq!(
+            scopes_for(&ProviderKind::Google, true),
+            "openid email profile"
+        );
+        assert_eq!(
+            scopes_for(&ProviderKind::Slack, true),
+            "openid email profile"
+        );
+    }
+
+    #[test]
+    fn extract_okta_groups_unions_userinfo_and_id_token_claims() {
+        let claims = json!({
+            "groups": ["id-only", "shared", "", 42]
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let profile = json!({
+            "groups": [" userinfo-only ", "shared"]
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        assert_eq!(
+            extract_okta_groups(&claims, &profile),
+            vec!["userinfo-only", "shared", "id-only"]
+        );
+    }
+
+    #[test]
+    fn okta_admin_group_match_uses_exact_names() {
+        let allowed = vec!["console-admins".to_owned()];
+        assert!(okta_admin_group_match(
+            &["Everyone".to_owned(), "console-admins".to_owned()],
+            &allowed
+        ));
+        assert!(!okta_admin_group_match(
+            &["Console-Admins".to_owned()],
+            &allowed
+        ));
+        assert!(!okta_admin_group_match(&["console-admins".to_owned()], &[]));
+    }
 }
