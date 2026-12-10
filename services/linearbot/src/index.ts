@@ -44,6 +44,11 @@ import {
 } from "./agent-sessions";
 import { ackWorking } from "./linear-narrator";
 import {
+  SESSION_TURN_HEARTBEAT_MS,
+  type SessionTurnEntry,
+  SessionTurns,
+} from "./session-turns";
+import {
   addCommentReaction,
   removeCommentReaction,
   REACTION_DONE,
@@ -151,6 +156,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     logger,
   });
   const state = options.state ?? createDefaultState(options, logger);
+  const sessionTurns = new SessionTurns(state, logger);
   const chat = new Chat<{ linear: typeof linear }, LinearbotThreadState>({
     userName,
     adapters: { linear },
@@ -183,7 +189,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
       return;
     }
     if (options.agentSessions) {
-      await handleSessionMessage(thread, message, options);
+      await handleSessionMessage(thread, message, options, sessionTurns);
     } else {
       await settleVestigialSession(thread, options);
     }
@@ -267,6 +273,7 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
         botUserId,
         chat,
         options,
+        sessionTurns,
         state,
       };
       const handled =
@@ -284,7 +291,11 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
       if (sessionEvent?.stop) {
         handoffTasks.push(
           requestContext.run(context, () =>
-            stopSessionTurn(chat.thread(sessionEvent.threadKey), options),
+            stopSessionTurn(
+              chat.thread(sessionEvent.threadKey),
+              options,
+              sessionTurns,
+            ),
           ),
         );
       }
@@ -422,6 +433,7 @@ type ThreadHandlerInput = {
   botUserId: string | undefined;
   chat: Chat<Record<string, Adapter>, LinearbotThreadState>;
   options: LinearbotOptions;
+  sessionTurns: SessionTurns;
   state: StateAdapter;
 };
 
@@ -501,6 +513,7 @@ async function handleSessionMessage(
   thread: Thread<LinearbotThreadState>,
   message: ChatMessage,
   options: LinearbotOptions,
+  turns: SessionTurns,
 ): Promise<void> {
   const logger = options.logger ?? noopLogger;
   const event = requestContext.getStore()?.sessionEvent;
@@ -553,61 +566,149 @@ async function handleSessionMessage(
     serialized.author.userName = serialized.author.fullName;
   }
   if (!serialized.text.trim()) serialized.text = EMPTY_PROMPT_INSTRUCTION;
-  const senderId = serialized.author.userId;
+  const entry: SessionTurnEntry = {
+    bareSession,
+    message: serialized,
+    messageId: message.id,
+    overrides: {
+      harnessType: overrides.harnessType,
+      model: overrides.model,
+      provider: overrides.provider,
+    },
+    userId: serialized.author.userId,
+  };
   // A message typed into a session whose turn is still running steers that
   // turn; its narration and answer keep flowing into the same session. Only
   // the person the running turn runs as may steer it, because the turn holds
-  // their credentials. Anyone else's message runs as a turn of its own, as
-  // them, once the running turn has finished.
-  if (
-    event?.action === "prompted" &&
-    (await ownsRunningSessionTurns(thread, senderId))
-  ) {
+  // their credentials. Anyone else's message, and any message that could not
+  // be handed over, waits and runs as a turn of its own, as its sender.
+  const steer =
+    event?.action === "prompted"
+      ? async (): Promise<boolean> => {
+          try {
+            const steering = await steerSessionTurn(
+              options,
+              threadKey,
+              serialized,
+            );
+            traceLog(options, "linearbot_session_message_steer", trace, {
+              steering_status: steering,
+            });
+            return steering === "delivered" || steering === "delivery_unknown";
+          } catch (error) {
+            logger.warn("linearbot_session_steer_failed", {
+              error: errorMessage(error),
+            });
+            return false;
+          }
+        }
+      : undefined;
+  const admitted = await turns.admit(threadKey, entry, steer);
+  if (admitted.start) startSessionTurn(thread, admitted.start, options, turns);
+  if (admitted.outcome === "queued" || admitted.outcome === "rejected") {
+    traceLog(options, `linearbot_session_message_${admitted.outcome}`, trace);
     try {
-      const steering = await steerSessionTurn(options, threadKey, serialized);
-      if (steering === "delivered" || steering === "delivery_unknown") {
-        traceLog(options, "linearbot_session_message_steered", trace, {
-          steering_status: steering,
-        });
-        return;
-      }
+      await adapter.linearClient?.createAgentActivity({
+        agentSessionId: session.agentSessionId,
+        content:
+          admitted.outcome === "queued"
+            ? {
+                type: "thought",
+                body: "I'll start on this as soon as the current run finishes.",
+              }
+            : {
+                type: "error",
+                body: "Too many messages are already waiting in this session. Send this again once the current run finishes.",
+              },
+      });
     } catch (error) {
-      // Not handed over: fall through and run the message as its own turn,
-      // which retries transient failures itself. Asking Linear to redeliver
-      // would not help, because the chat SDK drops a redelivered message id.
-      logger.warn("linearbot_session_steer_failed", {
+      logger.debug("linearbot_session_activity_failed", {
         error: errorMessage(error),
       });
     }
   }
-  // Register before the background run so a message that arrives right after
-  // this one already sees whose turn is running.
-  await registerSessionTurn(thread, message.id, senderId);
-  backgroundWaitUntil(
-    runThreadTurn({
+}
+
+/** Starts a session message's own turn in the background. */
+function startSessionTurn(
+  thread: Thread<LinearbotThreadState>,
+  entry: SessionTurnEntry,
+  options: LinearbotOptions,
+  turns: SessionTurns,
+): void {
+  const run = runSessionTurn(thread, entry, options, turns);
+  backgroundWaitUntil(run);
+}
+
+/**
+ * Runs one session turn, then hands the session to the next waiting message.
+ * Once nothing is running or waiting, the issue comments held during the run
+ * are appended as context.
+ */
+async function runSessionTurn(
+  thread: Thread<LinearbotThreadState>,
+  entry: SessionTurnEntry,
+  options: LinearbotOptions,
+  turns: SessionTurns,
+): Promise<void> {
+  const logger = options.logger ?? noopLogger;
+  const threadKey = thread.id;
+  const heartbeat = setInterval(() => {
+    void turns.heartbeat(threadKey, entry.messageId);
+  }, SESSION_TURN_HEARTBEAT_MS);
+  try {
+    const session = parseSessionThreadKey(threadKey);
+    if (!session) return;
+    const adapter = thread.adapter as unknown as LinearSessionCapableAdapter;
+    await runThreadTurn({
       // Only a delegation moves the issue's status; runThreadTurn narrows this
       // to issues actually delegated to the bot.
-      applyStatus: bareSession,
+      applyStatus: entry.bareSession,
       botUserId: adapter.botUserId,
       client: adapter.linearClient,
-      executeMessage: serialized,
+      executeMessage: entry.message,
       issueId: session.issueId,
       options,
       overrides: {
-        harnessType: overrides.harnessType,
-        model: overrides.model,
-        provider: overrides.provider,
+        ...entry.overrides,
         reasoning: reasoningEffortFor(
           options.reasoningEffort,
-          bareSession ? "assignment" : "comment",
+          entry.bareSession ? "assignment" : "comment",
         ),
       },
-      session: { agentSessionId: session.agentSessionId },
+      session: {
+        agentSessionId: session.agentSessionId,
+        stopRequested: () => turns.stopRequested(threadKey, entry.messageId),
+      },
       thread,
       threadKey,
-      trace,
-    }).finally(() => finishSessionTurn(thread, message.id, options)),
-  );
+      trace: {
+        includeContext: false,
+        messageId: entry.messageId,
+        mode: "execute",
+        openStream: true,
+        startedAtMs: nowMs(),
+        threadId: threadKey,
+      },
+    });
+  } catch (error) {
+    logger.warn("linearbot_session_turn_failed", {
+      error: errorMessage(error),
+    });
+  } finally {
+    clearInterval(heartbeat);
+    try {
+      const next = await turns.finish(threadKey, entry.messageId, () =>
+        flushHeldIssueComments(thread, options),
+      );
+      if (next) startSessionTurn(thread, next, options, turns);
+    } catch (error) {
+      // The claim goes stale without its heartbeat, so the session recovers.
+      logger.warn("linearbot_session_turn_finish_failed", {
+        error: errorMessage(error),
+      });
+    }
+  }
 }
 
 const ISSUE_SESSIONS_MAX = 20;
@@ -683,52 +784,45 @@ async function routeIssueCommentToSession(
   const serialized = await serializeMessage(
     issueCommentMessage(event, threadKey),
   );
-  const turns = state.activeSessionTurns ?? [];
-  const hold =
-    turns.length > 0 && !turns.every((turn) => turn.userId === event.authorId);
-  // Claim before the background append so a redelivery never double-appends.
+  // Claim before the append so a redelivery never double-appends.
   await thread.setState({
     ingestedCommentIds: [
       ...(state.ingestedCommentIds ?? []),
       event.commentId,
     ].slice(-200),
-    ...(hold
-      ? {
-          heldIssueComments: [
-            ...(state.heldIssueComments ?? []),
-            serialized,
-          ].slice(-HELD_ISSUE_COMMENTS_MAX),
-        }
-      : {}),
   });
-  if (hold) {
+  const appended = await input.sessionTurns.appendIfSafe(
+    threadKey,
+    event.authorId,
+    () => appendThreadFollowup({ options, serialized, threadKey, trace }),
+    async () => {
+      const held = ((await thread.state) ?? {}).heldIssueComments ?? [];
+      await thread.setState({
+        heldIssueComments: [...held, serialized].slice(
+          -HELD_ISSUE_COMMENTS_MAX,
+        ),
+      });
+    },
+  );
+  if (!appended) {
     traceLog(options, "linearbot_issue_comment_held", trace, {
       comment_id: event.commentId,
     });
-    return;
   }
-  backgroundWaitUntil(
-    appendThreadFollowup({ options, serialized, threadKey, trace }),
-  );
 }
 
 /**
- * A session turn ended: drop it from the turns in flight and, once none are
- * left, append the issue comments that were held while one ran.
+ * Appends the issue comments held while a turn ran. Called once the session
+ * has nothing running or waiting, before another turn can start.
  */
-async function finishSessionTurn(
+async function flushHeldIssueComments(
   thread: Thread<LinearbotThreadState>,
-  messageId: string,
   options: LinearbotOptions,
 ): Promise<void> {
   const logger = options.logger ?? noopLogger;
-  await unregisterSessionTurn(thread, messageId, logger);
   try {
-    const state = (await thread.state) ?? {};
-    const held = state.heldIssueComments ?? [];
-    if (held.length === 0 || (state.activeSessionTurns ?? []).length > 0) {
-      return;
-    }
+    const held = ((await thread.state) ?? {}).heldIssueComments ?? [];
+    if (held.length === 0) return;
     await thread.setState({ heldIssueComments: [] });
     for (const serialized of held) {
       await appendThreadFollowup({
@@ -753,80 +847,37 @@ async function finishSessionTurn(
 }
 
 /**
- * Whether every turn this session thread has in flight runs as `userId`. With
- * no turn in flight there is nothing to steer, and a turn of someone else's
- * (running or queued behind the running one) rules steering out, since api-rs
- * steers whichever turn is running.
- */
-async function ownsRunningSessionTurns(
-  thread: Thread<LinearbotThreadState>,
-  userId: string,
-): Promise<boolean> {
-  const turns = ((await thread.state) ?? {}).activeSessionTurns ?? [];
-  return (
-    userId !== "" &&
-    turns.length > 0 &&
-    turns.every((turn) => turn.userId === userId)
-  );
-}
-
-async function registerSessionTurn(
-  thread: Thread<LinearbotThreadState>,
-  messageId: string,
-  userId: string,
-): Promise<void> {
-  const turns = ((await thread.state) ?? {}).activeSessionTurns ?? [];
-  await thread.setState({
-    activeSessionTurns: [
-      ...turns.filter((turn) => turn.messageId !== messageId),
-      { messageId, userId },
-    ].slice(-50),
-  });
-}
-
-/** Best-effort: a turn left registered only makes steering stricter. */
-async function unregisterSessionTurn(
-  thread: Thread<LinearbotThreadState>,
-  messageId: string,
-  logger: Logger,
-): Promise<void> {
-  try {
-    const turns = ((await thread.state) ?? {}).activeSessionTurns ?? [];
-    await thread.setState({
-      activeSessionTurns: turns.filter((turn) => turn.messageId !== messageId),
-    });
-  } catch (error) {
-    logger.warn("linearbot_session_turn_unregister_failed", {
-      error: errorMessage(error),
-    });
-  }
-}
-
-/**
- * The person pressed stop in the agent session: interrupt the running turn.
- * The turn's own render then settles the session with "Stopped." instead of an
- * error. With no turn running there is nothing to stop.
+ * The person pressed stop in the agent session: mark the turn that holds the
+ * session and interrupt it. The turn's own render then settles the session
+ * with "Stopped." instead of an error. A turn that has not started executing
+ * yet has nothing to interrupt; it sees the mark and stops before or right
+ * after it executes. With no turn there is nothing to stop.
  */
 async function stopSessionTurn(
   thread: Thread<LinearbotThreadState>,
   options: LinearbotOptions,
+  turns: SessionTurns,
 ): Promise<void> {
   const logger = options.logger ?? noopLogger;
   try {
-    // Flag first: the interrupt ends the running turn's stream right away.
-    await thread.setState({ stopRequested: true });
+    // Mark first: the interrupt ends the running turn's stream right away.
+    if (!(await turns.requestStop(thread.id))) {
+      logger.info("linearbot_session_stop_requested", {
+        interrupted: false,
+        thread_id: thread.id,
+      });
+      return;
+    }
     const interrupted = await interruptSessionTurn(
       options,
       thread.id,
       "Stopped from Linear",
     );
-    if (!interrupted) await thread.setState({ stopRequested: false });
     logger.info("linearbot_session_stop_requested", {
       interrupted,
       thread_id: thread.id,
     });
   } catch (error) {
-    await thread.setState({ stopRequested: false }).catch(() => undefined);
     if (isRetryableSessionApiError(error)) throw error;
     logger.warn("linearbot_session_stop_failed", {
       error: errorMessage(error),
@@ -1146,7 +1197,11 @@ async function runThreadTurn(input: {
    * a live-edited comment with reactions. In a session, `applyStatus` only
    * holds when the issue is delegated to the bot.
    */
-  session?: { agentSessionId: string };
+  session?: {
+    agentSessionId: string;
+    /** Whether the person pressed stop while this turn held the session. */
+    stopRequested(): Promise<boolean>;
+  };
   thread: Thread<LinearbotThreadState>;
   threadKey: string;
   trace: LinearbotTrace;
@@ -1345,7 +1400,13 @@ async function runThreadTurn(input: {
   let sessionError = false;
   // Set when this reply carries the one-time "connect Linear" note.
   let noticeUserId: string | undefined;
-  for (let attempt = 0; attempt <= THREAD_TURN_MAX_RETRIES; attempt++) {
+  // Stop pressed while the turn was still preparing: nothing executes.
+  const stoppedEarly = session ? await session.stopRequested() : false;
+  for (
+    let attempt = 0;
+    !stoppedEarly && attempt <= THREAD_TURN_MAX_RETRIES;
+    attempt++
+  ) {
     try {
       // create + append context (idempotent), then execute + stream.
       await forwardToSessionApi(
@@ -1357,7 +1418,17 @@ async function runThreadTurn(input: {
       const fallback = new LinearRenderFallback();
       for await (const chunk of harnessToChatSdkStream(
         fallback.collectSource(
-          streamSessionAfterHandoff(options, forwardInput),
+          streamSessionAfterHandoff(options, forwardInput, async () => {
+            // Stop pressed between the check above and the execute: there
+            // was nothing to interrupt then, so interrupt it now.
+            if (session && (await session.stopRequested())) {
+              await interruptSessionTurn(
+                options,
+                threadKey,
+                "Stopped from Linear",
+              );
+            }
+          }),
         ),
         rendererOptions(options),
       )) {
@@ -1433,12 +1504,11 @@ async function runThreadTurn(input: {
   if (session) {
     // A turn the person stopped settles as "Stopped.", whatever the cancelled
     // run left behind (an error, or a partial answer).
-    if (((await thread.state) ?? {}).stopRequested) {
+    if (stoppedEarly || (await session.stopRequested())) {
       body = "Stopped.";
       sessionError = false;
       marker = undefined;
       noticeUserId = undefined;
-      await thread.setState({ stopRequested: false }).catch(() => undefined);
     }
   }
   if (client && body !== undefined) {

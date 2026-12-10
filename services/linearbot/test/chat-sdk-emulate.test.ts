@@ -1142,9 +1142,33 @@ describe("linearbot agent sessions", () => {
     expect(responses(sessionId)[0]).toContain("Checked staging first.");
   });
 
-  it("runs another person's follow-up as their own turn instead of steering the running one", async () => {
+  /** Ends the session's running turn with `answer` and waits for its response. */
+  async function finishTurn(
+    sessionId: string,
+    answer: string,
+    responseCount: number,
+  ) {
+    const threadKey = sessionKey(sessionId);
+    codexApi.completeExecution(threadKey);
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines(answer));
+    await waitFor(() => responses(sessionId).length === responseCount);
+    expect(responses(sessionId)[responseCount - 1]).toContain(answer);
+  }
+
+  const executesFor = (threadKey: string) =>
+    codexApi.executes.filter((e) => e.threadKey === threadKey);
+
+  const steered = (threadKey: string, text: string) =>
+    codexApi.appends.some(
+      (a) =>
+        a.threadKey === threadKey &&
+        sessionMessageTexts(a.body.messages).some((t) => t.includes(text)),
+    );
+
+  it("queues another person's follow-up and runs it as their own turn after the running one", async () => {
     const sessionId = "sess-other";
     const threadKey = sessionKey(sessionId);
+    codexApi.enforceSingleExecution(threadKey);
     await openMentionSession(sessionId, "comment-o");
 
     // The opener's turn is still running and would accept a steer.
@@ -1159,30 +1183,36 @@ describe("linearbot agent sessions", () => {
       }),
     );
     expect(res.status).toBe(200);
-    // The message runs as a turn of its own, as the person who typed it.
-    await waitFor(
-      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
-    );
-    const second = codexApi.executes.filter((e) => e.threadKey === threadKey)[1]!;
-    expect(second.body.metadata.linear_user_id).toBe("user-grace");
-    // It was never handed to the opener's running turn.
-    expect(
-      codexApi.appends.some(
+    // The person is told it waits, in the session.
+    await waitFor(() =>
+      sessionActivities(sessionId).some(
         (a) =>
-          a.threadKey === threadKey &&
-          sessionMessageTexts(a.body.messages).some((t) =>
-            t.includes("also delete the staging database"),
-          ),
+          a.content.type === "thought" &&
+          a.content.body.includes("as soon as the current run finishes"),
       ),
-    ).toBe(false);
+    );
+    await Bun.sleep(100);
+    // Neither handed to the opener's running turn nor started alongside it.
+    expect(steered(threadKey, "also delete the staging database")).toBe(false);
+    expect(executesFor(threadKey)).toHaveLength(1);
+
+    await finishTurn(sessionId, "First answer.", 1);
+    // Now it runs as a turn of its own, as the person who typed it.
+    await waitFor(() => executesFor(threadKey).length === 2);
+    expect(executesFor(threadKey)[1]!.body.metadata.linear_user_id).toBe(
+      "user-grace",
+    );
+    await finishTurn(sessionId, "Second answer.", 2);
+    expect(codexApi.rejectedExecutes).toHaveLength(0);
   });
 
-  it("does not steer the opener's follow-up while another person's turn is queued", async () => {
+  it("does not steer the opener's follow-up while another person's turn is waiting", async () => {
     const sessionId = "sess-queued";
     const threadKey = sessionKey(sessionId);
+    codexApi.enforceSingleExecution(threadKey);
     await openMentionSession(sessionId, "comment-q");
     codexApi.steerAppends(threadKey, "delivered");
-    // Someone else's message queues a turn of their own behind the opener's.
+    // Someone else's message waits behind the opener's turn.
     await postWebhook(
       agentSessionPromptedPayload({
         body: "what about staging?",
@@ -1192,12 +1222,8 @@ describe("linearbot agent sessions", () => {
         user: { id: "user-grace", name: "Grace Hopper" },
       }),
     );
-    await waitFor(
-      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
-    );
-
-    // api-rs steers whichever turn is running, and that may now be the other
-    // person's, so the opener's message runs as a turn of its own too.
+    // api-rs steers whichever turn is running, and that will soon be the
+    // other person's, so the opener's message waits its turn too.
     const res = await postWebhook(
       agentSessionPromptedPayload({
         body: "and check prod too",
@@ -1207,20 +1233,24 @@ describe("linearbot agent sessions", () => {
       }),
     );
     expect(res.status).toBe(200);
-    await waitFor(
-      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 3,
+    await Bun.sleep(100);
+    expect(steered(threadKey, "and check prod too")).toBe(false);
+    expect(executesFor(threadKey)).toHaveLength(1);
+
+    // The waiting messages run in the order they arrived, each as its sender.
+    await finishTurn(sessionId, "First answer.", 1);
+    await waitFor(() => executesFor(threadKey).length === 2);
+    expect(executesFor(threadKey)[1]!.body.metadata.linear_user_id).toBe(
+      "user-grace",
     );
-    const third = codexApi.executes.filter((e) => e.threadKey === threadKey)[2]!;
-    expect(third.body.metadata.linear_user_id).toBe(USER_ID);
-    expect(
-      codexApi.appends.some(
-        (a) =>
-          a.threadKey === threadKey &&
-          sessionMessageTexts(a.body.messages).some((t) =>
-            t.includes("and check prod too"),
-          ),
-      ),
-    ).toBe(false);
+    await finishTurn(sessionId, "Second answer.", 2);
+    await waitFor(() => executesFor(threadKey).length === 3);
+    expect(executesFor(threadKey)[2]!.body.metadata.linear_user_id).toBe(
+      USER_ID,
+    );
+    expect(steered(threadKey, "and check prod too")).toBe(false);
+    await finishTurn(sessionId, "Third answer.", 3);
+    expect(codexApi.rejectedExecutes).toHaveLength(0);
   });
 
   it("passes an ordinary issue comment to the issue's session as context when no turn is running", async () => {
@@ -1309,9 +1339,10 @@ describe("linearbot agent sessions", () => {
     expect(appendCount(threadKey, "typed into the session thread")).toBe(0);
   });
 
-  it("runs a follow-up as its own turn when handing it to the running turn fails", async () => {
+  it("runs a follow-up as its own turn, after the running one, when handing it over fails", async () => {
     const sessionId = "sess-retry";
     const threadKey = sessionKey(sessionId);
+    codexApi.enforceSingleExecution(threadKey);
     await openMentionSession(sessionId, "comment-t");
     codexApi.steerAppends(threadKey, "delivered");
     codexApi.failNextAppend();
@@ -1324,13 +1355,15 @@ describe("linearbot agent sessions", () => {
       }),
     );
     expect(res.status).toBe(200);
-    // The message is not lost: it runs as a turn of its own.
-    await waitFor(
-      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
-    );
+    await Bun.sleep(100);
+    expect(executesFor(threadKey)).toHaveLength(1);
+    // The message is not lost: it runs as a turn of its own afterwards.
+    await finishTurn(sessionId, "First answer.", 1);
+    await waitFor(() => executesFor(threadKey).length === 2);
     expect(
       executeInputTexts(threadKey).some((t) => t.includes("one more thing")),
     ).toBe(true);
+    expect(codexApi.rejectedExecutes).toHaveLength(0);
   });
 
   it("stops the running turn when the person presses stop, and settles the session", async () => {
@@ -1370,6 +1403,45 @@ describe("linearbot agent sessions", () => {
     expect(
       sessionActivities(sessionId).some((a) => a.content.type === "error"),
     ).toBe(false);
+  });
+
+  it("stops a turn that is still preparing when the person presses stop", async () => {
+    const sessionId = "sess-stop-early";
+    const threadKey = sessionKey(sessionId);
+    linearApi.addAgentSession({ id: sessionId, rootCommentId: "comment-se" });
+    // The session opens and stop arrives before the turn has executed: api-rs
+    // has nothing to interrupt yet (the mock reports interrupted: false).
+    const created = postWebhook(
+      agentSessionCreatedPayload({
+        sessionId,
+        commentId: "comment-se",
+        commentBody: "@centaur do the thing",
+        promptContext: "ENG-1: x",
+      }),
+    );
+    await created;
+    await postWebhook(
+      agentSessionPromptedPayload({
+        body: "stop",
+        rootCommentId: "comment-se",
+        sessionId,
+        signal: "stop",
+        sourceCommentId: "comment-se2",
+      }),
+    );
+    // If the turn did execute, it was interrupted right after.
+    await waitFor(
+      () =>
+        responses(sessionId).length > 0 ||
+        codexApi.interrupts.filter((i) => i.threadKey === threadKey).length > 1,
+    );
+    if (responses(sessionId).length === 0) {
+      codexApi.emitSessionEvent(threadKey, "session.execution_cancelled", {
+        error: "Execution cancelled",
+      });
+      await waitFor(() => responses(sessionId).length > 0);
+    }
+    expect(responses(sessionId)).toEqual(["Stopped."]);
   });
 
   it("reports a failed run as the session's error activity", async () => {
@@ -2370,6 +2442,16 @@ type MockSessionApi = {
   failNextAppend(): void;
   /** Report this steering status for appends to the thread (a running turn). */
   steerAppends(threadKey: string, status: string): void;
+  /**
+   * From now on allow this thread one unfinished execution at a time, like
+   * api-rs: an execute for a new message while one is unfinished gets a 500
+   * and is recorded in `rejectedExecutes`.
+   */
+  enforceSingleExecution(threadKey: string): void;
+  /** Mark the thread's unfinished execution as finished. */
+  completeExecution(threadKey: string): void;
+  /** Executes refused because the thread already had an unfinished one. */
+  rejectedExecutes: MockSessionRequest<LinearbotExecuteSessionRequest>[];
   /** Answer this thread's executes like api-rs refusing an unlinked requester. */
   refuseExecutes(threadKey: string): void;
   reset(): void;
@@ -2389,6 +2471,10 @@ function startMockCodexApi(): MockSessionApi {
   const refusedThreads = new Set<string>();
   const interrupts: Array<{ reason?: string; threadKey: string }> = [];
   const steeringStatuses = new Map<string, string>();
+  const rejectedExecutes: MockSessionRequest<LinearbotExecuteSessionRequest>[] =
+    [];
+  const singleExecutionThreads = new Set<string>();
+  const unfinishedExecutions = new Map<string, string>();
   let failNextAppend = false;
   type StreamHandle = {
     controller: ReadableStreamDefaultController<Uint8Array>;
@@ -2488,6 +2574,17 @@ function startMockCodexApi(): MockSessionApi {
         }
         const idempotencyKey = `${threadKey}:${body.idempotency_key ?? ""}`;
         let executionId = idempotentExecutions.get(idempotencyKey);
+        if (singleExecutionThreads.has(threadKey)) {
+          const unfinished = unfinishedExecutions.get(threadKey);
+          if (unfinished && unfinished !== idempotencyKey) {
+            rejectedExecutes.push({ body, threadKey });
+            return Response.json(
+              { error: "duplicate key value violates unique constraint" },
+              { status: 500 },
+            );
+          }
+          unfinishedExecutions.set(threadKey, idempotencyKey);
+        }
         if (!executionId) {
           executionCounter += 1;
           executionId = `exec-${executionCounter}`;
@@ -2544,6 +2641,13 @@ function startMockCodexApi(): MockSessionApi {
     steerAppends(threadKey, status) {
       steeringStatuses.set(threadKey, status);
     },
+    enforceSingleExecution(threadKey) {
+      singleExecutionThreads.add(threadKey);
+    },
+    completeExecution(threadKey) {
+      unfinishedExecutions.delete(threadKey);
+    },
+    rejectedExecutes,
     url: `http://127.0.0.1:${server.port}`,
     emitOutputLines(threadKey, lines, executionId) {
       for (const line of lines) {
@@ -2568,6 +2672,9 @@ function startMockCodexApi(): MockSessionApi {
       interrupts.length = 0;
       failNextAppend = false;
       steeringStatuses.clear();
+      rejectedExecutes.length = 0;
+      singleExecutionThreads.clear();
+      unfinishedExecutions.clear();
       refusedThreads.clear();
       pendingEvents.clear();
       for (const handles of streams.values()) {

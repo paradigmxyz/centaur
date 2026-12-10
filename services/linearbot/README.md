@@ -72,9 +72,11 @@ webhook must subscribe to **Agent session events**, or mentions and delegations 
   run ends with an **error** activity instead. Nothing is ever edited; sessions are append-only.
 - **A message typed into the session** while a turn is running is handed to that turn (api-rs
   steering), so the run adjusts instead of a second one starting. Only the person the running turn
-  runs as can steer it, because the turn holds their credentials: anyone else's message runs as a
-  turn of its own, as them, after the running turn. Once the turn has finished, the message runs a
-  new turn on the same session.
+  runs as can steer it, because the turn holds their credentials. Anyone else's message waits and
+  runs as a turn of its own, as them, when the running turn finishes; the session shows a note that
+  it is waiting. Waiting messages run in the order they arrived. Once the turn has finished, a
+  message runs a new turn on the same session. `src/session-turns.ts` keeps, per session, who is
+  running and who is waiting, under a lock.
 - **Pressing stop** in the session interrupts the running turn, and the session settles with
   "Stopped."
 - **An ordinary comment on the issue** (no mention, not typed into a session) is passed to the
