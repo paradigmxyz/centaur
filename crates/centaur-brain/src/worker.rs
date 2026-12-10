@@ -18,7 +18,7 @@ use nanocode::{
     ServiceTier, Thinking, Tools,
     antigravity::{self, AntigravityHarness, GoogleBuilder},
     backend::Prompt,
-    claude::ClaudeEnvironment,
+    claude::{ClaudeEnvironment, ClaudeTools},
     durability::{
         Error as DurabilityError, InitialSettings, SessionRecord, StoreError, StoreFuture,
     },
@@ -96,6 +96,7 @@ pub struct ThreadRef {
     pub system_prompt: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Command {
     Submit {
         thread: ThreadRef,
@@ -260,6 +261,7 @@ enum Open {
     Create {
         model: Option<ModelSelection>,
         thinking: Option<Thinking>,
+        as_of: Option<String>,
     },
 }
 
@@ -394,8 +396,16 @@ impl Brain {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|s| s.parse::<Thinking>().ok());
+        let as_of = tool_token.as_ref().and_then(|token| token.as_of.clone());
         let thread = self
-            .thread(thread_ref, Open::Create { model, thinking })
+            .thread(
+                thread_ref,
+                Open::Create {
+                    model,
+                    thinking,
+                    as_of,
+                },
+            )
             .await
             .map_err(|error| SubmitError::Internal(error.to_string()))?
             .ok_or_else(|| {
@@ -479,7 +489,11 @@ impl Brain {
         open: Open,
         custom: Option<String>,
     ) -> Result<Option<Thread>, Error> {
-        let hands_on = self.hands.is_some();
+        let initial_as_of = match &open {
+            Open::Create { as_of, .. } => as_of.clone(),
+            Open::Existing => None,
+        };
+        let hands_on = self.hands.is_some() && initial_as_of.is_none();
         let policy = Policy {
             restarts: TURN_RESTARTS,
             effects: if hands_on {
@@ -499,12 +513,22 @@ impl Brain {
                     .map_or(self.thinking, |initial| initial.thinking);
                 (summary.record.model, thinking)
             }
-            (Open::Create { model, thinking }, None) => (
+            (
+                Open::Create {
+                    model, thinking, ..
+                },
+                None,
+            ) => (
                 model.unwrap_or_else(|| self.default_model.clone()),
                 thinking.unwrap_or(self.thinking),
             ),
             (Open::Existing, None) => return Ok(None),
         };
+        let as_of = match initial_as_of {
+            Some(as_of) => Some(as_of),
+            None => persisted_as_of(&parts.log).await,
+        };
+        let hands_on = self.hands.is_some() && as_of.is_none();
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
         // calls; with direct tools, the subagent tools are direct functions
@@ -527,9 +551,9 @@ impl Brain {
             ))
         });
         let log: Arc<dyn codemode::Turns> = parts.log.clone();
-        let hands = self
-            .hands
-            .as_ref()
+        let hands = hands_on
+            .then_some(self.hands.as_ref())
+            .flatten()
             .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
         for tool in self
             .code_mode
@@ -541,7 +565,8 @@ impl Brain {
             tools = tools.tool(hands.tool());
         }
         let tools = tools.build()?;
-        let instructions: Arc<str> = prompt::compose(custom.as_deref(), hands_on).into();
+        let instructions: Arc<str> =
+            prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
         // With direct tools the model would also see nanocode's subagent
         // tools; a brain turn gets exactly the Code Mode and hand tools.
         let mut builder = Nanocode::builder()
@@ -552,6 +577,7 @@ impl Brain {
             .claude(claude(
                 self.anthropic_base_url.as_deref(),
                 Arc::clone(&instructions),
+                as_of.as_deref(),
             ))
             .google(google(self.gemini_base_url.as_deref()))
             .tools(tools)
@@ -1250,23 +1276,65 @@ fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 }
 
+/// Read `as_of` from any pending turn's persisted metadata so crash-resumed
+/// sessions keep their point-in-time cutoff.
+async fn persisted_as_of(log: &OneLog) -> Option<String> {
+    #[derive(Default, serde::Deserialize)]
+    struct Metadata {
+        #[serde(default)]
+        tool_token: Option<codemode::TurnToken>,
+    }
+    let pending = log.pending().await.ok()?;
+    pending.into_iter().find_map(|record| {
+        serde_json::from_str::<Metadata>(record.metadata.get())
+            .ok()
+            .and_then(|meta| meta.tool_token)
+            .and_then(|token| token.as_of)
+    })
+}
+
 /// The thread's instructions are the session's project instructions, which
 /// follow the base system prompt. That replaces the environment nanocode
 /// would derive from the process's working directory, which the brain's
 /// agents cannot reach anyway.
-fn claude(base_url: Option<&str>, instructions: Arc<str>) -> ClaudeHarness {
+///
+/// When `as_of` is set, nanocode's built-in `WebSearch` and `WebFetch` tools
+/// are stripped so the session cannot bypass time-bounded connectors, and the
+/// environment date is pinned to the cutoff day.
+fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -> ClaudeHarness {
     let key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_else(|_| "ANTHROPIC_API_KEY".to_owned());
     let base = base_url.map_or("https://api.anthropic.com/v1", |url| {
         url.trim_end_matches('/')
     });
+    let as_of_date = as_of.map(|value| value.get(..10).unwrap_or(value).to_owned());
     // Without direct tools nanocode runs Claude in Code Mode only, which
     // drops the brain's direct-only tools and sends the model none.
     ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key))
         .direct_tools_for(|_| true)
-        .configure(move |builder| {
-            Ok(builder.environment(
-                ClaudeEnvironment::new().project_instructions(instructions.to_string()),
-            ))
+        .configure(move |mut builder| {
+            let mut env = ClaudeEnvironment::new().project_instructions(instructions.to_string());
+            if let Some(date) = &as_of_date {
+                env = env.date(date.clone());
+                builder = builder.tools_adapter(|catalog| {
+                    let catalog = Arc::new(catalog);
+                    let mut filtered = ClaudeTools::new();
+                    for definition in catalog.definitions() {
+                        if matches!(definition.name.as_str(), "WebSearch" | "WebFetch") {
+                            continue;
+                        }
+                        let name = definition.name.clone();
+                        let catalog = Arc::clone(&catalog);
+                        filtered =
+                            filtered.tool_with_context(definition, move |input, invocation| {
+                                let catalog = Arc::clone(&catalog);
+                                let name = name.clone();
+                                async move { catalog.execute(&name, input, invocation).await }
+                            });
+                    }
+                    Ok(filtered)
+                });
+            }
+            Ok(builder.environment(env))
         })
 }
 

@@ -166,7 +166,15 @@ async fn submit(
         Err(failure) => return error(StatusCode::BAD_REQUEST, &failure),
     }
     let tool_token = verified_token(&state, &thread_key, request.tool_token.as_deref());
-    let hands_token = verified_hands_token(&state, &thread_key, request.hands_token.as_deref());
+    let hands_token = if tool_token
+        .as_ref()
+        .and_then(|token| token.as_of.as_deref())
+        .is_some()
+    {
+        None
+    } else {
+        verified_hands_token(&state, &thread_key, request.hands_token.as_deref())
+    };
     // The thread's first turn pins its custom system prompt for life.
     let system_prompt = crate::prompt::custom(request.system_prompt.as_deref());
     let thread = match state
@@ -242,6 +250,7 @@ fn verified_token(state: &AppState, thread_key: &str, token: Option<&str>) -> Op
     Some(TurnToken {
         token,
         expires_at: claims.exp,
+        as_of: claims.as_of,
     })
 }
 
@@ -532,6 +541,15 @@ mod tests {
 
     impl Brain {
         fn token(&self, thread_key: &str, issued_at: i64) -> (String, i64) {
+            self.token_with_as_of(thread_key, issued_at, None)
+        }
+
+        fn token_with_as_of(
+            &self,
+            thread_key: &str,
+            issued_at: i64,
+            as_of: Option<&str>,
+        ) -> (String, i64) {
             let grant = TurnGrant {
                 principal: "prn_channel".into(),
                 fallback_principal: None,
@@ -539,7 +557,7 @@ mod tests {
                 thread_key: thread_key.into(),
                 execution_id: "exe_1".into(),
                 tools: ToolPolicy::default(),
-                as_of: None,
+                as_of: as_of.map(ToOwned::to_owned),
             };
             let (token, claims) = self.signer.sign(&grant, issued_at).unwrap();
             (token, claims.exp)
@@ -1446,6 +1464,92 @@ mod tests {
                 .to_string()
                 .contains("upgraded to Code Mode"),
             "{request}"
+        );
+    }
+
+    /// A Claude turn with an `as_of` cutoff omits nanocode's built-in
+    /// `WebSearch` and `WebFetch` tools (which bypass time-bounded connectors)
+    /// and pins the environment date to the cutoff day.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claude_as_of_turn_omits_web_tools_and_pins_date() {
+        use axum::{extract::State as Shared, response::IntoResponse};
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        async fn messages(
+            Shared(bodies): Shared<Bodies>,
+            Json(body): Json<Value>,
+        ) -> impl IntoResponse {
+            bodies.lock().unwrap().push(body);
+            let events = [
+                (
+                    "message_start",
+                    json!({"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}}),
+                ),
+                (
+                    "content_block_start",
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "ok"}}),
+                ),
+                (
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": 0}),
+                ),
+                (
+                    "message_delta",
+                    json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 1}}),
+                ),
+                ("message_stop", json!({"type": "message_stop"})),
+            ];
+            let stream = events
+                .into_iter()
+                .map(|(event, data)| format!("event: {event}\ndata: {data}\n\n"))
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+        let bodies = Bodies::default();
+        let model = Router::new()
+            .route("/v1/messages", post(messages))
+            .with_state(std::sync::Arc::clone(&bodies));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, model).await });
+        let brain = brain_with(&model_url, "http://127.0.0.1:9", None).await;
+        let thread = "slack:T:C:78";
+        let (token, _) = brain.token_with_as_of(thread, now(), Some("2025-06-15T00:00:00Z"));
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_1",
+                    "input_line": {"type": "user", "model": "claude-opus-5-5", "message": {"content": [{"type": "text", "text": "hi"}]}},
+                    "tool_token": token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        tokio::time::timeout(Duration::from_secs(30), events(&brain, thread, "exe_1"))
+            .await
+            .expect("the Claude as_of turn finishes");
+
+        let bodies = bodies.lock().unwrap();
+        let request = bodies.first().expect("the turn reaches the model");
+        let tools: Vec<&str> = request["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+        assert!(!tools.contains(&"WebSearch"), "{tools:?}");
+        assert!(!tools.contains(&"WebFetch"), "{tools:?}");
+        assert!(
+            request.to_string().contains("2025-06-15"),
+            "expected as_of date in Claude request: {request}"
         );
     }
 
