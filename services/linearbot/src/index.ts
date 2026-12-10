@@ -544,9 +544,16 @@ async function handleSessionMessage(
     serialized.author.userName = serialized.author.fullName;
   }
   if (!serialized.text.trim()) serialized.text = EMPTY_PROMPT_INSTRUCTION;
-  if (event?.action === "prompted") {
-    // A message typed into a session whose turn is still running steers that
-    // turn; its narration and answer keep flowing into the same session.
+  const senderId = serialized.author.userId;
+  // A message typed into a session whose turn is still running steers that
+  // turn; its narration and answer keep flowing into the same session. Only
+  // the person the running turn runs as may steer it, because the turn holds
+  // their credentials. Anyone else's message runs as a turn of its own, as
+  // them, once the running turn has finished.
+  if (
+    event?.action === "prompted" &&
+    (await ownsRunningSessionTurns(thread, senderId))
+  ) {
     try {
       const steering = await steerSessionTurn(options, threadKey, serialized);
       if (steering === "delivered" || steering === "delivery_unknown") {
@@ -564,6 +571,9 @@ async function handleSessionMessage(
       });
     }
   }
+  // Register before the background run so a message that arrives right after
+  // this one already sees whose turn is running.
+  await registerSessionTurn(thread, message.id, senderId);
   backgroundWaitUntil(
     runThreadTurn({
       // Only a delegation moves the issue's status; runThreadTurn narrows this
@@ -587,8 +597,58 @@ async function handleSessionMessage(
       thread,
       threadKey,
       trace,
-    }),
+    }).finally(() => unregisterSessionTurn(thread, message.id, logger)),
   );
+}
+
+/**
+ * Whether every turn this session thread has in flight runs as `userId`. With
+ * no turn in flight there is nothing to steer, and a turn of someone else's
+ * (running or queued behind the running one) rules steering out, since api-rs
+ * steers whichever turn is running.
+ */
+async function ownsRunningSessionTurns(
+  thread: Thread<LinearbotThreadState>,
+  userId: string,
+): Promise<boolean> {
+  const turns = ((await thread.state) ?? {}).activeSessionTurns ?? [];
+  return (
+    userId !== "" &&
+    turns.length > 0 &&
+    turns.every((turn) => turn.userId === userId)
+  );
+}
+
+async function registerSessionTurn(
+  thread: Thread<LinearbotThreadState>,
+  messageId: string,
+  userId: string,
+): Promise<void> {
+  const turns = ((await thread.state) ?? {}).activeSessionTurns ?? [];
+  await thread.setState({
+    activeSessionTurns: [
+      ...turns.filter((turn) => turn.messageId !== messageId),
+      { messageId, userId },
+    ].slice(-50),
+  });
+}
+
+/** Best-effort: a turn left registered only makes steering stricter. */
+async function unregisterSessionTurn(
+  thread: Thread<LinearbotThreadState>,
+  messageId: string,
+  logger: Logger,
+): Promise<void> {
+  try {
+    const turns = ((await thread.state) ?? {}).activeSessionTurns ?? [];
+    await thread.setState({
+      activeSessionTurns: turns.filter((turn) => turn.messageId !== messageId),
+    });
+  } catch (error) {
+    logger.warn("linearbot_session_turn_unregister_failed", {
+      error: errorMessage(error),
+    });
+  }
 }
 
 /**

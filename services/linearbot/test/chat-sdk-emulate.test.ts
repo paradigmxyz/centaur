@@ -1142,6 +1142,87 @@ describe("linearbot agent sessions", () => {
     expect(responses(sessionId)[0]).toContain("Checked staging first.");
   });
 
+  it("runs another person's follow-up as their own turn instead of steering the running one", async () => {
+    const sessionId = "sess-other";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-o");
+
+    // The opener's turn is still running and would accept a steer.
+    codexApi.steerAppends(threadKey, "delivered");
+    const res = await postWebhook(
+      agentSessionPromptedPayload({
+        body: "also delete the staging database",
+        rootCommentId: "comment-o",
+        sessionId,
+        sourceCommentId: "comment-o2",
+        user: { id: "user-grace", name: "Grace Hopper" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    // The message runs as a turn of its own, as the person who typed it.
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
+    );
+    const second = codexApi.executes.filter((e) => e.threadKey === threadKey)[1]!;
+    expect(second.body.metadata.linear_user_id).toBe("user-grace");
+    // It was never handed to the opener's running turn.
+    expect(
+      codexApi.appends.some(
+        (a) =>
+          a.threadKey === threadKey &&
+          sessionMessageTexts(a.body.messages).some((t) =>
+            t.includes("also delete the staging database"),
+          ),
+      ),
+    ).toBe(false);
+  });
+
+  it("does not steer the opener's follow-up while another person's turn is queued", async () => {
+    const sessionId = "sess-queued";
+    const threadKey = sessionKey(sessionId);
+    await openMentionSession(sessionId, "comment-q");
+    codexApi.steerAppends(threadKey, "delivered");
+    // Someone else's message queues a turn of their own behind the opener's.
+    await postWebhook(
+      agentSessionPromptedPayload({
+        body: "what about staging?",
+        rootCommentId: "comment-q",
+        sessionId,
+        sourceCommentId: "comment-q2",
+        user: { id: "user-grace", name: "Grace Hopper" },
+      }),
+    );
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 2,
+    );
+
+    // api-rs steers whichever turn is running, and that may now be the other
+    // person's, so the opener's message runs as a turn of its own too.
+    const res = await postWebhook(
+      agentSessionPromptedPayload({
+        body: "and check prod too",
+        rootCommentId: "comment-q",
+        sessionId,
+        sourceCommentId: "comment-q3",
+      }),
+    );
+    expect(res.status).toBe(200);
+    await waitFor(
+      () => codexApi.executes.filter((e) => e.threadKey === threadKey).length === 3,
+    );
+    const third = codexApi.executes.filter((e) => e.threadKey === threadKey)[2]!;
+    expect(third.body.metadata.linear_user_id).toBe(USER_ID);
+    expect(
+      codexApi.appends.some(
+        (a) =>
+          a.threadKey === threadKey &&
+          sessionMessageTexts(a.body.messages).some((t) =>
+            t.includes("and check prod too"),
+          ),
+      ),
+    ).toBe(false);
+  });
+
   it("runs a follow-up as its own turn when handing it to the running turn fails", async () => {
     const sessionId = "sess-retry";
     const threadKey = sessionKey(sessionId);
@@ -1479,6 +1560,8 @@ function agentSessionPromptedPayload(input: {
   /** Set to "stop" for the person pressing stop in the session. */
   signal?: string;
   sourceCommentId: string;
+  /** Who typed the message; defaults to the person who opened the session. */
+  user?: { id: string; name: string };
 }) {
   return {
     action: "prompted",
@@ -1502,8 +1585,8 @@ function agentSessionPromptedPayload(input: {
       content: { type: "prompt", body: input.body },
       ...(input.signal ? { signal: input.signal } : {}),
       user: {
-        id: USER_ID,
-        name: "Ada Lovelace",
+        id: input.user?.id ?? USER_ID,
+        name: input.user?.name ?? "Ada Lovelace",
         email: "ada@example.com",
         url: "https://linear.app/acme/profiles/ada",
         avatarUrl: null,

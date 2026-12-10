@@ -71,8 +71,10 @@ agent session view, and the comment-thread behavior above is replaced:
   tool call as each one starts, and finally a single **response** activity with the answer. A failed
   run ends with an **error** activity instead. Nothing is ever edited; sessions are append-only.
 - **A message typed into the session** while a turn is running is handed to that turn (api-rs
-  steering), so the run adjusts instead of a second one starting. Once the turn has finished, the
-  message runs a new turn on the same session.
+  steering), so the run adjusts instead of a second one starting. Only the person the running turn
+  runs as can steer it, because the turn holds their credentials: anyone else's message runs as a
+  turn of its own, as them, after the running turn. Once the turn has finished, the message runs a
+  new turn on the same session.
 - **Pressing stop** in the session interrupts the running turn, and the session settles with
   "Stopped."
 - **The turn runs as the person** who opened the session or typed the message, the same as a

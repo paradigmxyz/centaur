@@ -188,6 +188,13 @@ export type LinearbotThreadState = {
    */
   handledSessionMessageIds?: string[];
   /**
+   * Agent-session model: the turns this thread has started and not yet
+   * finished, each with the Linear user it runs as. A message typed into the
+   * session is handed to the running turn only when every turn here belongs to
+   * its sender; anyone else's message runs as a turn of its own, as them.
+   */
+  activeSessionTurns?: { messageId: string; userId: string }[];
+  /**
    * Agent-session model: the person pressed stop, so the running turn settles
    * the session with "Stopped." instead of an error.
    */
