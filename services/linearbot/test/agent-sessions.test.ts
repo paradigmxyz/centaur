@@ -19,8 +19,17 @@ describe("agentSessionsEnabled", () => {
     }
   });
 
-  it("keeps agent sessions off when unset or explicitly off", () => {
-    for (const value of [undefined, "", "false", "0", "no", "off", "OFF"]) {
+  it("turns agent sessions on when unset", () => {
+    for (const value of [undefined, "", "  "]) {
+      expect(agentSessionsEnabled(value)).toEqual({
+        enabled: true,
+        unrecognized: false,
+      });
+    }
+  });
+
+  it("turns agent sessions off only when explicitly off", () => {
+    for (const value of ["false", "0", "no", "off", "OFF", " No "]) {
       expect(agentSessionsEnabled(value)).toEqual({
         enabled: false,
         unrecognized: false,
@@ -28,10 +37,10 @@ describe("agentSessionsEnabled", () => {
     }
   });
 
-  it("keeps agent sessions off for a typo and reports it", () => {
-    for (const value of ["ture", "enabled", "2"]) {
+  it("keeps agent sessions on for a typo and reports it", () => {
+    for (const value of ["ture", "enabled", "2", "flase"]) {
       expect(agentSessionsEnabled(value)).toEqual({
-        enabled: false,
+        enabled: true,
         unrecognized: true,
       });
     }

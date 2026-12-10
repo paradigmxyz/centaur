@@ -6,14 +6,13 @@ answers *in the thread* with a single, live-edited comment. The session logic is
 of `services/slackbotv2` kept in sync manually (there is no shared package); the Rust `api-rs`
 control plane is unchanged (`linear:…` thread keys flow through identically).
 
-> Linear's native **agent sessions** are **off by default**: making the app an agent turns an
-> `@`-mention into a session widget that *consumes* the comment, destroying the interactive comment
-> thread this model is built around. Work is therefore triggered off plain `Comment` and `Issue`
-> webhooks, not `AgentSessionEvent`s, and any agent session that opens is **vestigial**: acked and
-> settled with a one-line "I'll reply in the comment thread" pointer.
+> The bot runs the **agent-session model** by default: the work happens in Linear's agent session
+> view. See [Agent sessions](#agent-sessions-default).
 >
-> Set `LINEARBOT_AGENT_SESSIONS=true` to run the **agent-session model** instead, where the work
-> happens in the session. See [Agent sessions](#agent-sessions-opt-in).
+> Set `LINEARBOT_AGENT_SESSIONS=false` to run the comment-thread model described here instead. In
+> that model, work is triggered off plain `Comment` and `Issue` webhooks, not `AgentSessionEvent`s,
+> and any agent session that opens is **vestigial**: acked and settled with a one-line "I'll reply
+> in the comment thread" pointer.
 
 ## Behavior
 
@@ -57,10 +56,11 @@ control plane is unchanged (`linear:…` thread keys flow through identically).
 - `--claude` / `--codex` / `--amp` / `--model …` / `--opus|--sonnet|--haiku` inline flags pick the
   harness/model, same as slackbotv2.
 
-## Agent sessions (opt-in)
+## Agent sessions (default)
 
-With `LINEARBOT_AGENT_SESSIONS=true` (Helm `linearbot.agentSessions: true`) the bot works in Linear's
-agent session view, and the comment-thread behavior above is replaced:
+Unless `LINEARBOT_AGENT_SESSIONS=false` (Helm `linearbot.agentSessions: false`), the bot works in
+Linear's agent session view, and the comment-thread behavior above is replaced. The Linear app's
+webhook must subscribe to **Agent session events**, or mentions and delegations get no answer:
 
 - **`@`-mentioning the bot or delegating an issue to it** opens an agent session (Linear does this
   for every agent app), and the session runs the turn, keyed `linear:{issueId}:s:{agentSessionId}`
@@ -118,7 +118,7 @@ and live-edit comments, add reactions, and move workflow status on owned issues.
   | `app:assignable` | lets an issue be assigned/delegated to the bot (it becomes the issue *delegate*, not assignee) — the ownership/assignment trigger |
 
 Webhook subscriptions needed: **Comments** and **Issues**, plus **Agent session events** when
-`LINEARBOT_AGENT_SESSIONS` is on. In the default comment-thread model, do **not** subscribe to
+`LINEARBOT_AGENT_SESSIONS` is on (the default). In the comment-thread model, do **not** subscribe to
 **Agent session events** — `app:mentionable` / `app:assignable` make Linear auto-create a native agent session on
 every mention/delegate (this can't be turned off), but we never subscribe to those events and drive
 work off the plain Comment/Issue webhooks instead; any session that does open is settled as
@@ -136,7 +136,7 @@ mentionable and assignable in the first place, not an agent-session add-on.
 | `LINEARBOT_API_KEY` | — | Dedicated bearer sent to api-rs. |
 | `LINEARBOT_USER_NAME` | — | Bot display name for mention parsing, default `centaur` (the bot also derives its real handle/name from its own token). |
 | `LINEARBOT_LOG_LEVEL` | — | `debug`/`info`/`warn`/`error`, default `info`. |
-| `LINEARBOT_AGENT_SESSIONS` | — | `true`/`1`/`yes`/`on` runs turns in Linear agent sessions; anything else keeps the comment-thread model (an unrecognized value logs a warning). Default off. Helm value `linearbot.agentSessions`. |
+| `LINEARBOT_AGENT_SESSIONS` | — | Runs turns in Linear agent sessions unless set to `false`/`0`/`no`/`off`, which keeps the comment-thread model (an unrecognized value logs a warning and stays on). Default on. Helm value `linearbot.agentSessions`. |
 | `SESSION_IDLE_TIMEOUT_MS` / `SESSION_MAX_DURATION_MS` | — | Forwarded to api-rs executes. |
 
 ## Patched adapter

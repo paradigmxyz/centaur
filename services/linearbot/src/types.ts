@@ -107,7 +107,8 @@ export type LinearbotOptions = {
   /**
    * Run turns in Linear agent sessions. When true, an agent session that opens
    * on an issue (an @-mention or a delegation) runs the turn in that session's
-   * view. When false or unset, the bot keeps the comment-thread model.
+   * view. When false or unset, the bot keeps the comment-thread model. The
+   * server turns this on unless `LINEARBOT_AGENT_SESSIONS` says otherwise.
    */
   agentSessions?: boolean;
   /**

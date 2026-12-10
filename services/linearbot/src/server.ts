@@ -52,7 +52,7 @@ if (agentSessions.unrecognized) {
   log("warn", "linearbot_agent_sessions_setting_unrecognized", {
     value: agentSessionsSetting,
     message:
-      "LINEARBOT_AGENT_SESSIONS is not true/1/yes/on or false/0/no/off; agent sessions stay off",
+      "LINEARBOT_AGENT_SESSIONS is not true/1/yes/on or false/0/no/off; agent sessions stay on",
   });
 }
 
