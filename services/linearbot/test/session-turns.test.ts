@@ -134,6 +134,20 @@ describe("SessionTurns", () => {
     expect(c.start?.messageId).toBe("b");
   });
 
+  it("starts the oldest waiting message when a full queue loses its running turn", async () => {
+    let now = 1_000_000;
+    const t = await turns(() => now);
+    await t.admit(THREAD, entry("running", "ada"));
+    for (let i = 0; i < 20; i++) await t.admit(THREAD, entry(`w${i}`, "grace"));
+    now += 10 * 60_000;
+    // The running turn's claim is stale: the queue head starts, and the new
+    // message takes the freed place instead of being refused.
+    const next = await t.admit(THREAD, entry("new", "ada"));
+    expect(next.start?.messageId).toBe("w0");
+    expect(next.outcome).toBe("queued");
+    expect((await t.finish(THREAD, "w0"))?.messageId).toBe("w1");
+  });
+
   it("appends context only when it cannot reach someone else's turn", async () => {
     const t = await turns();
     const calls: string[] = [];

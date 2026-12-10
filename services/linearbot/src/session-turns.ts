@@ -99,14 +99,14 @@ export class SessionTurns {
       ) {
         return { outcome: "steered" };
       }
-      if (record.pending.length >= MAX_PENDING_TURNS) {
-        return { outcome: "rejected" };
-      }
-      record.pending.push(entry);
+      // The running turn went stale with messages waiting: start the oldest
+      // one first, so a full queue is never stuck refusing new messages.
       const start = record.running ? undefined : record.pending.shift();
       if (start) record.running = this.claim(start);
-      await this.save(threadKey, record);
-      return { outcome: start === entry ? "run" : "queued", start };
+      const rejected = record.pending.length >= MAX_PENDING_TURNS;
+      if (!rejected) record.pending.push(entry);
+      if (start || !rejected) await this.save(threadKey, record);
+      return { outcome: rejected ? "rejected" : "queued", start };
     });
   }
 

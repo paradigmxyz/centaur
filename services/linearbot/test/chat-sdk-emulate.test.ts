@@ -1169,6 +1169,37 @@ describe("linearbot agent sessions", () => {
     expect(codexApi.rejectedExecutes).toHaveLength(0);
   });
 
+  it("does not route comments to a session named by an unsigned webhook", async () => {
+    const forged = JSON.stringify(
+      agentSessionCreatedPayload({
+        sessionId: "sess-forged",
+        promptContext: "ENG-1: x",
+      }),
+    );
+    const res = await bot.app.request("/api/webhooks/linear", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "linear-signature": createHmac("sha256", "wrong-secret")
+          .update(forged)
+          .digest("hex"),
+      },
+      body: forged,
+    });
+    expect(res.ok).toBe(false);
+
+    await postWebhook(
+      commentCreatedPayload({
+        id: "comment-after-forged",
+        body: "a comment after the forged session",
+      }),
+    );
+    await Bun.sleep(100);
+    expect(
+      appendCount(sessionKey("sess-forged"), "after the forged session"),
+    ).toBe(0);
+  });
+
   it("passes an ordinary issue comment to the issue's session as context when no turn is running", async () => {
     const sessionId = "sess-ctx-idle";
     const threadKey = sessionKey(sessionId);

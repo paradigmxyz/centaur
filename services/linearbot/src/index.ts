@@ -224,15 +224,6 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     const sessionEvent = options.agentSessions
       ? parseAgentSessionWebhook(rawBody)
       : null;
-    if (sessionEvent) {
-      // Index the session under its issue so ordinary comments on the issue
-      // can find it (routeIssueCommentToSession).
-      await recordIssueSession(
-        chat.thread(`linear:${sessionEvent.issueId}`),
-        sessionEvent,
-        options.logger ?? noopLogger,
-      );
-    }
     const context: LinearbotRequestContext = {
       sessionEvent,
       retryableErrors: [],
@@ -250,6 +241,17 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
       });
     });
     if (awaitHandoff && response.ok) {
+      if (sessionEvent) {
+        // Index the session under its issue so ordinary comments on the issue
+        // can find it (routeIssueCommentToSession). Only here, after
+        // chat.webhooks.linear verified the webhook's signature: an unsigned
+        // body must never change where comments are routed.
+        await recordIssueSession(
+          chat.thread(`linear:${sessionEvent.issueId}`),
+          sessionEvent,
+          options.logger ?? noopLogger,
+        );
+      }
       // Centaur-forward model: respond to mentions (Comment webhook) and
       // assignments (Issue webhook) — thread = sandbox. The bot's user id is
       // read here, after chat.webhooks.linear initialized the adapter.
