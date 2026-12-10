@@ -72,7 +72,7 @@ webhook must subscribe to **Agent session events**, or mentions and delegations 
   run ends with an **error** activity instead. Nothing is ever edited; sessions are append-only.
 - **A message typed into the session** while a turn is running is handed to that turn (api-rs
   steering), so the run adjusts instead of a second one starting. Only the person the running turn
-  runs as can steer it, because the turn holds their credentials. Anyone else's message waits and
+  belongs to (the person whose message started it) can steer it. Anyone else's message waits and
   runs as a turn of its own, as them, when the running turn finishes; the session shows a note that
   it is waiting. Waiting messages run in the order they arrived. Once the turn has finished, a
   message runs a new turn on the same session. `src/session-turns.ts` keeps, per session, who is
@@ -82,10 +82,7 @@ webhook must subscribe to **Agent session events**, or mentions and delegations 
 - **An ordinary comment on the issue** (no mention, not typed into a session) is passed to the
   issue's newest session as context: no turn runs and nothing is posted. If a turn is running for
   someone other than the commenter, the comment is held and added when that turn finishes, so it
-  never redirects work that runs with another person's credentials.
-- **The turn runs as the person** who opened the session or typed the message, the same as a
-  comment or assignment turn. A session opened by an automation runs without a requester. The
-  "connect your Linear account" note and the `required` refusal are posted in the session.
+  never redirects work another person asked for.
 - **Issue status** is owned only by a session opened by delegating the issue to the bot (a session
   with no comment, on an issue whose delegate is the bot): In Progress when work starts, then the
   `Linear-Status:` marker. A mention never moves status.

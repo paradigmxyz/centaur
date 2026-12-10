@@ -37,9 +37,9 @@ use centaur_sandbox_core::{Mount, MountKind, ResourceRequirements, SandboxSpec};
 use centaur_sandbox_manager::{SandboxReaperConfig, WarmPoolConfig};
 use centaur_session_core::{HarnessType, SandboxRepoCacheAccess};
 use centaur_session_runtime::{
-    BrainClient, LinkedRequesterPolicy, PersonaRegistry, SandboxCapacityConfig,
-    SandboxWorkloadMode, SessionEventRetentionConfig, SessionPrincipalAdmission,
-    SessionSandboxCleanupConfig, TurnTokenSigner, WarmPoolTarget,
+    BrainClient, PersonaRegistry, SandboxCapacityConfig, SandboxWorkloadMode,
+    SessionEventRetentionConfig, SessionPrincipalAdmission, SessionSandboxCleanupConfig,
+    TurnTokenSigner, WarmPoolTarget,
 };
 use centaur_session_sqlx::TextSearchBackend;
 use centaur_workflows::{
@@ -92,16 +92,6 @@ pub(crate) struct Args {
         value_enum
     )]
     session_principal_admission: SessionPrincipalAdmissionArg,
-    /// What a turn does when its ingress names a linked requester (a Linear
-    /// user) whom no Console user has linked: run on the conversation
-    /// principal's grants alone (`optional`) or refuse the turn (`required`).
-    #[arg(
-        long = "linked-requester-policy",
-        env = "CENTAUR_LINKED_REQUESTER_POLICY",
-        default_value = "optional",
-        value_enum
-    )]
-    linked_requester_policy: LinkedRequesterPolicyArg,
     #[command(flatten)]
     activity_summary: ActivitySummaryArgs,
     #[command(flatten)]
@@ -319,13 +309,6 @@ impl Args {
         }
     }
 
-    pub(crate) fn linked_requester_policy(&self) -> LinkedRequesterPolicy {
-        match self.linked_requester_policy {
-            LinkedRequesterPolicyArg::Optional => LinkedRequesterPolicy::Optional,
-            LinkedRequesterPolicyArg::Required => LinkedRequesterPolicy::Required,
-        }
-    }
-
     pub(crate) async fn workflow_host_sandbox_runtime(
         &self,
         bootstrap_iron_control_principal: &str,
@@ -404,12 +387,6 @@ impl Args {
 enum SessionPrincipalAdmissionArg {
     Automatic,
     Preapproved,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum LinkedRequesterPolicyArg {
-    Optional,
-    Required,
 }
 
 pub(crate) struct IronControlRuntime {
@@ -2197,8 +2174,7 @@ fn should_retry_iron_control_register(error: &RegisterError) -> bool {
     match error {
         RegisterError::Translate(_) => false,
         RegisterError::Control(IronControlError::PrincipalDerivation(_))
-        | RegisterError::Control(IronControlError::SessionPrincipalNotPreapproved { .. })
-        | RegisterError::Control(IronControlError::RequesterNotLinked { .. }) => false,
+        | RegisterError::Control(IronControlError::SessionPrincipalNotPreapproved { .. }) => false,
         RegisterError::Control(IronControlError::NotFound { .. })
         | RegisterError::Control(IronControlError::InProcess { .. }) => false,
         RegisterError::Control(IronControlError::ConsoleDb(error)) => {

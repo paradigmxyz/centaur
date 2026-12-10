@@ -21,8 +21,6 @@ pub(crate) const SANDBOX_TOKEN_AUDIENCE: &str = "centaur-sandbox";
 /// Issuer of the sandbox token. Proxy-sync signs it as Console, matching the
 /// credentials it replaced.
 pub(crate) const SANDBOX_TOKEN_ISSUER: &str = "centaur-console";
-/// The linearbot ingress, the only caller that may name a turn's Linear user.
-pub(crate) const LINEARBOT_IDENTITY: &str = "linearbot";
 /// Issuer of the access tokens api-rs mints for API clients. Distinct from
 /// Console's issuer so neither kind of token can be read as the other.
 pub(crate) const API_CLIENT_TOKEN_ISSUER: &str = "centaur-api-rs";
@@ -664,7 +662,7 @@ const INGRESS_SPECS: &[IngressSpec] = &[
     },
     IngressSpec {
         env_var: "LINEARBOT_API_KEY",
-        identity: LINEARBOT_IDENTITY,
+        identity: "linearbot",
         platform_prefixes: &["linear:"],
         workflow_events: false,
     },

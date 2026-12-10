@@ -11,14 +11,12 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use centaur_console_db::linked_requester::LinkedRequesterAttribution;
-
 use crate::IronControlClient;
 use crate::error::{IronControlError, Result};
 use crate::models::{Principal, PrincipalInput, SlackChannelPermissionInput};
 use crate::principal::{
     PrincipalRef, derive_github_requester_principal, derive_principal_with_slack_team,
-    derive_slack_requester_principal, is_direct_message, is_linear_thread, slack_conversation_id,
+    derive_slack_requester_principal, is_direct_message, slack_conversation_id,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -122,11 +120,8 @@ impl SessionRegistrar {
 
     /// Bind the principal of the human requesting this turn, resolved from the
     /// execute metadata (see `requester_plan`): fetched for authenticated
-    /// Console executions, resolved through Console for Linear turns, and
-    /// upserted for Slack channel and GitHub turns.
-    /// Returns ``Ok(None)`` when the metadata carries no eligible requester,
-    /// and [`IronControlError::RequesterNotLinked`] when a Linear requester
-    /// has not linked their account in Console.
+    /// Console executions and upserted for Slack channel and GitHub turns.
+    /// Returns ``Ok(None)`` when the metadata carries no eligible requester.
     /// For Slack that includes DM threads (the conversation principal already
     /// is the user's) and requesters not proven to belong to the Slack app's
     /// home team, which prevents Slack Connect users from supplying requester
@@ -162,18 +157,6 @@ impl SessionRegistrar {
             Some(RequesterPlan::FetchExisting(foreign_id)) => {
                 self.client.get_principal(&foreign_id).await.map(Some)
             }
-            // The console also owns the provider-account link, so it resolves
-            // (and provisions) the linked user's principal.
-            Some(RequesterPlan::ResolveLinked { provider, subject }) => {
-                match self
-                    .client
-                    .resolve_linked_requester(provider, &subject)
-                    .await?
-                {
-                    Some(principal) => Ok(Some(principal)),
-                    None => Err(IronControlError::RequesterNotLinked { provider, subject }),
-                }
-            }
             Some(RequesterPlan::UpsertDerived(principal)) => {
                 let mut input = principal.to_principal_input();
                 set_slack_email(
@@ -187,28 +170,6 @@ impl SessionRegistrar {
                     PrincipalWrite::Reject => Ok(None),
                 }
             }
-        }
-    }
-
-    /// Who to credit for this turn's work, when its requester is a linked
-    /// account (for Linear, the person who delegated or commented). ``None``
-    /// for every other requester, and when the account is not linked: Slack
-    /// turns carry their own attribution from the Slack profile.
-    pub async fn linked_requester_attribution(
-        &self,
-        thread_key: &str,
-        metadata: Option<&Value>,
-    ) -> Result<Option<LinkedRequesterAttribution>> {
-        let Some(metadata) = metadata else {
-            return Ok(None);
-        };
-        match requester_plan(thread_key, metadata) {
-            Some(RequesterPlan::ResolveLinked { provider, subject }) => {
-                self.client
-                    .linked_requester_attribution(provider, &subject)
-                    .await
-            }
-            _ => Ok(None),
         }
     }
 
@@ -282,14 +243,6 @@ enum RequesterPlan {
     /// every caller except the authenticated Console service, so checking the
     /// field also covers Console replies to non-Console threads.
     FetchExisting(String),
-    /// Ask the console for the console-user principal of the user who linked
-    /// this provider account through the console's OAuth consent flow (Linear
-    /// turns). The API server strips the subject from every caller except the
-    /// provider's ingress, which reads it from the signature-verified webhook.
-    ResolveLinked {
-        provider: &'static str,
-        subject: String,
-    },
     /// Upsert the api-rs-owned per-user principal derived from the ingress's
     /// verified actor identity (Slack channel turns, GitHub turns).
     UpsertDerived(PrincipalRef),
@@ -303,20 +256,6 @@ fn requester_plan(thread_key: &str, metadata: &Value) -> Option<RequesterPlan> {
             .map(str::trim)
             .filter(|foreign_id| !foreign_id.is_empty())?;
         return Some(RequesterPlan::FetchExisting(foreign_id.to_owned()));
-    }
-    // linearbot forwards the person who triggered the turn (`linear_user_id`):
-    // the comment author, or the user who assigned or delegated the issue.
-    if is_linear_thread(thread_key)
-        && let Some(subject) = metadata
-            .get("linear_user_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|subject| !subject.is_empty())
-    {
-        return Some(RequesterPlan::ResolveLinked {
-            provider: "linear",
-            subject: subject.to_owned(),
-        });
     }
     // githubbot forwards the comment author (`user_id`, `user_name`) from the
     // signature-verified webhook payload. Let the derivation helper recognize
@@ -645,16 +584,6 @@ mod tests {
                 "linear:issue-1",
                 json!({"user_id": "90210001", "user_name": "ada"}),
             ),
-            ("linear:issue-1", json!({"linear_user_id": "   "})),
-            // Only Linear threads resolve a Linear requester.
-            (
-                "slack:T123:C123:1773364194.179929",
-                json!({"linear_user_id": "lin-user-1"}),
-            ),
-            (
-                "console:9f1b7a3c-2d4e-4f6a-8b0c-1d2e3f4a5b6c",
-                json!({"linear_user_id": "lin-user-1"}),
-            ),
         ] {
             assert!(
                 requester_plan(thread_key, &metadata).is_none(),
@@ -678,25 +607,6 @@ mod tests {
                 panic!("expected a console requester fetch for {thread_key}");
             };
             assert_eq!(foreign_id, "console-user-ada-example-com-abc123");
-        }
-    }
-
-    #[test]
-    fn requester_plan_resolves_linear_requesters_through_the_console() {
-        let metadata = json!({
-            "linear_user_id": " lin-user-1 ",
-            "linear_user_name": "Ada Lovelace",
-            // linearbot's legacy author field never names a GitHub requester.
-            "user_id": "90210001"
-        });
-        for thread_key in ["linear:issue-1", "linear:issue-1:c:comment-1"] {
-            let Some(RequesterPlan::ResolveLinked { provider, subject }) =
-                requester_plan(thread_key, &metadata)
-            else {
-                panic!("expected a linked Linear requester for {thread_key}");
-            };
-            assert_eq!(provider, "linear");
-            assert_eq!(subject, "lin-user-1");
         }
     }
 

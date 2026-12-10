@@ -57,10 +57,6 @@ import {
 } from "./linear-reactions";
 import { postIssueReply, updateIssueReply } from "./linear-reply";
 import {
-  requesterRefusedReply,
-  requesterUnlinkedNote,
-} from "./requester-notice";
-import {
   extractStatusMarker,
   fetchIssueStatus,
   kickoffTargetState,
@@ -74,9 +70,7 @@ import {
   executeSessionTurn,
   forwardToSessionApi,
   interruptSessionTurn,
-  isRequesterNotLinkedError,
   isRetryableSessionApiError,
-  LINEAR_ASSIGNMENT_AUTHOR_ID,
   openSessionEventStream,
   serializeMessage,
   sessionStreamError,
@@ -93,7 +87,6 @@ import type {
   LinearbotThreadState,
   LinearbotTrace,
   LinearSessionCapableAdapter,
-  RequesterUnresolvedEvent,
 } from "./types";
 import {
   errorMessage,
@@ -579,8 +572,8 @@ async function handleSessionMessage(
   };
   // A message typed into a session whose turn is still running steers that
   // turn; its narration and answer keep flowing into the same session. Only
-  // the person the running turn runs as may steer it, because the turn holds
-  // their credentials. Anyone else's message, and any message that could not
+  // the person whose message started the running turn may steer it, so nobody
+  // redirects work someone else asked for. Anyone else's message, and any message that could not
   // be handed over, waits and runs as a turn of its own, as its sender.
   const steer =
     event?.action === "prompted"
@@ -746,7 +739,7 @@ async function recordIssueSession(
  * the agent knows about it. No turn runs and nothing is posted.
  *
  * Appending to a thread with a running turn steers that turn, and the turn
- * holds its requester's credentials. So the comment is appended right away
+ * belongs to the person who asked for it. So the comment is appended right away
  * only when no turn is in flight or its author is the person the running turn
  * runs as; otherwise it is held until the session has no turn in flight.
  */
@@ -1303,7 +1296,6 @@ async function runThreadTurn(input: {
     ? (issueContext.identifier ?? issueContext.title)
     : undefined;
   let lastEventId = threadState.lastEventId ?? 0;
-  let requesterUnresolved: RequesterUnresolvedEvent | undefined;
   const forwardInput: ForwardSessionInput = {
     afterEventId: lastEventId,
     contextPreamble,
@@ -1319,9 +1311,6 @@ async function runThreadTurn(input: {
       // Keep afterEventId in sync so a mid-stream retry resumes after the last
       // event seen instead of replaying the turn from the original watermark.
       forwardInput.afterEventId = lastEventId;
-    },
-    onRequesterUnresolved: (event) => {
-      requesterUnresolved = event;
     },
     openStream: false,
     threadId: threadKey,
@@ -1398,8 +1387,6 @@ async function runThreadTurn(input: {
   let failed = false;
   // In a session: post `body` as an error activity instead of the response.
   let sessionError = false;
-  // Set when this reply carries the one-time "connect Linear" note.
-  let noticeUserId: string | undefined;
   // Stop pressed while the turn was still preparing: nothing executes.
   const stoppedEarly = session ? await session.stopRequested() : false;
   for (
@@ -1445,10 +1432,7 @@ async function runThreadTurn(input: {
         // failed first fetch re-seeds (not just the compact header) next time.
         ...(seededFullContext ? { contextSeeded: true } : {}),
       });
-      if (collector.failed && requesterUnresolved?.refused) {
-        failed = true;
-        body = requesterRefusedReply(options.consolePublicUrl);
-      } else if (collector.failed && session) {
+      if (collector.failed && session) {
         failed = true;
         sessionError = true;
         body = `I ran into an error before finishing:\n\n${collector.errorText || "unknown error"}`;
@@ -1463,19 +1447,11 @@ async function runThreadTurn(input: {
           collector.answer || fallback.text(),
         );
         marker = extracted.marker;
-        noticeUserId =
-          requesterUnresolved &&
-          (await requesterNoticeDue(thread, executeMessage.author.userId))
-            ? executeMessage.author.userId
-            : undefined;
         body = buildCommentReplyBody({
           answer: extracted.text,
           // A session shows the steps as its own activities, not a transcript.
           cotLines: session ? [] : collector.cotLines,
           fallback: fallback.text(),
-          note: noticeUserId
-            ? requesterUnlinkedNote(options.consolePublicUrl)
-            : undefined,
         });
       }
       break;
@@ -1508,7 +1484,6 @@ async function runThreadTurn(input: {
       body = "Stopped.";
       sessionError = false;
       marker = undefined;
-      noticeUserId = undefined;
     }
   }
   if (client && body !== undefined) {
@@ -1529,8 +1504,6 @@ async function runThreadTurn(input: {
       } else {
         await postIssueReply(client, { body, issueId, parentCommentId });
       }
-      // Only a delivered note counts, so a failed write shows it next turn.
-      if (noticeUserId) await recordRequesterNotice(thread, noticeUserId);
     } catch (error) {
       logger.warn("linearbot_thread_reply_failed", {
         error: errorMessage(error),
@@ -1566,57 +1539,20 @@ async function runThreadTurn(input: {
   });
 }
 
-/**
- * Whether this thread still owes a person its one-time "connect your Linear
- * account" note. Re-reads the state because the turn's start-of-run snapshot
- * is stale by now.
- */
-async function requesterNoticeDue(
-  thread: Thread<LinearbotThreadState>,
-  userId: string,
-): Promise<boolean> {
-  const noticed = ((await thread.state) ?? {}).requesterNoticeUserIds ?? [];
-  return !noticed.includes(userId);
-}
-
-/** Records the note as delivered so the person's later turns skip it. */
-async function recordRequesterNotice(
-  thread: Thread<LinearbotThreadState>,
-  userId: string,
-): Promise<void> {
-  const noticed = ((await thread.state) ?? {}).requesterNoticeUserIds ?? [];
-  if (noticed.includes(userId)) return;
-  await thread.setState({
-    requesterNoticeUserIds: [...noticed, userId].slice(-200),
-  });
-}
-
-/**
- * Synthetic "work this assigned issue" prompt for an assignment turn. Authored
- * by the Linear user who assigned or delegated the issue, so the turn runs as
- * them; a non-user actor keeps the synthetic author and runs without one.
- */
+/** Synthetic "work this assigned issue" prompt for an assignment turn. */
 function assignmentInstructionMessage(
   event: IssueAssignmentEvent,
   threadKey: string,
 ): LinearbotApiMessage {
   return {
     attachments: [],
-    author: event.actorId
-      ? {
-          fullName: event.actorName ?? event.actorId,
-          isBot: false,
-          isMe: false,
-          userId: event.actorId,
-          userName: event.actorName ?? event.actorId,
-        }
-      : {
-          fullName: "Linear",
-          isBot: false,
-          isMe: false,
-          userId: LINEAR_ASSIGNMENT_AUTHOR_ID,
-          userName: LINEAR_ASSIGNMENT_AUTHOR_ID,
-        },
+    author: {
+      fullName: "Linear",
+      isBot: false,
+      isMe: false,
+      userId: "linear-assignment",
+      userName: "linear-assignment",
+    },
     id: `assign-${event.issueId}-${event.updatedAt}`,
     isMention: true,
     raw: { linearbotAssignment: true },
@@ -1777,9 +1713,6 @@ async function* streamSessionAfterHandoff(
         error: errorMessage(error),
       });
       if (isRetryableSessionApiError(error)) throw error;
-      if (isRequesterNotLinkedError(error)) {
-        input.onRequesterUnresolved?.({ refused: true });
-      }
       yield sessionStreamError(error);
       return;
     }

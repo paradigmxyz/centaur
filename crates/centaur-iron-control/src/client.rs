@@ -124,40 +124,6 @@ impl IronControlClient {
         principal_from_db(row)
     }
 
-    /// Resolve the principal of the Console user who linked the ``provider``
-    /// account ``subject`` (for Linear, the Linear user id) through Console's
-    /// OAuth consent flow, provisioning that user's ``console-user-*``
-    /// principal when needed. ``None`` when no unique eligible user linked it.
-    pub async fn resolve_linked_requester(
-        &self,
-        provider: &str,
-        subject: &str,
-    ) -> Result<Option<Principal>> {
-        let Some(linked) = centaur_console_db::linked_requester::resolve_linked_requester(
-            &self.pool, provider, subject,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-        self.get_principal(&linked.foreign_id).await.map(Some)
-    }
-
-    /// Who to credit for a turn the linked ``provider`` account ``subject``
-    /// triggered: the linked Console user's name and GitHub login. ``None``
-    /// when no unique eligible user linked it.
-    pub async fn linked_requester_attribution(
-        &self,
-        provider: &str,
-        subject: &str,
-    ) -> Result<Option<crate::LinkedRequesterAttribution>> {
-        centaur_console_db::linked_requester::linked_requester_attribution(
-            &self.pool, provider, subject,
-        )
-        .await
-        .map_err(IronControlError::ConsoleDb)
-    }
-
     /// Assign a role (by OID) to a principal (by OID).
     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
         let id = decode_oid(PRINCIPAL_OID_PREFIX, principal_id)

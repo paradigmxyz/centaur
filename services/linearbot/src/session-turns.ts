@@ -8,7 +8,8 @@ import { errorMessage } from "./utils";
  * messages waiting for their own turn.
  *
  * api-rs runs one turn per thread at a time and steers whichever turn is
- * running, and a turn holds its requester's credentials. So linearbot decides,
+ * running, and a turn belongs to the person whose message started it: nobody
+ * else may redirect it. So linearbot decides,
  * per session thread, which message runs now, which one is handed to the
  * running turn, and which ones wait. Every decision and the action it protects
  * (starting a turn, steering one, appending context) happen under one lock per
