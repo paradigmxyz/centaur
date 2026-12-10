@@ -174,11 +174,6 @@ export type LinearbotThreadState = {
    */
   lastAssignmentTrigger?: string;
   /**
-   * Agent-session model: ids of session messages this thread has already
-   * handled, so a webhook redelivery never runs a second turn. Capped FIFO.
-   */
-  handledSessionMessageIds?: string[];
-  /**
    * Agent-session model, on the issue-level thread (`linear:{issueId}`): the
    * agent sessions opened on the issue, oldest first, each with the root
    * comment of its own comment thread once known. An ordinary comment on the

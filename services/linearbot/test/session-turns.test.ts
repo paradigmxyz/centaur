@@ -148,6 +148,95 @@ describe("SessionTurns", () => {
     expect((await t.finish(THREAD, "w0"))?.messageId).toBe("w1");
   });
 
+  it("admits a redelivered message only once", async () => {
+    const t = await turns();
+    expect((await t.admit(THREAD, entry("a", "ada"))).outcome).toBe("run");
+    expect((await t.admit(THREAD, entry("a", "ada"))).outcome).toBe(
+      "duplicate",
+    );
+    expect((await t.admit(THREAD, entry("b", "grace"))).outcome).toBe("queued");
+    expect((await t.admit(THREAD, entry("b", "grace"))).outcome).toBe(
+      "duplicate",
+    );
+    // A steered message is remembered too.
+    await t.finish(THREAD, "a");
+    expect(
+      (await t.admit(THREAD, entry("c", "grace"), async () => true)).outcome,
+    ).toBe("steered");
+    expect(
+      (await t.admit(THREAD, entry("c", "grace"), async () => true)).outcome,
+    ).toBe("duplicate");
+    // A refused message is not: resending it later is admitted.
+  });
+
+  it("does not remember a message it refused", async () => {
+    const t = await turns();
+    await t.admit(THREAD, entry("running", "ada"));
+    for (let i = 0; i < 20; i++) await t.admit(THREAD, entry(`w${i}`, "grace"));
+    expect((await t.admit(THREAD, entry("x", "ada"))).outcome).toBe("rejected");
+    await t.finish(THREAD, "running");
+    expect((await t.admit(THREAD, entry("x", "ada"))).outcome).toBe("queued");
+  });
+
+  it("interrupts under the lock, and only when a turn holds the session", async () => {
+    const t = await turns();
+    let interrupts = 0;
+    const interrupt = async () => {
+      interrupts += 1;
+      return true;
+    };
+    expect(await t.requestStop(THREAD, interrupt)).toEqual({
+      interrupted: false,
+      running: false,
+    });
+    expect(interrupts).toBe(0);
+
+    await t.admit(THREAD, entry("a", "ada"));
+    await t.admit(THREAD, entry("b", "grace"));
+    let finished = false;
+    let finishing: Promise<void> | undefined;
+    const stop = await t.requestStop(THREAD, async () => {
+      // The marked turn cannot hand over while the interrupt is in flight.
+      finishing = t.finish(THREAD, "a").then(() => {
+        finished = true;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(finished).toBe(false);
+      expect(await t.stopRequested(THREAD, "a")).toBe(true);
+      return true;
+    });
+    expect(stop).toEqual({ interrupted: true, running: true });
+    await finishing;
+    expect(finished).toBe(true);
+    // The mark never reaches the next turn.
+    expect(await t.stopRequested(THREAD, "b")).toBe(false);
+  });
+
+  it("holds other people's context while a crashed bot's turn may still run", async () => {
+    let now = 1_000_000;
+    const t = await turns(() => now);
+    const calls: string[] = [];
+    const run = (userId: string) =>
+      t.appendIfSafe(
+        THREAD,
+        userId,
+        async () => void calls.push(`append:${userId}`),
+        async () => void calls.push(`hold:${userId}`),
+      );
+    await t.admit(THREAD, entry("a", "ada"));
+    now += 10 * 60_000; // the bot died: a's claim is stale
+    expect(await run("grace")).toBe(false);
+    expect(await run("ada")).toBe(true);
+    // A later turn's execution is accepted, so a's has ended.
+    await t.admit(THREAD, entry("b", "grace"));
+    await t.executionStarted(THREAD, "b");
+    let idle = 0;
+    await t.finish(THREAD, "b", async () => void (idle += 1));
+    expect(idle).toBe(1);
+    expect(await run("ada")).toBe(true);
+    expect(calls).toEqual(["hold:grace", "append:ada", "append:ada"]);
+  });
+
   it("appends context only when it cannot reach someone else's turn", async () => {
     const t = await turns();
     const calls: string[] = [];

@@ -556,6 +556,8 @@ export async function steerSessionTurn(
   return appendSessionMessages(options, threadId, [message]);
 }
 
+const INTERRUPT_TIMEOUT_MS = 15_000;
+
 /**
  * Stops the thread's running turn. Returns whether a turn was running.
  */
@@ -571,6 +573,8 @@ export async function interruptSessionTurn(
       method: "POST",
       headers: apiHeaders(options),
       body: JSON.stringify({ reason }),
+      // Callers hold the session's turn lock across this call.
+      signal: AbortSignal.timeout(INTERRUPT_TIMEOUT_MS),
     },
   );
   await ensureApiOk(response, "interrupt session", options);

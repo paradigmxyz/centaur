@@ -74,7 +74,9 @@ webhook must subscribe to **Agent session events**, or mentions and delegations 
   steering), so the run adjusts instead of a second one starting. Only the person the running turn
   belongs to (the person whose message started it) can steer it. Anyone else's message waits and
   runs as a turn of its own, as them, when the running turn finishes; the session shows a note that
-  it is waiting. Waiting messages run in the order they arrived. Once the turn has finished, a
+  it is waiting. Waiting messages run in the order the bot admitted them, which can differ from
+  the order two near-simultaneous webhooks arrived. At most 20 messages wait per session; one more
+  is refused with an error in the session and has to be sent again. Once the turn has finished, a
   message runs a new turn on the same session. `src/session-turns.ts` keeps, per session, who is
   running and who is waiting, under a lock.
 - **Pressing stop** in the session interrupts the running turn, and the session settles with

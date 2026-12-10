@@ -407,6 +407,9 @@ function issueCommentMessage(
 }
 
 const THREAD_TURN_MAX_RETRIES = 3;
+// With the capped retry delay this rides out roughly a minute of api-rs
+// being unavailable.
+const SESSION_TURN_MAX_RETRIES = 14;
 // Min gap between live edits of the streaming "Thinking…" comment. The first
 // thought posts immediately; subsequent thoughts coalesce to stay well under
 // Linear's mutation rate limits. The final answer always writes regardless.
@@ -531,20 +534,6 @@ async function handleSessionMessage(
     startedAtMs: nowMs(),
     threadId: threadKey,
   };
-  const threadState = (await thread.state) ?? {};
-  if ((threadState.handledSessionMessageIds ?? []).includes(message.id)) {
-    traceLog(options, "linearbot_session_message_duplicate_skipped", trace, {
-      message_id: message.id,
-    });
-    return;
-  }
-  // Claim before the background run so a redelivery never runs a second turn.
-  await thread.setState({
-    handledSessionMessageIds: [
-      ...(threadState.handledSessionMessageIds ?? []),
-      message.id,
-    ].slice(-200),
-  });
   // Linear expects a first activity within 10 seconds of the session opening.
   ackWorking(thread, logger);
   const adapter = thread.adapter as unknown as LinearSessionCapableAdapter;
@@ -598,7 +587,25 @@ async function handleSessionMessage(
           }
         }
       : undefined;
-  const admitted = await turns.admit(threadKey, entry, steer);
+  let admitted: Awaited<ReturnType<SessionTurns["admit"]>>;
+  try {
+    // The message is recorded as handled in the same write that admits it, so
+    // a failure here leaves it free to be admitted on redelivery.
+    admitted = await turns.admit(threadKey, entry, steer);
+  } catch (error) {
+    logger.warn("linearbot_session_admit_failed", {
+      error: errorMessage(error),
+    });
+    // Answer the webhook 503 so Linear redelivers.
+    requestContext.getStore()?.retryableErrors.push(error);
+    return;
+  }
+  if (admitted.outcome === "duplicate") {
+    traceLog(options, "linearbot_session_message_duplicate_skipped", trace, {
+      message_id: message.id,
+    });
+    return;
+  }
   if (admitted.start) startSessionTurn(thread, admitted.start, options, turns);
   if (admitted.outcome === "queued" || admitted.outcome === "rejected") {
     traceLog(options, `linearbot_session_message_${admitted.outcome}`, trace);
@@ -673,6 +680,8 @@ async function runSessionTurn(
       },
       session: {
         agentSessionId: session.agentSessionId,
+        executionStarted: () =>
+          turns.executionStarted(threadKey, entry.messageId),
         stopRequested: () => turns.stopRequested(threadKey, entry.messageId),
       },
       thread,
@@ -779,26 +788,35 @@ async function routeIssueCommentToSession(
   const serialized = await serializeMessage(
     issueCommentMessage(event, threadKey),
   );
-  // Claim before the append so a redelivery never double-appends.
-  await thread.setState({
-    ingestedCommentIds: [
-      ...(state.ingestedCommentIds ?? []),
-      event.commentId,
-    ].slice(-200),
-  });
+  const hold = async (): Promise<void> => {
+    const held = ((await thread.state) ?? {}).heldIssueComments ?? [];
+    await thread.setState({
+      heldIssueComments: [...held, serialized].slice(-HELD_ISSUE_COMMENTS_MAX),
+    });
+  };
+  // A lock timeout throws: the comment is then neither appended nor held, and
+  // is not recorded as ingested, so a redelivery tries again.
   const appended = await input.sessionTurns.appendIfSafe(
     threadKey,
     event.authorId,
-    () => appendThreadFollowup({ options, serialized, threadKey, trace }),
     async () => {
-      const held = ((await thread.state) ?? {}).heldIssueComments ?? [];
-      await thread.setState({
-        heldIssueComments: [...held, serialized].slice(
-          -HELD_ISSUE_COMMENTS_MAX,
-        ),
+      // An append that failed is held instead, and retried when the session
+      // is next idle.
+      const ok = await appendThreadFollowup({
+        options,
+        serialized,
+        threadKey,
+        trace,
       });
+      if (!ok) await hold();
     },
+    hold,
   );
+  // Recorded only once the comment is appended or held.
+  const ingested = ((await thread.state) ?? {}).ingestedCommentIds ?? [];
+  await thread.setState({
+    ingestedCommentIds: [...ingested, event.commentId].slice(-200),
+  });
   if (!appended) {
     traceLog(options, "linearbot_issue_comment_held", trace, {
       comment_id: event.commentId,
@@ -818,9 +836,11 @@ async function flushHeldIssueComments(
   try {
     const held = ((await thread.state) ?? {}).heldIssueComments ?? [];
     if (held.length === 0) return;
-    await thread.setState({ heldIssueComments: [] });
+    // A comment leaves the held list only once its append succeeded; the
+    // rest stay for the next time the session is idle.
+    const failed: LinearbotApiMessage[] = [];
     for (const serialized of held) {
-      await appendThreadFollowup({
+      const ok = await appendThreadFollowup({
         options,
         serialized,
         threadKey: thread.id,
@@ -833,7 +853,9 @@ async function flushHeldIssueComments(
           threadId: thread.id,
         },
       });
+      if (!ok) failed.push(serialized);
     }
+    await thread.setState({ heldIssueComments: failed });
   } catch (error) {
     logger.warn("linearbot_held_issue_comments_flush_failed", {
       error: errorMessage(error),
@@ -856,20 +878,14 @@ async function stopSessionTurn(
   const logger = options.logger ?? noopLogger;
   try {
     // Mark first: the interrupt ends the running turn's stream right away.
-    if (!(await turns.requestStop(thread.id))) {
-      logger.info("linearbot_session_stop_requested", {
-        interrupted: false,
-        thread_id: thread.id,
-      });
-      return;
-    }
-    const interrupted = await interruptSessionTurn(
-      options,
-      thread.id,
-      "Stopped from Linear",
+    // The interrupt runs while the session's turn lock is held, so the marked
+    // turn cannot hand over to the next one before it lands.
+    const stop = await turns.requestStop(thread.id, () =>
+      interruptSessionTurn(options, thread.id, "Stopped from Linear"),
     );
     logger.info("linearbot_session_stop_requested", {
-      interrupted,
+      interrupted: stop.interrupted,
+      running: stop.running,
       thread_id: thread.id,
     });
   } catch (error) {
@@ -1068,7 +1084,7 @@ async function appendThreadFollowup(input: {
   serialized: LinearbotApiMessage;
   threadKey: string;
   trace: LinearbotTrace;
-}): Promise<void> {
+}): Promise<boolean> {
   const { options, serialized, threadKey, trace } = input;
   try {
     await forwardToSessionApi(
@@ -1087,10 +1103,12 @@ async function appendThreadFollowup(input: {
     traceLog(options, "linearbot_followup_appended", trace, {
       message_id: serialized.id,
     });
+    return true;
   } catch (error) {
     (options.logger ?? noopLogger).warn("linearbot_followup_append_failed", {
       error: errorMessage(error),
     });
+    return false;
   }
 }
 
@@ -1194,6 +1212,8 @@ async function runThreadTurn(input: {
    */
   session?: {
     agentSessionId: string;
+    /** api-rs accepted this turn's execution. */
+    executionStarted(): Promise<void>;
     /** Whether the person pressed stop while this turn held the session. */
     stopRequested(): Promise<boolean>;
   };
@@ -1389,13 +1409,19 @@ async function runThreadTurn(input: {
   let failed = false;
   // In a session: post `body` as an error activity instead of the response.
   let sessionError = false;
-  // Stop pressed while the turn was still preparing: nothing executes.
-  const stoppedEarly = session ? await session.stopRequested() : false;
-  for (
-    let attempt = 0;
-    !stoppedEarly && attempt <= THREAD_TURN_MAX_RETRIES;
-    attempt++
-  ) {
+  // A session message cannot be redelivered once acknowledged, so its turn
+  // waits out a longer api-rs outage before giving up.
+  const maxRetries = session
+    ? SESSION_TURN_MAX_RETRIES
+    : THREAD_TURN_MAX_RETRIES;
+  let stoppedEarly = false;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    // Stop pressed while the turn was still preparing, or between retries:
+    // nothing (more) executes.
+    if (session && (await session.stopRequested())) {
+      stoppedEarly = true;
+      break;
+    }
     try {
       // create + append context (idempotent), then execute + stream.
       await forwardToSessionApi(
@@ -1408,6 +1434,7 @@ async function runThreadTurn(input: {
       for await (const chunk of harnessToChatSdkStream(
         fallback.collectSource(
           streamSessionAfterHandoff(options, forwardInput, async () => {
+            await session?.executionStarted();
             // Stop pressed between the check above and the execute: there
             // was nothing to interrupt then, so interrupt it now.
             if (session && (await session.stopRequested())) {
@@ -1460,7 +1487,7 @@ async function runThreadTurn(input: {
     } catch (error) {
       if (
         isRetryableSessionApiError(error) &&
-        attempt < THREAD_TURN_MAX_RETRIES
+        attempt < maxRetries
       ) {
         traceLog(options, "linearbot_thread_turn_retry", trace, {
           retry_attempt: attempt + 1,

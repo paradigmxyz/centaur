@@ -29,6 +29,19 @@ export type SessionTurnEntry = {
 };
 
 type SessionTurnRecord = {
+  /**
+   * Ids of the session messages already admitted (run, steered or queued), so
+   * a redelivered webhook is not admitted twice. Recorded in the same write as
+   * the admission. Capped FIFO.
+   */
+  handled: string[];
+  /**
+   * The requester of a turn whose claim went stale. Its bot process died, but
+   * api-rs may still be running the turn, so context from anyone else is held
+   * until a later turn's execution is accepted (api-rs allows one at a time,
+   * so that proves the old one ended) or this entry expires.
+   */
+  orphan?: { atMs: number; userId: string };
   pending: SessionTurnEntry[];
   running?: {
     heartbeatAtMs: number;
@@ -47,12 +60,19 @@ export type AdmitOutcome =
   /** The message waits for the turns ahead of it. */
   | "queued"
   /** Too many messages are already waiting; this one was not accepted. */
-  | "rejected";
+  | "rejected"
+  /** The message was already admitted; a redelivery. */
+  | "duplicate";
 
 const RECORD_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const LOCK_TTL_MS = 60_000;
 const LOCK_WAIT_MS = 20_000;
 const LOCK_RETRY_MS = 25;
+/** How often a held lock is extended, so it never expires mid-operation. */
+const LOCK_KEEPALIVE_MS = 20_000;
+const MAX_HANDLED_IDS = 200;
+/** How long an orphaned turn is assumed to possibly still be running. */
+const ORPHAN_MAX_MS = 6 * 60 * 60_000;
 /** How often a running turn refreshes its claim. */
 export const SESSION_TURN_HEARTBEAT_MS = 30_000;
 /**
@@ -85,8 +105,17 @@ export class SessionTurns {
   ): Promise<{ outcome: AdmitOutcome; start?: SessionTurnEntry }> {
     return this.withLock(threadKey, async () => {
       const record = await this.load(threadKey);
+      if (record.handled.includes(entry.messageId)) {
+        return { outcome: "duplicate" };
+      }
+      const handled = () => {
+        record.handled = [...record.handled, entry.messageId].slice(
+          -MAX_HANDLED_IDS,
+        );
+      };
       if (!record.running && record.pending.length === 0) {
         record.running = this.claim(entry);
+        handled();
         await this.save(threadKey, record);
         return { outcome: "run", start: entry };
       }
@@ -97,6 +126,8 @@ export class SessionTurns {
         record.pending.length === 0 &&
         (await steer())
       ) {
+        handled();
+        await this.save(threadKey, record);
         return { outcome: "steered" };
       }
       // The running turn went stale with messages waiting: start the oldest
@@ -104,7 +135,10 @@ export class SessionTurns {
       const start = record.running ? undefined : record.pending.shift();
       if (start) record.running = this.claim(start);
       const rejected = record.pending.length >= MAX_PENDING_TURNS;
-      if (!rejected) record.pending.push(entry);
+      if (!rejected) {
+        record.pending.push(entry);
+        handled();
+      }
       if (start || !rejected) await this.save(threadKey, record);
       return { outcome: rejected ? "rejected" : "queued", start };
     });
@@ -126,7 +160,7 @@ export class SessionTurns {
       const next = record.running ? undefined : record.pending.shift();
       if (next) record.running = this.claim(next);
       await this.save(threadKey, record);
-      if (!record.running && onIdle) await onIdle();
+      if (!record.running && !record.orphan && onIdle) await onIdle();
       return next;
     });
   }
@@ -135,15 +169,40 @@ export class SessionTurns {
    * The person pressed stop. Marks the turn that holds the session, whether
    * it is already executing or still preparing, and returns whether there is
    * one. The mark goes away with the turn, so it never reaches a later one.
+   * `interrupt` runs before the lock is released: the marked turn cannot hand
+   * the session to the next one meanwhile, so the interrupt never lands on a
+   * different turn.
    */
-  async requestStop(threadKey: string): Promise<boolean> {
+  async requestStop(
+    threadKey: string,
+    interrupt: () => Promise<boolean>,
+  ): Promise<{ interrupted: boolean; running: boolean }> {
     return this.withLock(threadKey, async () => {
       const record = await this.load(threadKey);
-      if (!record.running) return false;
+      if (!record.running) return { interrupted: false, running: false };
       record.running.stopRequested = true;
       await this.save(threadKey, record);
-      return true;
+      return { interrupted: await interrupt(), running: true };
     });
+  }
+
+  /**
+   * api-rs accepted this turn's execution. It allows one per thread, so any
+   * orphaned turn has ended.
+   */
+  async executionStarted(threadKey: string, messageId: string): Promise<void> {
+    try {
+      await this.withLock(threadKey, async () => {
+        const record = await this.load(threadKey);
+        if (!record.orphan || record.running?.messageId !== messageId) return;
+        record.orphan = undefined;
+        await this.save(threadKey, record);
+      });
+    } catch (error) {
+      this.logger.debug("linearbot_session_turn_orphan_clear_failed", {
+        error: errorMessage(error),
+      });
+    }
   }
 
   /** Whether stop was pressed while this turn held the session. */
@@ -185,10 +244,11 @@ export class SessionTurns {
   ): Promise<boolean> {
     return this.withLock(threadKey, async () => {
       const record = await this.load(threadKey);
+      const mine = (owner: string) => userId !== "" && owner === userId;
       const safe =
         record.pending.length === 0 &&
-        (!record.running ||
-          (userId !== "" && record.running.userId === userId));
+        (!record.running || mine(record.running.userId)) &&
+        (!record.orphan || mine(record.orphan.userId));
       await (safe ? append() : hold());
       return safe;
     });
@@ -205,9 +265,14 @@ export class SessionTurns {
   private async load(threadKey: string): Promise<SessionTurnRecord> {
     const stored = await this.state.get<SessionTurnRecord>(recordKey(threadKey));
     const record: SessionTurnRecord = {
+      handled: stored?.handled ?? [],
+      orphan: stored?.orphan,
       pending: stored?.pending ?? [],
       running: stored?.running,
     };
+    if (record.orphan && this.now() - record.orphan.atMs > ORPHAN_MAX_MS) {
+      record.orphan = undefined;
+    }
     if (
       record.running &&
       this.now() - record.running.heartbeatAtMs > RUNNING_STALE_MS
@@ -216,6 +281,7 @@ export class SessionTurns {
         message_id: record.running.messageId,
         thread_id: threadKey,
       });
+      record.orphan = { atMs: this.now(), userId: record.running.userId };
       record.running = undefined;
     }
     return record;
@@ -242,10 +308,15 @@ export class SessionTurns {
       await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
       lock = await this.state.acquireLock(lockId, LOCK_TTL_MS);
     }
+    const held = lock;
+    const keepalive = setInterval(() => {
+      void this.state.extendLock(held, LOCK_TTL_MS).catch(() => undefined);
+    }, LOCK_KEEPALIVE_MS);
     try {
       return await fn();
     } finally {
-      await this.state.releaseLock(lock).catch(() => undefined);
+      clearInterval(keepalive);
+      await this.state.releaseLock(held).catch(() => undefined);
     }
   }
 }
