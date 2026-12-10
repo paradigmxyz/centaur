@@ -1359,6 +1359,13 @@ fn build_agent_sandbox(
         );
     }
 
+    if let Some(labels) = iron_proxy::proxy_labels_annotation(&spec.iron_control_proxy_labels) {
+        annotations.insert(
+            iron_proxy::IRON_CONTROL_LABELS_ANNOTATION.to_owned(),
+            labels,
+        );
+    }
+
     let crd_spec = serde_json::from_value(agent_spec)
         .map_err(|err| SandboxError::InvalidSpec(format!("invalid Agent Sandbox spec: {err}")))?;
     let mut sandbox = crd::Sandbox::new(id.as_str(), crd_spec);

@@ -135,6 +135,7 @@ pub async fn link_or_provision_user(
     .await?;
     let slack_identity_changed;
     let user_id: i64 = if let Some(existing) = existing {
+        super::automation::lock_user_for_reconciliation(&mut tx, existing.user_id).await?;
         let previous_team_id = existing.team_id;
         let effective_team_id = team_id
             .map(str::to_owned)
@@ -209,6 +210,7 @@ pub async fn link_or_provision_user(
                     .await?
             }
         };
+        super::automation::lock_user_for_reconciliation(&mut tx, user_id).await?;
         slack_identity_changed = provider == "slack";
         let sql = write::insert_sql(
             model::UserIdentity::TABLE,

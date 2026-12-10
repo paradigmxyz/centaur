@@ -849,7 +849,7 @@ type Cached<T> = { expiresAtMs: number; value: T }
 const SLACK_USER_CACHE_TTL_MS = 5 * 60 * 1000
 const GITHUB_PROFILE_SUCCESS_TTL_MS = 6 * 60 * 60 * 1000
 const GITHUB_PROFILE_MISS_TTL_MS = 10 * 60 * 1000
-const slackUserCache = new Map<string, Cached<JsonObject | null>>()
+const slackUserCache = new Map<string, Cached<JsonObject>>()
 const githubProfileCache = new Map<string, Cached<ReturnType<typeof extractGithubHandleFromSlackProfile>>>()
 
 export function clearRequesterIdentityCacheForTests(): void {
@@ -1102,14 +1102,20 @@ async function resolveRequesterIdentity(
   if (!identity.slackUserId) return identity
 
   const userId = identity.slackUserId
-  const cacheKey = JSON.stringify([options.slackApiUrl, options.slackHomeTeamId, messageSlackTeamId(message), userId])
+  const cacheKey = JSON.stringify([
+    options.slackApiUrl,
+    options.botSlug ?? null,
+    options.slackHomeTeamId,
+    messageSlackTeamId(message),
+    userId
+  ])
   const cachedUser = freshCacheEntry(slackUserCache, cacheKey)
   const cachedGithub = freshCacheEntry(githubProfileCache, cacheKey)
   const [user, githubProfile] = await Promise.all([
     cachedUser ? cachedUser.value : fetchSlackUserInfo(options, userId),
     cachedGithub ? null : fetchSlackUserProfile(options, userId)
   ])
-  if (!cachedUser) {
+  if (!cachedUser && user) {
     slackUserCache.set(cacheKey, { expiresAtMs: Date.now() + SLACK_USER_CACHE_TTL_MS, value: user })
   }
   const profile = isJsonObject(user?.profile) ? user.profile : undefined
@@ -1129,6 +1135,7 @@ async function resolveRequesterIdentity(
     && !user.deleted
     && !user.is_bot
     && !user.is_app_user
+    && !user.is_stranger
     && !user.is_restricted
     && !user.is_ultra_restricted
   ) {

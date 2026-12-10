@@ -151,7 +151,6 @@ impl Principal {
 
 #[derive(Clone, Debug, sqlx::FromRow)]
 struct Credential {
-    id: i64,
     created_by_id: Option<i64>,
     provider_subject: Option<String>,
     provider_email: Option<String>,
@@ -176,7 +175,7 @@ impl Credential {
     }
 }
 
-const CREDENTIAL_QUERY: &str = "SELECT c.id, c.created_by_id, c.provider_subject, c.provider_email, \
+const CREDENTIAL_QUERY: &str = "SELECT c.created_by_id, c.provider_subject, c.provider_email, \
         c.labels, s.id AS static_secret_id, a.provider, a.shared, a.owner_only, a.labels AS oauth_labels \
      FROM broker_credentials c \
      JOIN oauth_apps a ON a.id = c.oauth_app_id \
@@ -247,6 +246,17 @@ async fn owner_matches(
     let Some(owner_id) = credential.created_by_id else {
         return Ok(false);
     };
+    if principal.kind == "slack_dm" {
+        return Ok(sqlx::query_scalar::<_, Option<bool>>(
+            "SELECT linked_slack_console_user($1, $2) = $3",
+        )
+        .bind(principal.slack_user_id.as_deref())
+        .bind(principal.slack_team_id.as_deref())
+        .bind(owner_id)
+        .fetch_one(&mut *conn)
+        .await?
+        .unwrap_or(false));
+    }
     Ok(owner_slack_identity(conn, owner_id).await?.as_ref() == Some(&identity))
 }
 
@@ -262,38 +272,56 @@ fn slack_team_matches(principal: &Principal, credential: &Credential) -> bool {
     principal_team.is_some() && principal_team == credential_team
 }
 
+#[derive(Clone, Copy)]
+enum GrantBasis {
+    Independent,
+    SlackActor,
+}
+
 async fn matching_credential(
     conn: &mut PgConnection,
     principal: &Principal,
     credential: &Credential,
-) -> Result<bool> {
+) -> Result<Option<GrantBasis>> {
+    use GrantBasis::{Independent, SlackActor};
+
     if !credential.supported() {
-        return Ok(false);
+        return Ok(None);
     }
+    let owner_basis = if principal.kind == "slack_dm" {
+        SlackActor
+    } else {
+        Independent
+    };
     if credential.owner_only {
-        return connection_owner_for(conn, principal, credential).await;
+        return Ok(connection_owner_for(conn, principal, credential)
+            .await?
+            .then_some(owner_basis));
     }
     if credential.provider == SLACK_PROVIDER && !slack_team_matches(principal, credential) {
-        return Ok(false);
+        return Ok(None);
     }
     let emails = principal_emails(conn, principal).await?;
+    let email_matches = normalize(credential.provider_email.as_deref())
+        .is_some_and(|email| emails.contains(&email));
     if principal.console_user() {
-        return Ok(credential.created_by_id == principal.console_user_id
-            || normalize(credential.provider_email.as_deref())
-                .is_some_and(|email| emails.contains(&email)));
+        return Ok(
+            (credential.created_by_id == principal.console_user_id || email_matches)
+                .then_some(Independent),
+        );
     }
     let subjects = principal.subjects(&credential.provider);
     if !subjects.is_empty() {
         return Ok(normalize(credential.provider_subject.as_deref())
-            .is_some_and(|subject| subjects.contains(&subject)));
+            .is_some_and(|subject| subjects.contains(&subject))
+            .then_some(Independent));
     }
-    if owner_matches(conn, principal, credential).await? {
-        return Ok(true);
+    if email_matches {
+        return Ok(Some(Independent));
     }
-    Ok(
-        normalize(credential.provider_email.as_deref())
-            .is_some_and(|email| emails.contains(&email)),
-    )
+    Ok(owner_matches(conn, principal, credential)
+        .await?
+        .then_some(owner_basis))
 }
 
 async fn connection_owner_for(
@@ -322,26 +350,34 @@ async fn grant_credential(
     conn: &mut PgConnection,
     principal: &Principal,
     credential: &Credential,
-) -> Result<bool> {
+    basis: GrantBasis,
+) -> Result<()> {
     let Some(secret_id) = credential.static_secret_id else {
-        return Ok(false);
+        return Ok(());
     };
-    let inserted = sqlx::query(
-        "INSERT INTO grants (principal_id, static_secret_id, priority, created_by_id, \
-          created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$5) \
-         ON CONFLICT (principal_id, static_secret_id) \
-           WHERE principal_id IS NOT NULL AND static_secret_id IS NOT NULL DO NOTHING",
+    // An explicit or independently matched grant always takes precedence.
+    sqlx::query(
+        "INSERT INTO grants (principal_id, static_secret_id, priority, created_by_id,
+          created_at, updated_at, requires_slack_actor_link)
+         SELECT $1,$2,$3,$4,$5,$5,$6
+         WHERE NOT EXISTS (
+             SELECT 1 FROM grants WHERE principal_id = $1 AND static_secret_id = $2
+               AND ($6 OR NOT requires_slack_actor_link)
+         )
+         ON CONFLICT (principal_id, static_secret_id)
+           WHERE principal_id IS NOT NULL AND static_secret_id IS NOT NULL
+         DO UPDATE SET requires_slack_actor_link = false, updated_at = EXCLUDED.updated_at
+           WHERE grants.requires_slack_actor_link AND NOT EXCLUDED.requires_slack_actor_link",
     )
     .bind(principal.id)
     .bind(secret_id)
     .bind(DEFAULT_DIRECT_PRIORITY)
     .bind(principal.created_by_id)
     .bind(now())
+    .bind(matches!(basis, GrantBasis::SlackActor))
     .execute(&mut *conn)
-    .await?
-    .rows_affected()
-        == 1;
-    Ok(inserted)
+    .await?;
+    Ok(())
 }
 
 async fn update_labels(
@@ -373,6 +409,11 @@ async fn sync_provider_labels(
     credentials: &[Credential],
 ) -> Result<()> {
     if principal.console_user() {
+        if let Some(owner) = principal.console_user_id
+            && owner_slack_identity(conn, owner).await?.is_some()
+        {
+            return Ok(());
+        }
         let slack: Vec<&Credential> = credentials
             .iter()
             .filter(|credential| credential.provider == SLACK_PROVIDER)
@@ -444,91 +485,70 @@ async fn sync_provider_labels(
     update_labels(conn, principal, &updates).await
 }
 
-fn dedupe(credentials: Vec<Credential>) -> Vec<Credential> {
-    let mut seen: Vec<i64> = Vec::new();
-    let mut out = Vec::new();
-    for credential in credentials {
-        if seen.contains(&credential.id) {
-            continue;
-        }
-        seen.push(credential.id);
-        out.push(credential);
-    }
-    out
-}
-
-async fn credentials_for_principal(
+async fn apply_entry(
     conn: &mut PgConnection,
-    principal: &Principal,
-) -> Result<Vec<Credential>> {
-    let mut matched: Vec<Credential> = Vec::new();
-    for provider in PROVIDERS {
-        let credentials: Vec<Credential> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{CREDENTIAL_QUERY} WHERE a.provider = $1 AND a.shared = false ORDER BY c.id"
-        )))
-        .bind(provider)
-        .fetch_all(&mut *conn)
-        .await?;
-
-        if principal.console_user() {
-            let mut selected = Vec::new();
-            for credential in &credentials {
-                if matching_credential(conn, principal, credential).await? {
-                    selected.push(credential.clone());
-                }
-            }
-            matched.extend(selected);
-            continue;
-        }
-
-        let subjects = principal.subjects(provider);
-        let mut native: Vec<Credential> = Vec::new();
-        if !subjects.is_empty() {
-            for credential in &credentials {
-                if normalize(credential.provider_subject.as_deref())
-                    .is_some_and(|subject| subjects.contains(&subject))
-                    && matching_credential(conn, principal, credential).await?
-                {
-                    native.push(credential.clone());
-                }
-            }
-        }
-        if !native.is_empty() {
-            matched.extend(dedupe(native));
-            continue;
-        }
-
-        let mut selected = Vec::new();
-        for credential in &credentials {
-            if matching_credential(conn, principal, credential).await? {
-                selected.push(credential.clone());
-            }
-        }
-        matched.extend(dedupe(selected));
-    }
-    Ok(dedupe(matched))
-}
-
-async fn apply_entry(conn: &mut PgConnection, principal: &mut Principal) -> Result<()> {
+    principal: &mut Principal,
+    credential_owner: Option<i64>,
+) -> Result<()> {
     if !principal.user_principal() {
         return Ok(());
     }
-    let credentials = credentials_for_principal(conn, principal).await?;
-    if credentials.is_empty() {
+    let credentials: Vec<Credential> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{CREDENTIAL_QUERY} WHERE a.provider = ANY($1) AND a.shared = false
+         AND ($2::bigint IS NULL OR c.created_by_id = $2) ORDER BY c.id"
+    )))
+    .bind(&PROVIDERS[..])
+    .bind(credential_owner)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut matched = Vec::new();
+    for provider in PROVIDERS {
+        let subjects = principal.subjects(provider);
+        let mut selected = Vec::new();
+        for credential in credentials
+            .iter()
+            .filter(|credential| credential.provider == provider)
+        {
+            if let Some(basis) = matching_credential(conn, principal, credential).await? {
+                selected.push((credential, basis));
+            }
+        }
+        let native_match = |credential: &Credential| {
+            normalize(credential.provider_subject.as_deref())
+                .is_some_and(|subject| subjects.contains(&subject))
+        };
+        let prefer_native = !principal.console_user()
+            && selected
+                .iter()
+                .any(|(credential, _)| native_match(credential));
+        for (credential, basis) in selected {
+            if !prefer_native || native_match(credential) {
+                grant_credential(conn, principal, credential, basis).await?;
+                matched.push(credential.clone());
+            }
+        }
+    }
+    if matched.is_empty() {
         return Ok(());
     }
-    for credential in &credentials {
-        grant_credential(conn, principal, credential).await?;
-    }
-    sync_provider_labels(conn, principal, &credentials).await
+    sync_provider_labels(conn, principal, &matched).await
 }
 
 /// Grants matching OAuth-flow credentials to a user principal.
 pub async fn apply_for_principal(conn: &mut PgConnection, principal_id: i64) -> Result<()> {
+    apply_for_surface_owner(conn, principal_id, None).await
+}
+
+/// Repairs the owner's OAuth grants on a linked Slack actor or Console principal.
+pub(super) async fn apply_for_surface_owner(
+    conn: &mut PgConnection,
+    principal_id: i64,
+    credential_owner: Option<i64>,
+) -> Result<()> {
     let Some(mut principal) = load_principal(conn, principal_id).await? else {
         return Ok(());
     };
-    apply_entry(conn, &mut principal).await
+    apply_entry(conn, &mut principal, credential_owner).await
 }
 
 /// Grants a broker credential's wrapper static secret to matching principals.
@@ -558,10 +578,10 @@ pub async fn apply_for_credential(
         if !principal.user_principal() {
             continue;
         }
-        if !matching_credential(conn, &principal, &credential).await? {
+        let Some(basis) = matching_credential(conn, &principal, &credential).await? else {
             continue;
-        }
-        grant_credential(conn, &principal, &credential).await?;
+        };
+        grant_credential(conn, &principal, &credential, basis).await?;
         sync_provider_labels(conn, &mut principal, std::slice::from_ref(&credential)).await?;
     }
     Ok(())

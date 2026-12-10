@@ -1,6 +1,6 @@
 //! Verified chat identities used for authorization and delivery.
 
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 
 use super::{automation, reconciliation};
 use crate::{Result, SYSTEM_USER_EMAIL, slack_bot_home_team};
@@ -16,7 +16,7 @@ pub struct VerifiedSurfaceClaim<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum LinkOutcome {
     Linked,
-    AlreadyLinked,
+    AlreadyLinked { repaired: bool },
     Unmatched,
     Conflict,
 }
@@ -30,16 +30,6 @@ pub fn sso_email_allowed(email: Option<&str>, domains: &[String]) -> bool {
         .split_once('@')
         .map_or(email.as_str(), |(_, domain)| domain);
     domains.iter().any(|allowed| allowed == domain)
-}
-
-fn slack_id(value: &str, prefixes: &str) -> bool {
-    let mut characters = value.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    prefixes.contains(first)
-        && value.len() >= 9
-        && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 /// Confirms that a stored Slack DM principal still names the linked Console user.
@@ -67,8 +57,9 @@ pub async fn ensure_verified_surface_link(
 ) -> Result<LinkOutcome> {
     let email = claim.email.trim();
     if claim.provider != "slack"
-        || !slack_id(claim.subject, "UW")
-        || !slack_id(claim.team_id, "TE")
+        || claim.subject == "USLACK"
+        || !automation::slack_user_id_valid(claim.subject)
+        || !automation::slack_team_id_valid(claim.team_id)
         || !super::auth_pages::valid_console_email(email)
         || !sso_email_allowed(Some(email), allowed_domains)
         || !slack_bot_home_team(pool, claim.team_id).await?
@@ -76,13 +67,7 @@ pub async fn ensure_verified_surface_link(
         return Ok(LinkOutcome::Unmatched);
     }
 
-    let mut conn = pool.acquire().await?;
-    if let Some(outcome) = existing_actor(&mut conn, claim).await? {
-        return Ok(outcome);
-    }
-    drop(conn);
     let mut tx = automation::begin_write(pool).await?;
-
     let owners: Vec<i64> = sqlx::query_scalar(
         "SELECT u.id FROM users u
          WHERE u.status = 'active' AND u.email <> $2 AND EXISTS (
@@ -101,55 +86,68 @@ pub async fn ensure_verified_surface_link(
         return Ok(LinkOutcome::Unmatched);
     };
 
-    // OAuth connect takes the same lock before saving and reconciling credentials.
-    let locked: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM users WHERE id = $1 AND status = 'active' FOR NO KEY UPDATE",
-    )
-    .bind(user_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if locked.is_none() {
-        return Ok(LinkOutcome::Unmatched);
-    }
-    if let Some(outcome) = existing_actor(&mut tx, claim).await? {
-        return Ok(outcome);
-    }
-
-    // A legacy Slack login can also establish a user's actor binding.
-    let has_other_identity: bool = sqlx::query_scalar(
-        r"SELECT EXISTS (
-             SELECT 1 FROM slack_user_identities WHERE user_id = $1
-               AND subject !~ '^\s*$' AND team_id !~ '^\s*$'
+    // OAuth connect and SSO identity writes take this lock before reconciling.
+    automation::lock_user_for_reconciliation(&mut tx, *user_id).await?;
+    let verified: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM users u JOIN user_identities ui ON ui.user_id = u.id
+             WHERE u.id = $1 AND u.status = 'active' AND u.email <> $2
+               AND ui.email_verified AND ui.provider IN ('okta', 'google', 'slack')
+               AND lower(btrim(ui.email)) = lower(btrim($3))
          )",
     )
     .bind(user_id)
+    .bind(SYSTEM_USER_EMAIL)
+    .bind(email)
     .fetch_one(&mut *tx)
     .await?;
-    if has_other_identity {
-        return Ok(LinkOutcome::Conflict);
+    if !verified {
+        return Ok(LinkOutcome::Unmatched);
     }
 
-    let inserted = sqlx::query(
-        "INSERT INTO user_surface_links (user_id, provider, subject, team_id, email, source, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, 'verified_email_match', now(), now())
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(user_id)
-    .bind(claim.provider)
-    .bind(claim.subject)
-    .bind(claim.team_id)
-    .bind(email)
-    .execute(&mut *tx)
-    .await?;
-    if inserted.rows_affected() == 0 {
-        return Ok(LinkOutcome::Conflict);
+    let existing_owner: Option<i64> =
+        sqlx::query_scalar("SELECT linked_slack_console_user($1, $2)")
+            .bind(claim.subject)
+            .bind(claim.team_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let mut linked = false;
+    if existing_owner != Some(*user_id) {
+        let conflict: bool = sqlx::query_scalar(
+            r"SELECT EXISTS (
+                 SELECT 1 FROM slack_user_identities
+                 WHERE subject = $2 OR (user_id = $1 AND subject !~ '^\s*$' AND team_id !~ '^\s*$')
+             )",
+        )
+        .bind(user_id)
+        .bind(claim.subject)
+        .fetch_one(&mut *tx)
+        .await?;
+        if conflict {
+            return Ok(LinkOutcome::Conflict);
+        }
+
+        linked = sqlx::query(
+            "INSERT INTO user_surface_links (user_id, provider, subject, team_id, email, source, created_at, updated_at)
+             VALUES ($1, 'slack', $2, $3, $4, 'verified_email_match', now(), now())
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(user_id)
+        .bind(claim.subject)
+        .bind(claim.team_id)
+        .bind(email)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() != 0;
+        if !linked {
+            return Ok(LinkOutcome::Conflict);
+        }
     }
 
-    let principal_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM principals
+    let principals: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT id, sync_config_cache_version FROM principals
          WHERE (kind = 'console_user' AND console_user_id = $1)
-            OR (kind = 'slack_dm' AND slack_user_id = $2 AND slack_team_id = $3
-                AND (console_user_id IS NULL OR console_user_id = $1))
+            OR (kind = 'slack_dm' AND upper(btrim(slack_user_id)) = $2 AND upper(btrim(slack_team_id)) = $3)
          ORDER BY id",
     )
     .bind(user_id)
@@ -157,9 +155,10 @@ pub async fn ensure_verified_surface_link(
     .bind(claim.team_id)
     .fetch_all(&mut *tx)
     .await?;
+    let principal_ids: Vec<i64> = principals.iter().map(|(id, _)| *id).collect();
     sqlx::query(
         "UPDATE principals SET console_user_id = $1, updated_at = now()
-         WHERE id = ANY($2) AND kind = 'slack_dm' AND console_user_id IS NULL",
+         WHERE id = ANY($2) AND kind = 'slack_dm' AND console_user_id IS DISTINCT FROM $1",
     )
     .bind(user_id)
     .bind(&principal_ids)
@@ -175,28 +174,25 @@ pub async fn ensure_verified_surface_link(
     .bind(claim.team_id)
     .execute(&mut *tx)
     .await?;
-    for id in principal_ids {
-        reconciliation::apply_for_principal(&mut tx, id).await?;
+    for id in &principal_ids {
+        reconciliation::apply_for_surface_owner(&mut tx, *id, Some(*user_id)).await?;
     }
     automation::apply_personal_ssh_key_grants_in_tx(&mut tx, *user_id).await?;
+    let repaired = if linked {
+        false
+    } else {
+        let after: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT id, sync_config_cache_version FROM principals WHERE id = ANY($1) ORDER BY id",
+        )
+        .bind(&principal_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        principals != after
+    };
     tx.commit().await?;
-    Ok(LinkOutcome::Linked)
-}
-
-async fn existing_actor(
-    conn: &mut PgConnection,
-    claim: &VerifiedSurfaceClaim<'_>,
-) -> Result<Option<LinkOutcome>> {
-    let rows: Vec<(i64, Option<String>)> =
-        sqlx::query_as("SELECT user_id, team_id FROM slack_user_identities WHERE subject = $1")
-            .bind(claim.subject)
-            .fetch_all(conn)
-            .await?;
-    Ok(match rows.as_slice() {
-        [] => None,
-        [(_, team_id)] if team_id.as_deref() == Some(claim.team_id) => {
-            Some(LinkOutcome::AlreadyLinked)
-        }
-        _ => Some(LinkOutcome::Conflict),
+    Ok(if linked {
+        LinkOutcome::Linked
+    } else {
+        LinkOutcome::AlreadyLinked { repaired }
     })
 }

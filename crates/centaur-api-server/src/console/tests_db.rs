@@ -2271,7 +2271,7 @@ impl Fixture {
         let email = format!("{label}-{}@example.com", self.unique);
         let password = hash(PASSWORD, 4).unwrap();
         let id = insert_user(&self.pool, &email, "active", false, Some(&password)).await;
-        let principal = self.principal("slack_dm", None, id).await;
+        let principal = self.principal("console_user", None, id).await;
         let (proxy, name) = self.proxy(principal).await;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let token = sandbox_token(
@@ -2803,6 +2803,111 @@ async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
         &team_path,
         Value::Null,
         StatusCode::NO_CONTENT,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn sandbox_personal_automation_rechecks_a_deleted_slack_link() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let actor = fixture.verified_slack_dm().await;
+    let app = app(&fixture);
+    let channel = fixture
+        .principal("slack_channel", None, fixture.admin)
+        .await;
+    let (channel_proxy, channel_name) = fixture.proxy(channel).await;
+    let (dm_proxy, dm_name) = fixture.proxy(actor).await;
+    sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
+        .bind(actor)
+        .bind(channel_proxy)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let authorization = |proxy, name: &str, principal| {
+        format!(
+            "Bearer {}",
+            sandbox_token(
+                JWT_SECRET,
+                &sandbox_claims(
+                    &oid("prx", proxy),
+                    name,
+                    &oid("prn", principal),
+                    time::OffsetDateTime::now_utc().unix_timestamp(),
+                )
+            )
+        )
+    };
+    let dm = authorization(dm_proxy, &dm_name, actor);
+    let channel = authorization(channel_proxy, &channel_name, channel);
+    let task = json!({ "data": {
+        "owner": "me",
+        "name": "A personal task",
+        "prompt": "Summarize activity",
+        "cron_expression": "0 9 * * 1"
+    }});
+    let skill = json!({ "data": {
+        "name": fixture.name("private-skill"),
+        "description": "A private skill",
+        "instructions": "Follow this procedure",
+        "visibility": "private",
+    }});
+    let tasks = "/api/v1/sandbox/scheduled_tasks";
+    let skills = "/api/v1/sandbox/skills";
+    expect_statuses(
+        &app,
+        vec![
+            (&dm, Method::GET, tasks, None, StatusCode::OK),
+            (
+                &channel,
+                Method::POST,
+                tasks,
+                Some(task.clone()),
+                StatusCode::CREATED,
+            ),
+            (
+                &dm,
+                Method::POST,
+                skills,
+                Some(skill.clone()),
+                StatusCode::CREATED,
+            ),
+        ],
+    )
+    .await;
+
+    sqlx::query("DELETE FROM user_surface_links WHERE user_id = $1")
+        .bind(fixture.admin)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    // A stale cached binding must still fail the same live checks.
+    sqlx::query("UPDATE principals SET console_user_id = $1 WHERE id = $2")
+        .bind(fixture.admin)
+        .bind(actor)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    expect_statuses(
+        &app,
+        vec![
+            (&dm, Method::GET, tasks, None, StatusCode::FORBIDDEN),
+            (
+                &channel,
+                Method::POST,
+                tasks,
+                Some(task),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                &dm,
+                Method::POST,
+                skills,
+                Some(skill),
+                StatusCode::FORBIDDEN,
+            ),
+        ],
     )
     .await;
 }

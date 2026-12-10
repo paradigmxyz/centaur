@@ -138,7 +138,7 @@ async fn first_verified_turn_binds_existing_principal_and_reconciles_personal_gr
     );
     let outcomes = [first.unwrap(), duplicate.unwrap()];
     assert!(outcomes.contains(&LinkOutcome::Linked));
-    assert!(outcomes.contains(&LinkOutcome::AlreadyLinked));
+    assert!(outcomes.contains(&LinkOutcome::AlreadyLinked { repaired: false }));
     assert!(version(&pool, actor.row.id).await > before);
 
     let actor_after = centaur_console_db::find_principal(&pool, actor.row.id)
@@ -195,7 +195,7 @@ async fn first_verified_turn_binds_existing_principal_and_reconciles_personal_gr
         ensure_verified_surface_link(&pool, &claim, &[])
             .await
             .unwrap(),
-        LinkOutcome::AlreadyLinked
+        LinkOutcome::AlreadyLinked { repaired: false }
     );
     assert_eq!(version(&pool, actor.row.id).await, after_upsert);
 
@@ -360,4 +360,230 @@ async fn surface_link_constraints_and_statement_cache_invalidation() {
             .unwrap();
     assert_eq!(count, 0);
     assert_eq!(version(&pool, actor).await, before + 5);
+}
+
+#[tokio::test]
+async fn conflicting_or_deleted_link_revokes_identity_derived_access() {
+    let Some(pool) = common::database().await else {
+        return;
+    };
+    let nonce = format!("{:016X}", rand::random::<u64>());
+    let email = format!("actor-{nonce}@example.com");
+    let owner = user(&pool, &email, "active").await;
+    let other = user(&pool, &format!("other-{nonce}@example.com"), "active").await;
+    sso(&pool, owner, &email, true).await;
+    let subject = format!("U{nonce}");
+    let team = format!("T{nonce}");
+    home_team(&pool, &team).await;
+    let (actor, _) = upsert_principal(
+        &pool,
+        &format!("slack-user-{}", nonce.to_lowercase()),
+        &PrincipalWrite {
+            kind: Some(Some("slack_dm".into())),
+            slack_user_id: Some(Some(subject.clone())),
+            slack_team_id: Some(Some(team.clone())),
+            slack_email: Some(Some(email.clone())),
+            ..PrincipalWrite::default()
+        },
+        owner,
+    )
+    .await
+    .unwrap();
+    let actor = actor.row.id;
+    sqlx::query(
+        "INSERT INTO principals (kind, console_user_id, created_by_id, created_at, updated_at)
+         VALUES ('console_user', $1, $1, now(), now())",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let owner_only = personal_credential(&pool, owner, "custom", true).await;
+    let linked = personal_credential(&pool, owner, "github", false).await;
+    let email_matched = personal_credential(&pool, owner, "linear", false).await;
+    sqlx::query(
+        "UPDATE broker_credentials SET provider_email = $2
+         WHERE id = (SELECT broker_credential_id FROM static_secrets WHERE id = $1)",
+    )
+    .bind(email_matched)
+    .bind(&email)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "WITH key AS (
+            INSERT INTO ssh_key_secrets (name, public_key, owner_id, created_by_id, created_at, updated_at)
+            VALUES ('test', 'test-key', $1, $1, now(), now()) RETURNING id
+         )
+         INSERT INTO secret_sources (ssh_key_secret_id, source_type, config, created_at, updated_at)
+         SELECT id, 'env', '{\"var\": \"TEST_KEY\"}', now(), now() FROM key",
+    )
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let skill = format!("personal-{}", nonce.to_lowercase());
+    sqlx::query(
+        "INSERT INTO skills (name, user_id, description, content, visibility, listed_in_prompt, created_at, updated_at)
+         VALUES ($1, $2, 'own skill', 'content', 'private', true, now(), now())",
+    )
+    .bind(&skill)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let claim = VerifiedSurfaceClaim {
+        provider: "slack",
+        subject: &subject,
+        team_id: &team,
+        email: &email,
+    };
+    assert_eq!(
+        ensure_verified_surface_link(&pool, &claim, &[])
+            .await
+            .unwrap(),
+        LinkOutcome::Linked
+    );
+
+    sqlx::query(
+        "WITH dsn AS (
+            INSERT INTO pg_dsn_secrets (database, foreign_id, settings, created_by_id, created_at, updated_at)
+            VALUES ($1, $1, '[{\"name\": \"actor\", \"value_from\": {\"principal_field\": \"console_user_email\"}}]',
+                    $2, now(), now()) RETURNING id
+         ), source AS (
+            INSERT INTO secret_sources (pg_dsn_secret_id, source_type, config, created_at, updated_at)
+            SELECT id, 'env', '{\"var\": \"TEST_DSN\"}', now(), now() FROM dsn
+         )
+         INSERT INTO grants (principal_id, pg_dsn_secret_id, priority, created_by_id, created_at, updated_at)
+         SELECT $3, id, 100, $2, now(), now() FROM dsn",
+    )
+    .bind(format!("dsn-{}", nonce.to_lowercase()))
+    .bind(owner)
+    .bind(actor)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let configured_email = || async {
+        centaur_console_db::effective_config(&pool, actor)
+            .await
+            .unwrap()
+            .unwrap()
+            .postgres[0]["settings"][0]["value"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let credentials = || async {
+        let rows = sqlx::query(include_str!("../sql/effective_credentials.sql"))
+            .bind(actor)
+            .bind(None::<i64>)
+            .bind(None::<i64>)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        use sqlx::Row;
+        [owner_only, linked, email_matched].map(|id| {
+            rows.iter().any(|row| {
+                row.get::<i64, _>("credential_id") == id && row.get::<&str, _>("kind") == "static"
+            })
+        })
+    };
+    let has_key = || async {
+        !centaur_console_db::ssh_keys(&pool, centaur_console_db::SecretValues::Redacted, actor)
+            .await
+            .unwrap()
+            .is_empty()
+    };
+    let has_skill = || async {
+        centaur_console_db::areas::automation::prompt_skills(&pool, actor)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.name == skill)
+    };
+    assert_eq!(credentials().await, [true, true, true]);
+    assert!(has_key().await && has_skill().await);
+    assert_eq!(configured_email().await, email);
+
+    // The other table can hold the same actor, even with legacy casing.
+    sqlx::query(
+        "INSERT INTO user_identities (user_id, provider, subject, team_id, email_verified, created_at, updated_at)
+         VALUES ($1, 'slack', $2, $3, true, now(), now())",
+    )
+    .bind(other)
+    .bind(subject.to_lowercase())
+    .bind(&team)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(credentials().await, [false, false, true]);
+    assert!(!has_key().await && !has_skill().await);
+    assert!(configured_email().await.is_empty());
+    for user in [owner, other] {
+        assert!(
+            slack_policy_for_user(&pool, user)
+                .await
+                .unwrap()
+                .slack_user_id
+                .is_none()
+        );
+    }
+    assert_eq!(
+        ensure_verified_surface_link(&pool, &claim, &[])
+            .await
+            .unwrap(),
+        LinkOutcome::Conflict
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    let broker: i64 =
+        sqlx::query_scalar("SELECT broker_credential_id FROM static_secrets WHERE id = $1")
+            .bind(owner_only)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert!(
+        !centaur_console_db::areas::reconciliation::connection_owner(&mut conn, actor, broker)
+            .await
+            .unwrap()
+    );
+    drop(conn);
+
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(credentials().await, [true, true, true]);
+    sqlx::query("DELETE FROM user_surface_links WHERE user_id = $1")
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(credentials().await, [false, false, true]);
+    assert!(!has_key().await && !has_skill().await);
+    assert!(configured_email().await.is_empty());
+    assert!(
+        slack_policy_for_user(&pool, owner)
+            .await
+            .unwrap()
+            .slack_user_id
+            .is_none()
+    );
+    assert_eq!(
+        centaur_console_db::find_principal(&pool, actor)
+            .await
+            .unwrap()
+            .unwrap()
+            .console_user_id,
+        None
+    );
+    let stale_grants: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM grants WHERE principal_id = $1 AND requires_slack_actor_link",
+    )
+    .bind(actor)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stale_grants, 0);
 }

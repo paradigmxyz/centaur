@@ -445,7 +445,7 @@ async fn persist_principal(
     });
     if let Some(owner) = new_slack_owner {
         // Keep the same lock order as surface linking and personal key writes.
-        automation::lock_personal_ssh_owner(conn, owner).await?;
+        automation::lock_user_for_reconciliation(conn, owner).await?;
     }
     let row = persist_principal_row(conn, &draft).await?;
     if let Some(permissions) = &write.slack_channel_permissions {

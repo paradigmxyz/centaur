@@ -65,6 +65,7 @@ pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option
                 ), '[]'::jsonb) AS slack_history_channel_ids \
          FROM principals pr \
          LEFT JOIN users u ON u.id = pr.console_user_id \
+           AND (pr.kind <> 'slack_dm' OR u.id = linked_slack_console_user(pr.slack_user_id, pr.slack_team_id)) \
          WHERE pr.id = $1",
     )
     .bind(principal_id)

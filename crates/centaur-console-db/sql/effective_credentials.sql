@@ -53,17 +53,23 @@ effective_grants AS (
     LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id
     LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
     LEFT JOIN principals actor ON actor.id = COALESCE($2, $1)
-    WHERE oa.owner_only IS NOT TRUE OR (
+    LEFT JOIN principals grantee ON grantee.id = g.principal_id AND g.requires_slack_actor_link
+    WHERE (NOT g.requires_slack_actor_link OR (
+        grantee.kind = 'slack_dm' AND grantee.console_user_id = bc.created_by_id
+        AND linked_slack_console_user(grantee.slack_user_id, grantee.slack_team_id) = bc.created_by_id
+    )) AND (oa.owner_only IS NOT TRUE OR (
         NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
             (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
-            (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
+            (actor.kind = 'slack_dm' AND actor.console_user_id = bc.created_by_id
+                AND linked_slack_console_user(actor.slack_user_id, actor.slack_team_id) = bc.created_by_id) OR
+            (actor.kind NOT IN ('console_user', 'slack_dm') AND EXISTS (
                 SELECT 1 FROM unambiguous_slack_user_identities ui
                 WHERE ui.user_id = bc.created_by_id
                   AND lower(ui.subject) = lower(trim(actor.slack_user_id))
                   AND lower(ui.team_id) = lower(trim(actor.slack_team_id))
             ))
         )
-    )
+    ))
 ),
 credential_refs AS (
     SELECT DISTINCT ON (ref.kind, ref.credential_id)

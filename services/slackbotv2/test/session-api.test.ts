@@ -1160,10 +1160,12 @@ describe('session principal display name', () => {
     { deleted: true },
     { is_bot: true },
     { is_app_user: true },
+    { is_stranger: true },
     { is_restricted: true },
     { is_ultra_restricted: true },
     { team_id: 'T2' },
     { id: 'U2' },
+    { id: undefined },
     { profile: {} }
   ])('does not attest email for users.info override %j', async override => {
     const { fetchFn, requests } = fakeApi()
@@ -1183,6 +1185,64 @@ describe('session principal display name', () => {
       }
     )
     expect(createBody(requests).metadata?.slack_user_email).toBeUndefined()
+  })
+
+  test('isolates a named bot’s email scope from the default bot’s cache', async () => {
+    const named = fakeApi()
+    const primary = fakeApi()
+    let infoCalls = 0
+    await withSlackStub(
+      url => url.includes('users.info')
+        ? Response.json({ ok: true, user: {
+            id: 'U1', team_id: 'T1',
+            profile: ++infoCalls === 1 ? {} : { email: 'actor@example.com' }
+          } })
+        : Response.json({ ok: true, profile: {} }),
+      async () => {
+        await forwardToSessionApi(
+          { ...slackOptions(named.fetchFn), slackHomeTeamId: 'T1', botSlug: 'named' },
+          forwardInput(apiMessage('named', { threadId: 'slack:D9:1700000000.000100' }))
+        )
+        await forwardToSessionApi(
+          { ...slackOptions(primary.fetchFn), slackHomeTeamId: 'T1' },
+          forwardInput(apiMessage('default', { threadId: 'slack:D9:1700000000.000100' }))
+        )
+      }
+    )
+    expect(infoCalls).toBe(2)
+    expect(createBody(named.requests).metadata?.slack_user_email).toBeUndefined()
+    expect(createBody(primary.requests).metadata?.slack_user_email).toBe('actor@example.com')
+  })
+
+  test('retries users.info on the next turn after a transient failure', async () => {
+    const first = fakeApi()
+    const second = fakeApi()
+    let failed = true
+    let retries = 0
+    await withSlackStub(
+      url => {
+        if (!url.includes('users.info')) return Response.json({ ok: true, profile: {} })
+        if (failed) return new Response(null, { status: 503 })
+        retries++
+        return Response.json({ ok: true, user: {
+          id: 'U1', team_id: 'T1', profile: { email: 'actor@example.com' }
+        } })
+      },
+      async () => {
+        await forwardToSessionApi(
+          { ...slackOptions(first.fetchFn), slackHomeTeamId: 'T1' },
+          forwardInput(apiMessage('first', { threadId: 'slack:D9:1700000000.000100' }))
+        )
+        failed = false
+        await forwardToSessionApi(
+          { ...slackOptions(second.fetchFn), slackHomeTeamId: 'T1' },
+          forwardInput(apiMessage('second', { threadId: 'slack:D9:1700000000.000100' }))
+        )
+      }
+    )
+    expect(retries).toBe(1)
+    expect(createBody(first.requests).metadata?.slack_user_email).toBeUndefined()
+    expect(createBody(second.requests).metadata?.slack_user_email).toBe('actor@example.com')
   })
 
   test('refreshes Slack authorization evidence independently of the GitHub handle', async () => {

@@ -681,7 +681,6 @@ async fn create_or_get_session(
                         "named Slack bots only support the nanocode harness".to_owned(),
                     ));
                 }
-                link_slack_actor(&state, &caller, &thread_key, request.metadata.as_ref()).await?;
                 bot_model = admitted.bot.model.clone();
                 if thread_key.is_slack_dm() {
                     // Preserve the existing principal binding on pre-existing
@@ -761,7 +760,6 @@ async fn create_or_get_session(
                 }
             }
             None => {
-                link_slack_actor(&state, &caller, &thread_key, request.metadata.as_ref()).await?;
                 runtime
                     .create_or_get_admitted_session(
                         &thread_key,
@@ -918,16 +916,31 @@ async fn execute_session(
         }
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
-    SessionTarget::from_thread_key(&thread_key)
+    let admitted_bot = SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
-    if link_slack_actor(&state, &caller, &thread_key, metadata.as_ref()).await?
-        && let Some(Value::Object(fields)) = metadata.as_mut()
-    {
-        fields.insert(
-            centaur_session_runtime::REFRESH_PROXY_CONFIG.to_owned(),
-            Value::Bool(true),
-        );
+    // Slack creates or gets the session before it executes. Link here so any
+    // repair and its proxy refresh belong to the same execution request.
+    if let Some(claim) = verified_surface_claim(&caller, &thread_key, metadata.as_ref()) {
+        let session = runtime.session(&thread_key).await?;
+        let uses_bot_fallback = thread_key.is_slack_dm()
+            && admitted_bot.as_ref().is_some_and(|admitted| {
+                session
+                    .iron_control_principal
+                    .as_deref()
+                    .and_then(|id| centaur_console_db::decode_oid("prn", id))
+                    == admitted.bot.principal_id
+            });
+        if !uses_bot_fallback
+            && let Some(pool) = state.console_db_optional()
+            && link_slack_actor(&pool, &thread_key, &claim).await
+            && let Some(Value::Object(fields)) = metadata.as_mut()
+        {
+            fields.insert(
+                centaur_session_runtime::REFRESH_PROXY_CONFIG.to_owned(),
+                Value::Bool(true),
+            );
+        }
     }
     let execution = runtime
         .enqueue_session_execution(
@@ -1008,30 +1021,23 @@ fn verified_surface_claim<'a>(
 }
 
 async fn link_slack_actor(
-    state: &AppState,
-    caller: &AuthenticatedCaller,
+    pool: &PgPool,
     thread_key: &ThreadKey,
-    metadata: Option<&Value>,
-) -> Result<bool, ApiError> {
-    let Some(claim) = verified_surface_claim(caller, thread_key, metadata) else {
-        return Ok(false);
-    };
-    let Some(pool) = state.console_db_optional() else {
-        return Ok(false);
-    };
+    claim: &VerifiedSurfaceClaim<'_>,
+) -> bool {
     let domains = crate::console::areas::auth_pages::sso_email_domains();
-    let outcome = ensure_verified_surface_link(&pool, &claim, &domains)
-        .await
-        .map_err(|error| ApiError::Internal(format!("failed to link Slack actor: {error}")))?;
-    if outcome == LinkOutcome::Conflict {
-        tracing::warn!(thread_key = %thread_key, "Slack actor conflicts with an existing Console identity");
+    match ensure_verified_surface_link(pool, claim, &domains).await {
+        Ok(LinkOutcome::Linked | LinkOutcome::AlreadyLinked { repaired: true }) => true,
+        Ok(LinkOutcome::Conflict) => {
+            tracing::warn!(thread_key = %thread_key, "Slack actor conflicts with an existing Console identity");
+            false
+        }
+        Ok(LinkOutcome::Unmatched | LinkOutcome::AlreadyLinked { repaired: false }) => false,
+        Err(error) => {
+            tracing::warn!(thread_key = %thread_key, %error, "failed to link Slack actor; proceeding");
+            false
+        }
     }
-    // Create-session admission may already have installed the grants. Refresh
-    // on execution admission too, including retries after a process restart.
-    Ok(matches!(
-        outcome,
-        LinkOutcome::Linked | LinkOutcome::AlreadyLinked
-    ))
 }
 
 /// An API client may start a turn only while the session's principal is still
