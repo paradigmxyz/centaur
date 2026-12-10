@@ -206,6 +206,7 @@ ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin
 ARG FOUNDRY_VERSION=v1.10.1
 ARG AMP_CLI_VERSION=0.0.1796227245-g2b8106
 ARG BUN_VERSION=bun-v1.4.5
+ARG UV_VERSION=0.13.12
 ARG OMP_VERSION=19.4.1
 
 # ── Agent-scoped toolchains ─────────────────────────────────────────────────
@@ -224,7 +225,8 @@ RUN --mount=type=cache,target=/home/agent/.cargo/registry,uid=1001,gid=1001,shar
     CARGO_TARGET_DIR=/home/agent/.cache/kache-install-target \
     cargo install --git https://github.com/kunobi-ninja/kache --tag "${KACHE_VERSION}" --locked kache \
     && kache --version
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+RUN curl -LsSf "https://astral.sh/uv/${UV_VERSION}/install.sh" | sh \
+    && uv --version | grep -F "uv ${UV_VERSION} "
 RUN curl -fsSL https://bun.sh/install | bash -s "${BUN_VERSION}"
 # Optional and peer dependencies are OMP's local-model features (onnxruntime,
 # transformers, speech), off by default and about 600 MB. Omitting them also
