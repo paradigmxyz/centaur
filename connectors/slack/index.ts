@@ -174,10 +174,11 @@ function searchBackend(ctx: Ctx): SearchBackend | null {
   return access(ctx) === "direct" ? "slack" : null;
 }
 
-function token(ctx: Ctx): string {
-  const value = ctx.env.SLACK_BOT_TOKEN;
-  if (!value) throw new Error("SLACK_BOT_TOKEN is not set for direct Slack access");
-  return value;
+function slackHeaders(ctx: Ctx, extra: Record<string, string> = {}): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  // Behind iron-proxy the OAuth user token is injected on the wire; locally it may come from the env.
+  if (ctx.env.SLACK_BOT_TOKEN) headers.authorization = `Bearer ${ctx.env.SLACK_BOT_TOKEN}`;
+  return headers;
 }
 
 /** Slack answers 200 with `{ ok: false, error }`; surface that as an error. */
@@ -190,7 +191,7 @@ async function slackResult(res: Response, method: string): Promise<Body> {
 
 async function slackGet(ctx: Ctx, method: string, params: Params = {}): Promise<Body> {
   const res = await ctx.fetch(`${SLACK}/${method}${query(params)}`, {
-    headers: { authorization: `Bearer ${token(ctx)}` },
+    headers: slackHeaders(ctx),
   });
   return slackResult(res, method);
 }
@@ -198,7 +199,7 @@ async function slackGet(ctx: Ctx, method: string, params: Params = {}): Promise<
 async function slackPost(ctx: Ctx, method: string, params: Params): Promise<Body> {
   const res = await ctx.fetch(`${SLACK}/${method}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${token(ctx)}`, "content-type": "application/x-www-form-urlencoded" },
+    headers: slackHeaders(ctx, { "content-type": "application/x-www-form-urlencoded" }),
     body: encode(params),
   });
   return slackResult(res, method);
@@ -498,7 +499,7 @@ async function resolveFileDownload(
   if (!downloadUrl.startsWith(`https://${FILES_HOST}/`)) {
     throw new Error(`file ${args.file} downloads from ${downloadUrl}, not https://${FILES_HOST}; refusing to send the token there`);
   }
-  return { info, url: downloadUrl, init: { headers: { authorization: `Bearer ${token(ctx)}` } } };
+  return { info, url: downloadUrl, init: { headers: slackHeaders(ctx) } };
 }
 
 /**
