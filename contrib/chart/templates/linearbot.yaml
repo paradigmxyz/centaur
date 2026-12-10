@@ -43,13 +43,29 @@ spec:
             # the deployment's default harness.
             - name: LINEARBOT_DEFAULT_HARNESS
               value: {{ .Values.sandbox.harnessEngine | quote }}
-            # actor=app OAuth token from the Linear agent install; agent
-            # sessions are unavailable on a plain personal API key.
+            # Linear auth: set LINEAR_CLIENT_ID + LINEAR_CLIENT_SECRET (an
+            # actor=app OAuth client; linearbot mints and replaces its own
+            # token) or LINEAR_ACCESS_TOKEN (a finished token that stops
+            # working when it expires). All are optional here; linearbot
+            # fails at startup when none is set.
+            - name: LINEAR_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: {{ printf "%sLINEAR_CLIENT_ID" .Values.secretManager.envPrefix }}
+                  optional: true
+            - name: LINEAR_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: {{ printf "%sLINEAR_CLIENT_SECRET" .Values.secretManager.envPrefix }}
+                  optional: true
             - name: LINEAR_ACCESS_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sLINEAR_ACCESS_TOKEN" .Values.secretManager.envPrefix }}
+                  optional: true
             # linearbot's own webhook signing secret — distinct from the api-rs
             # linear_webhook workflow's LINEAR_WEBHOOK_SECRET (separate Linear
             # webhook, separate signing secret).

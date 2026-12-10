@@ -9,6 +9,7 @@ use super::{
     PERMISSION_COLUMNS, PrincipalRow, ROLE_COLUMNS, Result, RoleRow, like_pattern,
     merge_permissions, role_summary,
 };
+use crate::areas::teams::{RoleTeamSummary, team_summary};
 use crate::model::{self, ConsoleModel};
 
 /// A principal with the permissions and roles every payload needs.
@@ -25,6 +26,7 @@ pub struct PrincipalView {
 #[derive(Clone, Debug)]
 pub struct RoleView {
     pub row: RoleRow,
+    pub team: Option<RoleTeamSummary>,
     pub permissions: Vec<super::PermissionRow>,
 }
 
@@ -84,18 +86,14 @@ pub async fn load_role_view(pool: &PgPool, id: i64) -> Result<Option<RoleView>> 
 async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<PrincipalView> {
     let direct_permissions = direct_permissions(pool, row.id).await?;
     let roles = principal_roles(pool, row.id).await?;
-    let role_permissions = if roles.is_empty() {
-        Vec::new()
-    } else {
-        let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
-             WHERE role_id = ANY($1) ORDER BY id"
-        )))
-        .bind(&role_ids)
-        .fetch_all(pool)
-        .await?
-    };
+    let role_permissions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
+         WHERE role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = $1) \
+         ORDER BY id"
+    )))
+    .bind(row.id)
+    .fetch_all(pool)
+    .await?;
     Ok(PrincipalView {
         row,
         direct_permissions,
@@ -112,7 +110,12 @@ async fn role_view_for(pool: &PgPool, row: RoleRow) -> Result<RoleView> {
     .bind(row.id)
     .fetch_all(pool)
     .await?;
-    Ok(RoleView { row, permissions })
+    let team = team_summary(pool, row.team_id).await?;
+    Ok(RoleView {
+        row,
+        team,
+        permissions,
+    })
 }
 
 pub(crate) async fn direct_permissions(
@@ -150,7 +153,7 @@ pub fn labels_with_cache(row: &PrincipalRow) -> Value {
     Value::Object(labels)
 }
 
-fn permissions_payload(
+pub(crate) fn permissions_payload(
     rows: &[super::PermissionRow],
     merge: bool,
 ) -> Vec<super::PermissionPayload> {
@@ -234,6 +237,7 @@ pub fn console_principal_payload(view: &PrincipalView) -> ConsolePrincipalPayloa
 #[derive(Clone, Debug, Serialize)]
 pub struct RolePayload {
     pub id: String,
+    pub team: Option<RoleTeamSummary>,
     pub foreign_id: Option<String>,
     pub name: Option<String>,
     pub labels: Value,
@@ -247,6 +251,7 @@ pub struct RolePayload {
 pub fn role_payload(view: &RoleView) -> RolePayload {
     RolePayload {
         id: model::Role::oid(view.row.id),
+        team: view.team.clone(),
         foreign_id: view.row.foreign_id.clone(),
         name: view.row.name.clone(),
         labels: view.row.labels.clone(),

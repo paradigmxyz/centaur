@@ -19,6 +19,8 @@ interface UserTypeaheadProps {
   label: string;
   placeholder?: string;
   emptyText?: string;
+  /** Render the selected people below the input. Off when the caller lists them itself. */
+  showSelected?: boolean;
 }
 
 export function UserTypeahead({
@@ -28,6 +30,7 @@ export function UserTypeahead({
   label,
   placeholder = "Search people",
   emptyText = "No one selected.",
+  showSelected = true,
 }: UserTypeaheadProps) {
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -132,7 +135,7 @@ export function UserTypeahead({
           </ul>
         </PopoverContent>
       </Popover>
-      {value.length === 0 ? (
+      {!showSelected ? null : value.length === 0 ? (
         <p className="text-xs text-muted-foreground">{emptyText}</p>
       ) : (
         <div className="space-y-2">

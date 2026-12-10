@@ -16,6 +16,11 @@ import {
 } from "chat";
 import { Hono, type Context } from "hono";
 
+import {
+  installLinearTokenRefresh,
+  LinearAppTokenSource,
+  type RefreshableGraphQLClient,
+} from "./linear-auth";
 import { reasoningEffortFor } from "./reasoning-effort";
 import pg from "pg";
 import {
@@ -128,16 +133,34 @@ const RENDER_RETRY_INITIAL_DELAY_MS = 250;
 const RENDER_RETRY_MAX_DELAY_MS = 5_000;
 const POSTGRES_CONNECT_INITIAL_DELAY_MS = 250;
 const POSTGRES_CONNECT_MAX_DELAY_MS = 10_000;
+// Never sent: installLinearTokenRefresh replaces the header before each call.
+const CLIENT_CREDENTIALS_PLACEHOLDER_TOKEN = "linearbot-client-credentials";
 
 export function createLinearbot(options: LinearbotOptions): Linearbot {
   const userName = options.userName ?? "centaur";
   const logger = options.logger ?? noopLogger;
+  // client_credentials wins over a static token: it is the only mode that
+  // survives token expiry. The adapter gets a placeholder token; the refresh
+  // wrapper below sets the real Authorization header on every request.
+  const tokenSource =
+    options.linearTokenSource ??
+    (options.linearClientCredentials
+      ? new LinearAppTokenSource({
+          ...options.linearClientCredentials,
+          logger,
+          ...(options.linearOAuthTokenUrl
+            ? { tokenUrl: options.linearOAuthTokenUrl }
+            : {}),
+        })
+      : undefined);
   const linear = createLinearAdapter({
-    ...(options.linearAccessToken
-      ? { accessToken: options.linearAccessToken }
-      : options.linearApiKey
-        ? { apiKey: options.linearApiKey }
-        : {}),
+    ...(tokenSource
+      ? { accessToken: CLIENT_CREDENTIALS_PLACEHOLDER_TOKEN }
+      : options.linearAccessToken
+        ? { accessToken: options.linearAccessToken }
+        : options.linearApiKey
+          ? { apiKey: options.linearApiKey }
+          : {}),
     ...(options.linearApiUrl ? { apiUrl: options.linearApiUrl } : {}),
     // The chat SDK runs the adapter in agent-sessions mode so it routes agent
     // session events to the handlers below and ignores Comment webhooks,
@@ -148,6 +171,16 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     webhookSecret: options.linearWebhookSecret,
     logger,
   });
+  if (tokenSource) {
+    // The adapter keeps one LinearClient for its lifetime in accessToken
+    // mode, and every caller (adapter internals and linearbot's raw GraphQL)
+    // reads it through `linearClient`, so wrapping its GraphQL client once
+    // covers every Linear call.
+    const adapter = linear as unknown as {
+      linearClient: { client: RefreshableGraphQLClient };
+    };
+    installLinearTokenRefresh(adapter.linearClient.client, tokenSource, logger);
+  }
   const state = options.state ?? createDefaultState(options, logger);
   const sessionTurns = new SessionTurns(state, logger);
   const chat = new Chat<{ linear: typeof linear }, LinearbotThreadState>({
@@ -202,6 +235,11 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
   const ensureChatInitialized = async (): Promise<void> => {
     if (chatInitialized) return;
     try {
+      // Mint first: the adapter swallows a failed identity lookup, which would
+      // leave the bot initialized without knowing who it is. A failed mint
+      // leaves init pending; the webhook handler answers 503 and the next
+      // delivery retries (the token source rate-limits mint attempts).
+      await tokenSource?.getToken();
       await chat.initialize();
       const identity = await resolveBotIdentity(linear, logger);
       botProfileHandle = identity.profileHandle;
@@ -219,6 +257,15 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
   const handleLinearWebhook = async (c: Context) => {
     const rawBody = await c.req.raw.clone().text();
     await ensureChatInitialized();
+    if (tokenSource && !chatInitialized) {
+      // No token yet. Dispatching anyway would let the chat SDK initialize the
+      // adapter on its own; the adapter swallows the failed identity lookup,
+      // and the SDK never initializes again, so the bot would run without its
+      // user id until restart. Ask Linear to redeliver instead.
+      return new globalThis.Response("linear token unavailable", {
+        status: 503,
+      });
+    }
     const awaitHandoff = shouldAwaitLinearHandoff(rawBody);
     const handoffTasks: Promise<unknown>[] = [];
     const sessionEvent = options.agentSessions

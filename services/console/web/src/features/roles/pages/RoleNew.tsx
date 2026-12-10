@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router";
+import { useNavigate, useSearchParams } from "react-router";
 import { toast } from "sonner";
 
 import { BackLink } from "@/components/back-link";
@@ -19,6 +19,8 @@ export default function RoleNewPage() {
 }
 
 function RoleNew() {
+  const [search] = useSearchParams();
+  const initialTeamId = search.get("team") || null;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const create = useSubmit((data: RoleFormData) => createRole(queryClient, data));
@@ -30,6 +32,7 @@ function RoleNew() {
       </div>
       <PageHeader title="New Role" />
       <RoleForm
+        initialTeamId={initialTeamId}
         error={create.error}
         onSubmit={async (data) => {
           const body = await create.run(data);

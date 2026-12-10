@@ -55,6 +55,13 @@ pub(crate) enum Capability {
     /// Reading decrypted Slack bot configs for `slackbotv2`. Granted only to
     /// the Slack ingress credential, never to the static admin key.
     SlackBotsRead,
+    /// Managing session watches under `/api/session/{thread_key}/watches`.
+    /// Implied by `SandboxTasks` (so sandboxes and Code Mode tools can manage
+    /// watches on their own principal's sessions), and granted to ingress/admin.
+    SessionWatches,
+    /// Pushing pointer-only webhook signals to `POST /api/internal/watch/signals`.
+    /// Granted only to trusted ingress bots and static admin; never to sandboxes.
+    WatchSignals,
     // Console session API.
     ConsoleRead,
     ConsolePending,
@@ -74,7 +81,7 @@ pub(crate) enum Capability {
 impl Capability {
     /// Every capability the static admin key holds. It deliberately excludes
     /// the Console session, operator, sandbox, and Slack proxy surfaces.
-    pub(crate) const API_RS: [Self; 10] = [
+    pub(crate) const API_RS: [Self; 12] = [
         Self::SessionsRead,
         Self::SessionsWrite,
         Self::SessionsSandboxRelease,
@@ -85,6 +92,8 @@ impl Capability {
         Self::WorkflowsActions,
         Self::SlackExternalTeamsRead,
         Self::SlackExternalTeamsWrite,
+        Self::SessionWatches,
+        Self::WatchSignals,
     ];
 
     /// The capabilities an API client OAuth scope grants.
@@ -111,6 +120,8 @@ impl Capability {
             Self::SlackExternalTeamsRead => "slack_external_teams.read",
             Self::SlackExternalTeamsWrite => "slack_external_teams.write",
             Self::SlackBotsRead => "slack_bots.read",
+            Self::SessionWatches => "session.watches",
+            Self::WatchSignals => "watch.signals",
             Self::ConsoleRead => "console.read",
             Self::ConsolePending => "console.pending",
             Self::ConsoleUser => "console.user",
@@ -127,7 +138,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 22] = [
+        const ALL: [Capability; 24] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,
@@ -140,6 +151,8 @@ impl Capability {
             Capability::SlackExternalTeamsRead,
             Capability::SlackExternalTeamsWrite,
             Capability::SlackBotsRead,
+            Capability::SessionWatches,
+            Capability::WatchSignals,
             Capability::ConsoleRead,
             Capability::ConsolePending,
             Capability::ConsoleUser,
@@ -169,6 +182,7 @@ impl Capability {
                 | (Self::ConsoleUser, Self::ConsolePending)
                 | (Self::ConsoleUser, Self::ConsoleRead)
                 | (Self::ConsolePending, Self::ConsoleRead)
+                | (Self::SandboxTasks, Self::SessionWatches)
         )
     }
 
@@ -204,7 +218,9 @@ impl Capability {
             | Self::SlackProxy
             | Self::SlackExternalTeamsRead
             | Self::SlackExternalTeamsWrite
-            | Self::SlackBotsRead => Surface::ApiRs,
+            | Self::SlackBotsRead
+            | Self::SessionWatches
+            | Self::WatchSignals => Surface::ApiRs,
         }
     }
 }
@@ -403,9 +419,16 @@ impl ApiAuthConfig {
             let Some(token) = optional_env(spec.env_var) else {
                 continue;
             };
-            let mut capabilities = vec![Capability::SessionsRead, Capability::SessionsWrite];
+            let mut capabilities = vec![
+                Capability::SessionsRead,
+                Capability::SessionsWrite,
+                Capability::SessionWatches,
+            ];
             if spec.workflow_events {
                 capabilities.push(Capability::WorkflowsEvents);
+            }
+            if spec.watch_signals {
+                capabilities.push(Capability::WatchSignals);
             }
             if spec.identity == "slackbot" {
                 capabilities.push(Capability::WorkflowsActions);
@@ -465,10 +488,12 @@ impl ApiAuthConfig {
             [
                 Capability::SessionsRead,
                 Capability::SessionsWrite,
+                Capability::SessionWatches,
                 Capability::WorkflowsEvents,
                 Capability::WorkflowsActions,
                 Capability::SlackExternalTeamsRead,
                 Capability::SlackBotsRead,
+                Capability::WatchSignals,
             ],
             Some(&["slack:"]),
         )];
@@ -642,12 +667,14 @@ const INGRESS_SPECS: &[IngressSpec] = &[
         identity: "slackbot",
         platform_prefixes: &["slack:"],
         workflow_events: true,
+        watch_signals: true,
     },
     IngressSpec {
         env_var: "DISCORDBOT_API_KEY",
         identity: "discordbot",
         platform_prefixes: &["discord:"],
         workflow_events: false,
+        watch_signals: false,
     },
     IngressSpec {
         env_var: "GITHUBBOT_API_KEY",
@@ -659,18 +686,21 @@ const INGRESS_SPECS: &[IngressSpec] = &[
             "github-review:",
         ],
         workflow_events: true,
+        watch_signals: true,
     },
     IngressSpec {
         env_var: "LINEARBOT_API_KEY",
         identity: "linearbot",
         platform_prefixes: &["linear:"],
         workflow_events: false,
+        watch_signals: true,
     },
     IngressSpec {
         env_var: "TEAMSBOT_API_KEY",
         identity: "teamsbot",
         platform_prefixes: &["teams:"],
         workflow_events: false,
+        watch_signals: false,
     },
 ];
 
@@ -680,6 +710,7 @@ struct IngressSpec {
     /// Every session thread-key prefix this ingress mints.
     platform_prefixes: &'static [&'static str],
     workflow_events: bool,
+    watch_signals: bool,
 }
 
 fn static_caller(

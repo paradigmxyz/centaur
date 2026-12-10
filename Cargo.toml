@@ -38,6 +38,7 @@ centaur-session-core = { path = "crates/centaur-session-core" }
 centaur-session-runtime = { path = "crates/centaur-session-runtime" }
 centaur-session-sqlx = { path = "crates/centaur-session-sqlx" }
 centaur-telemetry = { path = "crates/centaur-telemetry" }
+centaur-watch = { path = "crates/centaur-watch" }
 centaur-workflows = { path = "crates/centaur-workflows" }
 clap = { version = "4.6.1", features = ["derive", "env"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }

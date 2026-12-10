@@ -71,6 +71,7 @@ struct UserPayload {
     admin: bool,
     current: bool,
     identity_providers: Vec<String>,
+    teams: Vec<UserTeamPayload>,
     #[serde(with = "centaur_console_db::timestamp::primitive_option")]
     approved_at: Option<PrimitiveDateTime>,
     approved_by: Option<ApproverPayload>,
@@ -78,6 +79,14 @@ struct UserPayload {
     created_at: PrimitiveDateTime,
     #[serde(with = "centaur_console_db::timestamp::primitive")]
     updated_at: PrimitiveDateTime,
+}
+
+/// A team the user is a member of.
+#[derive(Serialize)]
+struct UserTeamPayload {
+    id: String,
+    slug: String,
+    name: String,
 }
 
 #[derive(Serialize)]
@@ -239,6 +248,15 @@ fn payload(row: &UserRow, current_user_id: i64) -> UserPayload {
         admin: row.admin,
         current: row.id == current_user_id,
         identity_providers: row.identity_providers.clone(),
+        teams: row
+            .teams
+            .iter()
+            .map(|team| UserTeamPayload {
+                id: centaur_console_db::model::Team::oid(team.id),
+                slug: team.slug.clone(),
+                name: team.name.clone(),
+            })
+            .collect(),
         approved_at: row.approved_at,
         approved_by: row.approved_by.as_ref().map(ApproverPayload::from),
         created_at: row.created_at,

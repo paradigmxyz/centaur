@@ -13,6 +13,7 @@ mod slack_external_teams;
 mod slack_proxy;
 mod tool_discovery;
 pub mod types;
+mod watches;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
 pub use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
@@ -32,6 +33,7 @@ pub use tool_discovery::{
     DiscoveredToolProxyFragment, ToolDiscoveryConfig, ToolDiscoveryError,
     discover_persona_registry, discover_tool_proxy_fragment,
 };
+pub use watches::spawn_watch_dispatcher;
 
 #[doc(hidden)]
 pub fn warm_slack_public_channel_cache() {

@@ -11,35 +11,45 @@ use std::collections::{BTreeMap, HashMap};
 use axum::{
     Json,
     extract::{Path, Query, RawQuery, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
 use centaur_console_db::{
     ConsoleUser,
-    areas::principals::{
-        AssignRole, ConsolePrincipalPayload, EffectiveGrantPayload, GRANT_COLUMNS, GrantPayload,
-        GrantWrite, Grantee, PRINCIPAL_COLUMNS, PermissionSetWrite, PermissionWrite,
-        PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite, ROLE_COLUMNS, RolePayload,
-        RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload, assign_role,
-        console_grant_payload, console_principal_payload,
-        console_show_grant as console_grant_by_oid, create_grant, create_principal, create_role,
-        delete_principal, delete_role, destroy_grant, destroy_slack_channel_permission,
-        effective_grants, find_principal_by_foreign_id, find_principal_by_oid,
-        find_role_by_foreign_id, find_role_by_oid, grant_payload, like_pattern,
-        load_principal_view, load_role_view, permission_channel_ids, principal_payload,
-        principal_roles_payload, replace_slack_channel_permissions, role_payload, show_grant,
-        slack_catalog_error, slack_channel_option, slack_channels, upsert_principal, upsert_role,
-        upsert_slack_channel_permission,
+    areas::{
+        principals::{
+            AssignRole, ConsolePrincipalPayload, EffectiveGrantPayload, GRANT_COLUMNS,
+            GrantPayload, GrantWrite, Grantee, PRINCIPAL_COLUMNS, PermissionSetWrite,
+            PermissionWrite, PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite,
+            ROLE_COLUMNS, RolePayload, RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload,
+            assign_role, console_grant_payload, console_principal_payload,
+            console_show_grant as console_grant_by_oid, create_grant, create_principal,
+            create_role, delete_principal, delete_role_with_actor, destroy_grant,
+            destroy_slack_channel_permission, effective_grants, find_principal_by_foreign_id,
+            find_principal_by_oid, find_role_by_foreign_id, find_role_by_oid, grant_payload,
+            like_pattern, load_principal_view, load_role_view, permission_channel_ids,
+            principal_payload, principal_roles_payload, replace_slack_channel_permissions,
+            role_payload, show_grant, slack_catalog_error, slack_channel_option, slack_channels,
+            upsert_principal, upsert_role, upsert_slack_channel_permission,
+        },
+        role_profiles::{
+            ConsoleRoleWrite, RoleBindingWrite, RoleSkillDraft, add_role_binding,
+            console_role_payloads, create_console_role, create_role_skill, link_role_skill,
+            read_role, record_revision_on, remove_role_binding, remove_role_skill, role_history,
+            role_is_visible, show_console_role, show_role_skill, update_console_role,
+            update_role_skill,
+        },
     },
     effective_config,
     model::{self, ConsoleModel},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{
     AppState,
+    auth::Capability::{ConsoleAdmin, ConsoleUser as ConsoleUserAccess},
     console::{
         guard::{BearerUser, GuardedRoutes},
         http::{
@@ -61,7 +71,9 @@ const ROLE_LIST_FROM: &str = "FROM roles \
      WHERE ($1::bigint IS NULL OR roles.id NOT IN \
             (SELECT role_id FROM principal_roles WHERE principal_id = $1)) \
        AND ($2::jsonb IS NULL OR labels @> $2::jsonb) \
-       AND ($3::text IS NULL OR roles.name ILIKE $3 OR roles.foreign_id ILIKE $3)";
+       AND ($3::text IS NULL OR roles.name ILIKE $3 OR roles.foreign_id ILIKE $3) \
+       AND ($4::bigint IS NULL OR EXISTS (\
+            SELECT 1 FROM team_members m WHERE m.team_id = roles.team_id AND m.user_id = $4))";
 const ROLE_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
 
 const GRANT_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
@@ -193,14 +205,28 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
             "/principals/{id}/slack_channel_permissions/{channel_id}",
             delete(console_destroy_principal_permission),
         )
-        .console_admin("/roles", get(console_list_roles).post(console_create_role))
-        .console_admin(
+        .methods(
+            "/roles",
+            get(console_list_roles).post(console_create_role),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::POST, ConsoleAdmin),
+            ],
+        )
+        .methods(
             "/roles/{id}",
             get(console_show_role)
                 .patch(console_update_role)
                 .delete(console_delete_role),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::PATCH, ConsoleAdmin),
+                (Method::DELETE, ConsoleAdmin),
+            ],
         )
-        .console_admin("/roles/{role_id}/grants", get(console_role_grants))
+        .console_user("/roles/{role_id}/grants", get(console_role_grants))
         .console_admin(
             "/roles/{id}/slack_channel_permissions",
             put(console_replace_role_permissions),
@@ -209,6 +235,26 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
             "/roles/{id}/slack_channel_permissions/{channel_id}",
             delete(console_destroy_role_permission),
         )
+        .console_admin("/roles/{id}/bindings", post(console_add_role_binding))
+        .console_admin(
+            "/roles/{id}/bindings/{principal_id}",
+            delete(console_remove_role_binding),
+        )
+        .console_admin("/roles/{id}/skills", post(console_create_role_skill))
+        .console_admin("/roles/{id}/skills/link", post(console_link_role_skill))
+        .methods(
+            "/roles/{id}/skills/{skill_id}",
+            get(console_show_role_skill)
+                .patch(console_update_role_skill)
+                .delete(console_remove_role_skill),
+            [
+                (Method::GET, ConsoleUserAccess),
+                (Method::HEAD, ConsoleUserAccess),
+                (Method::PATCH, ConsoleAdmin),
+                (Method::DELETE, ConsoleAdmin),
+            ],
+        )
+        .console_user("/roles/{id}/history", get(console_role_history))
         .console_admin("/grants", post(console_create_grant))
         .console_admin(
             "/grants/{id}",
@@ -318,7 +364,7 @@ fn role_list_source() -> ListSource {
         format!("SELECT {ROLE_COLUMNS}"),
         ROLE_LIST_FROM,
         ROLE_LIST_ORDER,
-        3,
+        4,
     )
 }
 
@@ -493,45 +539,89 @@ async fn console_destroy_principal_permission(
 
 // --- console roles ---------------------------------------------------------
 
+fn decode_role_id(oid: &str) -> Result<i64, ConsoleError> {
+    Ok(model::Role::decode_oid(oid).ok_or_else(model::Role::not_found)?)
+}
+
+fn viewer(user: &ConsoleUser) -> Option<i64> {
+    (!user.admin).then_some(user.id)
+}
+
 async fn console_list_roles(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Query(raw): Query<HashMap<String, String>>,
     ConsoleQuery(query): ConsoleQuery<RoleListQuery>,
 ) -> Result<Response, ConsoleError> {
-    role_list_response(&state, &raw, &query).await
+    let pool = pool(&state)?;
+    let params = ListParams::from_query(&raw)?;
+    let exclude = match query
+        .exclude_principal
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) if user.admin => Some(find_principal_by_oid(&pool, value).await?.row.id),
+        _ => None,
+    };
+    let labels = label_binding(&params);
+    let q = query
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(like_pattern);
+    let viewer_id = viewer(&user);
+    let (rows, total) = list_rows::<RoleRow, _>(&pool, &params, role_list_source(), |arguments| {
+        bind(arguments, exclude)?;
+        bind(arguments, labels.clone())?;
+        bind(arguments, q.clone())?;
+        bind(arguments, viewer_id)
+    })
+    .await?;
+    let data = console_role_payloads(&pool, &rows).await?;
+    Ok(Json(list_response(params.pagination, &data, total)).into_response())
 }
 
 async fn console_create_role(
     State(state): State<AppState>,
     user: ConsoleUser,
-    ConsoleData(write): ConsoleData<RoleWrite>,
+    ConsoleData(write): ConsoleData<ConsoleRoleWrite>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
-    let view = create_role(&pool, &write, user.id).await?;
-    Ok(created_data(role_payload(&view)))
+    let role = create_console_role(&pool, &write, user.id).await?;
+    Ok(created_data(role))
 }
 
 async fn console_update_role(
     State(state): State<AppState>,
     Path(id): Path<String>,
     user: ConsoleUser,
-    ConsoleData(write): ConsoleData<RoleWrite>,
+    ConsoleData(write): ConsoleData<ConsoleRoleWrite>,
 ) -> Result<Response, ConsoleError> {
-    update_role_response(&state, &id, user.id, &write).await
+    let pool = pool(&state)?;
+    let role = update_console_role(&pool, decode_role_id(&id)?, &write, user.id).await?;
+    Ok(json_data(role))
 }
 
 async fn console_show_role(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
-    role_show_response(&state, &id).await
+    let pool = pool(&state)?;
+    Ok(json_data(
+        show_console_role(&pool, decode_role_id(&id)?, viewer(&user)).await?,
+    ))
 }
 
 async fn console_delete_role(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    user: ConsoleUser,
 ) -> Result<Response, ConsoleError> {
-    role_delete_response(&state, &id).await
+    delete_role_with_actor(&pool(&state)?, decode_role_id(&id)?, Some(user.id)).await?;
+    Ok(no_content())
 }
 
 async fn console_principal_roles(
@@ -551,16 +641,40 @@ async fn console_assign_role(
 
 async fn console_destroy_grant(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
-    destroy_grant_response(&state, &id).await
+    let pool = pool(&state)?;
+    let existing = console_grant_by_oid(&pool, &id).await?;
+    let role_id = existing
+        .role_id
+        .as_deref()
+        .and_then(model::Role::decode_oid);
+    destroy_grant(&pool, &id).await?;
+    if let Some(role_id) = role_id {
+        record_revision_on(
+            &pool,
+            role_id,
+            Some(user.id),
+            "grant_removed",
+            json!({ "grant_id": id, "secret": existing.grantable }),
+        )
+        .await?;
+    }
+    Ok(no_content())
 }
 
 async fn console_role_grants(
     State(state): State<AppState>,
+    user: ConsoleUser,
     Path(id): Path<String>,
     Query(raw): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = decode_role_id(&id)?;
+    if !role_is_visible(&pool, role_id, viewer(&user)).await? {
+        return Err(model::Role::not_found().into());
+    }
     grantee_grants(&state, GranteeKind::Role, &id, &raw, true).await
 }
 
@@ -577,6 +691,102 @@ async fn console_destroy_role_permission(
     Path((id, channel_id)): Path<(String, String)>,
 ) -> Result<Response, ConsoleError> {
     destroy_permission_response(&state, GranteeKind::Role, &id, &channel_id).await
+}
+
+#[derive(Deserialize)]
+struct RoleSkillLinkBody {
+    /// A shared catalog skill's `skl_...` id.
+    skill_id: String,
+}
+
+async fn console_create_role_skill(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<String>,
+    ConsoleData(write): ConsoleData<RoleSkillDraft>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let skill = create_role_skill(&pool, decode_role_id(&id)?, &write, user.id).await?;
+    Ok(created_data(skill))
+}
+
+async fn console_link_role_skill(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<String>,
+    ConsoleData(body): ConsoleData<RoleSkillLinkBody>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = decode_role_id(&id)?;
+    link_role_skill(&pool, role_id, &body.skill_id, user.id).await?;
+    Ok(created_data(show_console_role(&pool, role_id, None).await?))
+}
+
+async fn console_show_role_skill(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path((id, skill_id)): Path<(String, String)>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = decode_role_id(&id)?;
+    let mut tx = read_role(&pool, role_id, viewer(&user)).await?;
+    let skill = show_role_skill(&mut tx, role_id, &skill_id).await?;
+    tx.commit().await?;
+    Ok(json_data(skill))
+}
+
+async fn console_update_role_skill(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path((id, skill_id)): Path<(String, String)>,
+    ConsoleData(write): ConsoleData<RoleSkillDraft>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let skill = update_role_skill(&pool, decode_role_id(&id)?, &skill_id, &write, user.id).await?;
+    Ok(json_data(skill))
+}
+
+async fn console_remove_role_skill(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path((id, skill_id)): Path<(String, String)>,
+) -> Result<Response, ConsoleError> {
+    remove_role_skill(&pool(&state)?, decode_role_id(&id)?, &skill_id, user.id).await?;
+    Ok(no_content())
+}
+
+async fn console_add_role_binding(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<String>,
+    ConsoleData(write): ConsoleData<RoleBindingWrite>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = decode_role_id(&id)?;
+    add_role_binding(&pool, role_id, &write, user.id).await?;
+    Ok(created_data(show_console_role(&pool, role_id, None).await?))
+}
+
+async fn console_remove_role_binding(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path((id, principal_id)): Path<(String, String)>,
+) -> Result<Response, ConsoleError> {
+    remove_role_binding(&pool(&state)?, decode_role_id(&id)?, &principal_id, user.id).await?;
+    Ok(no_content())
+}
+
+async fn console_role_history(
+    State(state): State<AppState>,
+    user: ConsoleUser,
+    Path(id): Path<String>,
+) -> Result<Response, ConsoleError> {
+    let pool = pool(&state)?;
+    let role_id = decode_role_id(&id)?;
+    let mut tx = read_role(&pool, role_id, viewer(&user)).await?;
+    let history = role_history(&mut *tx, role_id, 200).await?;
+    tx.commit().await?;
+    Ok(json_data(history))
 }
 
 // --- console grants and Slack catalog -------------------------------------
@@ -825,7 +1035,7 @@ async fn bearer_delete_role(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Response, ConsoleError> {
-    role_delete_response(&state, &id).await
+    role_delete_response(&state, &id, None).await
 }
 
 async fn bearer_upsert_role_permission(
@@ -924,40 +1134,6 @@ async fn assign_role_response(
     Ok(document_response(role_payload(&role), inserted))
 }
 
-async fn role_list_response(
-    state: &AppState,
-    raw: &HashMap<String, String>,
-    query: &RoleListQuery,
-) -> Result<Response, ConsoleError> {
-    let pool = pool(state)?;
-    let params = ListParams::from_query(raw)?;
-    let exclude = match query
-        .exclude_principal
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(value) => Some(find_principal_by_oid(&pool, value).await?.row.id),
-        None => None,
-    };
-    let labels = label_binding(&params);
-    let q = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(like_pattern);
-    let (rows, total) = list_rows::<RoleRow, _>(&pool, &params, role_list_source(), |arguments| {
-        bind(arguments, exclude)?;
-        bind(arguments, labels.clone())?;
-        bind(arguments, q.clone())
-    })
-    .await?;
-    let views = role_views(&pool, &rows).await?;
-    let data: Vec<RolePayload> = views.iter().map(role_payload).collect();
-    Ok(Json(list_response(params.pagination, &data, total)).into_response())
-}
-
 async fn bearer_role_list_response(
     state: &AppState,
     raw: &HashMap<String, String>,
@@ -968,7 +1144,8 @@ async fn bearer_role_list_response(
     let (rows, total) = list_rows::<RoleRow, _>(&pool, &params, role_list_source(), |arguments| {
         bind(arguments, Option::<i64>::None)?;
         bind(arguments, labels.clone())?;
-        bind(arguments, Option::<String>::None)
+        bind(arguments, Option::<String>::None)?;
+        bind(arguments, Option::<i64>::None)
     })
     .await?;
     let views = role_views(&pool, &rows).await?;
@@ -993,10 +1170,14 @@ async fn role_show_response(state: &AppState, id: &str) -> Result<Response, Cons
     Ok(json_data(role_payload(&view)))
 }
 
-async fn role_delete_response(state: &AppState, id: &str) -> Result<Response, ConsoleError> {
+async fn role_delete_response(
+    state: &AppState,
+    id: &str,
+    actor: Option<i64>,
+) -> Result<Response, ConsoleError> {
     let pool = pool(state)?;
     let view = role_view(&pool, id).await?;
-    delete_role(&pool, &view).await?;
+    delete_role_with_actor(&pool, view.row.id, actor).await?;
     Ok(no_content())
 }
 
@@ -1131,6 +1312,19 @@ async fn create_grant_response(
     } else {
         grant_payload(&row)?
     };
+    if with_grantable
+        && inserted
+        && let Some(role_id) = row.role_id
+    {
+        record_revision_on(
+            &pool,
+            role_id,
+            Some(created_by),
+            "grant_added",
+            json!({ "grant_id": model::Grant::oid(row.id), "secret": payload.grantable }),
+        )
+        .await?;
+    }
     Ok(document_response(payload, inserted))
 }
 

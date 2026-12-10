@@ -113,7 +113,7 @@ async fn ensure_default_infra_role(
 ) -> Result<()> {
     let updated = sqlx::query(
         "UPDATE roles SET assign_by_default = true, updated_at = now() \
-         WHERE foreign_id = 'infra' AND NOT assign_by_default",
+         WHERE foreign_id = 'infra' AND NOT assign_by_default AND team_id IS NULL",
     )
     .execute(&mut **tx)
     .await?;

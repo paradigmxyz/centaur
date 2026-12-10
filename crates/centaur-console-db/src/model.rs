@@ -181,6 +181,8 @@ macro_rules! console_models {
 console_models! {
     /// `Principal`
     Principal: "principals", "prn", "Principal", true, None;
+    /// `Team`
+    Team: "teams", "team", "Team", false, None;
     /// `Role`
     Role: "roles", "role", "Role", true, None;
     /// `Grant`

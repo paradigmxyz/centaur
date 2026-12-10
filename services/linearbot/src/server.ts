@@ -7,12 +7,35 @@ const apiUrl = stringEnv("CENTAUR_API_URL", "http://127.0.0.1:8080");
 // linearbot is a separate Linear webhook (different URL → different signing
 // secret), so it gets its own key to avoid clobbering the workflow's.
 const linearWebhookSecret = requiredEnv("LINEARBOT_WEBHOOK_SECRET");
-// actor=app OAuth token (the bot runs as an app); a personal API key runs the
-// same comment-thread model as a regular user, without an OAuth install.
+// Linear auth, in order of preference:
+// - LINEAR_CLIENT_ID + LINEAR_CLIENT_SECRET: an actor=app OAuth client.
+//   linearbot mints its own client_credentials token and replaces it on 401.
+// - LINEAR_ACCESS_TOKEN: a finished actor=app token. It stops working when it
+//   expires (about 30 days for client_credentials tokens).
+// - LINEAR_API_KEY: a personal API key; the bot runs as that user.
+const linearClientId = optionalEnv("LINEAR_CLIENT_ID");
+const linearClientSecret = optionalEnv("LINEAR_CLIENT_SECRET");
+if (Boolean(linearClientId) !== Boolean(linearClientSecret)) {
+  throw new Error(
+    "LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET must be set together",
+  );
+}
+const linearClientCredentials =
+  linearClientId && linearClientSecret
+    ? {
+        clientId: linearClientId,
+        clientSecret: linearClientSecret,
+        scopes: optionalEnv("LINEAR_CLIENT_SCOPES")
+          ?.split(/[\s,]+/)
+          .filter(Boolean),
+      }
+    : undefined;
 const linearAccessToken = optionalEnv("LINEAR_ACCESS_TOKEN");
 const linearApiKey = optionalEnv("LINEAR_API_KEY");
-if (!linearAccessToken && !linearApiKey) {
-  throw new Error("LINEAR_ACCESS_TOKEN (or LINEAR_API_KEY) is required");
+if (!linearClientCredentials && !linearAccessToken && !linearApiKey) {
+  throw new Error(
+    "Linear auth is required: set LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET, LINEAR_ACCESS_TOKEN, or LINEAR_API_KEY",
+  );
 }
 
 // Default to info: the chat adapter logs raw webhook bodies at debug, and
@@ -64,6 +87,7 @@ const options: LinearbotOptions = {
   idleTimeoutMs: optionalNumberEnv("SESSION_IDLE_TIMEOUT_MS"),
   linearAccessToken,
   linearApiKey,
+  linearClientCredentials,
   linearApiUrl: optionalEnv("LINEAR_API_URL"),
   linearWebhookSecret,
   maxDurationMs: optionalNumberEnv("SESSION_MAX_DURATION_MS"),
@@ -84,6 +108,11 @@ log("info", "linearbot_started", {
   port: server.port,
   api_url: apiUrl,
   agent_sessions: agentSessions.enabled,
+  linear_auth: linearClientCredentials
+    ? "client_credentials"
+    : linearAccessToken
+      ? "access_token"
+      : "api_key",
 });
 
 const shutdown = async (signal: string): Promise<void> => {

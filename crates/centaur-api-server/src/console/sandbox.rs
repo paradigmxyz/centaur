@@ -253,7 +253,12 @@ pub(crate) async fn authenticate_sandbox(
         .capabilities
         .iter()
         .filter_map(|name| Capability::from_str(name))
-        .filter(|capability| *capability != Capability::ConsoleDelegate)
+        .filter(|capability| {
+            !matches!(
+                *capability,
+                Capability::ConsoleDelegate | Capability::WatchSignals
+            )
+        })
         .collect();
     let identity = if claims.proxy_id.is_empty() {
         claims.sandbox_id.clone()

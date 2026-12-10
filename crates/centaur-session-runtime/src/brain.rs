@@ -349,6 +349,76 @@ pub trait SystemPromptSource: Send + Sync {
     async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {
         Ok(Vec::new())
     }
+
+    /// What the Console roles held by `principal_id` (a `prn_...` OID or
+    /// `foreign_id`) contribute to a session that runs as it: run settings
+    /// and skills. `None` when its roles carry neither.
+    async fn role_profile(&self, _principal_id: &str) -> Result<Option<RoleRunProfile>, String> {
+        Ok(None)
+    }
+}
+
+/// Run settings and skills a session takes from its principal's Console
+/// roles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoleRunProfile {
+    /// The role the run settings came from, when one sets any.
+    pub role_id: Option<String>,
+    pub role_name: Option<String>,
+    /// A harness wire value; applies to new sessions only.
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub repos: Vec<String>,
+    pub skills: Vec<PromptSkill>,
+}
+
+impl RoleRunProfile {
+    pub fn model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    }
+
+    pub fn reasoning_effort(&self) -> Option<&str> {
+        self.reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+    }
+
+    /// The role's repository context note, when any repos are configured.
+    /// Used on `nanocode`, where linked skills already join `[Console skills]`
+    /// via `SystemPromptSource::prompt_skills`.
+    pub fn repos_instructions(&self) -> Option<String> {
+        if self.repos.is_empty() {
+            return None;
+        }
+        let heading = match self.role_name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() => format!("[Role: {name}]"),
+            _ => "[Role]".to_owned(),
+        };
+        Some(format!(
+            "{heading}\n\nRepositories this role works in: {}.",
+            self.repos.join(", ")
+        ))
+    }
+
+    /// The instructions a role adds to a sandbox session's first turn: its
+    /// repos (when configured) and its linked skills formatted in the same
+    /// `[Console skills]` section used by `nanocode`. `None` when the role
+    /// adds neither.
+    pub fn instructions(&self) -> Option<String> {
+        let mut sections: Vec<String> = Vec::new();
+        if let Some(repos) = self.repos_instructions() {
+            sections.push(repos);
+        }
+        if let Some(skills) = crate::prompt_skills_section(&self.skills) {
+            sections.push(skills);
+        }
+        (!sections.is_empty()).then(|| sections.join("\n\n"))
+    }
 }
 
 /// Runtime overrides configured for a named Slack bot in Console.

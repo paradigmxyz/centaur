@@ -52,6 +52,11 @@ import type {
   GithubbotTrace,
 } from "./types";
 import { errorMessage, noopLogger, nowMs, traceLog } from "./utils";
+import {
+  relayWatchSignals,
+  WATCH_SIGNAL_EVENTS,
+  WatchSignalRelayError,
+} from "./watch-signals";
 
 export type {
   Githubbot,
@@ -151,13 +156,58 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
       waitUntil: (p: Promise<unknown>) => waitUntil(c, p),
     };
 
+    const relayWatchIfEnabled = async (
+      rawBody: string,
+    ): Promise<Response | undefined> => {
+      if (options.watchSignals !== true || !WATCH_SIGNAL_EVENTS.has(eventType)) {
+        return undefined;
+      }
+      try {
+        await relayWatchSignals(eventType, rawBody, {
+          apiUrl: options.apiUrl,
+          apiKey: options.apiKey,
+          botUserId: options.botUserId,
+          botUserName: userName,
+          denyRepos: options.watchDenyRepos,
+          allowedRepos: options.watchAllowedRepos,
+          fetch: options.fetch,
+        });
+        return undefined;
+      } catch (error) {
+        const status =
+          error instanceof WatchSignalRelayError ? error.status : 502;
+        logger.warn("githubbot_watch_signal_relay_failed", {
+          delivery_id: deliveryId,
+          event_type: eventType,
+          error: errorMessage(error),
+          status,
+        });
+        return new globalThis.Response("watch signal relay failed", { status });
+      }
+    };
+
     // Comment threads (mentions, follow-ups) are the adapter's domain: it
     // verifies the signature and maps the payload to a thread/message that
-    // drives onNewMention/onSubscribedMessage.
+    // drives onNewMention/onSubscribedMessage. When watch signals are enabled,
+    // verify signature and relay synchronously before returning 200.
     if (
       eventType === "issue_comment" ||
       eventType === "pull_request_review_comment"
     ) {
+      if (options.watchSignals === true) {
+        const rawBody = await c.req.raw.clone().text();
+        if (
+          !verifyGithubSignature(
+            rawBody,
+            c.req.header("x-hub-signature-256"),
+            options.webhookSecret,
+          )
+        ) {
+          return new globalThis.Response("invalid signature", { status: 401 });
+        }
+        const relayError = await relayWatchIfEnabled(rawBody);
+        if (relayError) return relayError;
+      }
       return requestContext.run(context, () =>
         chat.webhooks.github(c.req.raw, {
           waitUntil: (p) => waitUntil(c, p),
@@ -181,6 +231,8 @@ export function createGithubbot(options: GithubbotOptions): Githubbot {
     ) {
       return new globalThis.Response("invalid signature", { status: 401 });
     }
+    const relayError = await relayWatchIfEnabled(rawBody);
+    if (relayError) return relayError;
     const handled = requestContext.run(context, () =>
       Promise.all([
         routeLifecycleEvent(eventType, rawBody, {

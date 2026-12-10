@@ -36,6 +36,14 @@
             "tokenEndpointAuthMethod": {
               "type": "string",
               "enum": ["client_secret_basic", "client_secret_post"]
+            },
+            "adminGroups": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^,]*[^,\\s][^,]*$"
+              }
             }
           }
         },

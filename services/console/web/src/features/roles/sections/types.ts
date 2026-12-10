@@ -1,5 +1,5 @@
-import type { Role } from "../api";
+import type { RoleDetail } from "../api";
 
 export interface SectionProps {
-  role: Role;
+  role: RoleDetail;
 }

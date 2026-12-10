@@ -12,6 +12,7 @@
   "dependencies": {
     "@centaur/harness-events": "workspace:*",
     "@centaur/rendering": "workspace:*",
+    "@centaur/watch-events": "workspace:*",
     "@chat-adapter/slack": "4.44.0",
     "@chat-adapter/state-pg": "4.44.0",
     "@json-render/chat": "0.23.2",

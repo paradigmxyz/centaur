@@ -186,13 +186,14 @@ async fn provisions_the_rails_row_and_assignments() {
         json!({ "managed-by": "centaur", "centaur.sandbox_repo_cache": "all" }),
         "the sandbox repo-cache label plus managed-by"
     );
-    // Both the default-role insert and the `user-mcp` PrincipalRole insert
-    // fire the `principal_roles` trigger.
-    assert_eq!(version, 2);
+    // Only the explicit `user-mcp` PrincipalRole insert fires the
+    // `principal_roles` trigger; default roles resolve dynamically instead of
+    // being materialized into `principal_roles`.
+    assert_eq!(version, 1);
     let roles = fixture.role_ids(principal.id).await;
     assert!(
-        roles.contains(&default_role),
-        "after_create :assign_default_roles, got {roles:?}"
+        !roles.contains(&default_role),
+        "default roles resolve dynamically without materializing principal_roles, got {roles:?}"
     );
     assert!(
         roles.contains(&"user-mcp".to_owned()),

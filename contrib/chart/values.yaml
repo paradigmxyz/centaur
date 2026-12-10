@@ -165,6 +165,11 @@ console:
     issuer: ""
     # Must match token_endpoint_auth_method on the Okta client application.
     tokenEndpointAuthMethod: client_secret_basic
+    # Optional exact Okta group names whose members are promoted to Console
+    # admin on Okta sign-in. When non-empty, the Console requests the `groups`
+    # scope and checks the verified Okta ID token and UserInfo `groups` claim.
+    # Existing admins are never demoted.
+    adminGroups: []
   # OAuth app slug whose user-level Slack credentials the company-context
   # service indexes. Keep this aligned with the Console OAuth app users
   # authorize.
@@ -1044,8 +1049,10 @@ slackbotv2:
 # Chat SDK Linear bot — Linear agent (actor=app) ingress. Receives
 # AgentSessionEvent webhooks on /api/webhooks/linear, forwards sessions to the
 # api-rs control plane (:8080), and renders runs as Linear agent activities.
-# Disabled by default: requires the LINEAR_ACCESS_TOKEN / LINEARBOT_WEBHOOK_SECRET
-# secrets from the Linear OAuth app install (see contrib/scripts/bootstrap-k8s-secrets.sh).
+# Disabled by default: requires LINEARBOT_WEBHOOK_SECRET plus Linear auth from
+# the OAuth app: LINEAR_CLIENT_ID / LINEAR_CLIENT_SECRET (recommended; linearbot
+# mints and replaces its own token) or a finished LINEAR_ACCESS_TOKEN (see
+# contrib/scripts/bootstrap-k8s-secrets.sh).
 linearbot:
   # Optional public PEM CA bundle trusted in addition to the runtime's default
   # roots (for example, a database CA). Stored in a ConfigMap, never private keys.

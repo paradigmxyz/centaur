@@ -3,7 +3,7 @@ mod args;
 
 use centaur_api_server::{
     ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
+    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh, spawn_watch_dispatcher,
     warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{BotBrainConfig, PromptSkill, SessionRuntime, SystemPromptSource};
@@ -95,6 +95,7 @@ async fn main() -> Result<(), ServerError> {
 async fn migrate(args: MigrateArgs) -> Result<(), ServerError> {
     let store = PgSessionStore::connect(&args.database_url).await?;
     store.run_migrations(args.text_search).await?;
+    centaur_watch::run_migrations(store.pool()).await?;
     info!(text_search = %args.text_search, "database migrations applied");
     Ok(())
 }
@@ -197,6 +198,35 @@ impl SystemPromptSource for ConsoleSystemPrompt {
             .map_err(|error| error.to_string())
     }
 
+    async fn role_profile(
+        &self,
+        principal_id: &str,
+    ) -> Result<Option<centaur_session_runtime::RoleRunProfile>, String> {
+        let profile =
+            centaur_console_db::areas::role_profiles::session_role_profile(&self.0, principal_id)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        if profile.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(centaur_session_runtime::RoleRunProfile {
+            role_id: profile.role_id,
+            role_name: profile.role_name,
+            harness: profile.harness,
+            model: profile.model,
+            reasoning_effort: profile.reasoning_effort,
+            repos: profile.repos,
+            skills: profile
+                .skills
+                .into_iter()
+                .map(|skill| PromptSkill {
+                    name: skill.name,
+                    description: skill.description,
+                })
+                .collect(),
+        }))
+    }
+
     async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
         // The sandbox skill API refuses a principal it cannot decode.
         let Some(principal_id) = centaur_console_db::decode_oid("prn", principal_id) else {
@@ -257,6 +287,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let store = PgSessionStore::connect(&args.server.database_url).await?;
     if args.server.run_migrations {
         store.run_migrations(args.server.text_search).await?;
+        centaur_watch::run_migrations(store.pool()).await?;
     }
     prepare_console_db(&args).await?;
     if let Some(raw) = args.server.legacy_slack_external_org_allowlist.as_deref() {
@@ -352,6 +383,8 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }
     }
 
+    spawn_watch_dispatcher(pool.clone(), args.console_db(), runtime.clone());
+
     app_state.mark_ready(runtime, workflows, Some(pool), hands);
     info!("centaur api-rs runtime initialized");
     Ok(())
@@ -397,6 +430,8 @@ pub(crate) enum ServerError {
     Join(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Store(#[from] centaur_session_sqlx::SessionStoreError),
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
     #[error(transparent)]
     Workflows(#[from] centaur_workflows::WorkflowRuntimeError),
     #[error(transparent)]

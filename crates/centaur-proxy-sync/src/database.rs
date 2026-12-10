@@ -30,7 +30,7 @@ fn principal_fields(principal: &str, fallback_clause: &str) -> String {
                  SELECT permissions.channel_id \
                  FROM slack_channel_permissions permissions \
                  WHERE permissions.principal_id = {principal} \
-                    OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = {principal}) \
+                    OR permissions.role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = {principal}) \
                     {fallback_clause} \
                  GROUP BY permissions.channel_id \
                  HAVING bool_or(permissions.history_enabled) \

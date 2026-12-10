@@ -465,3 +465,48 @@ async fn the_system_user_is_hidden_from_operators() {
         .is_none()
     );
 }
+
+#[tokio::test]
+async fn the_users_list_carries_each_users_teams() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let member = fixture.user("member").await;
+    let mut team_ids = Vec::new();
+    for name in ["Zeta", "Alpha"] {
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO teams (slug, name, created_at, updated_at) VALUES ($1, $2, now(), now()) \
+             RETURNING id",
+        )
+        .bind(fixture.name(&name.to_lowercase()))
+        .bind(fixture.name(name))
+        .fetch_one(&fixture.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO team_members (team_id, user_id, created_at, updated_at) \
+             VALUES ($1, $2, now(), now())",
+        )
+        .bind(id)
+        .bind(member)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+        team_ids.push(id);
+    }
+
+    let listed = admin_users(&fixture.pool, None).await.unwrap();
+    let row = listed.iter().find(|row| row.id == member).unwrap();
+    let names: Vec<&str> = row.teams.iter().map(|team| &team.name[..5]).collect();
+    assert_eq!(names, ["Alpha", "Zeta-"], "teams are ordered by name");
+    let admin = listed.iter().find(|row| row.id == fixture.admin).unwrap();
+    assert!(admin.teams.is_empty());
+    assert_eq!(
+        admin_user(&fixture.pool, member)
+            .await
+            .unwrap()
+            .unwrap()
+            .teams,
+        row.teams
+    );
+}

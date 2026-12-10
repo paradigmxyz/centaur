@@ -328,6 +328,17 @@ export type SlackbotV2 = {
    * Resolves to how many are still running.
    */
   drain(timeoutMs: number): Promise<number>
+  /**
+   * Renders a watch-triggered session execution into its Slack thread using
+   * the same `openSessionEventStream` / `recoverRenderObligation` path as
+   * normal replies.
+   */
+  renderWatchExecution?(input: {
+    dispatchId: string
+    executionId: string
+    summary: string
+    threadId: string
+  }): Promise<'delivered' | 'deferred'>
 }
 
 export type SlackbotV2ThreadState = {

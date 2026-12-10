@@ -132,6 +132,7 @@ The operator console supports email and password sign-in by default. To add Goog
 | `CENTAUR_CONSOLE_OKTA_CLIENT_ID`         | for Okta  | Okta OIDC web application client ID for console login.                                       |
 | `CENTAUR_CONSOLE_OKTA_CLIENT_SECRET`     | for Okta  | Okta OIDC web application client secret for console login.                                   |
 | `CENTAUR_CONSOLE_OKTA_TOKEN_ENDPOINT_AUTH_METHOD` | no | Okta token-endpoint client authentication method. Must match the app registration: `client_secret_basic` (default) or `client_secret_post`. |
+| `CENTAUR_CONSOLE_OKTA_ADMIN_GROUPS`      | no        | Comma-separated list of exact Okta group names whose members are promoted to Console admin on Okta sign-in. When non-empty, the Console also requests the `groups` scope and checks the verified Okta ID token and UserInfo `groups` claims. Existing admins are never demoted. |
 | `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`      | recommended for public exposure | Comma- or whitespace-separated domain allowlist for SSO users, for example `acme.com example.org`. Empty allows any IdP-authenticated email. |
 | `CENTAUR_CONSOLE_PASSWORD_LOGIN_ENABLED` | no       | Set to `false` to disable email and password sign-in. Defaults to enabled.                    |
 | `CENTAUR_CONSOLE_BOOTSTRAP_ADMINS`       | no       | Comma- or whitespace-separated email allowlist. Matching users become active admins on first SSO login. Other accepted SSO users become active non-admin operators and land on the console directly. |
@@ -142,7 +143,7 @@ Register these callback URLs with the provider:
 - Slack: `<CENTAUR_CONSOLE_PUBLIC_URL>/auth/slack/callback`
 - Okta: `<CENTAUR_CONSOLE_PUBLIC_URL>/auth/okta/callback`
 
-The Okta application must use the authorization-code flow with PKCE and the RS256 ID-token signing algorithm; request the `openid`, `email`, and `profile` scopes. The Console discovers the authorization, token, UserInfo, and JWKS endpoints from the issuer. It verifies each ID token's signature, issuer, audience, expiry, issued-at time, and nonce, then requires UserInfo to return the same subject and a verified email before signing a user in.
+The Okta application must use the authorization-code flow with PKCE and the RS256 ID-token signing algorithm; request the `openid`, `email`, and `profile` scopes (plus `groups` when `CENTAUR_CONSOLE_OKTA_ADMIN_GROUPS` is configured). The Console discovers the authorization, token, UserInfo, and JWKS endpoints from the issuer. It verifies each ID token's signature, issuer, audience, expiry, issued-at time, and nonce, then requires UserInfo to return the same subject and a verified email before signing a user in.
 
 All three providers request the `openid`, `email`, and `profile` scopes.
 

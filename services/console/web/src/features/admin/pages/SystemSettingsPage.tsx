@@ -139,16 +139,17 @@ function DefaultsForm() {
 
         <FormSection title="Default Roles">
           <p className="mb-4 text-sm text-muted-foreground">
-            New principals with no preassigned roles receive the selected roles. Existing principals are unchanged.
+            Every principal inherits the selected roles dynamically while they remain checked. Unselecting a role
+            stops it from applying to principals that do not hold it explicitly.
           </p>
-          {settings.roles.length > 0 ? (
+          {settings.roles.some((role) => !role.team_id) ? (
             <Controller
               control={form.control}
               name="default_role_ids"
               render={({ field }) => (
                 <fieldset className="grid max-w-md gap-3 rounded-lg border bg-muted/30 p-4">
                   <legend className="sr-only">Default roles</legend>
-                  {settings.roles.map((role) => {
+                  {settings.roles.filter((role) => !role.team_id).map((role) => {
                     const id = `default-role-${role.id}`;
                     const checked = field.value.includes(role.id);
                     return (
@@ -178,7 +179,11 @@ function DefaultsForm() {
               )}
             />
           ) : (
-            <p className="text-sm text-muted-foreground">Create a role before configuring default role assignments.</p>
+            <p className="text-sm text-muted-foreground">
+              {settings.roles.length === 0
+                ? "Create a role before configuring default role assignments."
+                : "No unassigned roles available. Default roles cannot belong to a team."}
+            </p>
           )}
           {form.formState.errors.default_role_ids?.message && (
             <p className="mt-1 text-xs text-destructive">{form.formState.errors.default_role_ids.message}</p>

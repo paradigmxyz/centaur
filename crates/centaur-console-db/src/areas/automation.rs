@@ -1987,11 +1987,15 @@ const SKILL_COLUMNS: &str = "skills.id, skills.user_id, skills.name, skills.desc
      to_char(skills.created_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as created_at, \
      to_char(skills.updated_at at time zone 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') as updated_at";
 
+/// A skill that belongs to the catalog. A role-owned skill is reached through
+/// its role (`areas::role_profiles`), never through a user's own access.
+const CATALOG_SKILL: &str = "skills.role_id IS NULL";
+
 /// `Skill.editable_by(user)`: the caller's own active skills and the ones it
 /// edits.
 fn editable_scope(bind: &str) -> String {
     format!(
-        "(skills.archived_at IS NULL AND (skills.user_id = {bind} \
+        "({CATALOG_SKILL} AND skills.archived_at IS NULL AND (skills.user_id = {bind} \
           OR skills.id IN (SELECT skill_id FROM skill_editors WHERE user_id = {bind})))"
     )
 }
@@ -2005,7 +2009,8 @@ fn read_grant(bind: &str) -> String {
 /// caller owns, edits, or may read.
 fn catalog_scope(bind: &str) -> String {
     format!(
-        "(skills.archived_at IS NULL AND (skills.visibility = 'shared' OR {editable} OR {read}))",
+        "({CATALOG_SKILL} AND skills.archived_at IS NULL \
+          AND (skills.visibility = 'shared' OR {editable} OR {read}))",
         editable = editable_scope(bind),
         read = read_grant(bind)
     )
@@ -2015,17 +2020,23 @@ fn catalog_scope(bind: &str) -> String {
 /// shared with it for reading.
 fn mine_scope(bind: &str) -> String {
     format!(
-        "({editable} OR (skills.archived_at IS NULL AND skills.visibility = 'private' AND {read}))",
+        "({editable} OR ({CATALOG_SKILL} AND skills.archived_at IS NULL \
+          AND skills.visibility = 'private' AND {read}))",
         editable = editable_scope(bind),
         read = read_grant(bind)
     )
+}
+
+/// Every shared active catalog skill.
+fn shared_scope() -> String {
+    format!("({CATALOG_SKILL} AND skills.archived_at IS NULL AND skills.visibility = 'shared')")
 }
 
 /// [`catalog_scope`] for a caller that may be anonymous.
 fn catalog_scope_for(viewer_id: Option<i64>) -> String {
     match viewer_id {
         Some(viewer_id) => catalog_scope(&format!("{viewer_id}")),
-        None => "(skills.archived_at IS NULL AND skills.visibility = 'shared')".to_owned(),
+        None => shared_scope(),
     }
 }
 
@@ -2041,11 +2052,33 @@ pub async fn list_skills(
         (SkillsTab::Mine, None) => "false".to_owned(),
         // The directory tab is the shared active scope, not the wider catalog
         // scope the show action uses.
-        (SkillsTab::Directory, _) => {
-            "(skills.archived_at IS NULL AND skills.visibility = 'shared')".to_owned()
-        }
+        (SkillsTab::Directory, _) => shared_scope(),
         (SkillsTab::Catalog, viewer_id) => catalog_scope_for(viewer_id),
     };
+    query_skills(pool, &scope, query).await
+}
+
+/// The skills visible to a sandbox session: the caller's catalog scope unioned
+/// with every active skill linked to a role the session principal holds
+/// (directly or via `assign_by_default`).
+pub async fn list_sandbox_skills(
+    pool: &PgPool,
+    viewer_id: Option<i64>,
+    principal_id: Option<i64>,
+    query: Option<&str>,
+) -> Result<Vec<Skill>> {
+    let catalog = catalog_scope_for(viewer_id);
+    let scope = match principal_id {
+        Some(principal_id) => format!(
+            "({catalog} OR (skills.archived_at IS NULL AND skills.id IN ({})))",
+            role_skills_of_principal(&principal_id.to_string())
+        ),
+        None => catalog,
+    };
+    query_skills(pool, &scope, query).await
+}
+
+async fn query_skills(pool: &PgPool, scope: &str, query: Option<&str>) -> Result<Vec<Skill>> {
     match query.map(str::trim).filter(|query| !query.is_empty()) {
         Some(query) => {
             let search = SKILL_SEARCH_QUERY.replace('?', "$1");
@@ -2076,20 +2109,23 @@ pub struct PromptSkill {
     pub description: String,
 }
 
-/// The listed skills a principal's agents may read, by name: the catalog of
-/// the principal's active linked Console user, or only the shared skills when
-/// it has none. This is the catalog the sandbox skill API serves the same
-/// principal, which refuses a principal that does not exist, so that lists
-/// nothing.
+/// The listed skills a principal's agents may read, by name: the catalog
+/// `listed_in_prompt` skills of the principal's active linked Console user
+/// (or only shared `listed_in_prompt` skills when it has none), unioned with
+/// every active skill linked to a role the principal holds (directly or via
+/// `assign_by_default`). Refuses a principal that does not exist, so that
+/// lists nothing.
 pub async fn prompt_skills(pool: &PgPool, principal_id: i64) -> Result<Vec<PromptSkill>> {
     // Without an active linked user, `users.id` is NULL and the catalog scope
     // keeps only the shared skills.
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT skills.name, skills.description FROM principals \
+        "SELECT DISTINCT skills.name, skills.description FROM principals \
          LEFT JOIN users ON users.id = principals.console_user_id AND users.status = 'active' \
-         JOIN skills ON {} AND skills.listed_in_prompt \
+         JOIN skills ON (({catalog} AND skills.listed_in_prompt) \
+           OR (skills.archived_at IS NULL AND skills.id IN ({role_skills}))) \
          WHERE principals.id = $1 ORDER BY skills.name ASC",
-        catalog_scope("users.id")
+        catalog = catalog_scope("users.id"),
+        role_skills = role_skills_of_principal("principals.id"),
     )))
     .bind(principal_id)
     .fetch_all(pool)
@@ -2125,6 +2161,41 @@ pub async fn catalog_skill_by_name(
     Ok(rows.into_iter().next())
 }
 
+/// SQL: skill ids linked to any role held by principal `{principal}`.
+fn role_skills_of_principal(principal: &str) -> String {
+    format!(
+        "SELECT rs.skill_id FROM role_skills rs \
+         JOIN effective_principal_roles epr ON epr.role_id = rs.role_id \
+         WHERE epr.principal_id = {principal}"
+    )
+}
+
+/// An active skill linked to one of a principal's roles, by OID or by name.
+/// This is how an agent reads a role's skill on demand: the role, not the
+/// skill's own visibility, is what gives the session the skill.
+pub async fn role_linked_skill(
+    pool: &PgPool,
+    principal_id: i64,
+    reference: &str,
+) -> Result<Option<Skill>> {
+    let by_id = model::Skill::decode_oid(reference);
+    let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
+         WHERE skills.archived_at IS NULL \
+           AND (($2::bigint IS NOT NULL AND skills.id = $2) \
+             OR ($2::bigint IS NULL AND skills.name = $3)) \
+           AND skills.id IN ({}) \
+         ORDER BY skills.id LIMIT 1",
+        role_skills_of_principal("$1")
+    )))
+    .bind(principal_id)
+    .bind(by_id)
+    .bind(reference)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().next())
+}
+
 /// A skill the caller may edit.
 pub async fn editable_skill(pool: &PgPool, user_id: i64, reference: &str) -> Result<Option<Skill>> {
     let Some(id) = model::Skill::decode_oid(reference) else {
@@ -2145,7 +2216,8 @@ pub async fn admin_unshareable_skill(
     find_skill(
         pool,
         &format!(
-            "(skills.archived_at IS NULL AND (skills.visibility = 'shared' OR skills.user_id = {user_id}))"
+            "({CATALOG_SKILL} AND skills.archived_at IS NULL \
+              AND (skills.visibility = 'shared' OR skills.user_id = {user_id}))"
         ),
         id,
     )
@@ -2159,26 +2231,33 @@ pub async fn owned_skill(pool: &PgPool, user_id: i64, reference: &str) -> Result
     };
     find_skill(
         pool,
-        &format!("(skills.archived_at IS NULL AND skills.user_id = {user_id})"),
+        &format!("({CATALOG_SKILL} AND skills.archived_at IS NULL AND skills.user_id = {user_id})"),
         id,
     )
     .await
 }
 
-async fn find_skill(pool: &PgPool, scope: &str, id: i64) -> Result<Option<Skill>> {
+async fn find_skill<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    scope: &str,
+    id: i64,
+) -> Result<Option<Skill>> {
     let rows: Vec<Skill> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {SKILL_COLUMNS} FROM skills JOIN users ON users.id = skills.user_id \
          WHERE {scope} AND skills.id = $1"
     )))
     .bind(id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await?;
     Ok(rows.into_iter().next())
 }
 
 /// The skill behind `id`, whatever its state.
-pub async fn skill_by_id(pool: &PgPool, id: i64) -> Result<Option<Skill>> {
-    find_skill(pool, "true", id).await
+pub async fn skill_by_id<'e>(
+    executor: impl sqlx::PgExecutor<'e>,
+    id: i64,
+) -> Result<Option<Skill>> {
+    find_skill(executor, "true", id).await
 }
 
 /// Which skill access list a query reads or writes.
@@ -2531,11 +2610,23 @@ pub async fn create_skill(
     reader_oids: &[String],
 ) -> SkillWriteResult<Skill> {
     let mut tx = begin_write(pool).await?;
-    let (editors, editors_invalid) = resolve_editors(&mut tx, owner_id, editor_oids).await?;
-    let (readers, readers_invalid) = resolve_editors(&mut tx, owner_id, reader_oids).await?;
+    let skill = create_skill_in(&mut tx, owner_id, draft, editor_oids, reader_oids).await?;
+    tx.commit().await?;
+    Ok(skill)
+}
+
+pub(crate) async fn create_skill_in(
+    conn: &mut PgConnection,
+    owner_id: i64,
+    draft: SkillDraft,
+    editor_oids: &[String],
+    reader_oids: &[String],
+) -> SkillWriteResult<Skill> {
+    let (editors, editors_invalid) = resolve_editors(&mut *conn, owner_id, editor_oids).await?;
+    let (readers, readers_invalid) = resolve_editors(&mut *conn, owner_id, reader_oids).await?;
     let (name, description, content) = merged(None, &draft);
     validated(
-        &mut tx,
+        &mut *conn,
         None,
         &draft,
         (&name, &description, &content),
@@ -2561,7 +2652,7 @@ pub async fn create_skill(
     .bind(&content)
     .bind(&visibility)
     .bind(draft.listed_in_prompt.unwrap_or(false))
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut *conn)
     .await?;
     for (access, users) in [
         (SkillAccess::Editors, &editors),
@@ -2575,12 +2666,13 @@ pub async fn create_skill(
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(user.id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
     }
-    tx.commit().await?;
-    skill_by_id(pool, id).await?.ok_or(SkillWriteError::Missing)
+    skill_by_id(&mut *conn, id)
+        .await?
+        .ok_or(SkillWriteError::Missing)
 }
 
 /// The attributes a skill write stores: the draft's values, or the stored
@@ -2642,17 +2734,29 @@ pub async fn update_skill(
     reader_oids: Option<&[String]>,
 ) -> SkillWriteResult<Skill> {
     let mut tx = begin_write(pool).await?;
+    let updated = update_skill_in(&mut tx, skill, draft, editor_oids, reader_oids).await?;
+    tx.commit().await?;
+    Ok(updated)
+}
+
+pub(crate) async fn update_skill_in(
+    conn: &mut PgConnection,
+    skill: &Skill,
+    draft: SkillDraft,
+    editor_oids: Option<&[String]>,
+    reader_oids: Option<&[String]>,
+) -> SkillWriteResult<Skill> {
     let (editors, editors_invalid) = match editor_oids {
-        Some(oids) => resolve_editors(&mut tx, skill.user_id, oids).await?,
+        Some(oids) => resolve_editors(&mut *conn, skill.user_id, oids).await?,
         None => (Vec::new(), false),
     };
     let (readers, readers_invalid) = match reader_oids {
-        Some(oids) => resolve_editors(&mut tx, skill.user_id, oids).await?,
+        Some(oids) => resolve_editors(&mut *conn, skill.user_id, oids).await?,
         None => (Vec::new(), false),
     };
     let (name, description, content) = merged(Some(skill), &draft);
     validated(
-        &mut tx,
+        &mut *conn,
         Some(skill.id),
         &draft,
         (&name, &description, &content),
@@ -2678,19 +2782,18 @@ pub async fn update_skill(
     .bind(visibility)
     .bind(expected)
     .bind(draft.listed_in_prompt.unwrap_or(skill.listed_in_prompt))
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if updated.rows_affected() == 0 {
         return Err(SkillWriteError::Stale);
     }
     if editor_oids.is_some() {
-        replace_skill_users(&mut tx, SkillAccess::Editors, skill.id, &editors).await?;
+        replace_skill_users(&mut *conn, SkillAccess::Editors, skill.id, &editors).await?;
     }
     if reader_oids.is_some() {
-        replace_skill_users(&mut tx, SkillAccess::Readers, skill.id, &readers).await?;
+        replace_skill_users(&mut *conn, SkillAccess::Readers, skill.id, &readers).await?;
     }
-    tx.commit().await?;
-    skill_by_id(pool, skill.id)
+    skill_by_id(&mut *conn, skill.id)
         .await?
         .ok_or(SkillWriteError::Missing)
 }
@@ -3438,7 +3541,7 @@ async fn slack_channel_permission_payload(
                 principal_id, role_id, id \
          FROM slack_channel_permissions \
          WHERE principal_id = $1 \
-            OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1) \
+            OR role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = $1) \
          ORDER BY (principal_id IS NOT NULL) DESC, coalesce(role_id, 0) ASC, id ASC",
     )
     .bind(principal_id)
@@ -3491,7 +3594,7 @@ async fn oauth_credential_payload(
              SELECT g.static_secret_id, g.priority FROM grants g \
              WHERE g.principal_id = $1 AND g.static_secret_id IS NOT NULL \
              UNION ALL \
-             SELECT g.static_secret_id, g.priority FROM principal_roles pr \
+             SELECT g.static_secret_id, g.priority FROM effective_principal_roles pr \
              JOIN grants g ON g.role_id = pr.role_id \
              WHERE pr.principal_id = $1 AND g.static_secret_id IS NOT NULL \
          ), granted AS ( \
@@ -3557,7 +3660,7 @@ async fn connected_tool_names(pool: &PgPool, principal_id: i64) -> Result<Vec<St
         "WITH effective_grants AS ( \
              SELECT * FROM grants WHERE principal_id = $1 \
              UNION ALL \
-             SELECT g.* FROM principal_roles pr JOIN grants g ON g.role_id = pr.role_id \
+             SELECT g.* FROM effective_principal_roles pr JOIN grants g ON g.role_id = pr.role_id \
              WHERE pr.principal_id = $1 \
          ) \
          SELECT labels FROM ( \

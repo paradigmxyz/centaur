@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import { isActivePath, visibleControlTabs, visibleNav } from "@/app/shell/nav";
 import type { FeatureModule } from "@/app/types";
 import botsFeature from "@/features/bots";
+import rolesFeature from "@/features/roles";
+import teamsFeature from "@/features/teams";
 import { adminMe, operatorMe } from "@/test/utils";
 
 const features: FeatureModule[] = [
@@ -59,5 +61,30 @@ describe("shell navigation", () => {
 
     const regularUser = operatorMe({ nav: { ...operatorMe().nav, integrations: true } });
     expect(visibleNav(withBots, regularUser).map((entry) => entry.id)).toEqual(["integrations"]);
+  });
+
+  it("shows Teams in sidebar and Roles in Control tabs for admins, and both in sidebar for non-admin team members", () => {
+    const withTeams = [...features, botsFeature, teamsFeature, rolesFeature];
+
+    const admin = adminMe();
+    expect(visibleControlTabs(withTeams, admin).map((tab) => tab.id)).toContain("roles");
+    expect(visibleNav(withTeams, admin).map((entry) => entry.id)).toEqual([
+      "control",
+      "integrations",
+      "teams",
+    ]);
+
+    const teamMemberAndBotEditor = operatorMe({
+      nav: { ...operatorMe().nav, integrations: true, teams: true, bots: true },
+    });
+    expect(visibleNav(withTeams, teamMemberAndBotEditor).map((entry) => entry.id)).toEqual([
+      "integrations",
+      "teams",
+      "bots",
+      "roles",
+    ]);
+
+    const nonMember = operatorMe({ nav: { ...operatorMe().nav, integrations: true, teams: false } });
+    expect(visibleNav(withTeams, nonMember).map((entry) => entry.id)).toEqual(["integrations"]);
   });
 });

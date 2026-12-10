@@ -149,6 +149,12 @@ export type GithubbotOptions = {
   ciSettleConfirmMs?: number;
   /** Emit settled CI and submitted-review workflow events. Default false. */
   workflowEvents?: boolean;
+  /** Synchronously relay pointer-only watch signals to api-rs. */
+  watchSignals?: boolean;
+  /** Optional lowercase `owner/repo` denylist skipped by watch signal relay. */
+  watchDenyRepos?: string[];
+  /** Optional lowercase `owner/repo` allowlist for watch signal relay. */
+  watchAllowedRepos?: string[];
   /** Delete the head branch after the bot merges an owned PR. Default true. */
   deleteBranchOnMerge?: boolean;
   /** Fallback @handle to tag when the bot gives up and escalates. */

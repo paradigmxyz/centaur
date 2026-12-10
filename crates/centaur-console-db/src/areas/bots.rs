@@ -938,12 +938,16 @@ pub async fn resolve_slack_caller_roles(
     if let Some(user_id) = slack_user_id.map(str::trim).filter(|s| !s.is_empty()) {
         roles.user_role_ids = sqlx::query_scalar(
             "SELECT DISTINCT r.id
-             FROM public.principals p
-             JOIN public.principal_roles pr ON pr.principal_id = p.id
-             JOIN public.roles r ON r.id = pr.role_id
-             WHERE p.kind = 'slack_dm'
-               AND p.slack_user_id = $1
-               AND p.slack_team_id = $2
+             FROM public.roles r
+             WHERE r.assign_by_default
+                OR r.id IN (
+                    SELECT pr.role_id
+                    FROM public.principals p
+                    JOIN public.principal_roles pr ON pr.principal_id = p.id
+                    WHERE p.kind = 'slack_dm'
+                      AND p.slack_user_id = $1
+                      AND p.slack_team_id = $2
+                )
              ORDER BY r.id ASC",
         )
         .bind(user_id)
@@ -958,16 +962,18 @@ pub async fn resolve_slack_caller_roles(
     {
         roles.channel_role_ids = sqlx::query_scalar(
             "SELECT DISTINCT r.id
-             FROM public.principals p
-             JOIN public.principal_roles pr ON pr.principal_id = p.id
-             JOIN public.roles r ON r.id = pr.role_id
-             WHERE p.kind = 'slack_channel'
-               AND p.slack_channel_id = $1
-               AND p.slack_team_id = $2
+             FROM public.roles r
+             WHERE r.assign_by_default
+                OR r.id IN (
+                    SELECT pr.role_id
+                    FROM public.principals p
+                    JOIN public.principal_roles pr ON pr.principal_id = p.id
+                    WHERE p.kind = 'slack_channel'
+                      AND p.slack_channel_id = $1
+                )
              ORDER BY r.id ASC",
         )
         .bind(channel_id)
-        .bind(team_id)
         .fetch_all(pool)
         .await?;
     }

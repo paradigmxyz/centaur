@@ -6,7 +6,7 @@ WITH candidate_grants AS (
     UNION ALL
 
     SELECT g.*, 1 AS tier
-    FROM principal_roles AS pr
+    FROM effective_principal_roles AS pr
     JOIN grants AS g ON g.role_id = pr.role_id
     WHERE pr.principal_id = $1
 
