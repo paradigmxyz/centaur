@@ -3,7 +3,7 @@ mod args;
 
 use centaur_api_server::{
     ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
+    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh, spawn_watch_dispatcher,
     warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{BotBrainConfig, PromptSkill, SessionRuntime, SystemPromptSource};
@@ -95,6 +95,7 @@ async fn main() -> Result<(), ServerError> {
 async fn migrate(args: MigrateArgs) -> Result<(), ServerError> {
     let store = PgSessionStore::connect(&args.database_url).await?;
     store.run_migrations(args.text_search).await?;
+    centaur_watch::run_migrations(store.pool()).await?;
     info!(text_search = %args.text_search, "database migrations applied");
     Ok(())
 }
@@ -257,6 +258,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let store = PgSessionStore::connect(&args.server.database_url).await?;
     if args.server.run_migrations {
         store.run_migrations(args.server.text_search).await?;
+        centaur_watch::run_migrations(store.pool()).await?;
     }
     prepare_console_db(&args).await?;
     if let Some(raw) = args.server.legacy_slack_external_org_allowlist.as_deref() {
@@ -352,6 +354,8 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         }
     }
 
+    spawn_watch_dispatcher(pool.clone(), args.console_db(), runtime.clone());
+
     app_state.mark_ready(runtime, workflows, Some(pool), hands);
     info!("centaur api-rs runtime initialized");
     Ok(())
@@ -397,6 +401,8 @@ pub(crate) enum ServerError {
     Join(#[from] tokio::task::JoinError),
     #[error(transparent)]
     Store(#[from] centaur_session_sqlx::SessionStoreError),
+    #[error(transparent)]
+    Sqlx(#[from] sqlx::Error),
     #[error(transparent)]
     Workflows(#[from] centaur_workflows::WorkflowRuntimeError),
     #[error(transparent)]

@@ -1,6 +1,7 @@
 import pg from 'pg'
 import { createSlackbotV2, type SlackbotV2Options } from './index'
 import { createBotRegistry } from './bot-registry'
+import { createWatchDispatchPoller } from './watch-dispatches'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
@@ -133,9 +134,20 @@ if (options.postgresUrl && !options.postgresPool) {
   options.postgresPool = sharedPool
 }
 
-const { app, drain } = createSlackbotV2(options)
+const defaultBot = createSlackbotV2(options)
+const { app, drain } = defaultBot
 const botRegistry = createBotRegistry({ baseOptions: options })
 botRegistry.start()
+const watchDispatches =
+  options.postgresPool && booleanEnv('SLACKBOTV2_WATCH_DISPATCHES_ENABLED', true)
+    ? createWatchDispatchPoller({
+        pool: options.postgresPool,
+        defaultBot,
+        botRegistry,
+        logger: consoleLogger
+      })
+    : undefined
+watchDispatches?.start()
 app.post('/api/webhooks/slack/bots/:slug', c =>
   botRegistry.handleWebhook(c.req.param('slug'), c.req.raw)
 )
@@ -187,6 +199,7 @@ let shuttingDown = false
 const shutdown = async (signal: string): Promise<void> => {
   if (shuttingDown) return
   shuttingDown = true
+  watchDispatches?.stop()
   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
   const [defaultUnfinished, botsUnfinished] = await Promise.all([

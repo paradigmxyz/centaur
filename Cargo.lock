@@ -555,6 +555,7 @@ dependencies = [
  "centaur-session-runtime",
  "centaur-session-sqlx",
  "centaur-telemetry",
+ "centaur-watch",
  "centaur-workflows",
  "chrono",
  "clap",
@@ -1013,6 +1014,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "centaur-watch"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

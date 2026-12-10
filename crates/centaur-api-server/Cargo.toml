@@ -25,6 +25,7 @@ centaur-session-core.workspace = true
 centaur-session-runtime.workspace = true
 centaur-session-sqlx.workspace = true
 centaur-telemetry.workspace = true
+centaur-watch.workspace = true
 centaur-workflows.workspace = true
 chrono.workspace = true
 clap.workspace = true
