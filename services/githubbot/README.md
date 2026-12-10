@@ -1,6 +1,6 @@
 # githubbot
 
-GitHub ingress for the Centaur agent. Mirrors `linearbot` (session-backed replies) in a
+GitHub ingress for the Agent K agent. Mirrors `linearbot` (session-backed replies) in a
 **comment-thread model**: a GitHub PR or issue comment thread maps to one centaur sandbox/context,
 and the bot answers *in the thread* with a comment. It's built on the official
 [`@chat-adapter/github`](https://www.npmjs.com/package/@chat-adapter/github) chat-SDK adapter, so

@@ -1,10 +1,10 @@
-# Centaur agent plugin
+# Agent K agent plugin
 
-Connect Codex, Claude Code, and other MCP clients to the tools approved for your Centaur principal. Each Centaur deployment has its own MCP URL, normally ending in `/mcp`.
+Connect Codex, Claude Code, and other MCP clients to the tools approved for your Agent K principal. Each Agent K deployment has its own MCP URL, normally ending in `/mcp`.
 
 ## Running Tools
 
-Centaur serves `/mcp` through Code Mode. It is on by default; operators can turn it off with `apiRs.mcpEnabled: false` (`CENTAUR_MCP_ENABLED=false`). Centaur exposes four stable MCP tools while the connector catalog behind them changes dynamically:
+Agent K serves `/mcp` through Code Mode. It is on by default; operators can turn it off with `apiRs.mcpEnabled: false` (`CENTAUR_MCP_ENABLED=false`). Agent K exposes four stable MCP tools while the connector catalog behind them changes dynamically:
 
 Connector credentials come from the deployment's tool secret declarations: a connector works only if a tool declares the secrets it needs, and the proxy injects them on the sandbox's outbound requests.
 

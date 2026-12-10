@@ -1,11 +1,11 @@
 ---
 title: Deploying in Production
-description: Configure secrets, Slack, harness credentials, Kubernetes sandboxes, and production verification for Centaur.
+description: Configure secrets, Slack, harness credentials, Kubernetes sandboxes, and production verification for Agent K.
 ---
 
 # Deploying in Production
 
-Production Centaur is a Kubernetes deployment with durable API state in
+Production Agent K is a Kubernetes deployment with durable API state in
 Postgres, sandbox pods for agent execution, and [iron-proxy](https://docs.iron.sh) for credential
 injection. The goal is a small working deployment with a clear operator before
 you add more tools, workflows, harnesses, or overlays.
@@ -17,8 +17,8 @@ creates sandbox pods for agent work. [iron-proxy](https://docs.iron.sh) handles 
 need credentials:
 
 <figure className="architecture-figure">
-  <img src="/brand/workflow.svg" alt="Centaur production workflow: Centaur API plus Postgres hands a run to the Kubernetes backend, which attaches a sandbox pod whose outbound HTTP routes through iron-proxy" />
-  <figcaption>Slackbot and API ingress → Centaur API (Postgres-backed) → Kubernetes sandbox runtime → outbound traffic through iron-proxy.</figcaption>
+  <img src="/brand/workflow.svg" alt="Agent K production workflow: Agent K API plus Postgres hands a run to the Kubernetes backend, which attaches a sandbox pod whose outbound HTTP routes through iron-proxy" />
+  <figcaption>Slackbot and API ingress → Agent K API (Postgres-backed) → Kubernetes sandbox runtime → outbound traffic through iron-proxy.</figcaption>
 </figure>
 
 Each pod receives the prompt files, environment, proxy CA, proxy settings, and
@@ -70,7 +70,7 @@ Minimum keys:
 | `OP_SERVICE_ACCOUNT_TOKEN` | [iron-proxy](https://docs.iron.sh) 1Password service-account source | Needed when `ironProxy.secretSource` is `onepassword`. |
 | `OP_VAULT` | [iron-proxy](https://docs.iron.sh) 1Password source | Vault name or id used for `op://` references (either mode). |
 
-The Centaur Console is the permission control plane and is a required chart
+The Agent K Console is the permission control plane and is a required chart
 component. Add these keys to the same infra Secret:
 
 | Secret | Required for | Notes |
@@ -208,7 +208,7 @@ a follow-up turn, effective reasoning attribution, and cancellation. A direct
 Chat Completions request does not validate the Codex Responses integration.
 
 The backing vault can be shared across the deployment, but access is not. The
-Centaur Console grants each user, channel, issue, or workflow principal only
+Agent K Console grants each user, channel, issue, or workflow principal only
 the roles and secrets it should use. The `infra` role is assigned to new
 principals by default so they can run a model harness. Tool credentials are
 separate and should be granted deliberately. Configure that baseline in
@@ -216,14 +216,14 @@ separate and should be granted deliberately. Configure that baseline in
 
 ### Codex Auth Modes
 
-:::warning[Dedicate the account to Centaur]
-Do not use this ChatGPT account for `codex` outside Centaur once its
+:::warning[Dedicate the account to Agent K]
+Do not use this ChatGPT account for `codex` outside Agent K once its
 refresh token is in the broker. OpenAI's OAuth flow uses strict refresh
 token reuse detection: if you keep running `codex` locally with the same
 account, both clients will race to rotate the refresh token. Whichever
 side rotates second is treated as a stolen credential and the entire
 token family is revoked, logging both sides out at random. Use a separate
-ChatGPT account for any non-Centaur Codex work.
+ChatGPT account for any non-Agent K Codex work.
 :::
 
 Codex supports two authentication modes, selected per deployment with
@@ -247,7 +247,7 @@ sandbox never sees them. The refresh token is stored encrypted in the
 console's own database. It is not read from or synced to your secrets
 backend.
 
-The commands below assume you are at the root of a Centaur checkout and have
+The commands below assume you are at the root of an Agent K checkout and have
 configured `IRON_CONTROL_URL` and `IRON_CONTROL_API_KEY` as described in
 [Configure the Operator CLI](/secrets/advanced-permissioning#configure-the-operator-cli).
 
@@ -290,14 +290,14 @@ To bootstrap `access_token` mode:
 
 ### Claude Auth Modes
 
-:::warning[Dedicate the account to Centaur]
-Do not use this Claude.ai account for `claude` outside Centaur once its
+:::warning[Dedicate the account to Agent K]
+Do not use this Claude.ai account for `claude` outside Agent K once its
 refresh token is in the broker. Anthropic's OAuth flow uses strict
 refresh token reuse detection: if you keep running `claude` locally with
 the same account, both clients will race to rotate the refresh token.
 Whichever side rotates second is treated as a stolen credential and the
 entire token family is revoked, logging both sides out at random. Use a
-separate Claude.ai account for any non-Centaur Claude Code work.
+separate Claude.ai account for any non-Agent K Claude Code work.
 :::
 
 Claude Code supports two authentication modes, selected per deployment with
@@ -320,7 +320,7 @@ sandbox never sees them. The sandbox entrypoint plants a dummy
 proxy overwrites the Bearer at request time. This mode needs no
 secrets-backend items.
 
-The commands below assume you are at the root of a Centaur checkout and have
+The commands below assume you are at the root of an Agent K checkout and have
 configured `IRON_CONTROL_URL` and `IRON_CONTROL_API_KEY` as described in
 [Configure the Operator CLI](/secrets/advanced-permissioning#configure-the-operator-cli).
 
@@ -391,7 +391,7 @@ Use the app page to install the bot, copy the Bot User OAuth Token for
 4. Store the app Signing Secret as `SLACK_SIGNING_SECRET`.
 5. Enable Event Subscriptions.
 6. Set the Request URL to `https://<your-host>/api/webhooks/slack`.
-7. Subscribe to `app_mention` and to the message events you want Centaur to see:
+7. Subscribe to `app_mention` and to the message events you want Agent K to see:
    `message.channels`, `message.groups`, and `message.im`. To automatically join
    newly-created public channels, set `slackbotv2.autoJoinCreatedChannels` to
    `true` and subscribe to `channel_created`. For Slack agent view, complete the
@@ -410,16 +410,16 @@ events and `channels:join` for the auto-join behavior. Do not rely on
 assistant-specific Slack event types unless the Slackbot code has explicit
 support for them.
 
-Do not put Centaur API-key auth in front of `/api/webhooks/slack`; the Slackbot
-validates Slack's signature and then calls the Centaur API separately.
+Do not put Agent K API-key auth in front of `/api/webhooks/slack`; the Slackbot
+validates Slack's signature and then calls the Agent K API separately.
 
 The Slackbot accepts Slack events at `/api/webhooks/slack`. It also registers
 compatibility paths for `/api/slack/events`, `/api/slack/actions`,
 `/api/slack/options`, and `/api/slack/commands`.
 
-For Slack Connect channels, follow [Enable Centaur for External Slack
-Channels](/secrets/advanced-permissioning#enable-centaur-for-external-slack-channels)
-before adding Centaur to the channel.
+For Slack Connect channels, follow [Enable Agent K for External Slack
+Channels](/secrets/advanced-permissioning#enable-agent-k-for-external-slack-channels)
+before adding Agent K to the channel.
 
 ## 6. Deploy With Helm
 
@@ -692,7 +692,7 @@ reply with exactly PONG
 Slack messages without a harness flag use Codex. Use `--amp`, `--claude`,
 `--codex`, or `--pi` only when you want to select a specific harness.
 
-Inspect sandbox pods with the labels Centaur actually sets:
+Inspect sandbox pods with the labels Agent K actually sets:
 
 ```bash
 kubectl get pods -n centaur-system -l centaur.ai/managed=true
@@ -710,7 +710,7 @@ kubectl logs -n centaur-system deploy/centaur-centaur-api-rs --tail=200
 kubectl get pods -n centaur-system -l centaur.ai/managed=true
 ```
 
-Centaur preserves the execution row and event trail; retry by starting a new
+Agent K preserves the execution row and event trail; retry by starting a new
 turn after you understand whether the failure was credentials, image pull,
 network policy, harness startup, or the upstream model/tool call.
 

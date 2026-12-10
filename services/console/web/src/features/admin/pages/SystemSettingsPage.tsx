@@ -237,7 +237,7 @@ function SystemPromptSection() {
           label="Custom instructions"
           hint={
             <>
-              Added to nanocode threads after Centaur&apos;s built-in prompt. A thread keeps the prompt it started with, so
+              Added to nanocode threads after Agent K&apos;s built-in prompt. A thread keeps the prompt it started with, so
               an edit applies to new threads. Leave it empty to add nothing. {bytes.toLocaleString()} /{" "}
               {SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} bytes.
             </>
@@ -290,14 +290,14 @@ function SlackConnectSection() {
         <p className="text-sm text-muted-foreground">Loading…</p>
       ) : teams.isError ? (
         <ErrorAlert className="mb-0">
-          The allowed external workspaces could not be loaded from the Centaur API. Reload the page to try again.
+          The allowed external workspaces could not be loaded from the Agent K API. Reload the page to try again.
         </ErrorAlert>
       ) : (
         <form onSubmit={onSubmit} className="space-y-4">
           <FieldShell
             id="slack_external_team_ids"
             label="Allowed external workspaces"
-            hint="Slack team ids, one per line or comma-separated. Centaur ignores messages and actions from any other external workspace."
+            hint="Slack team ids, one per line or comma-separated. Agent K ignores messages and actions from any other external workspace."
             className="max-w-xl"
           >
             <Textarea

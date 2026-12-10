@@ -197,13 +197,13 @@ impl ChatDestination {
                     format!(
                         "[chat surface: Slack DM · conversation {channel_id} · thread {thread_ts}. \
                          Slack tool policy: use direct (`*-direct`) methods. \
-                         Centaur delivers your reply automatically.]"
+                         Agent K delivers your reply automatically.]"
                     )
                 } else {
                     format!(
                         "[chat surface: Slack channel · channel {channel_id} · thread {thread_ts}. \
                          Slack tool policy: use proxied methods (without `-direct`). \
-                         Centaur delivers your reply automatically.]"
+                         Agent K delivers your reply automatically.]"
                     )
                 }
             }
@@ -218,7 +218,7 @@ impl ChatDestination {
                     .unwrap_or_default();
                 format!(
                     "[chat surface: Discord · channel {channel_id}{thread} (guild {guild_id}). \
-                     Centaur delivers your reply to this thread automatically — do not repost it with the discord tool. \
+                     Agent K delivers your reply to this thread automatically — do not repost it with the discord tool. \
                      Send files here with the `discord.upload_file` connector.]"
                 )
             }
@@ -233,7 +233,7 @@ impl ChatDestination {
                     .unwrap_or_default();
                 format!(
                     "[chat surface: Linear · issue {issue_id}{comment}. \
-                     Centaur posts your reply as a comment on this Linear thread automatically — do not repost it with the linear tool. \
+                     Agent K posts your reply as a comment on this Linear thread automatically — do not repost it with the linear tool. \
                      Linear replies are markdown comments with no file-upload surface; share artifacts inline or as a link.]"
                 )
             }
@@ -253,7 +253,7 @@ impl ChatDestination {
                     .unwrap_or_default();
                 format!(
                     "[chat surface: GitHub · {subject} {owner}/{repo}#{number}{review_comment}. \
-                     Centaur posts your reply as a comment on this GitHub thread automatically — do not repost it with `gh`. \
+                     Agent K posts your reply as a comment on this GitHub thread automatically — do not repost it with `gh`. \
                      GitHub replies are markdown comments with no file-upload surface; share artifacts inline or as a link.]"
                 )
             }

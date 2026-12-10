@@ -36,8 +36,8 @@ const OWNER_ONLY_TEXT = "Your own connection: it is never shared with anyone els
 const DISCONNECT_TEXT: Record<DisconnectOutcome, (slug: string) => string> = {
   revoked: (slug) => `${slug} disconnected.`,
   local_only: (slug) =>
-    `${slug} disconnected from Centaur. The provider offers no revocation endpoint; revoke access there if needed.`,
-  failed: (slug) => `${slug} disconnected from Centaur. Remote revocation failed; revoke the connection with the provider too.`,
+    `${slug} disconnected from Agent K. The provider offers no revocation endpoint; revoke access there if needed.`,
+  failed: (slug) => `${slug} disconnected from Agent K. Remote revocation failed; revoke the connection with the provider too.`,
 };
 
 export default function IntegrationsPage() {
@@ -53,7 +53,7 @@ function Integrations() {
 
   return (
     <>
-      <PageHeader title="Integrations" subtitle="Connect your accounts so Centaur can act on your behalf." />
+      <PageHeader title="Integrations" subtitle="Connect your accounts so Agent K can act on your behalf." />
       {query.isError && <ErrorAlert>{errorMessage(query.error)}</ErrorAlert>}
       {query.isLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
       {query.data && (
@@ -68,7 +68,7 @@ function Integrations() {
         </div>
       )}
       <p className="mt-6 text-xs text-muted-foreground">
-        Connecting opens the provider's consent screen. Once you approve, Centaur stores and refreshes the credential
+        Connecting opens the provider's consent screen. Once you approve, Agent K stores and refreshes the credential
         automatically.
       </p>
     </>
@@ -162,7 +162,7 @@ function AppCard({ app }: { app: IntegrationApp }) {
               {app.connection.can_disconnect && (
                 <ConfirmDialog
                   title={`Disconnect ${app.slug}?`}
-                  description="Centaur stops using this connection right away and, if the provider supports it, asks the provider to revoke its tokens. Connect again at any time."
+                  description="Agent K stops using this connection right away and, if the provider supports it, asks the provider to revoke its tokens. Connect again at any time."
                   confirmLabel="Disconnect"
                   onConfirm={disconnect}
                   trigger={<Button variant="outline">Disconnect</Button>}

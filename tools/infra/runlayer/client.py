@@ -87,10 +87,10 @@ class RunlayerClient:
             apps = response.json().get("data", [])
         except (httpx.HTTPError, ValueError, AttributeError):
             raise RunlayerError(
-                "Could not load Runlayer configuration from Centaur Console."
+                "Could not load Runlayer configuration from Agent K Console."
             ) from None
         if not isinstance(apps, list):
-            raise RunlayerError("Centaur Console returned an invalid OAuth-app catalog.")
+            raise RunlayerError("Agent K Console returned an invalid OAuth-app catalog.")
         # Console's Runlayer preset registers an owner-only app with this slug.
         matches = [
             app

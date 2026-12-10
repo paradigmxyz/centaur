@@ -1,13 +1,13 @@
 ---
 title: Using an overlay
-description: Package and mount organization-specific Centaur tools, workflows, skills, personas, and prompts without forking the base repo.
+description: Package and mount organization-specific Agent K tools, workflows, skills, personas, and prompts without forking the base repo.
 ---
 
 # Using an overlay
 
 Use an overlay when your deployment needs organization-specific tools,
 workflows, skills, personas, prompts, or sandbox files without turning the base
-Centaur repo into a fork.
+Agent K repo into a fork.
 
 An overlay is a separate Git repo listed in Helm values under
 `overlays.sources`. The repo-cache DaemonSet checks out each repo on every node;
@@ -15,7 +15,7 @@ the API pod reads those checkouts from `/var/lib/centaur/repos`, and sandbox
 pods read the same revisions from `/home/agent/github`.
 
 Later overlay sources shadow earlier ones when a tool, workflow, or skill name
-collides. This lets the base Centaur repo stay generic while each deployment
+collides. This lets the base Agent K repo stay generic while each deployment
 layers in reviewed organization behavior.
 
 ## Overlay layout

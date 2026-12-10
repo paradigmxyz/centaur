@@ -41,7 +41,7 @@ export function PageHeader({ title, subtitle, actions, icon: Icon, documentTitle
 
 export function useDocumentTitle(title: string | undefined) {
   useEffect(() => {
-    document.title = title ? `${title} · Centaur Console` : "Centaur Console";
+    document.title = title ? `${title} · Agent K Console` : "Agent K Console";
   }, [title]);
 }
 

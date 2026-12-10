@@ -1,27 +1,27 @@
 ---
 title: 🚧 Creating Apps
-description: Work-in-progress design for deploying app-plane capabilities on Centaur.
+description: Work-in-progress design for deploying app-plane capabilities on Agent K.
 ---
 
 # 🚧 Creating Apps
 
 :::warning[🚧 Not implemented in production]
-Creating Apps is a work-in-progress design for using Centaur as your own
+Creating Apps is a work-in-progress design for using Agent K as your own
 internal PaaS. The API names, manifest fields, rollout behavior, and security
 model may change before this lands in production.
 :::
 
-Apps are Centaur's proposed PaaS layer for internal agent-adjacent software. A
+Apps are Agent K's proposed PaaS layer for internal agent-adjacent software. A
 team ships a small repo or container image, declares what it exposes, and lets
-Centaur deploy it next to the agent control plane. The app can contribute tools,
-skills, workflows, personas, and a web surface without forking the base Centaur
+Agent K deploy it next to the agent control plane. The app can contribute tools,
+skills, workflows, personas, and a web surface without forking the base Agent K
 repo.
 
 The point is to let teams deploy privileged internal applications without
 threading Cloudflare, Vercel, or another external hosting path into systems that
 should stay behind the company boundary. Apps also give employees a way to
 publish useful internal surfaces that are versioned independently from the main
-Centaur repo and the organization overlay repo, so teams can scale their own
+Agent K repo and the organization overlay repo, so teams can scale their own
 deployment cadence without turning every change into platform work.
 
 The useful split is:
@@ -30,7 +30,7 @@ The useful split is:
   tool routing, Helm chart, and shared security boundaries.
 - **Org overlay repo**: reviewed static tools, workflows, skills, personas, and
   defaults for one installation.
-- **App repos**: independently released capabilities and web apps that Centaur
+- **App repos**: independently released capabilities and web apps that Agent K
   can register, deploy, proxy, and remove.
 
 ## What an app contains
@@ -84,7 +84,7 @@ auto-detection for Node, Next.js, and Python projects, with an explicit
 
 The proposed app lifecycle is:
 
-1. CI builds an app image, or publishes a repo commit that Centaur can clone.
+1. CI builds an app image, or publishes a repo commit that Agent K can clone.
 2. CI calls `POST /apps` with the app name, source, version, port, and manifest.
 3. The API stores app desired state in Postgres.
 4. A reconciler creates or updates one Kubernetes Deployment, Service, and
@@ -114,7 +114,7 @@ The app plane keeps the API as the registry, auth boundary, and router:
 | Workflows | Started through the existing workflow run API |
 
 That lets a Slack workflow, API client, web dashboard, or agent call the same
-capability without knowing whether it came from core Centaur, an overlay, or an
+capability without knowing whether it came from core Agent K, an overlay, or an
 app release.
 
 ## Security shape
@@ -132,13 +132,13 @@ The app runtime should stay narrow:
 - App-scoped API keys can be limited to broad app access or to one app.
 
 The production version should keep secrets flowing through the same
-credential-safe boundary as the rest of Centaur: apps should receive placeholders
+credential-safe boundary as the rest of Agent K: apps should receive placeholders
 or scoped runtime credentials, not long-lived organization secrets by default.
 
 ## Why this matters
 
-This is where Centaur starts to feel like a PaaS for agent infrastructure.
-Instead of asking teams to fork Centaur, wire up external hosting, or ask the
+This is where Agent K starts to feel like a PaaS for agent infrastructure.
+Instead of asking teams to fork Agent K, wire up external hosting, or ask the
 platform team to version every internal surface in the overlay, they can ship
 small app repos that plug into the shared control plane:
 
@@ -147,7 +147,7 @@ small app repos that plug into the shared control plane:
 - A platform team can publish a persona plus approved tools behind the same
   policy boundary.
 - An app can be upgraded, rolled back, or deleted without changing the base
-  Centaur chart.
+  Agent K chart.
 
 ## Open design work
 

@@ -303,7 +303,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let last_event = app.last_event_id.as_deref().unwrap_or("-");
     let title = Line::from(vec![
         Span::styled(
-            "Centaur Session",
+            "Agent K Session",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),

@@ -340,9 +340,9 @@ fn session_db(state: &AppState) -> Result<sqlx::PgPool, ()> {
 }
 
 const CONSOLE_LOAD_UNAVAILABLE: &str =
-    "The allowed external workspaces could not be loaded from the Centaur API.";
+    "The allowed external workspaces could not be loaded from the Agent K API.";
 const CONSOLE_SAVE_UNAVAILABLE: &str =
-    "Slack Connect workspaces could not be saved because the Centaur API is unavailable.";
+    "Slack Connect workspaces could not be saved because the Agent K API is unavailable.";
 
 #[cfg(test)]
 mod tests {

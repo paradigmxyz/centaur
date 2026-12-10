@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-labelledby="title desc">
-  <title id="title">Centaur architecture 2.0</title>
-  <desc id="desc">Centaur request flow across ingress, control plane, execution, capabilities, and secret-managed egress.</desc>
+  <title id="title">Agent K architecture 2.0</title>
+  <desc id="desc">Agent K request flow across ingress, control plane, execution, capabilities, and secret-managed egress.</desc>
   <defs>
     <marker id="arrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto-start-reverse">
       <path d="M2 2 L10 6 L2 10 Z" fill="#00e100"/>
@@ -19,7 +19,7 @@
     <path d="M120 0V900M240 0V900M360 0V900M480 0V900M600 0V900M720 0V900M840 0V900M960 0V900M1080 0V900M1200 0V900M1320 0V900" stroke="#ffffff" stroke-width="1"/>
   </g>
   <rect x="68" y="58" width="1304" height="784" rx="34" fill="#0b0b0e" stroke="#2f2f35"/>
-  <text x="104" y="116" fill="#f7f7f2" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700">Centaur Architecture 2.0</text>
+  <text x="104" y="116" fill="#f7f7f2" font-family="Inter, Arial, sans-serif" font-size="42" font-weight="700">Agent K Architecture 2.0</text>
   <text x="104" y="154" fill="#aaaab0" font-family="Inter, Arial, sans-serif" font-size="20">Durable agent control plane with isolated execution and controlled credential egress.</text>
 
   <g font-family="Inter, Arial, sans-serif" filter="url(#softShadow)">
@@ -34,7 +34,7 @@
     <g>
       <rect x="438" y="196" width="314" height="200" rx="18" fill="url(#panel)" stroke="#3a3a42"/>
       <text x="466" y="238" fill="#00e100" font-size="16" font-weight="700" letter-spacing="1.5">CONTROL PLANE</text>
-      <text x="466" y="276" fill="#f7f7f2" font-size="26" font-weight="700">Centaur API</text>
+      <text x="466" y="276" fill="#f7f7f2" font-size="26" font-weight="700">Agent K API</text>
       <text x="466" y="310" fill="#aaaab0" font-size="17">spawn, message, execute,</text>
       <text x="466" y="334" fill="#aaaab0" font-size="17">stream, cancel, release</text>
       <rect x="466" y="354" width="258" height="2" fill="#2f2f35"/>

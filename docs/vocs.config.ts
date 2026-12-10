@@ -20,16 +20,11 @@ export default defineConfig({
   // public/ (like our zip and brand SVGs), so downgrade to a warning rather
   // than failing the build.
   checkDeadlinks: 'warn',
-  title: 'Centaur',
-  titleTemplate: '%s - Centaur',
+  title: 'Agent K',
+  titleTemplate: '%s - Agent K',
   description: 'The production control plane for shared AI agents, tools, workflows, and sandboxes.',
-  // Browser-tab favicon: standalone centaur mark only (no background frame).
-  // Vocs emits a per-scheme <link rel="icon"> pair so the tab shows the
-  // black silhouette on light chrome and the white silhouette on dark.
-  iconUrl: {
-    light: '/brand/mark-black.svg',
-    dark: '/brand/mark-white.svg',
-  },
+  // Browser-tab favicon: the Agent K mark, which reads on light and dark chrome.
+  iconUrl: '/brand/mark.svg',
   // Top-left site logo: full lockup on docs routes (the sidebar / topNav
   // gets enough space to carry the wordmark). The landing page hides Vocs's
   // topNav entirely and renders its own lockup in the hero.

@@ -1,7 +1,7 @@
 /*
  * centaur-brand-menu.js
  *
- * Attaches a right-click (contextmenu) handler to the Centaur logo in the
+ * Attaches a right-click (contextmenu) handler to the Agent K logo in the
  * site header. The menu offers three actions: download the brand asset zip,
  * jump to the brand guidelines page, and view the repo. Loaded via vocs.config
  * `head` entry.
@@ -89,7 +89,7 @@
     links.forEach((a) => {
       const img = a.querySelector('img')
       if (!img) return
-      if (img.src.includes('/brand/') || img.alt === 'Centaur') {
+      if (img.src.includes('/brand/') || img.alt === 'Agent K') {
         results.push(a)
       }
     })

@@ -14,7 +14,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
-import lockup from "@/assets/centaur-lockup-white.svg";
+import mark from "@/assets/agent-k-mark.png";
 
 interface ConsoleSidebarProps {
   nav: NavEntry[];
@@ -28,10 +28,11 @@ export function ConsoleSidebar({ nav, pathname, footer }: ConsoleSidebarProps) {
       <SidebarHeader className="h-14 justify-center px-4">
         <Link
           to="/"
-          aria-label="Centaur Console"
-          className="flex w-fit items-center rounded-md p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-sidebar-ring/50"
+          aria-label="Agent K Console"
+          className="flex w-fit items-center gap-2 rounded-md p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-sidebar-ring/50"
         >
-          <img src={lockup} alt="Centaur" width={497} height={127} className="logo-themed h-6 w-auto" />
+          <img src={mark} alt="" width={128} height={128} className="size-7" />
+          <span className="text-lg font-semibold tracking-tight">Agent K</span>
         </Link>
       </SidebarHeader>
 

@@ -52,7 +52,7 @@ function SshKeyShow({ sshKey: key }: { sshKey: PersonalSshKey }) {
         </div>
 
         <FormSection title="Key details">
-          <p className="mb-4 text-xs text-muted-foreground">Provide the destination URL when asking Centaur to connect.</p>
+          <p className="mb-4 text-xs text-muted-foreground">Provide the destination URL when asking Agent K to connect.</p>
           <dl className="space-y-4 text-sm">
             <div>
               <dt className="mb-1 text-sm font-medium">Your key fingerprint</dt>

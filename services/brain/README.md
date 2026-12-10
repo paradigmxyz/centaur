@@ -1,7 +1,7 @@
 # Brain
 
 `centaur-brain` runs agent turns for the `nanocode` harness outside any
-sandbox. Each Centaur thread is a nanocode session with a durable turn inbox
+sandbox. Each Agent K thread is a nanocode session with a durable turn inbox
 over its own session log, so the brain owns turn queueing, steering,
 cancellation, crash recovery, and the transcript. api-rs stays the front door:
 it authorizes the caller, then submits turns, interrupts, and proxies the

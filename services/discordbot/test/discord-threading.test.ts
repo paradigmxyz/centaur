@@ -30,7 +30,7 @@ describe("deriveThreadName", () => {
   });
 
   it("falls back when only a mention is present", () => {
-    expect(deriveThreadName("<@123>", "centaur")).toBe("Centaur task");
+    expect(deriveThreadName("<@123>", "centaur")).toBe("Agent K task");
   });
 
   it("clips to Discord’s 100-char thread-name limit", () => {

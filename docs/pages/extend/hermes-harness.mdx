@@ -1,6 +1,6 @@
 # Using the Hermes Harness
 
-Centaur can run [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+Agent K can run [Hermes Agent](https://github.com/NousResearch/hermes-agent)
 (by Nous Research) as a session harness alongside Codex, Claude Code, and
 Amp. Start a Slack thread with `--hermes` (or set it as a channel
 or deployment default) and the sandbox runs a full Hermes gateway instead of
@@ -10,10 +10,10 @@ a spawn-per-turn CLI.
 
 Hermes is a persistent personal agent, not a one-shot coding CLI. The
 harness integration is built so its long-lived subsystems keep working
-inside a Centaur sandbox:
+inside an Agent K sandbox:
 
 - **Durable sessions** — the harness speaks Hermes's JSON-RPC gateway
-  (`tui_gateway`) over stdio and keeps one Hermes session per Centaur
+  (`tui_gateway`) over stdio and keeps one Hermes session per Agent K
   thread. Conversation history and Hermes's provider prompt cache survive
   across turns, and after a sandbox restart the session is resumed from
   Hermes's SQLite session store via `HERMES_CONTINUE_SESSION_ID`.
@@ -29,7 +29,7 @@ inside a Centaur sandbox:
 - **Skills, delegation, MCP** — Hermes's skill library, `delegate_task`
   subagents, and MCP client all run inside the sandbox process; no extra
   wiring needed.
-- **Interrupts** — Centaur's interrupt maps to Hermes's
+- **Interrupts** — Agent K's interrupt maps to Hermes's
   `session.interrupt`, ending the turn as Interrupted without killing the
   gateway, so the session survives for the next message.
 
@@ -42,7 +42,7 @@ inside a Centaur sandbox:
 | `HERMES_HOME` | Hermes state root (config, sessions, memories, skills, cron). Mount a per-team volume here to persist learning across sandboxes. |
 | `HERMES_CONTINUE_SESSION_ID` | Resume a specific Hermes session id after a sandbox restart. |
 | `HERMES_CRON_TICK_SECONDS` | Cron tick interval; `0` disables the ticker. |
-| `HERMES_APPROVAL_MODE` | Defaults to `off` inside the sandbox — Centaur owns the safety boundary (isolated sandbox + iron-proxy egress). |
+| `HERMES_APPROVAL_MODE` | Defaults to `off` inside the sandbox — Agent K owns the safety boundary (isolated sandbox + iron-proxy egress). |
 
 Model/provider selection follows Hermes's own configuration
 (`$HERMES_HOME/config.yaml` + `.env`), so any provider Hermes supports works
@@ -67,7 +67,7 @@ boundaries — a shared volume means shared memory).
 
 ## Credentials
 
-Hermes reads provider keys from `$HERMES_HOME/.env`. Under Centaur's
+Hermes reads provider keys from `$HERMES_HOME/.env`. Under Agent K's
 credential-injection model you can keep real keys out of the sandbox by
 binding placeholder values and letting iron-proxy swap them on egress to the
 provider hosts, the same pattern the other harnesses use.

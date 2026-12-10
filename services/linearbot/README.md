@@ -1,6 +1,6 @@
 # linearbot
 
-Linear agent ingress for the Centaur agent. Mirrors `slackbotv2` (session-backed replies) in a
+Linear agent ingress for the Agent K agent. Mirrors `slackbotv2` (session-backed replies) in a
 **comment-thread model**: a Linear comment thread maps to one centaur sandbox/context, and the bot
 answers *in the thread* with a single, live-edited comment. The session logic is a deliberate clone
 of `services/slackbotv2` kept in sync manually (there is no shared package); the Rust `api-rs`

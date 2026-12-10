@@ -7,7 +7,7 @@ description: >-
 
 # Zoom Meeting Automation
 
-Centaur ships Zoom credential management, but it does not prescribe a meeting
+Agent K ships Zoom credential management, but it does not prescribe a meeting
 scheduler. Scheduling policy is deployment-specific: organizer selection,
 calendar ownership, attendee approval, recording defaults, retention, and
 where transcripts may be published all belong in your overlay.
@@ -34,7 +34,7 @@ Add only the scopes required by your implementation. A scheduler that creates
 meetings and later reads recordings commonly needs the user-level equivalents
 of:
 
-- `user:read:user` for Centaur's `/users/me` identity lookup (Centaur always
+- `user:read:user` for Agent K's `/users/me` identity lookup (Agent K always
   requests this required scope);
 - `meeting:write` for `POST /users/me/meetings`;
 - `recording:read` if the workflow retrieves cloud-recording metadata or
@@ -42,9 +42,9 @@ of:
 
 Zoom also offers granular scopes. Use the scopes shown for the exact endpoints
 in the current Zoom API reference, and add the same values to the OAuth app's
-allowed scopes in Centaur.
+allowed scopes in Agent K.
 
-In the Centaur Console, open **OAuth Apps**, create an app with provider
+In the Agent K Console, open **OAuth Apps**, create an app with provider
 `zoom`, and enter the Zoom client ID, client secret, and allowed scopes. Open
 the app's consent link and authorize the Zoom user that should own meetings.
 The Console exchanges the code, stores the rotating refresh-token family, and
@@ -54,7 +54,7 @@ handle the credential itself.
 
 ## 2. Add an overlay tool
 
-Put the integration in your overlay rather than the base Centaur repo:
+Put the integration in your overlay rather than the base Agent K repo:
 
 ```text
 centaur-overlay/

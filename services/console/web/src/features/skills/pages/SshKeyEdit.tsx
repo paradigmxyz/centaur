@@ -119,7 +119,7 @@ export default function SshKeyEditPage() {
       <PageHeader
         title="Connect an SSH key"
         documentTitle="Configure SSH key"
-        subtitle="Save your key once. Choose a permitted environment URL when you ask Centaur to connect."
+        subtitle="Save your key once. Choose a permitted environment URL when you ask Agent K to connect."
       />
       <div className="max-w-3xl">
         {errors.length > 0 && (
@@ -174,14 +174,14 @@ export default function SshKeyEditPage() {
               {feedback.text}
             </p>
             <p className="mt-1 text-xs text-muted-foreground">
-              Use a dedicated key without a passphrase. Stored encrypted and never shown again. Centaur&apos;s sandbox
+              Use a dedicated key without a passphrase. Stored encrypted and never shown again. Agent K&apos;s sandbox
               receives a disposable key; the proxy holds your real key.
             </p>
           </FormSection>
 
           <FormSection title="Access">
             <p className="mb-4 text-xs text-muted-foreground">
-              Your administrator controls which SSH destinations are allowed. Give Centaur the environment URL in your
+              Your administrator controls which SSH destinations are allowed. Give Agent K the environment URL in your
               request; this key can be reused across allowed destinations.
             </p>
             <p className="text-xs text-muted-foreground">

@@ -1,17 +1,17 @@
 ---
 title: Creating Tools
-description: Add Centaur tool plugins with client.py, pyproject metadata, and typed secret declarations.
+description: Add Agent K tool plugins with client.py, pyproject metadata, and typed secret declarations.
 ---
 
 # Creating Tools
 
-Tools are Python plugins that Centaur discovers from ordered tool directories.
+Tools are Python plugins that Agent K discovers from ordered tool directories.
 api-rs reads their metadata for secret grants, while agent sandboxes install
 their `[project.scripts]` entries as local CLI shims. Agents use
 `centaur-tools list`, `<tool> --help`, and the direct tool CLI; api-rs does not
 serve legacy HTTP tool-method routes as the current sandbox registry. Put
 organization-specific tools in an overlay repo under `tools/` so the base
-Centaur repo stays generic. See [Using an overlay](/extend/overlay) for
+Agent K repo stays generic. See [Using an overlay](/extend/overlay) for
 packaging, mount paths, and chart configuration.
 
 Tools are loaded from `TOOL_DIRS`. In an overlay deployment, the tool must exist
@@ -23,7 +23,7 @@ overlay can replace a base tool intentionally. Sources without a tools
 directory are skipped.
 
 See the [Tool Directory](/reference/tool-directory) for the integrations that
-ship with Centaur.
+ship with Agent K.
 
 ## Define metadata
 

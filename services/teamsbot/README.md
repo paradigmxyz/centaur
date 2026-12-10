@@ -1,13 +1,13 @@
 # teamsbot
 
-Microsoft Teams ingress service for Centaur.
+Microsoft Teams ingress service for Agent K.
 
-This is shaped after Centaur's Slack/Discord services:
+This is shaped after Agent K's Slack/Discord services:
 
 1. Receive Teams Bot Framework activities at `/api/messages`.
 2. Gate by Teams/channel policy and mention/subscribed-thread state.
-3. Serialize the Teams message and attachments into Centaur session messages.
-4. Call Centaur session API: create, append, execute, stream events.
+3. Serialize the Teams message and attachments into Agent K session messages.
+4. Call Agent K session API: create, append, execute, stream events.
 5. Render the streamed answer back to Teams, persisting render obligations so a
    restarted process can resume incomplete streams proactively.
 
@@ -19,11 +19,11 @@ pnpm test
 pnpm simulate "Reply exactly PONG."
 ```
 
-The simulator starts an in-process mock Centaur API, so it does not need real
+The simulator starts an in-process mock Agent K API, so it does not need real
 Teams credentials.
 
-This service stays focused on Teams transport, attachment hydration, Centaur
-session forwarding, durable conversation references, and rendering Centaur
+This service stays focused on Teams transport, attachment hydration, Agent K
+session forwarding, durable conversation references, and rendering Agent K
 events back to Teams. Organization-specific reporting behavior belongs in
 skills, tools, workflows, metric contracts, and sandbox prompt guidance.
 
@@ -40,7 +40,7 @@ Common environment variables:
   crash-safe recovery leases.
 - `TEAMSBOT_STATE_KEY_PREFIX`: Postgres state namespace. Defaults to
   `centaur-teamsbot`.
-- `CENTAUR_API_URL`, `TEAMSBOT_API_KEY`: Centaur session API settings.
+- `CENTAUR_API_URL`, `TEAMSBOT_API_KEY`: Agent K session API settings.
   `CENTAUR_API_URL` defaults to `http://127.0.0.1:8080`.
 - `CENTAUR_REQUEST_MAX_RETRIES`, `CENTAUR_REQUEST_RETRY_DELAY_MS`: retry policy
   for transient session API failures.
@@ -59,7 +59,7 @@ Common environment variables:
 - `TEAMS_RENDER_DELIVERY_TIMEOUT_MS`: timeout for Teams message send/update
   calls during rendering. Defaults to 15 seconds.
 - `TEAMS_DOWNLOAD_ATTACHMENTS`: download allowed Teams attachment URLs into
-  base64 parts before sending to Centaur. Defaults to `false`.
+  base64 parts before sending to Agent K. Defaults to `false`.
 - `TEAMS_ATTACHMENT_MAX_BYTES`, `TEAMS_ATTACHMENT_ALLOWED_HOSTS`: download size
   cap and HTTPS host allow-list.
 - `TEAMS_GRAPH_BEARER_TOKEN`, `TEAMS_GRAPH_TOKEN_SCOPE`: optional Graph auth

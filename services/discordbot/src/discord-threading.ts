@@ -21,7 +21,7 @@ export function deriveThreadName(text: string, userName = "centaur"): string {
       "",
     )
     .trim();
-  return clipOneLine(mentionless || "Centaur task", DISCORD_THREAD_NAME_LIMIT);
+  return clipOneLine(mentionless || "Agent K task", DISCORD_THREAD_NAME_LIMIT);
 }
 
 /**

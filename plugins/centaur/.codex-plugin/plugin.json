@@ -1,7 +1,7 @@
 {
   "name": "centaur",
   "version": "0.1.0",
-  "description": "Use an authenticated Centaur deployment from Codex.",
+  "description": "Use an authenticated Agent K deployment from Codex.",
   "author": {
     "name": "Paradigm",
     "url": "https://github.com/paradigmxyz"
@@ -12,16 +12,16 @@
   "keywords": ["centaur", "mcp", "tools", "agents"],
   "skills": "./skills/",
   "interface": {
-    "displayName": "Centaur",
-    "shortDescription": "Use your team's approved Centaur tools.",
-    "longDescription": "Connect Codex to an authenticated Centaur MCP deployment and use the tools permitted for your Centaur principal.",
+    "displayName": "Agent K",
+    "shortDescription": "Use your team's approved Agent K tools.",
+    "longDescription": "Connect Codex to an authenticated Agent K MCP deployment and use the tools permitted for your Agent K principal.",
     "developerName": "Paradigm",
     "category": "Developer Tools",
     "capabilities": ["Interactive", "Read", "Write"],
     "websiteURL": "https://centaur.run",
     "defaultPrompt": [
-      "Show my Centaur identity and available tools.",
-      "Use Centaur to complete this task."
+      "Show my Agent K identity and available tools.",
+      "Use Agent K to complete this task."
     ]
   }
 }

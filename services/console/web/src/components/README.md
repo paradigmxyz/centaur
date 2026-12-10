@@ -23,7 +23,7 @@ Sidebar, Tooltip, Skeleton, Sonner) and keep the stock focus ring.
 | Component | File | Use |
 |---|---|---|
 | `AppLink` | `app-link.tsx` | Link to any console path. Client-side for SPA routes, full page load for server protocol routes (`/oauth/:slug/start`, `/auth/:provider/start`). Use it for cross-slice links. |
-| `PageHeader`, `SectionHeading`, `useDocumentTitle` | `page-header.tsx` | Page title/subtitle/actions; sets `<title>` to "X · Centaur Console". `SectionHeading` is the in-page section title. |
+| `PageHeader`, `SectionHeading`, `useDocumentTitle` | `page-header.tsx` | Page title/subtitle/actions; sets `<title>` to "X · Agent K Console". `SectionHeading` is the in-page section title. |
 | `BackLink` | `back-link.tsx` | "← back to …" link. |
 | `ControlTabs` | `control-tabs.tsx` | The Control tab strip. Render at the top of Control index pages; tabs come from feature `controlTabs`. |
 | `RequireAccess` | `require-access.tsx` | Page guard: `allowed={(me) => me.nav.x}`. Silently sends others to their landing page. The API still enforces access. |

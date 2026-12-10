@@ -351,7 +351,7 @@ pub(crate) fn server_error_page(
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>{heading} · Centaur Console</title>
+    <title>{heading} · Agent K Console</title>
     <meta name="color-scheme" content="dark light">
     <link rel="icon" href="/icon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="{stylesheet}">
@@ -361,7 +361,7 @@ pub(crate) fn server_error_page(
     <main class="oauth-main">
       <div class="oauth-column">
 <section class="oauth-card" aria-labelledby="oauth-result-heading">
-  <img src="{logo}" alt="Centaur" class="oauth-logo-small" width="497" height="127">
+  <img src="{logo}" alt="Agent K" class="oauth-logo-small" width="420" height="128">
   <h1 id="oauth-result-heading" class="oauth-result-heading is-error">{heading}</h1>
   <p class="oauth-result-message">{message}</p>{retry}
 </section>
@@ -371,8 +371,7 @@ pub(crate) fn server_error_page(
 </html>
 "##,
         stylesheet = escape_html(&assets::path("oauth.css").expect("bundled oauth.css")),
-        logo =
-            escape_html(&assets::path("centaur-lockup-white.svg").expect("bundled lockup asset")),
+        logo = escape_html(&assets::path("agent-k-lockup.svg").expect("bundled lockup asset")),
         heading = escape_html(heading),
         message = escape_html(message),
     );
@@ -519,7 +518,7 @@ fn login_html(alert: Option<&str>) -> String {
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Sign In · Centaur Console</title>
+    <title>Sign In · Agent K Console</title>
     <meta name="color-scheme" content="dark light">
     <link rel="icon" href="/icon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="{stylesheet}">
@@ -529,7 +528,8 @@ fn login_html(alert: Option<&str>) -> String {
     <main class="oauth-main">
       <div class="oauth-column">
 <div class="oauth-header">
-  <img src="{logo}" alt="Centaur" class="oauth-logo" width="497" height="127">
+  <img src="{logo}" alt="" class="oauth-mark" width="256" height="256">
+  <p class="oauth-wordmark">Agent K</p>
   <h1 class="oauth-subtitle">Operator console sign in.</h1>
 </div>
 
@@ -543,8 +543,7 @@ fn login_html(alert: Option<&str>) -> String {
 </html>
 "##,
         stylesheet = escape_html(&assets::path("oauth.css").expect("bundled oauth.css")),
-        logo =
-            escape_html(&assets::path("centaur-lockup-white.svg").expect("bundled lockup asset")),
+        logo = escape_html(&assets::path("agent-k-mark.png").expect("bundled mark asset")),
     )
 }
 
@@ -555,7 +554,7 @@ fn pending_html(email: &str) -> String {
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Awaiting Approval · Centaur Console</title>
+    <title>Awaiting Approval · Agent K Console</title>
     <meta name="color-scheme" content="dark light">
     <link rel="icon" href="/icon.svg" type="image/svg+xml">
     <link rel="stylesheet" href="{stylesheet}">
@@ -565,7 +564,8 @@ fn pending_html(email: &str) -> String {
     <main class="oauth-main">
       <div class="oauth-column">
 <div class="oauth-header">
-  <img src="{logo}" alt="Centaur" class="oauth-logo" width="497" height="127">
+  <img src="{logo}" alt="" class="oauth-mark" width="256" height="256">
+  <p class="oauth-wordmark">Agent K</p>
   <p class="oauth-subtitle">Operator console.</p>
 </div>
 
@@ -586,8 +586,7 @@ fn pending_html(email: &str) -> String {
 </html>
 "##,
         stylesheet = escape_html(&assets::path("oauth.css").expect("bundled oauth.css")),
-        logo =
-            escape_html(&assets::path("centaur-lockup-white.svg").expect("bundled lockup asset")),
+        logo = escape_html(&assets::path("agent-k-mark.png").expect("bundled mark asset")),
         email = escape_html(email),
     )
 }
@@ -637,7 +636,7 @@ mod tests {
         assert!(html.contains("name=\"password\""));
         assert!(html.contains("&quot;alert&quot;"));
         assert!(html.contains("/assets/oauth-page/oauth.css?v="));
-        assert!(html.contains("/assets/oauth-page/centaur-lockup-white.svg?v="));
+        assert!(html.contains("/assets/oauth-page/agent-k-mark.png?v="));
     }
 
     #[test]
