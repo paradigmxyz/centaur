@@ -88,16 +88,21 @@ pub struct SsoIdentity {
     pub name: Option<String>,
     /// Slack's `https://slack.com/team_id` id_token claim.
     pub team_id: Option<String>,
+    /// Verified group names asserted by the IdP (for example, Okta `groups`).
+    pub groups: Vec<String>,
 }
 
 /// `User.link_or_provision`: resolve the identity to a console user, linking a
 /// verified email to an existing account or creating an active user. A pending
-/// user is activated on login; a disabled user is never re-enabled.
+/// user is activated on login; a disabled user is never re-enabled. When
+/// `promote_admin` is true, newly created and existing non-disabled users are
+/// promoted to Console admin without ever demoting existing admins.
 pub async fn link_or_provision_user(
     pool: &PgPool,
     provider: &str,
     identity: &SsoIdentity,
     bootstrap_admin: bool,
+    promote_admin: bool,
 ) -> Result<ConsoleUser> {
     let email = identity
         .email
@@ -199,7 +204,7 @@ pub async fn link_or_provision_user(
                     .bind(email.as_deref())
                     .bind(name)
                     .bind("active")
-                    .bind(bootstrap_admin)
+                    .bind(bootstrap_admin || promote_admin)
                     .fetch_one(&mut *tx)
                     .await?
             }
@@ -237,6 +242,15 @@ pub async fn link_or_provision_user(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
+    if promote_admin {
+        sqlx::query(
+            "UPDATE users SET admin = true, updated_at = now() \
+             WHERE id = $1 AND NOT admin AND status != 'disabled'",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     if slack_identity_changed {
         // `UserIdentity` after-commit hooks re-run credential reconciliation for
         // every OAuth credential the user owns. The principals area implements

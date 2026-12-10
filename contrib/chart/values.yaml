@@ -165,6 +165,11 @@ console:
     issuer: ""
     # Must match token_endpoint_auth_method on the Okta client application.
     tokenEndpointAuthMethod: client_secret_basic
+    # Optional exact Okta group names whose members are promoted to Console
+    # admin on Okta sign-in. When non-empty, the Console requests the `groups`
+    # scope and checks the verified Okta ID token and UserInfo `groups` claim.
+    # Existing admins are never demoted.
+    adminGroups: []
   # OAuth app slug whose user-level Slack credentials the company-context
   # service indexes. Keep this aligned with the Console OAuth app users
   # authorize.

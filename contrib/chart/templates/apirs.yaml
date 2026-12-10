@@ -292,6 +292,10 @@ spec:
               value: {{ required "console.oktaOauth.issuer is required when Okta OAuth is enabled" $console.oktaOauth.issuer | quote }}
             - name: CENTAUR_CONSOLE_OKTA_TOKEN_ENDPOINT_AUTH_METHOD
               value: {{ $console.oktaOauth.tokenEndpointAuthMethod | quote }}
+{{- with $console.oktaOauth.adminGroups }}
+            - name: CENTAUR_CONSOLE_OKTA_ADMIN_GROUPS
+              value: {{ join "," . | quote }}
+{{- end }}
             - name: CENTAUR_CONSOLE_OKTA_CLIENT_ID
               valueFrom:
                 secretKeyRef:

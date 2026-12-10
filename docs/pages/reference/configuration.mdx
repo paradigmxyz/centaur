@@ -76,6 +76,7 @@ for the operator workflow.
 | `console.oktaOauth.enabled` | Helm value, default `false`. | Enables Okta OIDC login for the Console. |
 | `console.oktaOauth.issuer` | Helm value. | Okta organization or custom authorization-server issuer used for OIDC discovery. |
 | `console.oktaOauth.tokenEndpointAuthMethod` | Helm value, default `client_secret_basic`. | Client authentication method configured on the Okta application: `client_secret_basic` or `client_secret_post`. |
+| `console.oktaOauth.adminGroups`, `CENTAUR_CONSOLE_OKTA_ADMIN_GROUPS` | Helm value, default `[]`. | Exact Okta group names whose members are promoted to Console admin on Okta sign-in. When non-empty, the Console also requests the `groups` scope and checks verified Okta ID token and UserInfo `groups` claims. Existing admins are never demoted. |
 | `CENTAUR_CONSOLE_OKTA_CLIENT_ID`, `CENTAUR_CONSOLE_OKTA_CLIENT_SECRET` | `secretManager.existingSecretName` when Okta login is enabled. | Okta OIDC web application credentials. |
 | `apiClients.enabled`, `CENTAUR_API_CLIENTS_ENABLED`, `CENTAUR_CONSOLE_API_CLIENTS_ENABLED` | Helm value, default `false`. | Enables [API clients](/operate/api-clients): the Console's **API Clients** page and api-rs `/oauth/token`. Off, api-rs also rejects API client tokens. |
 | `apiRs.syncInfraSecrets`, `IRON_CONTROL_SYNC_INFRA_SECRETS` | Helm value, default `true`. | Upserts the shared `infra` role and its harness/platform secrets. Set false only when another process owns that shared Console state. |
