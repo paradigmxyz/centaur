@@ -1,31 +1,11 @@
+import type {
+  GithubWatchSignalKind,
+  InboundWatchSignal,
+} from "@centaur/watch-events";
 import type { GithubbotFetch } from "./types";
 
-/**
- * Signal kinds emitted by `githubbot` under the `github.*` namespace.
- * Each ingress bot owns its own `<source>.<event>` literals locally alongside
- * its webhook mapper; `centaur-watch` validates the namespaced grammar without
- * hardcoding provider event names.
- */
-export type GithubWatchSignalKind =
-  | "github.pr_sync"
-  | "github.ci_failed"
-  | "github.ci_passed"
-  | "github.review_submitted"
-  | "github.comment"
-  | "github.pr_closed";
-
-export type WatchSignalPayload = {
-  kind: GithubWatchSignalKind;
-  resource_key?: string;
-  repo?: string;
-  head_sha?: string;
-  /** Set `false` for silent metadata syncs (e.g. `github.pr_sync` updating `head_sha`). */
-  wake?: boolean;
-  /** Set `true` when the resource reached a terminal state and the watch should auto-expire. */
-  terminal?: boolean;
-  /** Coalescing debounce window in seconds before preparing a wake dispatch. */
-  debounce_seconds?: number;
-};
+export type { GithubWatchSignalKind };
+export type WatchSignalPayload = InboundWatchSignal<GithubWatchSignalKind>;
 
 export type WatchRelayConfig = {
   apiUrl: string;

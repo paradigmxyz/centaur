@@ -62,6 +62,18 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
+  packages/watch-events:
+    devDependencies:
+      '@types/bun':
+        specifier: ^1.4.5
+        version: 1.4.5
+      '@types/node':
+        specifier: ^26.6.11
+        version: 26.6.11
+      typescript:
+        specifier: 7.0.2
+        version: 7.0.2
+
   services/console/web:
     dependencies:
       '@fontsource-variable/geist':
@@ -237,6 +249,9 @@ importers:
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
+      '@centaur/watch-events':
+        specifier: workspace:*
+        version: link:../../packages/watch-events
       '@chat-adapter/github':
         specifier: 4.31.0
         version: 4.31.0(zod@4.6.7)
@@ -332,6 +347,9 @@ importers:
       '@centaur/rendering':
         specifier: workspace:*
         version: link:../../packages/rendering
+      '@centaur/watch-events':
+        specifier: workspace:*
+        version: link:../../packages/watch-events
       '@chat-adapter/slack':
         specifier: 4.44.0
         version: 4.44.0(patch_hash=f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3)(zod@4.6.7)

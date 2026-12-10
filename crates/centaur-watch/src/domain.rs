@@ -16,8 +16,6 @@ pub const MIN_TTL_SECS: i64 = 60;
 pub const MAX_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 /// Default fallback reconciliation interval (15 minutes).
 pub const DEFAULT_FALLBACK_SECS: i64 = 15 * 60;
-/// Default coalescing debounce window for non-terminal wake signals (10 seconds).
-pub const DEFAULT_DEBOUNCE_SECS: i64 = 10;
 /// Maximum allowed coalescing debounce window for an inbound signal (5 minutes).
 pub const MAX_DEBOUNCE_SECS: i64 = 300;
 /// Default worker lease duration while preparing/submitting a dispatch (60 seconds).
@@ -51,57 +49,140 @@ pub enum WatchError {
     Database(#[from] sqlx::Error),
 }
 
-/// Validated, namespaced signal kind token (`<source>.<event>`), e.g.
-/// `github.ci_failed`, `github.pr_closed`, `linear.state_changed`, `watch.fallback`.
+/// GitHub pull-request signal kinds under the `github.*` namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GithubSignalKind {
+    PrSync,
+    CiFailed,
+    CiPassed,
+    ReviewSubmitted,
+    Comment,
+    PrClosed,
+}
+
+impl GithubSignalKind {
+    pub const ALL: [Self; 6] = [
+        Self::PrSync,
+        Self::CiFailed,
+        Self::CiPassed,
+        Self::ReviewSubmitted,
+        Self::Comment,
+        Self::PrClosed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrSync => "github.pr_sync",
+            Self::CiFailed => "github.ci_failed",
+            Self::CiPassed => "github.ci_passed",
+            Self::ReviewSubmitted => "github.review_submitted",
+            Self::Comment => "github.comment",
+            Self::PrClosed => "github.pr_closed",
+        }
+    }
+
+    pub const fn default_wake(self) -> bool {
+        !matches!(self, Self::PrSync)
+    }
+
+    pub const fn default_terminal(self) -> bool {
+        matches!(self, Self::PrClosed)
+    }
+
+    pub const fn default_debounce_secs(self) -> i64 {
+        match self {
+            Self::CiFailed | Self::CiPassed => 30,
+            Self::ReviewSubmitted | Self::Comment => 5,
+            Self::PrSync | Self::PrClosed => 0,
+        }
+    }
+}
+
+/// Engine-internal signal kinds under the `watch.*` namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WatchSystemSignalKind {
+    Fallback,
+}
+
+impl WatchSystemSignalKind {
+    pub const ALL: [Self; 1] = [Self::Fallback];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fallback => "watch.fallback",
+        }
+    }
+}
+
+/// Exhaustive, namespaced signal kind hierarchy shared across `crates/centaur-watch`
+/// and `packages/watch-events` (`@centaur/watch-events`).
 ///
-/// Enforcing a strict ASCII identifier grammar prevents untrusted webhook bodies
-/// from injecting arbitrary text into woken session prompts while letting new
-/// signal sources add events in their own namespace without modifying `centaur-watch`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SignalKind(String);
+/// New signal sources add a namespaced sub-enum variant here and register the
+/// same wire strings in `packages/watch-events/signal-kinds.json` (enforced by
+/// cross-language parity tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SignalKind {
+    Github(GithubSignalKind),
+    Watch(WatchSystemSignalKind),
+}
 
 impl SignalKind {
-    /// Built-in signal emitted when a watch's fallback reconciliation timer fires.
-    pub const FALLBACK: &'static str = "watch.fallback";
+    pub const FALLBACK: Self = Self::Watch(WatchSystemSignalKind::Fallback);
 
-    pub fn fallback() -> Self {
-        Self(Self::FALLBACK.to_owned())
+    pub const ALL: [Self; 7] = [
+        Self::Github(GithubSignalKind::PrSync),
+        Self::Github(GithubSignalKind::CiFailed),
+        Self::Github(GithubSignalKind::CiPassed),
+        Self::Github(GithubSignalKind::ReviewSubmitted),
+        Self::Github(GithubSignalKind::Comment),
+        Self::Github(GithubSignalKind::PrClosed),
+        Self::Watch(WatchSystemSignalKind::Fallback),
+    ];
+
+    pub const fn namespace(self) -> &'static str {
+        match self {
+            Self::Github(_) => "github",
+            Self::Watch(_) => "watch",
+        }
     }
 
-    /// Parses and canonicalizes a `<namespace>.<event>` signal kind token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Github(kind) => kind.as_str(),
+            Self::Watch(kind) => kind.as_str(),
+        }
+    }
+
+    pub const fn default_wake(self) -> bool {
+        match self {
+            Self::Github(kind) => kind.default_wake(),
+            Self::Watch(WatchSystemSignalKind::Fallback) => true,
+        }
+    }
+
+    pub const fn default_terminal(self) -> bool {
+        match self {
+            Self::Github(kind) => kind.default_terminal(),
+            Self::Watch(WatchSystemSignalKind::Fallback) => false,
+        }
+    }
+
+    pub const fn default_debounce_secs(self) -> i64 {
+        match self {
+            Self::Github(kind) => kind.default_debounce_secs(),
+            Self::Watch(WatchSystemSignalKind::Fallback) => 0,
+        }
+    }
+
+    /// Parses a canonical namespaced `<source>.<event>` signal kind.
     pub fn parse(raw: &str) -> Result<Self, WatchError> {
         let trimmed = raw.trim().to_ascii_lowercase();
-        let Some((namespace, event)) = trimmed.split_once('.') else {
-            return Err(WatchError::InvalidSignal(
-                "signal kind must be namespaced as '<source>.<event>'".into(),
-            ));
-        };
-        if namespace.is_empty()
-            || namespace.len() > 32
-            || !is_identifier_start(namespace.as_bytes()[0])
-            || !namespace.bytes().all(is_namespace_char)
-        {
-            return Err(WatchError::InvalidSignal(
-                "signal kind namespace must match [a-z][a-z0-9_-]{0,31}".into(),
-            ));
-        }
-        if event.is_empty()
-            || event.len() > 64
-            || !is_identifier_start(event.as_bytes()[0])
-            || event.ends_with('.')
-            || event.contains("..")
-            || !event.bytes().all(is_event_char)
-        {
-            return Err(WatchError::InvalidSignal(
-                "signal kind event must match [a-z][a-z0-9_.-]{0,63} without empty segments"
-                    .into(),
-            ));
-        }
-        Ok(Self(trimmed))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == trimmed)
+            .ok_or_else(|| {
+                WatchError::InvalidSignal(format!("unsupported signal kind '{trimmed}'"))
+            })
     }
 }
 
@@ -292,14 +373,10 @@ pub struct PatchWatchInput {
     pub resume: bool,
 }
 
-fn default_wake() -> bool {
-    true
-}
-
 /// Pointer-only inbound signal relayed by a trusted ingress bot (`githubbot`, etc.).
 #[derive(Debug, Clone, Deserialize)]
 pub struct InboundSignal {
-    /// Namespaced signal kind token (e.g. `github.ci_failed`, `linear.comment`).
+    /// Namespaced signal kind token (e.g. `github.ci_failed`).
     pub kind: SignalKind,
     /// Canonical resource key when known (e.g. `github:pr:org/repo#42`).
     #[serde(default)]
@@ -311,30 +388,33 @@ pub struct InboundSignal {
     /// Commit SHA associated with the event (silent sync updates this; `status` matches by it).
     #[serde(default)]
     pub head_sha: Option<String>,
-    /// Whether this signal should schedule a wake turn. Defaults to `true`.
-    /// Set `false` for silent metadata syncs (e.g. `github.pr_sync` updating `head_sha`).
-    #[serde(default = "default_wake")]
-    pub wake: bool,
-    /// Whether this signal marks a terminal resource state (e.g. `github.pr_closed`)
-    /// that should auto-expire the watch once dispatched.
+    /// Optional override for whether this signal schedules a wake turn;
+    /// defaults to `self.kind.default_wake()`.
     #[serde(default)]
-    pub terminal: bool,
-    /// Coalescing debounce window in seconds (`0..=300`; defaults to `0` when
-    /// `terminal` is true, else `DEFAULT_DEBOUNCE_SECS`).
+    pub wake: Option<bool>,
+    /// Optional override for whether this signal marks a terminal resource state;
+    /// defaults to `self.kind.default_terminal()`.
+    #[serde(default)]
+    pub terminal: Option<bool>,
+    /// Optional override for coalescing debounce window in seconds (`0..=300`);
+    /// defaults to `self.kind.default_debounce_secs()`.
     #[serde(default)]
     pub debounce_seconds: Option<i64>,
 }
 
 impl InboundSignal {
-    /// Effective coalescing debounce window in seconds, clamped to `0..=MAX_DEBOUNCE_SECS`.
+    pub fn effective_wake(&self) -> bool {
+        self.wake.unwrap_or_else(|| self.kind.default_wake())
+    }
+
+    pub fn effective_terminal(&self) -> bool {
+        self.terminal
+            .unwrap_or_else(|| self.kind.default_terminal())
+    }
+
     pub fn effective_debounce_secs(&self) -> i64 {
-        let default = if self.terminal {
-            0
-        } else {
-            DEFAULT_DEBOUNCE_SECS
-        };
         self.debounce_seconds
-            .unwrap_or(default)
+            .unwrap_or_else(|| self.kind.default_debounce_secs())
             .clamp(0, MAX_DEBOUNCE_SECS)
     }
 }
@@ -360,7 +440,7 @@ pub trait ResourceAuthorizer: Send + Sync {
 }
 
 /// Default no-op authorizer that relies on principal-scoped watch isolation,
-/// verified session ownership, validated signal tokens, and ingress repo filters.
+/// verified session ownership, closed signal enums, and ingress repo filters.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AllowAllAuthorizer;
 
@@ -488,7 +568,7 @@ pub fn validate_ttl_seconds(ttl_seconds: Option<i64>) -> Result<i64, WatchError>
 
 /// Deterministic prompt delivered to the woken session.
 ///
-/// Contains only canonical resource key, role, and validated `<source>.<event>`
+/// Contains only canonical resource key, role, and typed `<source>.<event>`
 /// `SignalKind` tokens — never untrusted webhook payloads, comment text, or logs.
 pub fn format_wake_prompt(
     resource_key: &str,
@@ -517,24 +597,12 @@ pub fn format_wake_summary(resource_key: &str, role: &str, kinds: &[SignalKind])
 }
 
 fn format_kinds_csv(kinds: &[SignalKind]) -> String {
-    let ordered: BTreeSet<&str> = kinds.iter().map(SignalKind::as_str).collect();
+    let ordered: BTreeSet<&str> = kinds.iter().map(|k| k.as_str()).collect();
     if ordered.is_empty() {
-        SignalKind::FALLBACK.to_owned()
+        SignalKind::FALLBACK.as_str().to_owned()
     } else {
         ordered.into_iter().collect::<Vec<_>>().join(", ")
     }
-}
-
-fn is_identifier_start(byte: u8) -> bool {
-    byte.is_ascii_lowercase()
-}
-
-fn is_namespace_char(byte: u8) -> bool {
-    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
-}
-
-fn is_event_char(byte: u8) -> bool {
-    is_namespace_char(byte) || byte == b'.'
 }
 
 fn is_slug(value: &str) -> bool {

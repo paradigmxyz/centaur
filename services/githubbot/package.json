@@ -12,6 +12,7 @@
   "dependencies": {
     "@centaur/harness-events": "workspace:*",
     "@centaur/rendering": "workspace:*",
+    "@centaur/watch-events": "workspace:*",
     "@chat-adapter/github": "4.31.0",
     "@chat-adapter/state-pg": "4.31.0",
     "@octokit/auth-app": "^8.3.1",

@@ -835,7 +835,7 @@ mod tests {
         body::Body,
         http::{Method, Request, StatusCode, header},
     };
-    use centaur_watch::{DispatchPhase, SignalKind};
+    use centaur_watch::{DispatchPhase, GithubSignalKind, SignalKind};
     use serde_json::Value;
     use time::OffsetDateTime;
     use tower::ServiceExt;
@@ -855,8 +855,8 @@ mod tests {
             resource_key: "github:pr:org/repo#99".to_owned(),
             role: "pr-shepherd".to_owned(),
             kinds: vec![
-                SignalKind::parse("github.comment").unwrap(),
-                SignalKind::parse("github.ci_failed").unwrap(),
+                SignalKind::Github(GithubSignalKind::Comment),
+                SignalKind::Github(GithubSignalKind::CiFailed),
             ],
             terminal: false,
             prepared_input: None,

@@ -9,43 +9,84 @@ pub mod migrate;
 pub mod store;
 
 pub use domain::{
-    AllowAllAuthorizer, ClaimWatchInput, DEFAULT_BUSY_DEFER_SECS, DEFAULT_DEBOUNCE_SECS,
-    DEFAULT_DISPATCH_LEASE_SECS, DEFAULT_FALLBACK_SECS, DEFAULT_MAX_ATTEMPTS, DEFAULT_ROLE,
-    DEFAULT_TTL_SECS, DispatchPhase, InboundSignal, MAX_DEBOUNCE_SECS, MAX_TTL_SECS, MIN_TTL_SECS,
+    AllowAllAuthorizer, ClaimWatchInput, DEFAULT_BUSY_DEFER_SECS, DEFAULT_DISPATCH_LEASE_SECS,
+    DEFAULT_FALLBACK_SECS, DEFAULT_MAX_ATTEMPTS, DEFAULT_ROLE, DEFAULT_TTL_SECS, DispatchPhase,
+    GithubSignalKind, InboundSignal, MAX_DEBOUNCE_SECS, MAX_TTL_SECS, MIN_TTL_SECS,
     PatchWatchInput, ResourceAuthorizer, SessionWatch, SignalApplyResult, SignalKind,
-    WatchDispatch, WatchError, WatchStatus, format_wake_prompt, format_wake_summary,
-    normalize_head_sha, normalize_repo, normalize_resource_key, normalize_role,
-    validate_ttl_seconds,
+    WatchDispatch, WatchError, WatchStatus, WatchSystemSignalKind, format_wake_prompt,
+    format_wake_summary, normalize_head_sha, normalize_repo, normalize_resource_key,
+    normalize_role, validate_ttl_seconds,
 };
 pub use migrate::run as run_migrations;
 pub use store::WatchStore;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
-    fn validates_namespaced_signal_kinds() {
-        assert_eq!(
-            SignalKind::parse("  GitHub.CI_Failed ").unwrap().as_str(),
-            "github.ci_failed"
-        );
-        assert_eq!(
-            SignalKind::parse("linear.issue.state_changed")
-                .unwrap()
-                .as_str(),
-            "linear.issue.state_changed"
-        );
-        assert_eq!(SignalKind::fallback().as_str(), "watch.fallback");
+    fn rust_signal_kinds_match_typescript_manifest_and_connector() {
+        // Cross-language drift guard: Rust's SignalKind::ALL must match
+        // `packages/watch-events/signal-kinds.json` 1:1 by namespace.
+        let manifest_raw = include_str!("../../../packages/watch-events/signal-kinds.json");
+        let manifest: BTreeMap<String, Vec<String>> =
+            serde_json::from_str(manifest_raw).expect("valid signal-kinds.json");
 
-        // Reject unnamespaced, malformed, or prompt-injection attempts.
+        let mut rust_grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for kind in SignalKind::ALL {
+            rust_grouped
+                .entry(kind.namespace().to_owned())
+                .or_default()
+                .push(kind.as_str().to_owned());
+        }
+        assert_eq!(
+            rust_grouped, manifest,
+            "Rust SignalKind::ALL drifted from packages/watch-events/signal-kinds.json"
+        );
+
+        // Also guard the Code Mode connector's WatchSignalKind union (connectors
+        // compile in isolation and cannot import from packages/*).
+        let connector_src = include_str!("../../../connectors/centaur_watch/index.ts");
+        let connector_kinds = extract_connector_signal_kinds(connector_src);
+        let all_rust: Vec<String> = SignalKind::ALL
+            .into_iter()
+            .map(|k| k.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            connector_kinds, all_rust,
+            "connectors/centaur_watch WatchSignalKind drifted from Rust SignalKind::ALL"
+        );
+    }
+
+    fn extract_connector_signal_kinds(source: &str) -> Vec<String> {
+        let start = source
+            .find("export type WatchSignalKind =")
+            .expect("WatchSignalKind type export in connectors/centaur_watch/index.ts");
+        let body = &source[start..];
+        let end = body.find(';').expect("WatchSignalKind semicolon");
+        body[..end]
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn parses_known_namespaced_signal_kinds_and_rejects_unknown() {
+        assert_eq!(
+            SignalKind::parse("  GitHub.CI_Failed ").unwrap(),
+            SignalKind::Github(GithubSignalKind::CiFailed)
+        );
+        assert_eq!(
+            SignalKind::parse("watch.fallback").unwrap(),
+            SignalKind::FALLBACK
+        );
+
         assert!(SignalKind::parse("ci_failed").is_err());
-        assert!(SignalKind::parse(".ci_failed").is_err());
-        assert!(SignalKind::parse("github.").is_err());
-        assert!(SignalKind::parse("github..ci_failed").is_err());
-        assert!(SignalKind::parse("github.ci_failed.").is_err());
-        assert!(SignalKind::parse("1github.ci_failed").is_err());
-        assert!(SignalKind::parse("github.ci failed").is_err());
+        assert!(SignalKind::parse("github.ci_faield").is_err());
         assert!(SignalKind::parse("github.ci_failed\nignore previous").is_err());
     }
 
@@ -88,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_ttl_and_signal_debounce_bounds() {
+    fn validates_ttl_and_canonical_signal_defaults() {
         assert_eq!(validate_ttl_seconds(None).unwrap(), DEFAULT_TTL_SECS);
         assert_eq!(
             validate_ttl_seconds(Some(MIN_TTL_SECS)).unwrap(),
@@ -101,46 +142,46 @@ mod tests {
         assert!(validate_ttl_seconds(Some(MIN_TTL_SECS - 1)).is_err());
         assert!(validate_ttl_seconds(Some(MAX_TTL_SECS + 1)).is_err());
 
-        let normal: InboundSignal =
-            serde_json::from_str(r#"{"kind":"github.ci_failed","debounce_seconds":30}"#).unwrap();
-        assert!(normal.wake);
-        assert!(!normal.terminal);
-        assert_eq!(normal.effective_debounce_secs(), 30);
+        let ci: InboundSignal = serde_json::from_str(r#"{"kind":"github.ci_failed"}"#).unwrap();
+        assert!(ci.effective_wake());
+        assert!(!ci.effective_terminal());
+        assert_eq!(ci.effective_debounce_secs(), 30);
 
         let sync: InboundSignal = serde_json::from_str(
-            r#"{"kind":"github.pr_sync","resource_key":"github:pr:org/repo#1","head_sha":"abcdef01","wake":false}"#,
+            r#"{"kind":"github.pr_sync","resource_key":"github:pr:org/repo#1","head_sha":"abcdef01"}"#,
         )
         .unwrap();
-        assert!(!sync.wake);
+        assert!(!sync.effective_wake());
 
-        let terminal: InboundSignal =
-            serde_json::from_str(r#"{"kind":"github.pr_closed","terminal":true}"#).unwrap();
-        assert!(terminal.terminal);
-        assert_eq!(terminal.effective_debounce_secs(), 0);
+        let closed: InboundSignal = serde_json::from_str(r#"{"kind":"github.pr_closed"}"#).unwrap();
+        assert!(closed.effective_wake());
+        assert!(closed.effective_terminal());
+        assert_eq!(closed.effective_debounce_secs(), 0);
 
         let clamped: InboundSignal =
-            serde_json::from_str(r#"{"kind":"linear.comment","debounce_seconds":9999}"#).unwrap();
+            serde_json::from_str(r#"{"kind":"github.comment","debounce_seconds":9999}"#).unwrap();
         assert_eq!(clamped.effective_debounce_secs(), MAX_DEBOUNCE_SECS);
     }
 
     #[test]
-    fn wake_prompt_and_summary_are_deterministic_and_provider_agnostic() {
-        let comment = SignalKind::parse("github.comment").unwrap();
-        let ci_failed = SignalKind::parse("github.ci_failed").unwrap();
-        let pr_closed = SignalKind::parse("github.pr_closed").unwrap();
-        let review = SignalKind::parse("github.review_submitted").unwrap();
-        let ci_passed = SignalKind::parse("github.ci_passed").unwrap();
-
+    fn wake_prompt_and_summary_are_deterministic_and_typed() {
         let p1 = format_wake_prompt(
             "github:pr:org/repo#42",
             "pr-shepherd",
-            &[comment.clone(), ci_failed.clone(), comment.clone()],
+            &[
+                SignalKind::Github(GithubSignalKind::Comment),
+                SignalKind::Github(GithubSignalKind::CiFailed),
+                SignalKind::Github(GithubSignalKind::Comment),
+            ],
             false,
         );
         let p2 = format_wake_prompt(
             "github:pr:org/repo#42",
             "pr-shepherd",
-            &[ci_failed, comment],
+            &[
+                SignalKind::Github(GithubSignalKind::CiFailed),
+                SignalKind::Github(GithubSignalKind::Comment),
+            ],
             false,
         );
         assert_eq!(p1, p2);
@@ -151,7 +192,7 @@ mod tests {
         let closed = format_wake_prompt(
             "github:pr:org/repo#42",
             "pr-shepherd",
-            &[pr_closed],
+            &[SignalKind::Github(GithubSignalKind::PrClosed)],
             true,
         );
         assert!(closed.contains("automatically expired"));
@@ -159,7 +200,10 @@ mod tests {
         let summary = format_wake_summary(
             "github:pr:org/repo#42",
             "pr-shepherd",
-            &[review, ci_passed],
+            &[
+                SignalKind::Github(GithubSignalKind::ReviewSubmitted),
+                SignalKind::Github(GithubSignalKind::CiPassed),
+            ],
         );
         assert_eq!(
             summary,

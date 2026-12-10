@@ -237,7 +237,7 @@ impl WatchStore {
             .map(normalize_head_sha)
             .transpose()?;
 
-        if !signal.wake {
+        if !signal.effective_wake() {
             let resource_key = signal
                 .resource_key
                 .as_deref()
@@ -268,6 +268,7 @@ impl WatchStore {
 
         let kind_str = signal.kind.as_str();
         let debounce_secs = signal.effective_debounce_secs() as f64;
+        let is_terminal = signal.effective_terminal();
 
         if let Some(raw_key) = signal.resource_key.as_deref() {
             let resource_key = normalize_resource_key(raw_key)?;
@@ -291,7 +292,7 @@ impl WatchStore {
             .bind(debounce_secs)
             .bind(head_sha.as_deref())
             .bind(&resource_key)
-            .bind(signal.terminal)
+            .bind(is_terminal)
             .execute(&self.pool)
             .await?;
 
@@ -338,7 +339,7 @@ impl WatchStore {
         .bind(debounce_secs)
         .bind(&sha)
         .bind(&prefix)
-        .bind(signal.terminal)
+        .bind(is_terminal)
         .execute(&self.pool)
         .await?;
 
@@ -408,7 +409,7 @@ impl WatchStore {
         for row in &rows {
             let watch = watch_from_row(row)?;
             let kinds: Vec<String> = if watch.pending_kinds.is_empty() {
-                vec![SignalKind::FALLBACK.to_owned()]
+                vec![SignalKind::FALLBACK.as_str().to_owned()]
             } else {
                 watch
                     .pending_kinds

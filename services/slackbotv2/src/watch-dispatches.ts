@@ -1,17 +1,11 @@
+import type { WatchDispatchRow } from '@centaur/watch-events'
 import type { Logger } from 'chat'
 import type pg from 'pg'
 import type { BotRegistry } from './bot-registry'
 import type { SlackbotV2 } from './types'
 import { errorMessage } from './utils'
 
-export type WatchDispatchRow = {
-  id: string
-  thread_key: string
-  execution_id: string
-  resource_key: string
-  role: string
-  kinds: string[]
-}
+export type { WatchDispatchRow }
 
 export type WatchDispatchPollerOptions = {
   pool: Pick<pg.Pool, 'query'>
