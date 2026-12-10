@@ -2,7 +2,10 @@ use centaur_console_db::areas::{
     auth_pages::{SsoIdentity, link_or_provision_user},
     automation::slack_policy_for_user,
     principals::{PrincipalWrite, upsert_principal},
-    surface_links::{LinkOutcome, VerifiedSurfaceClaim, ensure_verified_surface_link},
+    surface_links::{
+        LinkOutcome, VerifiedSurfaceClaim, ensure_verified_surface_link,
+        resolve_verified_linear_requester,
+    },
 };
 use sqlx::PgPool;
 
@@ -586,4 +589,109 @@ async fn conflicting_or_deleted_link_revokes_identity_derived_access() {
     .await
     .unwrap();
     assert_eq!(stale_grants, 0);
+}
+
+#[tokio::test]
+async fn linear_verified_email_links_user_and_resolves_console_user_requester_with_owner_only_grant() {
+    let Some(pool) = common::database().await else {
+        return;
+    };
+    let nonce = format!("{:016x}", rand::random::<u64>());
+    let email = format!("linear-{nonce}@example.com");
+    let owner = user(&pool, &email, "active").await;
+    sso(&pool, owner, &email, true).await;
+
+    // Seed an owner_only + always_available OAuth credential (like Runlayer).
+    let secret_id: i64 = sqlx::query_scalar(
+        "WITH app AS (
+            INSERT INTO oauth_apps (slug, provider, client_id, client_secret, owner_only, always_available, created_by_id, created_at, updated_at)
+            VALUES ($1, 'custom', 'test', 'test', true, true, $2, now(), now()) RETURNING id
+         ), credential AS (
+            INSERT INTO broker_credentials (oauth_app_id, token_endpoint, provider_email, created_by_id, created_at, updated_at)
+            SELECT id, 'https://idp.example/token', $3, $2, now(), now()
+            FROM app RETURNING id
+         )
+         INSERT INTO static_secrets (broker_credential_id, created_by_id, created_at, updated_at)
+         SELECT id, $2, now(), now() FROM credential RETURNING id",
+    )
+    .bind(format!("runlayer-{nonce}"))
+    .bind(owner)
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Disallowed domain and automation subjects are ignored.
+    let denied = resolve_verified_linear_requester(
+        &pool,
+        &format!("lin-{nonce}"),
+        &email,
+        &["other.com".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(denied.outcome, LinkOutcome::Unmatched);
+    assert!(denied.principal.is_none());
+
+    let automation = resolve_verified_linear_requester(
+        &pool,
+        "linear-automation",
+        &email,
+        &["example.com".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(automation.outcome, LinkOutcome::Unmatched);
+    assert!(automation.principal.is_none());
+
+    // First turn links the Linear subject and provisions the console_user principal.
+    let linear_subject = format!("lin-{nonce}");
+    let first = resolve_verified_linear_requester(
+        &pool,
+        &linear_subject,
+        &format!(" {} ", email.to_uppercase()),
+        &["example.com".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.outcome, LinkOutcome::Linked);
+    let requester = first.principal.expect("console_user principal provisioned");
+
+    // Reconciled owner_only + always_available grant exists on console_user principal.
+    let grant_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM grants WHERE principal_id = $1 AND static_secret_id = $2",
+    )
+    .bind(requester.id)
+    .bind(secret_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(grant_count, 1);
+
+    // Second turn with the same subject is idempotent and returns the same principal.
+    let second = resolve_verified_linear_requester(
+        &pool,
+        &linear_subject,
+        &email,
+        &["example.com".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second.outcome,
+        LinkOutcome::AlreadyLinked { repaired: false }
+    );
+    assert_eq!(second.principal, Some(requester));
+
+    // A different Linear subject claiming the same Console user conflicts.
+    let conflict = resolve_verified_linear_requester(
+        &pool,
+        &format!("lin-other-{nonce}"),
+        &email,
+        &["example.com".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(conflict.outcome, LinkOutcome::Conflict);
+    assert!(conflict.principal.is_none());
 }

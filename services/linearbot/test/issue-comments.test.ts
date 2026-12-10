@@ -50,6 +50,7 @@ function commentPayload(overrides: Record<string, unknown> = {}): string {
 describe("parseIssueCommentWebhook", () => {
   it("parses a user comment-created webhook", () => {
     expect(parseIssueCommentWebhook(commentPayload())).toEqual({
+      authorEmail: "ada@example.com",
       authorId: "user-1",
       authorName: "Ada Lovelace",
       body: "actually, hold off on this",
@@ -219,15 +220,43 @@ describe("parseIssueAssignmentWebhook", () => {
     ).toBeNull();
   });
 
-  it("still fires when someone ELSE'S actor hands the issue to the bot", () => {
-    expect(
-      parseIssueAssignmentWebhook(
-        assignmentPayload({
-          actor: { id: "user-9", name: "Ada Lovelace", type: "user" },
-          updatedFrom: { assigneeId: null },
-        }),
-        BOT_USER_ID,
+  it("still fires when someone ELSE'S actor hands the issue to the bot and captures actor identity", () => {
+    const event = parseIssueAssignmentWebhook(
+      assignmentPayload({
+        actor: {
+          email: "ada@example.com",
+          id: "user-9",
+          name: "Ada Lovelace",
+          type: "user",
+        },
+        updatedFrom: { assigneeId: null },
+      }),
+      BOT_USER_ID,
+    );
+    expect(event).not.toBeNull();
+    expect(event?.actorId).toBe("user-9");
+    expect(event?.actorName).toBe("Ada Lovelace");
+    expect(event?.actorEmail).toBe("ada@example.com");
+  });
+
+  it("omits actor fields when a non-user automation hands the issue to the bot", () => {
+    const event = parseIssueAssignmentWebhook(
+      assignmentPayload(
+        {
+          actor: {
+            email: "bot@example.com",
+            id: "auto-1",
+            name: "Triage",
+            type: "integration",
+          },
+          updatedFrom: { delegateId: null },
+        },
+        { assigneeId: null, delegateId: BOT_USER_ID },
       ),
-    ).not.toBeNull();
+      BOT_USER_ID,
+    );
+    expect(event).not.toBeNull();
+    expect(event?.actorId).toBeUndefined();
+    expect(event?.actorEmail).toBeUndefined();
   });
 });

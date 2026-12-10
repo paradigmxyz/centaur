@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import type { Message } from "chat";
 import {
   forwardToSessionApi,
   harnessRestartPreamble,
+  serializeMessage,
 } from "../src/session-api";
 import type {
   ForwardSessionInput,
@@ -441,6 +443,76 @@ describe("harnessRestartPreamble", () => {
     ).toBeUndefined();
     expect(
       harnessRestartPreamble([historyMessage("blank", "   ")], "other"),
+    ).toBeUndefined();
+  });
+});
+
+describe("linear user email pass-through", () => {
+  test("extracts creator/actor email from raw adapter message and forwards linear_user_email on execute", async () => {
+    const message = {
+      attachments: [],
+      author: {
+        fullName: "Ada Lovelace",
+        isBot: false,
+        isMe: false,
+        userId: "user-ada",
+        userName: "ada",
+      },
+      id: "agent-session-sess-1",
+      isMention: true,
+      metadata: { dateSent: new Date("2026-06-10T00:00:00.000Z") },
+      raw: {
+        kind: "agent_session_comment",
+        organizationId: "org-1",
+        comment: {
+          id: "agent-session-sess-1",
+          user: {
+            id: "user-ada",
+            email: "ada@example.com",
+            fullName: "Ada Lovelace",
+          },
+        },
+      },
+      text: "check my calendar",
+      threadId: THREAD_ID,
+    } as unknown as Message;
+
+    const serialized = await serializeMessage(message);
+    expect(serialized.author.email).toBe("ada@example.com");
+
+    const { fetchFn, requests } = fakeApi();
+    await forwardToSessionApi(options(fetchFn), forwardInput(serialized));
+    const execute = requests.find((request) =>
+      request.url.endsWith("/execute"),
+    );
+    expect(
+      (execute?.body as { metadata: { linear_user_email?: string } }).metadata
+        .linear_user_email,
+    ).toBe("ada@example.com");
+    const append = requests.find((request) =>
+      request.url.endsWith("/messages"),
+    );
+    expect(
+      (
+        append?.body as {
+          messages: Array<{ metadata: { linear_user_email?: string } }>;
+        }
+      ).messages[0]?.metadata.linear_user_email,
+    ).toBe("ada@example.com");
+  });
+
+  test("omits linear_user_email when the webhook carries no user email", async () => {
+    const { fetchFn, requests } = fakeApi();
+    await forwardToSessionApi(
+      options(fetchFn),
+      forwardInput(apiMessage("hi")),
+    );
+    const execute = requests.find((request) =>
+      request.url.endsWith("/execute"),
+    );
+    expect(
+      (execute?.body as { metadata: Record<string, unknown> }).metadata
+        .linear_user_email,
     ).toBeUndefined();
   });
 });
