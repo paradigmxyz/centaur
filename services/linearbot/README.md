@@ -67,15 +67,30 @@ webhook deadline. Multiple replicas are fine.
 
 ## Auth
 
-A Linear token is required — set exactly one of two paths. Either way the token's identity must be
-one you can `@`-mention and assign/delegate issues to, and it does the same work: read issues, post
-and live-edit comments, add reactions, and move workflow status on owned issues.
+Linear auth is required. Set one of the three options below. If more than one is set, linearbot uses
+the first in this list. Whichever you use, the identity must be one you can `@`-mention and
+assign/delegate issues to. It does the same work either way: read issues, post and live-edit
+comments, add reactions, and move workflow status on owned issues.
 
-- **Personal `LINEAR_API_KEY`** (simplest) — runs the comment-thread model as a regular Linear user,
-  no OAuth install. There are no scopes to configure: a normal user is natively mentionable and
-  assignable, and the key inherits that user's read/write permissions.
-- **OAuth `actor=app` install** (`LINEAR_ACCESS_TOKEN`) — runs the bot as an app. Install with the
-  `actor=app` authorization parameter (requires workspace admin) and request these scopes:
+- **OAuth `actor=app` client** (`LINEAR_CLIENT_ID` + `LINEAR_CLIENT_SECRET`). **Recommended for
+  `actor=app` installs.** linearbot mints its own token with Linear's `client_credentials` grant
+  at startup and caches it in memory. When Linear returns 401, it mints a new token and retries
+  the request once. These tokens last about 30 days and have no refresh token, so this is the only
+  option that keeps working past expiry with nobody touching it. Each pod mints its own token;
+  Linear allows several valid tokens at once. All Linear calls, the adapter's included, use the
+  same token. If minting fails, linearbot logs `linearbot_linear_token_mint_failed` with the HTTP
+  status and Linear's OAuth error, then waits 30 seconds before trying again. Enable client
+  credentials in the app's settings. The scopes requested default to
+  `read,write,app:assignable,app:mentionable`; set `LINEAR_CLIENT_SCOPES` to change them.
+- **OAuth `actor=app` token** (`LINEAR_ACCESS_TOKEN`). Runs the bot as an app with a token minted
+  ahead of time. linearbot cannot replace it, so the bot stops replying when it expires until
+  someone stores a new one.
+- **Personal `LINEAR_API_KEY`** (simplest). Runs the comment-thread model as a regular Linear user,
+  with no OAuth install. There are no scopes to configure: a normal user is natively mentionable
+  and assignable, and the key inherits that user's read/write permissions.
+
+Either app option needs an app installed with the `actor=app` authorization parameter (requires
+workspace admin) and these scopes:
 
   | Scope | Why it's needed |
   |-------|-----------------|
@@ -96,7 +111,10 @@ mentionable and assignable in the first place, not an agent-session add-on.
 | Var | Required | Notes |
 |-----|----------|-------|
 | `LINEARBOT_WEBHOOK_SECRET` | ✅ | Signing secret from the linearbot webhook's settings page. Distinct from the api-rs `linear_webhook` workflow's `LINEAR_WEBHOOK_SECRET` (separate Linear webhook → separate secret). |
-| `LINEAR_ACCESS_TOKEN` | ✅* | actor=app OAuth token (*or `LINEAR_API_KEY`). |
+| `LINEAR_CLIENT_ID` / `LINEAR_CLIENT_SECRET` | ✅* | actor=app OAuth client; linearbot mints and replaces its own `client_credentials` token (*one auth option is required; see [Auth](#auth)). Set both or neither. |
+| `LINEAR_CLIENT_SCOPES` | — | Comma-separated scopes for the minted token, default `read,write,app:assignable,app:mentionable`. |
+| `LINEAR_ACCESS_TOKEN` | ✅* | A finished actor=app OAuth token. Not replaced when it expires. |
+| `LINEAR_API_KEY` | ✅* | Personal API key; the bot runs as that user. |
 | `LINEARBOT_DATABASE_URL` | ✅ | Postgres for chat-SDK state (falls back to `DATABASE_URL`). |
 | `CENTAUR_API_URL` | — | api-rs control plane, default `http://127.0.0.1:8080`. |
 | `LINEARBOT_API_KEY` | — | Dedicated bearer sent to api-rs. |
