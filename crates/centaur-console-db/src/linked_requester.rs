@@ -81,7 +81,9 @@ pub async fn resolve_linked_requester(
 /// user's name, and their GitHub login when it is known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkedRequesterAttribution {
-    /// The Console user's name, or their email when the name is blank.
+    /// The Console user's name, or their GitHub login when the name is blank.
+    /// Never their email: the credit ends up in PR bodies, which people
+    /// outside Console can read.
     pub name: String,
     /// The GitHub login of the user's own GitHub connection, when exactly one
     /// login is on record.
@@ -95,7 +97,9 @@ pub struct LinkedRequesterAttribution {
 /// The GitHub login comes from the `github_login` label GitHub's consent flow
 /// stores on the user's live GitHub credentials. Shared apps are skipped, since
 /// they hold an account the whole organization uses. Zero logins, or several
-/// different ones, leave it unknown rather than guessing.
+/// different ones, leave it unknown rather than guessing. A user with neither
+/// a name nor a known login has nothing safe to be credited by, so they get no
+/// attribution.
 pub async fn linked_requester_attribution(
     pool: &PgPool,
     provider: &str,
@@ -124,7 +128,7 @@ pub async fn linked_requester_attribution(
         .as_deref()
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .unwrap_or(&user.email)
-        .to_owned();
-    Ok(Some(LinkedRequesterAttribution { name, github_login }))
+        .map(ToOwned::to_owned)
+        .or_else(|| github_login.clone());
+    Ok(name.map(|name| LinkedRequesterAttribution { name, github_login }))
 }

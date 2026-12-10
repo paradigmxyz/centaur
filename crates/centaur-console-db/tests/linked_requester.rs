@@ -470,6 +470,42 @@ async fn attribution_credits_the_linked_user_and_their_github_login() {
 }
 
 #[tokio::test]
+async fn attribution_never_credits_a_user_by_email() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let ada = fixture.user("ada", "active").await;
+    sqlx::query("UPDATE users SET name = NULL WHERE id = $1")
+        .bind(ada)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let linear = fixture.linear_app("main", ada).await;
+    fixture
+        .credential(linear, ada, &fixture.subject, false)
+        .await;
+
+    // No name and no GitHub login: nothing safe to credit them by.
+    assert_eq!(fixture.attribution().await, None);
+
+    // No name, but a verified GitHub login: credited by the login.
+    let github = fixture
+        .app("github", "github", ada, (true, false, false))
+        .await;
+    fixture
+        .github_credential(github, ada, "ada-gh", false)
+        .await;
+    assert_eq!(
+        fixture.attribution().await,
+        Some(LinkedRequesterAttribution {
+            name: "ada-gh".to_owned(),
+            github_login: Some("ada-gh".to_owned()),
+        })
+    );
+    fixture.cleanup().await;
+}
+
+#[tokio::test]
 async fn attribution_never_guesses_a_github_login() {
     let Some(fixture) = Fixture::new().await else {
         return;
