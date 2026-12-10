@@ -802,7 +802,43 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
     scheduleRenderObligationRecovery(chat, state, options, stateConnected, steeringReactions)
   }
 
-  return { app, chat, drain: background.drain }
+  const renderWatchExecution: NonNullable<SlackbotV2['renderWatchExecution']> = async input => {
+    const task = (async (): Promise<'delivered' | 'deferred'> => {
+      await stateConnected
+      const obligation: SlackbotV2RenderObligation = {
+        afterEventId: 0,
+        executionId: input.executionId,
+        message: {
+          attachments: [],
+          author: {
+            fullName: 'Centaur Watch',
+            isBot: true,
+            isMe: false,
+            userId: 'centaur-watch',
+            userName: 'centaur-watch'
+          },
+          id: `watch:${input.dispatchId}`,
+          isMention: false,
+          raw: { source: 'centaur.watch', dispatch_id: input.dispatchId },
+          teamId: options.slackHomeTeamId ?? '',
+          text: input.summary,
+          threadId: input.threadId,
+          timestamp: new Date().toISOString()
+        }
+      }
+      const deferred = await recoverRenderObligation(
+        chat,
+        { options, state, steeringReactions },
+        input.threadId,
+        obligation
+      )
+      return deferred ? 'deferred' : 'delivered'
+    })()
+    background.track(task)
+    return task
+  }
+
+  return { app, chat, drain: background.drain, renderWatchExecution }
 }
 
 async function handleSlackMessageHandoff(

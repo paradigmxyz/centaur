@@ -879,6 +879,56 @@ impl SessionRuntime {
         Ok(self.store.get_session(thread_key).await?)
     }
 
+    /// Returns the currently active execution ID for `thread_key` across both
+    /// `nanocode` brain threads and sandbox-backed sessions.
+    pub async fn active_execution_id(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+    ) -> Result<Option<String>, SessionRuntimeError> {
+        if let Some(brain) = self.nanocode_brain(session) {
+            let status = brain.thread_status(thread_key).await?;
+            return Ok(status.running.or_else(|| status.queued.into_iter().next()));
+        }
+        Ok(self
+            .store
+            .active_execution_for_thread(thread_key)
+            .await?
+            .map(|execution| execution.execution_id))
+    }
+
+    /// Checks whether `execution_id` is still running or queued on the `nanocode`
+    /// brain. Returns `Ok(None)` when the session is not backed by the brain.
+    pub async fn is_brain_execution_active(
+        &self,
+        thread_key: &ThreadKey,
+        session: &Session,
+        execution_id: &str,
+    ) -> Result<Option<bool>, SessionRuntimeError> {
+        let Some(brain) = self.nanocode_brain(session) else {
+            return Ok(None);
+        };
+        let status = brain.thread_status(thread_key).await?;
+        let active = status.running.as_deref() == Some(execution_id)
+            || status.queued.iter().any(|queued| queued == execution_id);
+        Ok(Some(active))
+    }
+
+    /// Records durable transcript messages without forwarding them as steers to
+    /// an active execution. Used for system/watch wake records.
+    pub async fn record_messages_without_steering(
+        &self,
+        thread_key: &ThreadKey,
+        messages: &[SessionMessageInput],
+    ) -> Result<Vec<String>, SessionRuntimeError> {
+        if messages.is_empty() {
+            return Err(SessionRuntimeError::BadRequest(
+                "messages must not be empty".to_owned(),
+            ));
+        }
+        Ok(self.store.append_messages(thread_key, messages).await?)
+    }
+
     fn resolve_stored_persona(
         &self,
         persona_id: Option<&str>,

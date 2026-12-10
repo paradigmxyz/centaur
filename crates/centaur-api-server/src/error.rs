@@ -61,6 +61,22 @@ impl From<centaur_hands::HandsError> for ApiError {
     }
 }
 
+impl From<centaur_watch::WatchError> for ApiError {
+    fn from(error: centaur_watch::WatchError) -> Self {
+        match error {
+            centaur_watch::WatchError::InvalidResourceKey(msg)
+            | centaur_watch::WatchError::InvalidRole(msg)
+            | centaur_watch::WatchError::InvalidHeadSha(msg)
+            | centaur_watch::WatchError::InvalidSignal(msg)
+            | centaur_watch::WatchError::InvalidTtl(msg) => Self::BadRequest(msg),
+            centaur_watch::WatchError::NotFound => Self::NotFound("watch not found".to_owned()),
+            centaur_watch::WatchError::Unauthorized(msg) => Self::Forbidden(msg),
+            centaur_watch::WatchError::Conflict(msg) => Self::Unprocessable(msg),
+            centaur_watch::WatchError::Database(err) => Self::Sqlx(err),
+        }
+    }
+}
+
 impl From<ThreadKeyError> for ApiError {
     fn from(error: ThreadKeyError) -> Self {
         Self::BadRequest(error.to_string())

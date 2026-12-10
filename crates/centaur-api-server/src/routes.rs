@@ -16,7 +16,7 @@ use axum::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::{any, delete, get, post},
+    routing::{any, delete, get, patch, post},
 };
 use base64::{Engine as _, engine::general_purpose};
 use centaur_session_core::{ChatDestination, ThreadKey};
@@ -61,6 +61,10 @@ use crate::{
         InterruptSessionExecutionResponse, LinearThreadContext, ListWorkflowRunsQuery,
         OnHarnessConflict, SessionContextResponse, SessionSseEvent, SlackThreadContext,
         stream_error_sse,
+    },
+    watches::{
+        claim_session_watch, ingest_watch_signal, list_session_watches, patch_session_watch,
+        release_session_watch,
     },
 };
 
@@ -338,6 +342,28 @@ pub fn build_router_with_app_state(state: AppState) -> Router {
             "/api/session/{thread_key}/sandbox",
             delete(release_session_sandbox),
             [(Method::DELETE, Capability::SessionsSandboxRelease)],
+        )
+        .methods(
+            "/api/session/{thread_key}/watches",
+            get(list_session_watches).put(claim_session_watch),
+            [
+                (Method::GET, Capability::SessionWatches),
+                (Method::HEAD, Capability::SessionWatches),
+                (Method::PUT, Capability::SessionWatches),
+            ],
+        )
+        .methods(
+            "/api/session/{thread_key}/watches/{watch_id}",
+            patch(patch_session_watch).delete(release_session_watch),
+            [
+                (Method::PATCH, Capability::SessionWatches),
+                (Method::DELETE, Capability::SessionWatches),
+            ],
+        )
+        .methods(
+            "/api/internal/watch/signals",
+            post(ingest_watch_signal),
+            [(Method::POST, Capability::WatchSignals)],
         )
         .methods(
             "/api/sandboxes/drain",
