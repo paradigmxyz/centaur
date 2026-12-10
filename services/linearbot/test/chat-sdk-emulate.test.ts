@@ -34,6 +34,7 @@ import {
   type LinearbotOptions,
   type LinearbotSessionMessage,
 } from "../src/index";
+import { LinearAppTokenSource } from "../src/linear-auth";
 import { noopLogger } from "../src/utils";
 
 const WEBHOOK_SECRET = "linearbot-emulate-secret";
@@ -77,6 +78,86 @@ function createTestBot(overrides: Partial<LinearbotOptions> = {}): Linearbot {
     ...overrides,
   });
 }
+
+describe("linearbot client_credentials auth", () => {
+  const mention = async (commentId: string, answer: string) => {
+    const threadKey = `linear:${ISSUE_ID}:c:${commentId}`;
+    const res = await postWebhook(
+      commentCreatedPayload({ id: commentId, body: "@centaur status?" }),
+    );
+    expect(res.status).toBe(200);
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    codexApi.emitOutputLines(threadKey, sampleCodexOutputLines(answer));
+    await waitFor(() =>
+      linearApi.botComments.some(
+        (c) => c.parentId === commentId && c.body.includes(answer),
+      ),
+    );
+  };
+
+  it("mints its own token, and mints a new one when Linear rejects it", async () => {
+    linearApi.requireMintedTokens();
+    bot = createTestBot({
+      linearAccessToken: undefined,
+      linearClientCredentials: {
+        clientId: "emulate-client-id",
+        clientSecret: "emulate-client-secret",
+      },
+      linearOAuthTokenUrl: linearApi.oauthTokenUrl,
+    });
+
+    await mention("comment-auth-1", "First answer.");
+    expect(linearApi.mintedTokens).toEqual(["minted-1"]);
+
+    // An expired or revoked token: every Linear call now returns 401.
+    linearApi.revokeTokens();
+    await mention("comment-auth-2", "Second answer.");
+
+    // One new token covers every caller (adapter and raw GraphQL alike), and
+    // the placeholder token handed to the adapter never reaches Linear.
+    expect(linearApi.mintedTokens).toEqual(["minted-1", "minted-2"]);
+    expect(
+      linearApi.graphqlAuthHeaders.every((h) => /^Bearer minted-\d$/.test(h)),
+    ).toBe(true);
+    expect(linearApi.graphqlAuthHeaders.at(-1)).toBe("Bearer minted-2");
+  });
+
+  it("answers 503 while no token can be minted, then works once minting recovers", async () => {
+    linearApi.requireMintedTokens();
+    linearApi.failMints(true);
+    bot = createTestBot({
+      linearAccessToken: undefined,
+      linearTokenSource: new LinearAppTokenSource({
+        clientId: "emulate-client-id",
+        clientSecret: "emulate-client-secret",
+        mintRetryIntervalMs: 0,
+        tokenUrl: linearApi.oauthTokenUrl,
+      }),
+    });
+
+    const blocked = await postWebhook(
+      issueAssignmentPayload({ updatedAt: "2026-06-20T00:00:00.000Z" }),
+    );
+    expect(blocked.status).toBe(503);
+    expect(linearApi.graphqlAuthHeaders).toHaveLength(0);
+
+    // Linear redelivers after the token endpoint recovers. Assignment needs
+    // the bot's own user id, so this only runs if the failed attempt did not
+    // leave the adapter initialized without it.
+    linearApi.failMints(false);
+    const threadKey = `linear:${ISSUE_ID}`;
+    const delivered = await postWebhook(
+      issueAssignmentPayload({ updatedAt: "2026-06-20T00:00:00.000Z" }),
+    );
+    expect(delivered.status).toBe(200);
+    await waitFor(() =>
+      codexApi.executes.some((e) => e.threadKey === threadKey),
+    );
+    expect(linearApi.mintedTokens).toEqual(["minted-1"]);
+  });
+});
 
 describe("linearbot comment-thread pipeline", () => {
   // Assertions filter by this thread's own key / parent comment id: a prior
@@ -1152,7 +1233,18 @@ type FakeLinearApi = {
   addUserComment(input: { body: string; parentId?: string }): string;
   botComments: RecordedBotComment[];
   close(): void;
+  /** Authorization headers seen on GraphQL requests, in order. */
+  graphqlAuthHeaders: string[];
   issueStateUpdates: Array<{ issueId: string; stateId: string }>;
+  /** Tokens issued by the fake client_credentials endpoint. */
+  mintedTokens: string[];
+  oauthTokenUrl: string;
+  /** Make the token endpoint fail (true) or recover (false). */
+  failMints(fail: boolean): void;
+  /** Reject GraphQL requests whose bearer token was not minted (or revoked). */
+  requireMintedTokens(): void;
+  /** Revoke every minted token, as an expiry would. */
+  revokeTokens(): void;
   reactions: RecordedReaction[];
   removedReactionIds: string[];
   reset(): void;
@@ -1181,6 +1273,11 @@ function startFakeLinearApi(): FakeLinearApi {
   let issueStateId = "st-todo";
   let idCounter = 0;
   const nextId = (prefix: string) => `${prefix}-${++idCounter}`;
+  const graphqlAuthHeaders: string[] = [];
+  const mintedTokens: string[] = [];
+  const validTokens = new Set<string>();
+  let enforceTokens = false;
+  let mintsFail = false;
 
   const commentNode = (comment: FakeComment) => ({
     id: comment.id,
@@ -1435,6 +1532,44 @@ function startFakeLinearApi(): FakeLinearApi {
   const server = Bun.serve({
     port: 0,
     fetch: async (request) => {
+      if (new URL(request.url).pathname === "/oauth/token") {
+        if (mintsFail) {
+          return Response.json({ error: "server_error" }, { status: 500 });
+        }
+        const form = new URLSearchParams(await request.text());
+        if (
+          form.get("grant_type") !== "client_credentials" ||
+          form.get("client_secret") !== "emulate-client-secret"
+        ) {
+          return Response.json({ error: "invalid_client" }, { status: 401 });
+        }
+        const token = `minted-${mintedTokens.length + 1}`;
+        mintedTokens.push(token);
+        validTokens.add(token);
+        return Response.json({
+          access_token: token,
+          expires_in: 30 * 86_400,
+          token_type: "Bearer",
+        });
+      }
+      const authorization = request.headers.get("authorization") ?? "";
+      graphqlAuthHeaders.push(authorization);
+      if (
+        enforceTokens &&
+        !validTokens.has(authorization.replace(/^Bearer /, ""))
+      ) {
+        return Response.json(
+          {
+            errors: [
+              {
+                message: "Authentication required, not authenticated",
+                extensions: { type: "authentication error" },
+              },
+            ],
+          },
+          { status: 401 },
+        );
+      }
       const body = (await request.json()) as {
         query: string;
         variables?: Record<string, unknown>;
@@ -1462,6 +1597,18 @@ function startFakeLinearApi(): FakeLinearApi {
     removedReactionIds,
     unhandledOperations,
     url: `http://127.0.0.1:${server.port}/graphql`,
+    graphqlAuthHeaders,
+    mintedTokens,
+    oauthTokenUrl: `http://127.0.0.1:${server.port}/oauth/token`,
+    failMints(fail) {
+      mintsFail = fail;
+    },
+    requireMintedTokens() {
+      enforceTokens = true;
+    },
+    revokeTokens() {
+      validTokens.clear();
+    },
     setIssueDelegate(userId) {
       issueDelegateId = userId;
     },
@@ -1493,6 +1640,11 @@ function startFakeLinearApi(): FakeLinearApi {
       issueDelegateId = null;
       issueStateId = "st-todo";
       idCounter = 0;
+      graphqlAuthHeaders.length = 0;
+      mintedTokens.length = 0;
+      validTokens.clear();
+      enforceTokens = false;
+      mintsFail = false;
     },
   };
 }

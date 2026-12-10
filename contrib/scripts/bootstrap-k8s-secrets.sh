@@ -27,9 +27,13 @@ Optional repo-cache GitHub token:
                                Updated on every run when set, so it rotates.
 
 Optional Linear bot bootstrap (consumed when linearbot.enabled=true):
-  LINEAR_ACCESS_TOKEN          actor=app OAuth token from the Linear agent
-                               install; required together with the webhook
-                               secret (partial config fails fast)
+  LINEAR_CLIENT_ID             actor=app OAuth client; linearbot mints its own
+  LINEAR_CLIENT_SECRET         client_credentials token and replaces it when it
+                               expires (recommended). Set both or neither.
+  LINEAR_ACCESS_TOKEN          finished actor=app OAuth token (alternative to
+                               the client; stops working when it expires).
+                               Linear auth is required together with the
+                               webhook secret (partial config fails fast)
   LINEARBOT_WEBHOOK_SECRET     signing secret from the linearbot webhook's
                                settings page (distinct from the linear_webhook
                                workflow's LINEAR_WEBHOOK_SECRET — separate
@@ -145,8 +149,19 @@ require_cmd openssl
 # Linear config is optional but must be complete: a token without the webhook
 # secret (or vice versa) deploys a linearbot that boots and then rejects every
 # delivery, which reads as silence.
-if [[ -n "${LINEAR_ACCESS_TOKEN:-}" || -n "${LINEARBOT_WEBHOOK_SECRET:-}" ]]; then
-  require_env LINEAR_ACCESS_TOKEN
+if [[ -n "${LINEAR_CLIENT_ID:-}" || -n "${LINEAR_CLIENT_SECRET:-}" ]]; then
+  require_env LINEAR_CLIENT_ID
+  require_env LINEAR_CLIENT_SECRET
+fi
+LINEAR_AUTH_SET=0
+if [[ -n "${LINEAR_CLIENT_ID:-}" || -n "${LINEAR_ACCESS_TOKEN:-}" ]]; then
+  LINEAR_AUTH_SET=1
+fi
+if [[ "$LINEAR_AUTH_SET" == 1 || -n "${LINEARBOT_WEBHOOK_SECRET:-}" ]]; then
+  if [[ "$LINEAR_AUTH_SET" != 1 ]]; then
+    echo "FATAL: Linear auth is required: set LINEAR_CLIENT_ID and LINEAR_CLIENT_SECRET, or LINEAR_ACCESS_TOKEN" >&2
+    exit 1
+  fi
   require_env LINEARBOT_WEBHOOK_SECRET
 fi
 
@@ -262,10 +277,20 @@ if secret_exists centaur-infra-env; then
   if ! secret_key_present CENTAUR_JWT_SIGNING_SECRET; then
     patch_data+=("\"CENTAUR_JWT_SIGNING_SECRET\":\"$(printf '%s%s' "$(rand_hex)" "$(rand_hex)" | base64 | tr -d '\n')\"")
   fi
-  # Linear bot credentials. Set whenever present so the OAuth token can be
-  # rotated; the api-rs bearer is generated once and kept stable.
-  if [[ -n "${LINEAR_ACCESS_TOKEN:-}" ]]; then
-    patch_data+=("\"LINEAR_ACCESS_TOKEN\":\"$(printf '%s' "$LINEAR_ACCESS_TOKEN" | base64 | tr -d '\n')\"")
+  # Linear bot credentials. Set whenever present so they can be rotated; the
+  # api-rs bearer is generated once and kept stable.
+  if [[ "$LINEAR_AUTH_SET" == 1 ]]; then
+    if [[ -n "${LINEAR_CLIENT_ID:-}" ]]; then
+      patch_data+=("\"LINEAR_CLIENT_ID\":\"$(printf '%s' "$LINEAR_CLIENT_ID" | base64 | tr -d '\n')\"")
+      patch_data+=("\"LINEAR_CLIENT_SECRET\":\"$(printf '%s' "$LINEAR_CLIENT_SECRET" | base64 | tr -d '\n')\"")
+    else
+      # Token-only config: drop a client left by an earlier run, or linearbot
+      # would keep preferring it over the token supplied now.
+      patch_data+=("\"LINEAR_CLIENT_ID\":null" "\"LINEAR_CLIENT_SECRET\":null")
+    fi
+    if [[ -n "${LINEAR_ACCESS_TOKEN:-}" ]]; then
+      patch_data+=("\"LINEAR_ACCESS_TOKEN\":\"$(printf '%s' "$LINEAR_ACCESS_TOKEN" | base64 | tr -d '\n')\"")
+    fi
     patch_data+=("\"LINEARBOT_WEBHOOK_SECRET\":\"$(printf '%s' "$LINEARBOT_WEBHOOK_SECRET" | base64 | tr -d '\n')\"")
     if [[ -n "${LINEARBOT_API_KEY:-}" ]]; then
       patch_data+=("\"LINEARBOT_API_KEY\":\"$(printf '%s' "$LINEARBOT_API_KEY" | base64 | tr -d '\n')\"")
@@ -339,8 +364,14 @@ else
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     secret_args+=(--from-literal=GITHUB_TOKEN="$GITHUB_TOKEN")
   fi
-  if [[ -n "${LINEAR_ACCESS_TOKEN:-}" ]]; then
-    secret_args+=(--from-literal=LINEAR_ACCESS_TOKEN="$LINEAR_ACCESS_TOKEN")
+  if [[ "$LINEAR_AUTH_SET" == 1 ]]; then
+    if [[ -n "${LINEAR_CLIENT_ID:-}" ]]; then
+      secret_args+=(--from-literal=LINEAR_CLIENT_ID="$LINEAR_CLIENT_ID")
+      secret_args+=(--from-literal=LINEAR_CLIENT_SECRET="$LINEAR_CLIENT_SECRET")
+    fi
+    if [[ -n "${LINEAR_ACCESS_TOKEN:-}" ]]; then
+      secret_args+=(--from-literal=LINEAR_ACCESS_TOKEN="$LINEAR_ACCESS_TOKEN")
+    fi
     secret_args+=(--from-literal=LINEARBOT_WEBHOOK_SECRET="$LINEARBOT_WEBHOOK_SECRET")
     secret_args+=(--from-literal=LINEARBOT_API_KEY="${LINEARBOT_API_KEY:-$(rand_hex)}")
   fi
