@@ -135,6 +135,53 @@ impl Fixture {
         .unwrap()
     }
 
+    async fn verified_slack_dm(&self) -> i64 {
+        use centaur_console_db::areas::surface_links::{
+            LinkOutcome, VerifiedSurfaceClaim, ensure_verified_surface_link,
+        };
+
+        let subject = format!("U{}", self.unique.to_uppercase());
+        let team = format!("T{}", self.unique.to_uppercase());
+        let principal = self.principal("slack_dm", Some(&team), self.admin).await;
+        sqlx::query("UPDATE principals SET slack_user_id = $1 WHERE id = $2")
+            .bind(&subject)
+            .bind(principal)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)
+             VALUES ($1, 'C000000001', 'general', 'U000000001', now(), now())",
+        )
+        .bind(&team)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO user_identities (user_id, provider, subject, email, email_verified, created_at, updated_at)
+             VALUES ($1, 'okta', $2, $3, true, now(), now())",
+        )
+        .bind(self.admin)
+        .bind(&self.unique)
+        .bind(&self.admin_email)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let claim = VerifiedSurfaceClaim {
+            provider: "slack",
+            subject: &subject,
+            team_id: &team,
+            email: &self.admin_email,
+        };
+        assert_eq!(
+            ensure_verified_surface_link(&self.pool, &claim, &[])
+                .await
+                .unwrap(),
+            LinkOutcome::Linked,
+        );
+        principal
+    }
+
     async fn proxy(&self, principal_id: i64) -> (i64, String) {
         let name = format!("{}-{}", self.name("sandbox"), unique());
         let id = sqlx::query_scalar(
@@ -1172,18 +1219,8 @@ async fn console_session_db_codemode_token_skips_proxy_lookup_and_rechecks_princ
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    let principal = fixture
-        .principal("slack_dm", Some("T-codemode-home"), fixture.admin)
-        .await;
-    sqlx::query(
-        "INSERT INTO slack_bot_channels \
-            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
-         VALUES ('T-codemode-home', $1, 'general', 'U-bot', now(), now())",
-    )
-    .bind(fixture.name("channel"))
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
+    let principal = fixture.verified_slack_dm().await;
+
     let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
         .with_console_db(fixture.pool.clone())
         .with_console_write_db(fixture.pool.clone())
@@ -1291,19 +1328,8 @@ async fn console_session_db_sandbox_admin_jwt_acts_as_console_user() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    let principal = fixture
-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
-        .await;
+    let principal = fixture.verified_slack_dm().await;
     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
-    sqlx::query(
-        "INSERT INTO slack_bot_channels \
-            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
-         VALUES ('T-console-home', $1, 'general', 'U-bot', now(), now())",
-    )
-    .bind(fixture.name("channel"))
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
 
     let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
         .with_console_db(fixture.pool.clone())
@@ -1621,19 +1647,8 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
-    let principal = fixture
-        .principal("slack_dm", Some("T-console-home"), fixture.admin)
-        .await;
+    let principal = fixture.verified_slack_dm().await;
     let (proxy_id, sandbox_name) = fixture.proxy(principal).await;
-    sqlx::query(
-        "INSERT INTO slack_bot_channels \
-            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
-         VALUES ('T-console-home', $1, 'general', 'U-bot', now(), now())",
-    )
-    .bind(fixture.name("channel"))
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
 
     let state = AppState::unready(ApiAuthConfig::testing("test-secret"))
         .with_console_db(fixture.pool.clone())
@@ -1713,6 +1728,26 @@ async fn console_session_db_sandbox_delegate_is_rechecked_live() {
     assert_eq!(
         json_body(response).await["error"]["details"]["reason"],
         "session_required"
+    );
+
+    sqlx::query("UPDATE proxies SET principal_id = $1 WHERE id = $2")
+        .bind(principal)
+        .bind(proxy_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send_console_roles(&app, &auth).await.status(),
+        StatusCode::OK
+    );
+    sqlx::query("DELETE FROM user_surface_links WHERE user_id = $1")
+        .bind(fixture.admin)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send_console_roles(&app, &auth).await.status(),
+        StatusCode::FORBIDDEN
     );
 }
 

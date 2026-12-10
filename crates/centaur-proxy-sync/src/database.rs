@@ -52,6 +52,7 @@ pub(crate) async fn load_proxy(
          FROM proxies p \
          LEFT JOIN principals pr ON pr.id = p.principal_id \
          LEFT JOIN users u ON u.id = pr.console_user_id \
+           AND (pr.kind <> 'slack_dm' OR u.id = linked_slack_console_user(pr.slack_user_id, pr.slack_team_id)) \
          WHERE p.bearer_token_hash = $1",
         fields = principal_fields("p.principal_id", ""),
     );
@@ -102,6 +103,7 @@ pub(crate) async fn load_principal_record(
         "SELECT {fields}, fb.id AS resolved_fallback_principal_id \
          FROM principals pr \
          LEFT JOIN users u ON u.id = pr.console_user_id \
+           AND (pr.kind <> 'slack_dm' OR u.id = linked_slack_console_user(pr.slack_user_id, pr.slack_team_id)) \
          LEFT JOIN principals fb ON fb.id = $2 \
          WHERE pr.id = $1",
         fields = principal_fields("pr.id", fallback_clause),

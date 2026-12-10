@@ -1116,6 +1116,7 @@ describe('session principal display name', () => {
           return Response.json({
             ok: true,
             user: {
+              id: 'U1',
               is_stranger: true,
               profile: { display_name: 'Grace Hopper' },
               team_id: 'TEXTERNAL'
@@ -1132,6 +1133,96 @@ describe('session principal display name', () => {
       }
     )
     expect(createBody(requests).metadata?.slack_team_id).toBe('TEXTERNAL')
+  })
+
+  test('uses the email from users.info when the custom profile lookup fails', async () => {
+    const { fetchFn, requests } = fakeApi()
+    await withSlackStub(
+      url => {
+        if (url.includes('users.profile.get')) throw new Error('profile unavailable')
+        return Response.json({ ok: true, user: {
+          id: 'U1', team_id: 'T1', profile: { email: 'actor@example.com' }
+        } })
+      },
+      async () => {
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'T1' },
+          forwardInput(apiMessage('hi', { threadId: 'slack:D9:1700000000.000100' }))
+        )
+      }
+    )
+    expect(createBody(requests).metadata?.slack_user_email).toBe('actor@example.com')
+    const execute = requests.find(request => request.url.endsWith('/execute'))
+    expect((execute?.body as { metadata: JsonObject }).metadata.slack_user_email).toBe('actor@example.com')
+  })
+
+  test.each([
+    { deleted: true },
+    { is_bot: true },
+    { is_app_user: true },
+    { is_restricted: true },
+    { is_ultra_restricted: true },
+    { team_id: 'T2' },
+    { id: 'U2' },
+    { profile: {} }
+  ])('does not attest email for users.info override %j', async override => {
+    const { fetchFn, requests } = fakeApi()
+    await withSlackStub(
+      url => url.includes('users.info')
+        ? Response.json({ ok: true, user: {
+            id: 'U1', team_id: 'T1', profile: { email: 'actor@example.com' }, ...override
+          } })
+        : Response.json({ ok: true, profile: {
+            id: 'U1', team_id: 'T1', deleted: false, is_restricted: false, email: 'other@example.com'
+          } }),
+      async () => {
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'T1' },
+          forwardInput(apiMessage('hi'))
+        )
+      }
+    )
+    expect(createBody(requests).metadata?.slack_user_email).toBeUndefined()
+  })
+
+  test('refreshes Slack authorization evidence independently of the GitHub handle', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const now = Date.now
+    let elapsed = 0
+    let infoCalls = 0
+    let profileCalls = 0
+    Date.now = () => now() + elapsed
+    try {
+      await withSlackStub(
+        url => {
+          if (url.includes('users.info')) {
+            infoCalls++
+            return Response.json({ ok: true, user: {
+              id: 'U1', team_id: 'T1', deleted: elapsed > 0, profile: { email: 'actor@example.com' }
+            } })
+          }
+          if (url.includes('users.profile.get')) profileCalls++
+          return Response.json({ ok: true, profile: {
+            fields: { X123: { label: 'GitHub', value: 'test-actor' } }
+          } })
+        },
+        async () => {
+          const options = { ...slackOptions(fetchFn), slackHomeTeamId: 'T1' }
+          await forwardToSessionApi(options, forwardInput(apiMessage('first')))
+          elapsed = 6 * 60 * 1000
+          await forwardToSessionApi(options, forwardInput(apiMessage('second')))
+        }
+      )
+    } finally {
+      Date.now = now
+    }
+    const turns = requests.filter(request => request.url.endsWith('/execute'))
+      .map(request => (request.body as { metadata: JsonObject }).metadata)
+    expect(turns[0]?.slack_user_email).toBe('actor@example.com')
+    expect(turns[1]?.slack_user_email).toBeUndefined()
+    expect(turns[1]?.github_handle).toBe('@test-actor')
+    expect(infoCalls).toBe(2)
+    expect(profileCalls).toBe(1)
   })
 
   test('falls back to no name when the channel lookup fails', async () => {

@@ -866,13 +866,11 @@ pub(crate) async fn slack_policy(
     user_id: i64,
 ) -> Result<SlackPolicy> {
     let mut candidates: Vec<(String, String)> = Vec::new();
-    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' ORDER BY id ASC",
-    )
-    .bind(user_id)
-    .fetch_all(&mut *connection)
-    .await?;
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT subject, team_id FROM slack_user_identities WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_all(&mut *connection)
+            .await?;
     for (subject, team_id) in rows {
         candidates.push((subject, team_id.unwrap_or_default()));
     }
@@ -3212,6 +3210,7 @@ pub async fn save_personal_ssh_key(
         _ => None,
     };
     let mut tx = begin_write(pool).await?;
+    lock_personal_ssh_owner(&mut tx, owner_id).await?;
     let existing: Option<(i64, String, String)> = sqlx::query_as(
         "SELECT id, name, public_key FROM ssh_key_secrets WHERE owner_id = $1 FOR UPDATE",
     )
@@ -3315,6 +3314,7 @@ pub async fn save_personal_ssh_key(
 /// Removes the key, its source, and every grant of it.
 pub async fn delete_personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<()> {
     let mut tx = begin_write(pool).await?;
+    lock_personal_ssh_owner(&mut tx, owner_id).await?;
     let ids: Vec<i64> =
         sqlx::query_scalar("SELECT id FROM ssh_key_secrets WHERE owner_id = $1 FOR UPDATE")
             .bind(owner_id)
@@ -3341,12 +3341,30 @@ pub async fn delete_personal_ssh_key(pool: &PgPool, owner_id: i64) -> Result<()>
 /// Grants the caller's key to every principal that verifiably is the caller.
 pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Result<usize> {
     let mut tx = begin_write(pool).await?;
+    lock_personal_ssh_owner(&mut tx, user_id).await?;
+    let granted = apply_personal_ssh_key_grants_in_tx(&mut tx, user_id).await?;
+    tx.commit().await?;
+    Ok(granted)
+}
+
+pub(super) async fn lock_personal_ssh_owner(conn: &mut PgConnection, user_id: i64) -> Result<()> {
+    sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn apply_personal_ssh_key_grants_in_tx(
+    conn: &mut PgConnection,
+    user_id: i64,
+) -> Result<usize> {
     let key_id: Option<i64> = sqlx::query_scalar(
         "SELECT k.id FROM ssh_key_secrets k JOIN users u ON u.id = k.owner_id \
-         WHERE k.owner_id = $1 AND u.status = 'active' FOR UPDATE",
+         WHERE k.owner_id = $1 AND u.status = 'active' FOR UPDATE OF k",
     )
     .bind(user_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(key_id) = key_id else {
         return Ok(0);
@@ -3354,82 +3372,58 @@ pub async fn apply_personal_ssh_key_grants(pool: &PgPool, user_id: i64) -> Resul
     // `owned_principals`: one OR relation over the caller's Console principal
     // and the Slack DM that provably is the caller.
     let principal_ids: Vec<i64> =
-        if let Some((subject, team_id)) = unambiguous_slack_identity(&mut tx, user_id).await? {
+        if let Some((subject, team_id)) = unambiguous_slack_identity(conn, user_id).await? {
             sqlx::query_scalar(
                 "SELECT id FROM principals WHERE \
                  (kind = 'console_user' AND console_user_id = $1) OR \
-                 (kind = 'slack_dm' AND slack_user_id = $2 AND slack_team_id = $3)",
+                 (kind = 'slack_dm' AND slack_user_id = $2 AND slack_team_id = $3 \
+                  AND (console_user_id IS NULL OR console_user_id = $1)) \
+                 ORDER BY id",
             )
             .bind(user_id)
             .bind(&subject)
             .bind(&team_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await?
         } else {
             sqlx::query_scalar(
                 "SELECT id FROM principals WHERE kind = 'console_user' AND console_user_id = $1",
             )
             .bind(user_id)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut *conn)
             .await?
         };
     let mut granted = 0;
     for principal_id in principal_ids {
         let inserted = sqlx::query(
-            "INSERT INTO grants (principal_id, ssh_key_secret_id, priority, created_by_id, \
-                 created_at, updated_at) \
-             SELECT $1, $2, $3, $4, now(), now() \
-             WHERE NOT EXISTS (SELECT 1 FROM grants WHERE principal_id = $1 AND ssh_key_secret_id = $2) \
+            "INSERT INTO grants (principal_id, ssh_key_secret_id, priority, created_by_id,
+                 created_at, updated_at)
+             SELECT $1, $2, $3, $4, now(), now()
+             WHERE NOT EXISTS (SELECT 1 FROM grants WHERE principal_id = $1 AND ssh_key_secret_id = $2)
              ON CONFLICT DO NOTHING",
         )
         .bind(principal_id)
         .bind(key_id)
         .bind(DEFAULT_DIRECT_PRIORITY)
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
-        if inserted.rows_affected() > 0 {
-            granted += 1;
-        }
+        granted += usize::from(inserted.rows_affected() != 0);
     }
-    tx.commit().await?;
     Ok(granted)
 }
 
-/// `UserIdentity.unambiguous_slack_identity`: the user's one verified Slack
-/// identity, when it looks like a Slack user/team pair.
 async fn unambiguous_slack_identity(
-    executor: &mut PgConnection,
+    conn: &mut PgConnection,
     user_id: i64,
 ) -> Result<Option<(String, String)>> {
-    let pairs: Vec<(String, String)> = sqlx::query_as(
-        "SELECT DISTINCT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' \
-           AND subject <> '' AND team_id IS NOT NULL AND team_id <> '' \
-         ORDER BY subject, team_id",
+    Ok(sqlx::query_as(
+        "SELECT subject, team_id FROM unambiguous_slack_user_identities
+         WHERE user_id = $1 AND subject <> 'USLACK'",
     )
     .bind(user_id)
-    .fetch_all(&mut *executor)
-    .await?;
-    if pairs.len() != 1 {
-        return Ok(None);
-    }
-    let (subject, team_id) = pairs.into_iter().next().unwrap_or_default();
-    if !slack_id(&subject, "UW") || !slack_id(&team_id, "TE") {
-        return Ok(None);
-    }
-    Ok(Some((subject, team_id)))
-}
-
-/// The user-id and team-id formats.
-fn slack_id(value: &str, prefixes: &str) -> bool {
-    let mut characters = value.chars();
-    let Some(first) = characters.next() else {
-        return false;
-    };
-    prefixes.contains(first)
-        && value.len() >= 9
-        && characters.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 // ---------------------------------------------------------------------------

@@ -757,72 +757,21 @@ async fn seed_user_mcp_role(tx: &mut PgConnection, user_id: i64, principal_id: i
     Ok(())
 }
 
-/// The `(subject, team_id)` pair of one Slack identity.
-#[derive(Clone, Debug, FromRow)]
-struct SlackIdentityRow {
-    subject: Option<String>,
-    team_id: Option<String>,
-}
-
 async fn unambiguous_slack_identity(
     tx: &mut PgConnection,
     user_id: i64,
 ) -> Result<(Option<String>, Option<String>)> {
-    let rows: Vec<SlackIdentityRow> = sqlx::query_as(
-        "SELECT subject, team_id FROM user_identities \
-         WHERE user_id = $1 AND provider = 'slack' ORDER BY id",
+    Ok(sqlx::query_as(
+        "SELECT subject, team_id FROM unambiguous_slack_user_identities WHERE user_id = $1",
     )
     .bind(user_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    let mut pairs: Vec<(String, String)> = rows
-        .into_iter()
-        .filter_map(|row| {
-            let subject = row
-                .subject
-                .map(|value| value.trim().to_owned())
-                .filter(|v| !v.is_empty())?;
-            let team_id = row
-                .team_id
-                .map(|value| value.trim().to_owned())
-                .filter(|v| !v.is_empty())?;
-            Some((subject, team_id))
-        })
-        .collect();
-    pairs.sort();
-    pairs.dedup();
-    let [(subject, team_id)] = pairs.as_slice() else {
-        return Ok((None, None));
-    };
-    if !slack_user_id(subject) || !slack_team_id(team_id) {
-        return Ok((None, None));
-    }
-    Ok((Some(subject.clone()), Some(team_id.clone())))
-}
-
-fn slack_user_id(value: &str) -> bool {
-    if value == "USLACK" {
-        return true;
-    }
-    let bytes = value.as_bytes();
-    matches!(bytes.first(), Some(b'U' | b'W'))
-        && bytes.len() >= 9
-        && bytes[1..]
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
-}
-
-fn slack_team_id(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    matches!(bytes.first(), Some(b'T' | b'E'))
-        && bytes.len() >= 9
-        && bytes[1..]
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
+    .fetch_optional(&mut *tx)
+    .await?
+    .unwrap_or_default())
 }
 
 /// The email shape an SSO user's address is checked against.
-fn valid_console_email(email: &str) -> bool {
+pub(super) fn valid_console_email(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else {
         return false;
     };

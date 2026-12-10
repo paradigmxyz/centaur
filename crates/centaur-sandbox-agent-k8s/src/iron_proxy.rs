@@ -878,6 +878,7 @@ impl AgentSandboxBackend {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        refresh_config: bool,
     ) -> SandboxResult<()> {
         if self.config.iron_proxy.is_none() {
             return Ok(());
@@ -897,6 +898,10 @@ impl AgentSandboxBackend {
                 requester_principal_id,
                 labels,
             ) {
+                if refresh_config {
+                    self.wait_for_proxy_principal_applied(id, principal_id)
+                        .await;
+                }
                 return Ok(());
             }
 

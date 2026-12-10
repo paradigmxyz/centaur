@@ -27,8 +27,9 @@ use std::fmt;
 use axum::Router;
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use centaur_console_db::{
-    ConsoleProxy, ConsoleUser, ConsoleUserStatus, Principal, decode_oid, find_console_proxy,
-    find_console_user, find_principal, oid, slack_bot_home_team,
+    ConsoleProxy, ConsoleUser, ConsoleUserStatus, Principal,
+    areas::surface_links::slack_principal_link_is_current, decode_oid, find_console_proxy,
+    find_console_user, find_principal, oid,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -312,6 +313,13 @@ pub(crate) async fn sandbox_actor(
     let Some(user_id) = principal.console_user_id else {
         return Ok(None);
     };
+    let verified_slack_dm = principal.kind == "slack_dm"
+        && slack_principal_link_is_current(pool, principal.id, user_id)
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+    if principal.kind == "slack_dm" && !verified_slack_dm {
+        return Ok(None);
+    }
     let Some(user) = find_console_user(pool, user_id)
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?
@@ -319,17 +327,8 @@ pub(crate) async fn sandbox_actor(
     else {
         return Ok(None);
     };
-    let acting_admin = if context.claims.console_delegate && user.admin {
-        let home_team = match principal.slack_team_id.as_deref() {
-            Some(team_id) => slack_bot_home_team(pool, team_id)
-                .await
-                .map_err(|error| ApiError::Internal(error.to_string()))?,
-            None => false,
-        };
-        sandbox_admin_allowed(&principal, home_team, Some(&user))
-    } else {
-        false
-    };
+    let acting_admin = context.claims.console_delegate
+        && sandbox_admin_allowed(&principal, verified_slack_dm, Some(&user));
     Ok(Some((user, acting_admin)))
 }
 
@@ -348,21 +347,23 @@ async fn delegated_admin(
     else {
         return Ok(None);
     };
-    let home_team = match principal.slack_team_id.as_deref() {
-        Some(team_id) => slack_bot_home_team(pool, team_id)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?,
-        None => false,
+    let Some(user_id) = principal.console_user_id else {
+        return Ok(None);
     };
-    let user = match principal.console_user_id {
-        Some(user_id) => find_console_user(pool, user_id)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?,
-        None => None,
-    };
-    Ok(sandbox_admin_allowed(&principal, home_team, user.as_ref())
-        .then_some(user)
-        .flatten())
+    let verified_slack_dm = slack_principal_link_is_current(pool, principal.id, user_id)
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    if !verified_slack_dm {
+        return Ok(None);
+    }
+    let user = find_console_user(pool, user_id)
+        .await
+        .map_err(|error| ApiError::Internal(error.to_string()))?;
+    Ok(
+        sandbox_admin_allowed(&principal, verified_slack_dm, user.as_ref())
+            .then_some(user)
+            .flatten(),
+    )
 }
 
 /// HS256 signature, expiry, audience, and issuer checks.

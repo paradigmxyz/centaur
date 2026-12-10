@@ -57,22 +57,10 @@ effective_grants AS (
         NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
             (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
             (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
-                SELECT 1 FROM user_identities ui
-                WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'
-                  AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$'
-                  AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
-                  AND NULLIF(trim(actor.slack_user_id), '') IS NOT NULL
-                  AND NULLIF(trim(actor.slack_team_id), '') IS NOT NULL
-                  AND lower(trim(ui.subject)) = lower(trim(actor.slack_user_id))
-                  AND lower(trim(ui.team_id)) = lower(trim(actor.slack_team_id))
-                  -- Identities missing a subject or team are ignored, as in
-                  -- Console; any other distinct pair makes the owner ambiguous.
-                  AND NOT EXISTS (
-                      SELECT 1 FROM user_identities other
-                      WHERE other.user_id = ui.user_id AND other.provider = 'slack'
-                        AND other.subject !~ '^\s*$' AND other.team_id !~ '^\s*$'
-                        AND (other.subject, other.team_id) IS DISTINCT FROM (ui.subject, ui.team_id)
-                  )
+                SELECT 1 FROM unambiguous_slack_user_identities ui
+                WHERE ui.user_id = bc.created_by_id
+                  AND lower(ui.subject) = lower(trim(actor.slack_user_id))
+                  AND lower(ui.team_id) = lower(trim(actor.slack_team_id))
             ))
         )
     )

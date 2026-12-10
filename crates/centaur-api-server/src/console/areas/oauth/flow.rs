@@ -557,6 +557,11 @@ async fn upsert_credential(
         .begin()
         .await
         .map_err(|error| UpsertFailure::Internal("begin", error.to_string()))?;
+    sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| UpsertFailure::Internal("lock_user", error.to_string()))?;
     if app.shared {
         lock_oauth_app_row(&mut tx, &app.slug)
             .await

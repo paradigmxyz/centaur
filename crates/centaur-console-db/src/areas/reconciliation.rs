@@ -228,33 +228,12 @@ async fn owner_slack_identity(
     conn: &mut PgConnection,
     user_id: i64,
 ) -> Result<Option<(String, String)>> {
-    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT subject, team_id FROM user_identities WHERE provider = 'slack' AND user_id = $1",
+    Ok(sqlx::query_as(
+        "SELECT lower(subject), lower(team_id) FROM unambiguous_slack_user_identities WHERE user_id = $1",
     )
     .bind(user_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for (subject, team_id) in rows {
-        let (Some(subject), Some(team_id)) = (subject, team_id) else {
-            continue;
-        };
-        if subject.trim().is_empty() || team_id.trim().is_empty() {
-            continue;
-        }
-        let pair = (subject, team_id);
-        if !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
-    if pairs.len() != 1 {
-        return Ok(None);
-    }
-    let (subject, team_id) = pairs.remove(0);
-    if !matches(SLACK_USER_ID, &subject) || !matches(SLACK_TEAM_ID, &team_id) {
-        return Ok(None);
-    }
-    Ok(Some((subject.to_lowercase(), team_id.to_lowercase())))
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 async fn owner_matches(
