@@ -682,16 +682,6 @@ async fn provision_principal_in_tx(
     };
 
     if newly_created {
-        // Assigning the default roles is a set-style insert, so it produces no
-        // per-record sync-config invalidation.
-        sqlx::query(
-            "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-             SELECT $1, id, now(), now() FROM roles WHERE assign_by_default = true \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(principal_id)
-        .execute(&mut *tx)
-        .await?;
         seed_user_mcp_role(&mut *tx, user.id, principal_id).await?;
     }
     // `Principal`'s after-commit hook reconciles matching OAuth credentials.

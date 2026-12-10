@@ -197,6 +197,35 @@ impl SystemPromptSource for ConsoleSystemPrompt {
             .map_err(|error| error.to_string())
     }
 
+    async fn role_profile(
+        &self,
+        principal_id: &str,
+    ) -> Result<Option<centaur_session_runtime::RoleRunProfile>, String> {
+        let profile =
+            centaur_console_db::areas::role_profiles::session_role_profile(&self.0, principal_id)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        if profile.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(centaur_session_runtime::RoleRunProfile {
+            role_id: profile.role_id,
+            role_name: profile.role_name,
+            harness: profile.harness,
+            model: profile.model,
+            reasoning_effort: profile.reasoning_effort,
+            repos: profile.repos,
+            skills: profile
+                .skills
+                .into_iter()
+                .map(|skill| PromptSkill {
+                    name: skill.name,
+                    description: skill.description,
+                })
+                .collect(),
+        }))
+    }
+
     async fn prompt_skills(&self, principal_id: &str) -> Result<Vec<PromptSkill>, String> {
         // The sandbox skill API refuses a principal it cannot decode.
         let Some(principal_id) = centaur_console_db::decode_oid("prn", principal_id) else {

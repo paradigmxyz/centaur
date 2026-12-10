@@ -116,33 +116,6 @@ pub async fn has_membership(pool: &PgPool, user_id: i64) -> crate::Result<bool> 
     )
 }
 
-const VISIBLE_ROLES: &str = "($1::bigint IS NULL OR EXISTS (\
-    SELECT 1 FROM team_members m WHERE m.team_id = roles.team_id AND m.user_id = $1\
-))";
-
-pub async fn role_is_visible<'e>(
-    executor: impl PgExecutor<'e>,
-    role_id: i64,
-    viewer_id: Option<i64>,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT EXISTS (SELECT 1 FROM roles WHERE {VISIBLE_ROLES} AND id = $2)"
-    )))
-    .bind(viewer_id)
-    .bind(role_id)
-    .fetch_one(executor)
-    .await?)
-}
-
-pub(crate) async fn resolve_team(conn: &mut PgConnection, oid: &str) -> Result<i64> {
-    let id = Team::decode_oid(oid.trim());
-    sqlx::query_scalar("SELECT id FROM teams WHERE id = $1 FOR KEY SHARE")
-        .bind(id)
-        .fetch_optional(conn)
-        .await?
-        .ok_or_else(|| validation("team_id", "does not identify an existing team"))
-}
-
 const TEAMS: &str = "\
     SELECT t.id, t.slug, t.name, t.description, t.created_at, t.updated_at, \
            (SELECT count(*) FROM team_members tm WHERE tm.team_id = t.id) AS member_count, \
@@ -189,13 +162,15 @@ pub async fn show_team(pool: &PgPool, id: i64, viewer_id: Option<i64>) -> Result
     .fetch_all(&mut *tx)
     .await?;
     let roles: Vec<TeamRole> = sqlx::query_as(
-        "SELECT r.id, r.name, NULL::text AS description, NULL::text AS harness, NULL::text AS model, \
-                NULL::text AS reasoning_effort, 0::bigint AS skill_count, \
-                (SELECT count(*) FROM principal_roles pr WHERE pr.role_id = r.id) AS binding_count \
-         FROM roles r \
+        "SELECT r.id, r.name, rs.description, rs.harness, rs.model, rs.reasoning_effort, \
+                (SELECT count(*) FROM role_skills s WHERE s.role_id = r.id) AS skill_count, \
+                (SELECT count(*) FROM principal_roles pr JOIN principals p ON p.id = pr.principal_id \
+                 WHERE pr.role_id = r.id AND p.kind = ANY($2)) AS binding_count \
+         FROM roles r LEFT JOIN role_settings rs ON rs.role_id = r.id \
          WHERE r.team_id = $1 ORDER BY r.name NULLS LAST, r.id",
     )
     .bind(id)
+    .bind(super::role_profiles::SURFACE_KINDS)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -238,8 +213,8 @@ fn team_write_error(error: sqlx::Error) -> PrincipalError {
         .as_database_error()
         .and_then(|error| error.constraint())
     {
-        Some("idx_teams_slug") => validation("slug", "has already been taken"),
-        Some("idx_teams_lower_name") => validation("name", "has already been taken"),
+        Some("teams_slug_key") => validation("slug", "has already been taken"),
+        Some("idx_teams_normalized_name") => validation("name", "has already been taken"),
         Some("roles_team_id_fkey") => {
             validation("base", "reassign or delete this team's roles first")
         }
@@ -393,8 +368,8 @@ pub async fn add_member(
     .ok_or_else(|| validation("email", "is not an active Console user"))?;
 
     let added_at = sqlx::query_scalar(
-        "INSERT INTO team_members (team_id, user_id, added_by_id, created_at) \
-         VALUES ($1, $2, $3, $4) \
+        "INSERT INTO team_members (team_id, user_id, created_by_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $4) \
          ON CONFLICT (team_id, user_id) DO UPDATE SET user_id = EXCLUDED.user_id \
          RETURNING created_at",
     )

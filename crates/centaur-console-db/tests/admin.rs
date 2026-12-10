@@ -484,8 +484,8 @@ async fn the_users_list_carries_each_users_teams() {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO team_members (team_id, user_id, created_at) \
-             VALUES ($1, $2, now())",
+            "INSERT INTO team_members (team_id, user_id, created_at, updated_at) \
+             VALUES ($1, $2, now(), now())",
         )
         .bind(id)
         .bind(member)

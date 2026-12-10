@@ -58,7 +58,7 @@ pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option
                         SELECT permissions.channel_id \
                         FROM slack_channel_permissions permissions \
                         WHERE permissions.principal_id = pr.id \
-                           OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = pr.id) \
+                           OR permissions.role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = pr.id) \
                         GROUP BY permissions.channel_id \
                         HAVING bool_or(permissions.history_enabled) \
                     ) effective \

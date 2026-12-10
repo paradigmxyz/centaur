@@ -74,7 +74,7 @@ function PrincipalNew() {
                 control={form.control}
                 name="foreign_id"
                 label="Foreign ID"
-                placeholder="slack-channel-T123-C456"
+                placeholder="slack-channel-c456"
                 hint="Optional. A stable, URL-safe handle for the service identity."
               />
               <TextField control={form.control} name="name" label="Display name" />

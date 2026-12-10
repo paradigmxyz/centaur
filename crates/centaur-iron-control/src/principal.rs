@@ -219,29 +219,20 @@ pub fn derive_principal_with_slack_team(
         return Ok(slack_user_principal(user, team, display_name));
     }
 
-    // Channel principals must never be scoped by the message-derived metadata
-    // team: in Slack Connect shared channels that team can identify an external
-    // requester's workspace, which would fork a separate principal from the
-    // host channel's. Thread-key team ids remain part of the established
-    // channel identity format.
-    let team_id = thread_team_id;
-    let scope = team_id
-        .map(|team| format!("{}-", slugify(team)))
-        .unwrap_or_default();
-    let team_suffix = team_id
-        .map(|team| format!(" (team {team})"))
-        .unwrap_or_default();
-
+    // Channel principals are keyed strictly on the Slack channel id: Slack
+    // channel ids are globally unique across workspaces (including Slack
+    // Connect shared channels), so omitting any workspace prefix guarantees
+    // one canonical principal per channel.
     if let Some(conversation_id) = conversation_id {
         return Ok(PrincipalRef {
-            foreign_id: format!("slack-channel-{scope}{}", slugify(conversation_id)),
+            foreign_id: format!("slack-channel-{}", slugify(conversation_id)),
             name: display_name
                 .map(|name| format!("Slack Channel #{name}"))
-                .unwrap_or_else(|| format!("Slack Channel {conversation_id}{team_suffix}")),
+                .unwrap_or_else(|| format!("Slack Channel {conversation_id}")),
             kind: Some(SLACK_CHANNEL_KIND.to_owned()),
             slack_user_id: None,
             slack_channel_id: Some(conversation_id.to_owned()),
-            slack_team_id: team_id.map(ToOwned::to_owned),
+            slack_team_id: thread_team_id.map(ToOwned::to_owned),
             labels: BTreeMap::new(),
         });
     }
@@ -541,10 +532,10 @@ mod tests {
     }
 
     #[test]
-    fn team_id_is_folded_into_the_channel_key() {
+    fn channel_key_is_canonical_even_with_team_id() {
         let principal = derive_principal("slack:T123:C456:1780000000.0001", Some("U1"), None);
-        assert_eq!(principal.foreign_id, "slack-channel-t123-c456");
-        assert_eq!(principal.name, "Slack Channel C456 (team T123)");
+        assert_eq!(principal.foreign_id, "slack-channel-c456");
+        assert_eq!(principal.name, "Slack Channel C456");
         assert_eq!(principal.slack_team_id.as_deref(), Some("T123"));
         assert_eq!(principal.slack_channel_id.as_deref(), Some("C456"));
     }
@@ -628,7 +619,7 @@ mod tests {
     fn conversation_name_overrides_the_channel_display_name_but_not_the_key() {
         let principal = derive_principal("slack:T123:C456:ts", Some("U1"), Some("eng-oncall"));
         // Key stays derived from ids so renames never split the principal.
-        assert_eq!(principal.foreign_id, "slack-channel-t123-c456");
+        assert_eq!(principal.foreign_id, "slack-channel-c456");
         assert_eq!(principal.name, "Slack Channel #eng-oncall");
     }
 

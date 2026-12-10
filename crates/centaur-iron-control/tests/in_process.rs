@@ -386,11 +386,7 @@ async fn preapproved_session_rejects_a_missing_principal_without_writing() {
         return;
     };
     let (registrar, _, [team, user, channel]) = registrar(&pool).await;
-    let foreign_id = format!(
-        "slack-channel-{}-{}",
-        team.to_lowercase(),
-        channel.to_lowercase()
-    );
+    let foreign_id = format!("slack-channel-{}", channel.to_lowercase());
 
     let error = registrar
         .resolve_session(

@@ -139,7 +139,8 @@ function DefaultsForm() {
 
         <FormSection title="Default Roles">
           <p className="mb-4 text-sm text-muted-foreground">
-            New principals with no preassigned roles receive the selected roles. Existing principals are unchanged.
+            Every principal inherits the selected roles dynamically while they remain checked. Unselecting a role
+            stops it from applying to principals that do not hold it explicitly.
           </p>
           {settings.roles.some((role) => !role.team_id) ? (
             <Controller

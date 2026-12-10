@@ -67,7 +67,7 @@ pub async fn slack_channels(
         "SELECT channel_id, bool_or(upload_enabled) AS upload, bool_or(download_enabled) AS download, bool_or(history_enabled) AS history \
          FROM slack_channel_permissions \
          WHERE principal_id = $1 \
-            OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1) \
+            OR role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = $1) \
             OR ($2::bigint IS NOT NULL AND ( \
                 principal_id = $2 \
                 OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2) \

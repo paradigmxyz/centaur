@@ -30,9 +30,13 @@ const columns: Column<Role>[] = [
           </Link>
           {role.assign_by_default && <Badge variant="secondary">Default</Badge>}
         </div>
-        <div className="mt-0.5 font-mono text-xs text-muted-foreground">
-          {role.foreign_id ? `${truncateMiddle(role.foreign_id)} · ${role.id}` : role.id}
-        </div>
+        {role.description ? (
+          <div className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">{role.description}</div>
+        ) : (
+          <div className="mt-0.5 font-mono text-xs text-muted-foreground">
+            {role.foreign_id ? `${truncateMiddle(role.foreign_id)} · ${role.id}` : role.id}
+          </div>
+        )}
       </div>
     ),
   },
@@ -40,6 +44,15 @@ const columns: Column<Role>[] = [
     id: "team",
     header: "Team",
     cell: (role) => (role.team ? <TeamBadge team={role.team} /> : <span className="text-muted-foreground">—</span>),
+  },
+  {
+    id: "defaults",
+    header: "Defaults",
+    className: "font-mono text-xs text-muted-foreground whitespace-nowrap",
+    cell: (role) => {
+      const parts = [role.harness, role.model, role.reasoning_effort].filter(Boolean);
+      return parts.length > 0 ? parts.join(" · ") : "—";
+    },
   },
   {
     id: "labels",

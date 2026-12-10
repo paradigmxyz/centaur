@@ -2529,7 +2529,7 @@ async fn team_console_request(
 }
 
 #[tokio::test]
-async fn teams_and_role_ownership_scopes_reads_and_require_admin_for_writes() {
+async fn teams_and_role_profiles_scope_reads_and_require_admin_for_writes() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
@@ -2617,6 +2617,14 @@ async fn teams_and_role_ownership_scopes_reads_and_require_admin_for_writes() {
     let role_id = role["data"]["id"].as_str().unwrap();
     let role_path = format!("/roles/{role_id}");
     let other_role_path = format!("/roles/{}", other_role["data"]["id"].as_str().unwrap());
+    let skill_path = format!("{role_path}/skills");
+    let skill = call(
+        &admin, Method::POST, &skill_path,
+        json!({ "name": fixture.name("skill"), "description": "Instructions for the team.", "instructions": "Check the release notes." }),
+        StatusCode::CREATED,
+    ).await;
+    let skill_id = skill["data"]["id"].as_str().unwrap();
+    let skill_detail_path = format!("{skill_path}/{skill_id}");
     let grants_path = format!("{role_path}/grants");
 
     let member_teams = call(&member, Method::GET, "/teams", Value::Null, StatusCode::OK).await;
@@ -2631,7 +2639,7 @@ async fn teams_and_role_ownership_scopes_reads_and_require_admin_for_writes() {
     .await;
     assert_eq!(team["data"]["members"][0]["email"], member_email);
     assert_eq!(team["data"]["roles"][0]["id"], role_id);
-    assert_eq!(team["data"]["roles"][0]["skill_count"], 0);
+    assert_eq!(team["data"]["roles"][0]["skill_count"], 1);
 
     let roles = call(&member, Method::GET, "/roles", Value::Null, StatusCode::OK).await;
     assert_eq!(roles["data"].as_array().unwrap().len(), 1);
@@ -2645,22 +2653,29 @@ async fn teams_and_role_ownership_scopes_reads_and_require_admin_for_writes() {
     )
     .await;
     assert_eq!(role["data"]["team"]["id"], team_id);
-
-    call(
+    assert_eq!(role["data"]["bindings"], json!([]));
+    let skill = call(
         &member,
         Method::GET,
-        &grants_path,
+        &skill_detail_path,
         Value::Null,
         StatusCode::OK,
     )
     .await;
+    assert_eq!(skill["data"]["instructions"], "Check the release notes.");
+    for path in [&grants_path, &format!("{role_path}/history")] {
+        call(&member, Method::GET, path, Value::Null, StatusCode::OK).await;
+    }
 
     for (cookie, path) in [
         (&member, other_team_path),
         (&member, other_role_path.clone()),
         (&member, format!("{other_role_path}/grants")),
+        (&member, format!("{other_role_path}/history")),
+        (&member, format!("{other_role_path}/skills/{skill_id}")),
         (&outsider, team_path.clone()),
         (&outsider, role_path.clone()),
+        (&outsider, skill_detail_path.clone()),
     ] {
         call(
             cookie,
@@ -2673,6 +2688,7 @@ async fn teams_and_role_ownership_scopes_reads_and_require_admin_for_writes() {
     }
 
     let roster_entry_path = format!("{member_path}/{}", oid("usr", member_id));
+    let bindings_path = format!("{role_path}/bindings");
     for (method, path) in [
         (Method::POST, "/teams".to_owned()),
         (Method::PATCH, team_path.clone()),
@@ -2682,14 +2698,12 @@ async fn teams_and_role_ownership_scopes_reads_and_require_admin_for_writes() {
         (Method::POST, "/roles".to_owned()),
         (Method::PATCH, role_path.clone()),
         (Method::DELETE, role_path.clone()),
-        (
-            Method::PUT,
-            format!("{role_path}/slack_channel_permissions"),
-        ),
-        (
-            Method::DELETE,
-            format!("{role_path}/slack_channel_permissions/C123"),
-        ),
+        (Method::POST, skill_path),
+        (Method::POST, format!("{role_path}/skills/link")),
+        (Method::PATCH, skill_detail_path.clone()),
+        (Method::DELETE, skill_detail_path),
+        (Method::POST, bindings_path.clone()),
+        (Method::DELETE, format!("{bindings_path}/prn_invalid")),
         (Method::POST, "/grants".to_owned()),
         (Method::DELETE, "/grants/grnt_invalid".to_owned()),
         (Method::GET, "/secrets".to_owned()),

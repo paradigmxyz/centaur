@@ -17,6 +17,60 @@ const SECRETS_ROOT = sharedKeys.secrets().slice(0, 1);
 const PRINCIPALS_ROOT = ["principals"] as const;
 const TEAMS_ROOT = ["teams"] as const;
 
+export const ROLE_HARNESSES = [
+  { value: "nanocode", label: "Nanocode" },
+  { value: "claudecode", label: "Claude Code" },
+  { value: "codex", label: "Codex" },
+  { value: "amp", label: "Amp" },
+  { value: "hermes", label: "Hermes" },
+  { value: "pi", label: "Pi" },
+  { value: "omp", label: "OMP" },
+] as const;
+
+export const ROLE_REASONING_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+
+export interface RoleSkill {
+  id: string;
+  name: string;
+  description: string;
+  visibility: string;
+  archived: boolean;
+  owned: boolean;
+}
+
+export interface RoleOwnedSkill {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  lock_version: number;
+  updated_at: string;
+}
+
+export interface RoleSkillInput {
+  name: string;
+  description: string;
+  instructions: string;
+  lock_version?: number;
+}
+
+export interface RoleBinding {
+  principal_id: string;
+  foreign_id: string | null;
+  name: string | null;
+  kind: string;
+  slack_channel_id: string | null;
+  slack_channel_name: string | null;
+}
+
+export interface RoleRevision {
+  id: number;
+  action: string;
+  detail: Record<string, unknown>;
+  actor_email: string | null;
+  created_at: string;
+}
+
 export interface Role {
   id: string;
   team: TeamSummary | null;
@@ -25,8 +79,18 @@ export interface Role {
   labels: Record<string, string>;
   slack_channel_permissions: SlackChannelPermissionRow[];
   assign_by_default: boolean;
+  description: string | null;
+  harness: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+  repos: string[];
   created_at: string;
   updated_at: string;
+}
+
+export interface RoleDetail extends Role {
+  skills: RoleSkill[];
+  bindings: RoleBinding[];
 }
 
 export interface RoleGrant {
@@ -41,6 +105,11 @@ export interface RoleFormData {
   name?: string | null;
   labels?: Record<string, string>;
   team_id?: string | null;
+  description?: string | null;
+  harness?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+  repos?: string[];
 }
 
 const base = "/api/v1/console/roles";
@@ -60,7 +129,7 @@ export function useRoleList(page: number, enabled = true) {
 export function useRole(id: string) {
   return useSuspenseQuery({
     queryKey: roleKeys.detail(id),
-    queryFn: ({ signal }) => api.get<DataEnvelope<Role>>(`${base}/${id}`, undefined, signal),
+    queryFn: ({ signal }) => api.get<DataEnvelope<RoleDetail>>(`${base}/${id}`, undefined, signal),
     select: (body) => body.data,
   });
 }
@@ -71,6 +140,23 @@ export function useRoleGrants(id: string, page: number) {
     queryFn: ({ signal }) =>
       api.get<ListEnvelope<RoleGrant>>(`${base}/${id}/grants`, { limit: ROLE_PAGE_LIMIT, page }, signal),
     placeholderData: keepPreviousData,
+  });
+}
+
+export function useRoleSkill(roleId: string, skillId: string) {
+  return useSuspenseQuery({
+    queryKey: roleKeys.sub(roleId, "skills", { skillId }),
+    queryFn: ({ signal }) =>
+      api.get<DataEnvelope<RoleOwnedSkill>>(`${base}/${roleId}/skills/${skillId}`, undefined, signal),
+    select: (body) => body.data,
+  });
+}
+
+export function useRoleHistory(id: string) {
+  return useQuery({
+    queryKey: roleKeys.sub(id, "history"),
+    queryFn: ({ signal }) => api.get<DataEnvelope<RoleRevision[]>>(`${base}/${id}/history`, undefined, signal),
+    select: (body) => body.data,
   });
 }
 
@@ -85,7 +171,7 @@ export function useAssignableSecretCount(id: string, enabled = true) {
   });
 }
 
-/** Refreshes one role and sibling views that embed role data. */
+/** Refreshes one role, its history, and sibling views that embed role data. */
 function refreshRole(queryClient: QueryClient, id: string) {
   return Promise.all([
     queryClient.invalidateQueries({ queryKey: roleKeys.detail(id) }),
@@ -100,7 +186,7 @@ function refreshRoleGrants(queryClient: QueryClient, id: string) {
 }
 
 export async function createRole(queryClient: QueryClient, data: RoleFormData) {
-  const body = await api.post<DataEnvelope<Role>>(base, { data });
+  const body = await api.post<DataEnvelope<RoleDetail>>(base, { data });
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: roleKeys.lists() }),
     queryClient.invalidateQueries({ queryKey: TEAMS_ROOT }),
@@ -109,9 +195,19 @@ export async function createRole(queryClient: QueryClient, data: RoleFormData) {
 }
 
 export async function updateRole(queryClient: QueryClient, id: string, data: RoleFormData) {
-  const body = await api.patch<DataEnvelope<Role>>(`${base}/${id}`, { data });
+  const body = await api.patch<DataEnvelope<RoleDetail>>(`${base}/${id}`, { data });
   await refreshRole(queryClient, id);
   return body;
+}
+
+export async function deleteRole(queryClient: QueryClient, id: string) {
+  await api.delete(`${base}/${id}`);
+  queryClient.removeQueries({ queryKey: roleKeys.detail(id) });
+  await Promise.all([
+    queryClient.invalidateQueries({ queryKey: roleKeys.lists() }),
+    queryClient.invalidateQueries({ queryKey: PRINCIPALS_ROOT }),
+    queryClient.invalidateQueries({ queryKey: TEAMS_ROOT }),
+  ]);
 }
 
 export async function replaceRoleSlackPermissions(queryClient: QueryClient, id: string, rows: SlackChannelPermissionRow[]) {
@@ -132,4 +228,43 @@ export async function grantRoleSecret(queryClient: QueryClient, id: string, secr
 export async function revokeRoleGrant(queryClient: QueryClient, id: string, grantId: string) {
   await api.delete(`/api/v1/console/grants/${grantId}`);
   await refreshRoleGrants(queryClient, id);
+}
+
+export async function createRoleSkill(queryClient: QueryClient, roleId: string, input: RoleSkillInput) {
+  const body = await api.post<DataEnvelope<RoleOwnedSkill>>(`${base}/${roleId}/skills`, { data: input });
+  await refreshRole(queryClient, roleId);
+  return body.data;
+}
+
+export async function updateRoleSkill(queryClient: QueryClient, roleId: string, skillId: string, input: RoleSkillInput) {
+  const body = await api.patch<DataEnvelope<RoleOwnedSkill>>(`${base}/${roleId}/skills/${skillId}`, { data: input });
+  await refreshRole(queryClient, roleId);
+  return body.data;
+}
+
+export async function linkRoleSkill(queryClient: QueryClient, roleId: string, skillId: string) {
+  const body = await api.post<DataEnvelope<RoleDetail>>(`${base}/${roleId}/skills/link`, {
+    data: { skill_id: skillId },
+  });
+  await refreshRole(queryClient, roleId);
+  return body.data;
+}
+
+export async function removeRoleSkill(queryClient: QueryClient, roleId: string, skillId: string) {
+  await api.delete(`${base}/${roleId}/skills/${skillId}`);
+  await refreshRole(queryClient, roleId);
+}
+
+export async function addRoleBinding(
+  queryClient: QueryClient,
+  roleId: string,
+  target: { principal_id?: string; slack_channel_id?: string },
+) {
+  await api.post(`${base}/${roleId}/bindings`, { data: target });
+  await refreshRole(queryClient, roleId);
+}
+
+export async function removeRoleBinding(queryClient: QueryClient, roleId: string, principalId: string) {
+  await api.delete(`${base}/${roleId}/bindings/${principalId}`);
+  await refreshRole(queryClient, roleId);
 }

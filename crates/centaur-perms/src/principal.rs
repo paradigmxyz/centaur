@@ -10,7 +10,7 @@ use centaur_iron_control::{PrincipalDerivationError, PrincipalInput, derive_prin
 /// A value containing `:` is treated as a chat thread key and run through the
 /// canonical [`derive_principal`], so the resulting `foreign_id` matches exactly
 /// what api-rs writes at session start. Any other value is used verbatim as a
-/// principal `foreign_id` (e.g. `slack-channel-t1-c9`), so an operator can name
+/// principal `foreign_id` (e.g. `slack-channel-c9`), so an operator can name
 /// an already-registered principal directly.
 pub fn resolve_principal(
     principal: &str,
@@ -41,7 +41,7 @@ mod tests {
     #[test]
     fn thread_key_is_derived() {
         let id = resolve_principal("slack:T123:C456:1780000000.0001", Some("U1")).unwrap();
-        assert_eq!(id.foreign_id, "slack-channel-t123-c456");
+        assert_eq!(id.foreign_id, "slack-channel-c456");
     }
 
     #[test]

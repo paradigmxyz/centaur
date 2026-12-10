@@ -2,14 +2,14 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use sqlx::{PgConnection, PgPool};
+use sqlx::PgPool;
 use time::PrimitiveDateTime;
 
 use super::{
     PERMISSION_COLUMNS, PrincipalRow, ROLE_COLUMNS, Result, RoleRow, like_pattern,
     merge_permissions, role_summary,
 };
-use crate::areas::teams::{RoleTeamSummary, role_is_visible, team_summary};
+use crate::areas::teams::{RoleTeamSummary, team_summary};
 use crate::model::{self, ConsoleModel};
 
 /// A principal with the permissions and roles every payload needs.
@@ -59,14 +59,14 @@ pub async fn find_role_by_oid(pool: &PgPool, oid: &str) -> Result<RoleView> {
     let row = model::find_by_oid::<model::Role, RoleRow, _>(pool, oid)
         .await?
         .ok_or_else(model::Role::not_found)?;
-    role_view_for(&mut *pool.acquire().await?, row).await
+    role_view_for(pool, row).await
 }
 
 pub async fn find_role_by_foreign_id(pool: &PgPool, foreign_id: &str) -> Result<RoleView> {
     let row = model::find_by_foreign_id::<model::Role, RoleRow, _>(pool, foreign_id)
         .await?
         .ok_or_else(model::Role::not_found)?;
-    role_view_for(&mut *pool.acquire().await?, row).await
+    role_view_for(pool, row).await
 }
 
 pub async fn load_principal_view(pool: &PgPool, id: i64) -> Result<Option<PrincipalView>> {
@@ -80,26 +80,20 @@ pub async fn load_role_view(pool: &PgPool, id: i64) -> Result<Option<RoleView>> 
     let Some(row) = model::find_by_id::<model::Role, RoleRow, _>(pool, id).await? else {
         return Ok(None);
     };
-    role_view_for(&mut *pool.acquire().await?, row)
-        .await
-        .map(Some)
+    role_view_for(pool, row).await.map(Some)
 }
 
 async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<PrincipalView> {
     let direct_permissions = direct_permissions(pool, row.id).await?;
     let roles = principal_roles(pool, row.id).await?;
-    let role_permissions = if roles.is_empty() {
-        Vec::new()
-    } else {
-        let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
-        sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
-             WHERE role_id = ANY($1) ORDER BY id"
-        )))
-        .bind(&role_ids)
-        .fetch_all(pool)
-        .await?
-    };
+    let role_permissions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
+         WHERE role_id IN (SELECT role_id FROM effective_principal_roles WHERE principal_id = $1) \
+         ORDER BY id"
+    )))
+    .bind(row.id)
+    .fetch_all(pool)
+    .await?;
     Ok(PrincipalView {
         row,
         direct_permissions,
@@ -108,32 +102,15 @@ async fn principal_view_for(pool: &PgPool, row: PrincipalRow) -> Result<Principa
     })
 }
 
-/// Authorizes and loads a Console role from one consistent snapshot.
-pub async fn show_console_role(pool: &PgPool, id: i64, viewer_id: Option<i64>) -> Result<RoleView> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    if !role_is_visible(&mut *tx, id, viewer_id).await? {
-        return Err(model::Role::not_found().into());
-    }
-    let row = model::find_by_id::<model::Role, RoleRow, _>(&mut *tx, id)
-        .await?
-        .ok_or_else(model::Role::not_found)?;
-    let view = role_view_for(&mut tx, row).await?;
-    tx.commit().await?;
-    Ok(view)
-}
-
-async fn role_view_for(conn: &mut PgConnection, row: RoleRow) -> Result<RoleView> {
+async fn role_view_for(pool: &PgPool, row: RoleRow) -> Result<RoleView> {
     let permissions = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PERMISSION_COLUMNS} FROM slack_channel_permissions \
          WHERE role_id = $1 ORDER BY channel_id, id"
     )))
     .bind(row.id)
-    .fetch_all(&mut *conn)
+    .fetch_all(pool)
     .await?;
-    let team = team_summary(&mut *conn, row.team_id).await?;
+    let team = team_summary(pool, row.team_id).await?;
     Ok(RoleView {
         row,
         team,
@@ -176,7 +153,7 @@ pub fn labels_with_cache(row: &PrincipalRow) -> Value {
     Value::Object(labels)
 }
 
-fn permissions_payload(
+pub(crate) fn permissions_payload(
     rows: &[super::PermissionRow],
     merge: bool,
 ) -> Vec<super::PermissionPayload> {

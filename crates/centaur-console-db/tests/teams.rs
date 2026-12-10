@@ -3,16 +3,17 @@
 use centaur_console_db::{
     areas::{
         admin::replace_default_roles,
-        principals::{
-            ConsoleRoleWrite, PrincipalError, RoleWrite, create_console_role, show_console_role,
+        principals::PrincipalError,
+        role_profiles::{
+            ConsoleRoleWrite, create_console_role, role_is_visible, show_console_role,
             update_console_role,
         },
         teams::{
             TeamWrite, add_member, create_team, delete_team, has_membership, list_teams,
-            remove_member, role_is_visible, show_team, update_team,
+            remove_member, show_team, update_team,
         },
     },
-    model::{ConsoleModel, Team, User},
+    model::{ConsoleModel, Role, Team, User},
 };
 use serde_json::json;
 
@@ -141,17 +142,15 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
     let profile = create_console_role(
         &pool,
         &ConsoleRoleWrite {
-            role: RoleWrite {
-                name: Some(Some("Release".to_owned())),
-                ..RoleWrite::default()
-            },
+            name: Some(Some("Release".to_owned())),
             team_id: Some(Some(team_oid.clone())),
+            ..ConsoleRoleWrite::default()
         },
         *actor,
     )
     .await
     .unwrap();
-    let role_id = profile.row.id;
+    let role_id = Role::decode_oid(&profile.role.role.id).unwrap();
 
     let owned = show_team(&pool, id, Some(*member)).await.unwrap();
     assert_eq!(owned.team.member_count, 1);
@@ -205,8 +204,8 @@ async fn teams_own_roles_and_membership_scopes_visibility_without_runtime_assign
     )
     .await
     .unwrap();
-    assert!(org.team.is_none());
-    assert!(org.row.updated_at > profile.row.updated_at);
+    assert!(org.role.role.team.is_none());
+    assert!(org.role.role.updated_at > profile.role.role.updated_at);
     assert!(
         !role_is_visible(&pool, role_id, Some(*member))
             .await

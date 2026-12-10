@@ -7,7 +7,7 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 
 use super::read::{load_principal_view, load_role_view, principal_roles, role_payload};
-use super::request::{ConsoleRoleWrite, PermissionWrite, PrincipalWrite, RoleWrite};
+use super::request::{PermissionWrite, PrincipalWrite, RoleWrite};
 use super::{
     PERMISSION_ATTRIBUTES, PRINCIPAL_COLUMNS, PRINCIPAL_RESERVED_PREFIX, PermissionPayload,
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
@@ -430,21 +430,9 @@ async fn persist_principal_row(
     Ok(query.fetch_one(&mut *conn).await?)
 }
 
-async fn assign_default_roles(conn: &mut PgConnection, principal_id: i64) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
-         SELECT $1, id, $2, $2 FROM roles WHERE assign_by_default",
-    )
-    .bind(principal_id)
-    .bind(timestamp::now())
-    .execute(&mut *conn)
-    .await?;
-    Ok(())
-}
-
 /// Applies a merged principal draft and runs the side effects a save fires:
-/// default roles on insert, a sync-config bump on a changed update, the
-/// submitted permission set, and credential reconciliation.
+/// the submitted permission set and credential reconciliation. Default roles
+/// resolve dynamically without materializing `principal_roles` rows.
 async fn persist_principal(
     conn: &mut PgConnection,
     mut draft: PrincipalDraft,
@@ -461,13 +449,7 @@ async fn persist_principal(
     if !was_new && !draft.any_field_changed() && write.slack_channel_permissions.is_none() {
         return Ok(draft.original.expect("existing principal"));
     }
-    let row = if was_new {
-        let row = persist_principal_row(conn, &draft).await?;
-        assign_default_roles(conn, row.id).await?;
-        row
-    } else {
-        persist_principal_row(conn, &draft).await?
-    };
+    let row = persist_principal_row(conn, &draft).await?;
     if let Some(permissions) = &write.slack_channel_permissions {
         replace_permissions_in_tx(
             conn,
@@ -628,19 +610,21 @@ impl RoleDraft {
 /// stored `labels` value is not always the object the request type guarantees,
 /// so both are checked here while the field rules run on the request built from
 /// the draft.
-async fn validate_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<()> {
+pub(crate) async fn validate_role_fields(
+    conn: &mut PgConnection,
+    role_id: Option<i64>,
+    foreign_id: Option<&str>,
+    labels: &Value,
+) -> Result<()> {
     let mut validation = Validation::new();
 
-    let foreign_id = draft
-        .foreign_id
-        .as_deref()
-        .filter(|foreign_id| !foreign_id.trim().is_empty());
+    let foreign_id = foreign_id.filter(|foreign_id| !foreign_id.trim().is_empty());
     if let Some(foreign_id) = foreign_id.filter(|id| !id.starts_with(ROLE_RESERVED_PREFIX)) {
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM roles WHERE foreign_id = $1 AND id <> $2)",
         )
         .bind(foreign_id)
-        .bind(draft.id.unwrap_or(0))
+        .bind(role_id.unwrap_or(0))
         .fetch_one(&mut *conn)
         .await?;
         if taken {
@@ -652,11 +636,15 @@ async fn validate_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<()>
         foreign_id: foreign_id.map(str::to_owned),
         ..RoleWrite::default()
     });
-    if !draft.labels.is_object() {
+    if !labels.is_object() {
         validation.add("labels", "must be a hash");
     }
     validation.into_result()?;
     Ok(())
+}
+
+async fn validate_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<()> {
+    validate_role_fields(conn, draft.id, draft.foreign_id.as_deref(), &draft.labels).await
 }
 
 async fn insert_role(conn: &mut PgConnection, draft: &RoleDraft) -> Result<RoleRow> {
@@ -701,38 +689,14 @@ async fn persist_role(
     mut draft: RoleDraft,
     write: &RoleWrite,
     was_new: bool,
-    team: Option<&Option<String>>,
 ) -> Result<RoleRow> {
     draft.apply(write);
     validate_role(conn, &draft).await?;
-    let mut row = if was_new {
+    let row = if was_new {
         insert_role(conn, &draft).await?
     } else {
         update_role(conn, &draft).await?
     };
-    if let Some(team) = team {
-        let team_id = match team {
-            Some(oid) => Some(crate::areas::teams::resolve_team(conn, oid).await?),
-            None => None,
-        };
-        let sql = format!("UPDATE roles SET team_id = $1 WHERE id = $2 RETURNING {ROLE_COLUMNS}");
-        row = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(team_id)
-            .bind(row.id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(|error| {
-                if error.as_database_error().and_then(|err| err.constraint())
-                    == Some("roles_team_not_default")
-                {
-                    let mut errors = crate::FieldErrors::new();
-                    errors.add("team_id", "default roles cannot belong to a team");
-                    PrincipalError::Validation(errors)
-                } else {
-                    error.into()
-                }
-            })?;
-    }
     if let Some(permissions) = &write.slack_channel_permissions {
         replace_permissions_in_tx(
             conn,
@@ -750,26 +714,9 @@ pub async fn create_role(
     write: &RoleWrite,
     created_by: i64,
 ) -> Result<super::RoleView> {
-    create_role_with_team(pool, write, created_by, None).await
-}
-
-pub async fn create_console_role(
-    pool: &PgPool,
-    write: &ConsoleRoleWrite,
-    created_by: i64,
-) -> Result<super::RoleView> {
-    create_role_with_team(pool, &write.role, created_by, write.team_id.as_ref()).await
-}
-
-async fn create_role_with_team(
-    pool: &PgPool,
-    write: &RoleWrite,
-    created_by: i64,
-    team: Option<&Option<String>>,
-) -> Result<super::RoleView> {
     let draft = RoleDraft::new(write.foreign_id.clone(), created_by);
     let mut tx = pool.begin().await?;
-    let row = persist_role(&mut tx, draft, write, true, team).await?;
+    let row = persist_role(&mut tx, draft, write, true).await?;
     tx.commit().await?;
     load_role_view(pool, row.id)
         .await?
@@ -782,10 +729,10 @@ pub async fn upsert_role(
     write: &RoleWrite,
     created_by: i64,
 ) -> Result<(super::RoleView, bool)> {
-    let (row, was_new) = match upsert_role_once(pool, identifier, write, created_by, None).await {
+    let (row, was_new) = match upsert_role_once(pool, identifier, write, created_by).await {
         // As for principals: the loser of a first-insert race retries once.
         Err(error) if lost_insert_race(&error, identifier, ROLE_RESERVED_PREFIX) => {
-            upsert_role_once(pool, identifier, write, created_by, None).await?
+            upsert_role_once(pool, identifier, write, created_by).await?
         }
         result => result?,
     };
@@ -815,31 +762,11 @@ fn lost_insert_race(error: &PrincipalError, identifier: &str, reserved_prefix: &
     }
 }
 
-pub async fn update_console_role(
-    pool: &PgPool,
-    id: i64,
-    write: &ConsoleRoleWrite,
-    actor: i64,
-) -> Result<super::RoleView> {
-    let (row, _) = upsert_role_once(
-        pool,
-        &model::Role::oid(id),
-        &write.role,
-        actor,
-        write.team_id.as_ref(),
-    )
-    .await?;
-    load_role_view(pool, row.id)
-        .await?
-        .ok_or_else(|| model::Role::not_found().into())
-}
-
 async fn upsert_role_once(
     pool: &PgPool,
     identifier: &str,
     write: &RoleWrite,
     created_by: i64,
-    team: Option<&Option<String>>,
 ) -> Result<(RoleRow, bool)> {
     let mut tx = pool.begin().await?;
     let (draft, was_new) = if identifier.starts_with(ROLE_RESERVED_PREFIX) {
@@ -856,14 +783,23 @@ async fn upsert_role_once(
             ),
         }
     };
-    let row = persist_role(&mut tx, draft, write, was_new, team).await?;
+    let row = persist_role(&mut tx, draft, write, was_new).await?;
     tx.commit().await?;
     Ok((row, was_new))
 }
 
 pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
+    delete_role_with_actor(pool, view.row.id, None).await
+}
+
+pub async fn delete_role_with_actor(pool: &PgPool, id: i64, actor: Option<i64>) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let id = view.row.id;
+    let (name, team_id): (Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT name, team_id FROM roles WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(model::Role::not_found)?;
     sqlx::query("DELETE FROM grants WHERE role_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -876,6 +812,17 @@ pub async fn delete_role(pool: &PgPool, view: &super::RoleView) -> Result<()> {
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    crate::areas::role_profiles::record_revision(
+        &mut tx,
+        id,
+        actor,
+        "deleted",
+        serde_json::json!({
+            "name": name,
+            "team_id": team_id.map(model::Team::oid),
+        }),
+    )
+    .await?;
     model::delete::<model::Role, _>(&mut *tx, id).await?;
     tx.commit().await?;
     Ok(())
@@ -1039,7 +986,7 @@ fn validate_permission_row(row: &PermissionDraft) -> std::result::Result<(), cra
     row.validate_fields()
 }
 
-async fn replace_permissions_in_tx(
+pub(crate) async fn replace_permissions_in_tx(
     conn: &mut PgConnection,
     owner: Grantee,
     rows: &[PermissionWrite],

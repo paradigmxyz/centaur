@@ -1,5 +1,5 @@
-//! Console's singleton system settings and the roles assigned by default to new
-//! principals. The default-role replacement runs in the
+//! Console's singleton system settings and the default roles inherited
+//! dynamically by every principal. The default-role replacement runs in the
 //! same transaction as the settings write.
 
 use sqlx::PgPool;
@@ -179,7 +179,7 @@ pub async fn existing_role_ids(pool: &PgPool, role_ids: &[i64]) -> Result<Vec<i6
     )
 }
 
-/// Make exactly `role_ids` the roles new principals receive.
+/// Make exactly `role_ids` the default roles every principal inherits.
 pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> WriteResult<()> {
     let mut transaction = pool.begin().await?;
     replace_roles_in(&mut transaction, role_ids).await?;
@@ -188,7 +188,9 @@ pub async fn replace_default_roles(pool: &PgPool, role_ids: &[i64]) -> WriteResu
 }
 
 /// Both statements set a set of rows rather than one id, which the shared
-/// update helper does not address.
+/// update helper does not address. Default roles resolve dynamically across
+/// grants, permissions, and role profiles without materializing rows in
+/// `principal_roles`; the `roles` trigger invalidates affected sync caches.
 async fn replace_roles_in(connection: &mut PgConnection, role_ids: &[i64]) -> WriteResult<()> {
     sqlx::query(
         "UPDATE roles SET assign_by_default = false, updated_at = now() \
