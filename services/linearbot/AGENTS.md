@@ -3,8 +3,11 @@
 ## Role
 
 Linearbot maps Linear comment threads and owned issue assignments to durable
-Centaur sessions. It intentionally uses ordinary Comment and Issue webhooks;
-Linear native agent sessions are not the primary interaction model.
+Centaur sessions. By default (`LINEARBOT_AGENT_SESSIONS` on), a Linear native
+agent session runs the turn (`src/agent-sessions.ts`, `handleSessionMessage` in
+`src/index.ts`). With the setting off it uses ordinary Comment and Issue
+webhooks, and agent sessions are settled without doing work; keep both models
+working when changing either.
 
 Key modules are `src/comment-bot.ts`, `src/issue-comments.ts`,
 `src/linear-context.ts`, `src/linear-status.ts`, and `src/session-api.ts`. Read

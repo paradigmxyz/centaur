@@ -6,12 +6,13 @@ answers *in the thread* with a single, live-edited comment. The session logic is
 of `services/slackbotv2` kept in sync manually (there is no shared package); the Rust `api-rs`
 control plane is unchanged (`linear:…` thread keys flow through identically).
 
-> Linear's native **agent sessions** are deliberately **off**: making the app an agent turns an
-> `@`-mention into a session widget that *consumes* the comment, destroying the interactive comment
-> thread the product wants. Work is therefore triggered off plain `Comment` and `Issue` webhooks,
-> not `AgentSessionEvent`s. If an agent session ever does open, it is **vestigial** — acked and
-> settled with a one-line "I'll reply in the comment thread" pointer; the real answer is always the
-> comment.
+> The bot runs the **agent-session model** by default: the work happens in Linear's agent session
+> view. See [Agent sessions](#agent-sessions-default).
+>
+> Set `LINEARBOT_AGENT_SESSIONS=false` to run the comment-thread model described here instead. In
+> that model, work is triggered off plain `Comment` and `Issue` webhooks, not `AgentSessionEvent`s,
+> and any agent session that opens is **vestigial**: acked and settled with a one-line "I'll reply
+> in the comment thread" pointer.
 
 ## Behavior
 
@@ -55,11 +56,48 @@ control plane is unchanged (`linear:…` thread keys flow through identically).
 - `--claude` / `--codex` / `--amp` / `--model …` / `--opus|--sonnet|--haiku` inline flags pick the
   harness/model, same as slackbotv2.
 
+## Agent sessions (default)
+
+Unless `LINEARBOT_AGENT_SESSIONS=false` (Helm `linearbot.agentSessions: false`), the bot works in
+Linear's agent session view, and the comment-thread behavior above is replaced. The Linear app's
+webhook must subscribe to **Agent session events**, or mentions and delegations get no answer:
+
+- **`@`-mentioning the bot or delegating an issue to it** opens an agent session (Linear does this
+  for every agent app), and the session runs the turn, keyed `linear:{issueId}:s:{agentSessionId}`
+  (one session === one sandbox/context stack). The matching `Comment` / `Issue` webhook is ignored,
+  so nothing is answered twice. No comment is posted and no reaction is added.
+- **The run is narrated live** as session activities: an ephemeral "Looking into it…" thought at
+  once (Linear expects one within 10 seconds), then a thought per reasoning step and an action per
+  tool call as each one starts, and finally a single **response** activity with the answer. A failed
+  run ends with an **error** activity instead. Nothing is ever edited; sessions are append-only.
+- **A message typed into the session** while a turn is running is handed to that turn (api-rs
+  steering), so the run adjusts instead of a second one starting. Only the person the running turn
+  belongs to (the person whose message started it) can steer it. Anyone else's message waits and
+  runs as a turn of its own, as them, when the running turn finishes; the session shows a note that
+  it is waiting. Waiting messages run in the order the bot admitted them, which can differ from
+  the order two near-simultaneous webhooks arrived. At most 20 messages wait per session; one more
+  is refused with an error in the session and has to be sent again. Once the turn has finished, a
+  message runs a new turn on the same session. `src/session-turns.ts` keeps, per session, who is
+  running and who is waiting, under a lock.
+- **Pressing stop** in the session interrupts the running turn, and the session settles with
+  "Stopped."
+- **An ordinary comment on the issue** (no mention, not typed into a session) is passed to the
+  issue's newest session as context: no turn runs and nothing is posted. If a turn is running for
+  someone other than the commenter, the comment is held and added when that turn finishes, so it
+  never redirects work another person asked for.
+- **Issue status** is owned only by a session opened by delegating the issue to the bot (a session
+  with no comment, on an issue whose delegate is the bot): In Progress when work starts, then the
+  `Linear-Status:` marker. A mention never moves status.
+
+The Linear app's webhook must subscribe to **Agent session events** as well (see [Auth](#auth)).
+If the setting is on and that subscription is missing, mentions and delegations get no answer:
+their `Comment` / `Issue` webhooks are ignored and no session event ever arrives.
+
 ## Ingress model
 
 Linear delivers **HTTP webhooks** (like Slack, unlike Discord's Gateway): signature-verified
 (`LINEARBOT_WEBHOOK_SECRET`, HMAC-SHA256) deliveries to `POST /api/webhooks/linear`. For payloads
-that carry user input (`Comment`/`create`, `Issue`/`create|update`, and any vestigial
+that carry user input (`Comment`/`create`, `Issue`/`create|update`, and any
 `AgentSessionEvent`) the create/append handoff is awaited before the webhook is acknowledged, so a
 retryable session-api failure answers **503** and Linear redelivers. The execute call runs inside
 the background render — after the working ack — because cold sandbox spin-up far exceeds Linear's
@@ -108,8 +146,9 @@ workspace admin) and these scopes:
   | `app:mentionable` | puts the bot in the `@`-mention autocomplete — without it the bot can't be mentioned at all, and mentioning is the primary trigger |
   | `app:assignable` | lets an issue be assigned/delegated to the bot (it becomes the issue *delegate*, not assignee) — the ownership/assignment trigger |
 
-Webhook subscriptions needed: **Comments** and **Issues**. Do **not** subscribe to **Agent session
-events** — `app:mentionable` / `app:assignable` make Linear auto-create a native agent session on
+Webhook subscriptions needed: **Comments** and **Issues**, plus **Agent session events** when
+`LINEARBOT_AGENT_SESSIONS` is on (the default). In the comment-thread model, do **not** subscribe to
+**Agent session events** — `app:mentionable` / `app:assignable` make Linear auto-create a native agent session on
 every mention/delegate (this can't be turned off), but we never subscribe to those events and drive
 work off the plain Comment/Issue webhooks instead; any session that does open is settled as
 vestigial (see above). The `app:` scopes are required regardless — they are what make the bot
@@ -129,13 +168,14 @@ mentionable and assignable in the first place, not an agent-session add-on.
 | `LINEARBOT_API_KEY` | — | Dedicated bearer sent to api-rs. |
 | `LINEARBOT_USER_NAME` | — | Bot display name for mention parsing, default `centaur` (the bot also derives its real handle/name from its own token). |
 | `LINEARBOT_LOG_LEVEL` | — | `debug`/`info`/`warn`/`error`, default `info`. |
+| `LINEARBOT_AGENT_SESSIONS` | — | Runs turns in Linear agent sessions unless set to `false`/`0`/`no`/`off`, which keeps the comment-thread model (an unrecognized value logs a warning and stays on). Default on. Helm value `linearbot.agentSessions`. |
 | `SESSION_IDLE_TIMEOUT_MS` / `SESSION_MAX_DURATION_MS` | — | Forwarded to api-rs executes. |
 
 ## Patched adapter
 
 `patches/@chat-adapter__linear@4.31.0.patch` (registered in `pnpm-workspace.yaml`) carries three
-fixes to the agent-session path. They are still applied but matter only if agent sessions are ever
-enabled (they are off today, see above):
+fixes to the agent-session path. They are always applied, and the agent-session model
+(`LINEARBOT_AGENT_SESSIONS`) depends on them:
 
 1. Agent-session messages encode their thread id as `linear:{issueId}:s:{agentSessionId}`
    regardless of which comment triggered them, so one Linear agent session maps to exactly one

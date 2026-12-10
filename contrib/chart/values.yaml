@@ -1073,6 +1073,12 @@ linearbot:
   reasoningEffort:
     assignment: ""
     comment: ""
+  # Run turns in Linear agent sessions. When true (the default), an agent
+  # session that opens on an issue (an @-mention or a delegation) runs the turn
+  # in that session's view instead of the comment thread. The Linear app's
+  # webhook must subscribe to agent session events, or mentions and delegations
+  # get no answer. False keeps the comment-thread model.
+  agentSessions: true
   extraEnv: {}
   resources: {}
 

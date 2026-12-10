@@ -1,3 +1,4 @@
+import { agentSessionsEnabled } from "./agent-sessions";
 import { createLinearbot, type LinearbotOptions } from "./index";
 
 const port = numberEnv("PORT", 3001);
@@ -68,7 +69,18 @@ if (!postgresUrl) {
   );
 }
 
+const agentSessionsSetting = optionalEnv("LINEARBOT_AGENT_SESSIONS");
+const agentSessions = agentSessionsEnabled(agentSessionsSetting);
+if (agentSessions.unrecognized) {
+  log("warn", "linearbot_agent_sessions_setting_unrecognized", {
+    value: agentSessionsSetting,
+    message:
+      "LINEARBOT_AGENT_SESSIONS is not true/1/yes/on or false/0/no/off; agent sessions stay on",
+  });
+}
+
 const options: LinearbotOptions = {
+  agentSessions: agentSessions.enabled,
   apiUrl,
   apiKey: optionalEnv("LINEARBOT_API_KEY"),
   defaultHarnessType: optionalEnv("LINEARBOT_DEFAULT_HARNESS"),
@@ -95,6 +107,7 @@ const server = Bun.serve({ port, fetch: app.fetch });
 log("info", "linearbot_started", {
   port: server.port,
   api_url: apiUrl,
+  agent_sessions: agentSessions.enabled,
   linear_auth: linearClientCredentials
     ? "client_credentials"
     : linearAccessToken

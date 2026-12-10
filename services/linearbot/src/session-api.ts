@@ -491,11 +491,30 @@ function existingHarnessFromConflict(body: string): string | undefined {
   return /already exists with harness_type ([A-Za-z0-9_-]+)/.exec(body)?.[1];
 }
 
+/**
+ * What api-rs did with appended messages when the thread had a running turn.
+ * `delivered` and `delivery_unknown` mean the running turn has (or may have)
+ * the message; `no_active_execution` and `not_delivered` guarantee no harness
+ * saw it, so the message needs a turn of its own.
+ */
+export type AppendSteeringStatus =
+  | "delivered"
+  | "delivery_unknown"
+  | "no_active_execution"
+  | "not_delivered";
+
+const APPEND_STEERING_STATUSES = new Set<string>([
+  "delivered",
+  "delivery_unknown",
+  "no_active_execution",
+  "not_delivered",
+]);
+
 async function appendSessionMessages(
   options: LinearbotOptions,
   threadId: string,
   messages: LinearbotApiMessage[],
-): Promise<void> {
+): Promise<AppendSteeringStatus | undefined> {
   const fetchFn = options.fetch ?? fetch;
   const body: LinearbotAppendMessagesRequest = {
     messages: messages.map(toSessionMessage),
@@ -509,6 +528,62 @@ async function appendSessionMessages(
     },
   );
   await ensureApiOk(response, "append session messages", options);
+  try {
+    const parsed = (await response.json()) as {
+      steering?: { status?: unknown };
+    };
+    const status = parsed?.steering?.status;
+    return typeof status === "string" && APPEND_STEERING_STATUSES.has(status)
+      ? (status as AppendSteeringStatus)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Hands a message to the thread's running turn. Appending to a thread with an
+ * active execution steers it; the returned status says whether the running
+ * turn has the message. `undefined` means api-rs did not report one (treat it
+ * as not delivered).
+ */
+export async function steerSessionTurn(
+  options: LinearbotOptions,
+  threadId: string,
+  message: LinearbotApiMessage,
+): Promise<AppendSteeringStatus | undefined> {
+  await createSession(options, threadId, undefined, undefined);
+  return appendSessionMessages(options, threadId, [message]);
+}
+
+const INTERRUPT_TIMEOUT_MS = 15_000;
+
+/**
+ * Stops the thread's running turn. Returns whether a turn was running.
+ */
+export async function interruptSessionTurn(
+  options: LinearbotOptions,
+  threadId: string,
+  reason: string,
+): Promise<boolean> {
+  const fetchFn = options.fetch ?? fetch;
+  const response = await fetchFn(
+    apiSessionUrl(options.apiUrl, threadId, "interrupt"),
+    {
+      method: "POST",
+      headers: apiHeaders(options),
+      body: JSON.stringify({ reason }),
+      // Callers hold the session's turn lock across this call.
+      signal: AbortSignal.timeout(INTERRUPT_TIMEOUT_MS),
+    },
+  );
+  await ensureApiOk(response, "interrupt session", options);
+  try {
+    const parsed = (await response.json()) as { interrupted?: unknown };
+    return parsed?.interrupted === true;
+  } catch {
+    return false;
+  }
 }
 
 async function executeSession(
@@ -618,7 +693,7 @@ async function streamSessionNotifications(
 function apiSessionUrl(
   apiUrl: string,
   threadId: string,
-  suffix?: "messages" | "execute" | "events",
+  suffix?: "messages" | "execute" | "events" | "interrupt",
 ): string {
   const path = `/api/session/${encodeURIComponent(threadId)}${suffix ? `/${suffix}` : ""}`;
   return new URL(path, ensureTrailingSlash(apiUrl)).toString();

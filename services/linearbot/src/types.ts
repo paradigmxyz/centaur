@@ -104,6 +104,13 @@ export type LinearbotOptions = {
    */
   reasoningEffort?: ReasoningEffortPolicy;
   /**
+   * Run turns in Linear agent sessions. When true, an agent session that opens
+   * on an issue (an @-mention or a delegation) runs the turn in that session's
+   * view. When false or unset, the bot keeps the comment-thread model. The
+   * server turns this on unless `LINEARBOT_AGENT_SESSIONS` says otherwise.
+   */
+  agentSessions?: boolean;
+  /**
    * Connect the Postgres state (and initialize the adapter) at startup.
    * Defaults to true; tests pass false to skip the live connect against mock
    * backends.
@@ -183,6 +190,20 @@ export type LinearbotThreadState = {
    * bot ran a turn for, so a redelivered Issue webhook doesn't re-run.
    */
   lastAssignmentTrigger?: string;
+  /**
+   * Agent-session model, on the issue-level thread (`linear:{issueId}`): the
+   * agent sessions opened on the issue, oldest first, each with the root
+   * comment of its own comment thread once known. An ordinary comment on the
+   * issue is passed to the newest one as context. Capped FIFO.
+   */
+  issueSessions?: { rootCommentId?: string; threadKey: string }[];
+  /**
+   * Agent-session model: ordinary issue comments waiting for this session's
+   * running turn to finish, because their author is not the person that turn
+   * runs as and an append would steer it. Appended as context once no turn is
+   * in flight. Capped FIFO.
+   */
+  heldIssueComments?: LinearbotApiMessage[];
 };
 
 export type LinearbotRendererSource = RustSessionStreamEvent | JsonObject;
