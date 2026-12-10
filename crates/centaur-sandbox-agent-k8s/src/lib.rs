@@ -826,9 +826,16 @@ impl SandboxBackend for AgentSandboxBackend {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        refresh_config: bool,
     ) -> SandboxResult<()> {
-        self.ensure_proxy_resources_for_principal(id, principal_id, requester_principal_id, labels)
-            .await
+        self.ensure_proxy_resources_for_principal(
+            id,
+            principal_id,
+            requester_principal_id,
+            labels,
+            refresh_config,
+        )
+        .await
     }
 
     async fn enable_observability(&self, id: &SandboxId) -> SandboxResult<()> {
@@ -1349,6 +1356,13 @@ fn build_agent_sandbox(
         annotations.insert(
             IRON_CONTROL_REQUESTER_ANNOTATION.to_owned(),
             requester.clone(),
+        );
+    }
+
+    if let Some(labels) = iron_proxy::proxy_labels_annotation(&spec.iron_control_proxy_labels) {
+        annotations.insert(
+            iron_proxy::IRON_CONTROL_LABELS_ANNOTATION.to_owned(),
+            labels,
         );
     }
 

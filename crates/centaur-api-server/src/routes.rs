@@ -19,6 +19,9 @@ use axum::{
     routing::{any, delete, get, patch, post},
 };
 use base64::{Engine as _, engine::general_purpose};
+use centaur_console_db::areas::surface_links::{
+    LinkOutcome, VerifiedSurfaceClaim, ensure_verified_surface_link,
+};
 use centaur_session_core::{ChatDestination, ThreadKey};
 use centaur_session_runtime::{
     ExecuteSessionInput, HarnessConflictPolicy, HarnessSelection, SandboxRuntime,
@@ -624,9 +627,10 @@ async fn create_or_get_session(
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
-    Json(request): Json<CreateSessionRequest>,
+    Json(mut request): Json<CreateSessionRequest>,
 ) -> Result<Json<CreateSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
+    sanitize_slack_evidence(&caller, &mut request.metadata);
     let harness =
         HarnessSelection::from_request(request.harness_type, request.default_harness_type);
     let runtime = state.runtime()?;
@@ -900,20 +904,44 @@ async fn execute_session(
     Extension(caller): Extension<AuthenticatedCaller>,
     api_client: Option<Extension<ApiClientContext>>,
     Path(raw_thread_key): Path<String>,
-    Json(request): Json<ExecuteSessionRequest>,
+    Json(mut request): Json<ExecuteSessionRequest>,
 ) -> Result<Json<ExecuteSessionResponse>, ApiError> {
     let thread_key = ThreadKey::try_from(raw_thread_key)?;
     let runtime = state.runtime()?;
-    let metadata = match api_client {
+    sanitize_slack_evidence(&caller, &mut request.metadata);
+    let mut metadata = match api_client {
         Some(Extension(client)) => {
             admit_api_client_execution(&state, &runtime, &client, &thread_key).await?;
             Some(api_client_metadata(client.client_id(), request.metadata))
         }
         None => sanitize_execute_metadata(caller.class(), request.metadata),
     };
-    SessionTarget::from_thread_key(&thread_key)
+    let admitted_bot = SessionTarget::from_thread_key(&thread_key)
         .admit(&state, &caller, &thread_key, metadata.as_ref())
         .await?;
+    // Slack creates or gets the session before it executes. Link here so any
+    // repair and its proxy refresh belong to the same execution request.
+    if let Some(claim) = verified_surface_claim(&caller, &thread_key, metadata.as_ref()) {
+        let session = runtime.session(&thread_key).await?;
+        let uses_bot_fallback = thread_key.is_slack_dm()
+            && admitted_bot.as_ref().is_some_and(|admitted| {
+                session
+                    .iron_control_principal
+                    .as_deref()
+                    .and_then(|id| centaur_console_db::decode_oid("prn", id))
+                    == admitted.bot.principal_id
+            });
+        if !uses_bot_fallback
+            && let Some(pool) = state.console_db_optional()
+            && link_slack_actor(&pool, &thread_key, &claim).await
+            && let Some(Value::Object(fields)) = metadata.as_mut()
+        {
+            fields.insert(
+                centaur_session_runtime::REFRESH_PROXY_CONFIG.to_owned(),
+                Value::Bool(true),
+            );
+        }
+    }
     let execution = runtime
         .enqueue_session_execution(
             &thread_key,
@@ -948,6 +976,68 @@ async fn execute_session(
         model,
         reasoning,
     }))
+}
+
+fn authenticated_slackbot(caller: &AuthenticatedCaller) -> bool {
+    caller.class() == CallerClass::Ingress && caller.identity() == "slackbot"
+}
+
+fn sanitize_slack_evidence(caller: &AuthenticatedCaller, metadata: &mut Option<Value>) {
+    if let Some(Value::Object(fields)) = metadata.as_mut() {
+        fields.remove(centaur_session_runtime::REFRESH_PROXY_CONFIG);
+        if !authenticated_slackbot(caller) {
+            fields.remove("slack_user_email");
+            fields.remove("slack_home_team_id");
+        }
+    }
+}
+
+fn verified_surface_claim<'a>(
+    caller: &AuthenticatedCaller,
+    thread_key: &ThreadKey,
+    metadata: Option<&'a Value>,
+) -> Option<VerifiedSurfaceClaim<'a>> {
+    if !authenticated_slackbot(caller)
+        || !(thread_key.is_slack_dm()
+            || matches!(
+                thread_key.chat_destination(),
+                Some(ChatDestination::Slack { .. })
+            ))
+    {
+        return None;
+    }
+    let metadata = metadata?;
+    let get = |key| metadata.get(key).and_then(Value::as_str);
+    let team_id = get("slack_team_id")?;
+    if get("slack_home_team_id") != Some(team_id) {
+        return None;
+    }
+    Some(VerifiedSurfaceClaim {
+        provider: "slack",
+        subject: get("slack_user_id")?,
+        team_id,
+        email: get("slack_user_email")?,
+    })
+}
+
+async fn link_slack_actor(
+    pool: &PgPool,
+    thread_key: &ThreadKey,
+    claim: &VerifiedSurfaceClaim<'_>,
+) -> bool {
+    let domains = crate::console::areas::auth_pages::sso_email_domains();
+    match ensure_verified_surface_link(pool, claim, &domains).await {
+        Ok(LinkOutcome::Linked | LinkOutcome::AlreadyLinked { repaired: true }) => true,
+        Ok(LinkOutcome::Conflict) => {
+            tracing::warn!(thread_key = %thread_key, "Slack actor conflicts with an existing Console identity");
+            false
+        }
+        Ok(LinkOutcome::Unmatched | LinkOutcome::AlreadyLinked { repaired: false }) => false,
+        Err(error) => {
+            tracing::warn!(thread_key = %thread_key, %error, "failed to link Slack actor; proceeding");
+            false
+        }
+    }
 }
 
 /// An API client may start a turn only while the session's principal is still
@@ -1380,6 +1470,47 @@ mod session_authorization_tests {
             Some("prn_owner")
         ));
         assert!(!principal_subject_owns_session(Some("prn_owner"), None));
+    }
+
+    #[test]
+    fn slack_surface_claim_requires_authenticated_slack_ingress_and_home_team_evidence() {
+        use super::{
+            AuthenticatedCaller, ThreadKey, sanitize_slack_evidence, verified_surface_claim,
+        };
+
+        let thread = ThreadKey::parse("slack:bot:example:T000000001:D000000001:").unwrap();
+        let metadata = json!({
+            "slack_user_id": "U000000001",
+            "slack_team_id": "T000000001",
+            "slack_home_team_id": "T000000001",
+            "slack_user_email": "person@example.com",
+            "refresh_proxy_config": true
+        });
+        let caller = AuthenticatedCaller::new(CallerClass::Ingress, "slackbot", [], None, None);
+        let claim = verified_surface_claim(&caller, &thread, Some(&metadata)).unwrap();
+        assert_eq!(claim.subject, "U000000001");
+        assert_eq!(claim.email, "person@example.com");
+
+        for (class, identity) in [
+            (CallerClass::Ingress, "linearbot"),
+            (CallerClass::Admin, "slackbot"),
+            (CallerClass::Console, "console"),
+            (CallerClass::Principal, "workflow"),
+            (CallerClass::ApiClient, "client"),
+        ] {
+            let caller = AuthenticatedCaller::new(class, identity, [], None, None);
+            assert!(verified_surface_claim(&caller, &thread, Some(&metadata)).is_none());
+            let mut sanitized = Some(metadata.clone());
+            sanitize_slack_evidence(&caller, &mut sanitized);
+            let sanitized = sanitized.unwrap();
+            assert!(sanitized.get("slack_user_email").is_none());
+            assert!(sanitized.get("slack_home_team_id").is_none());
+            assert!(sanitized.get("refresh_proxy_config").is_none());
+        }
+
+        let mut mismatched = metadata;
+        mismatched["slack_home_team_id"] = json!("T000000002");
+        assert!(verified_surface_claim(&caller, &thread, Some(&mismatched)).is_none());
     }
 
     #[test]

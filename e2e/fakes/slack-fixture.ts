@@ -40,7 +40,15 @@ export const EXTERNAL_USER: SlackUser = {
   teamId: EXTERNAL_TEAM.id,
   token: 'xoxp-centaur-e2e-external'
 }
-export const USERS = [USER, USER_B, EXTERNAL_USER]
+export const SSO_USER: SlackUser = {
+  id: 'UE2ESSO01',
+  name: 'e2e-sso-user',
+  displayName: 'E2E SSO User',
+  email: 'e2e-sso-user@example.com',
+  teamId: TEAM.id,
+  token: 'xoxp-centaur-e2e-sso-user'
+}
+export const USERS = [USER, USER_B, EXTERNAL_USER, SSO_USER]
 
 export const CHANNEL = { id: 'CE2E00001', name: 'centaur-e2e' }
 /** A channel with slackbotv2 channel defaults, set in e2e/infra/values.yaml. */

@@ -296,3 +296,61 @@ async fn the_system_user_is_created_once_and_does_not_block_bootstrap() {
     assert!(system_user_id(&db.pool).await.is_err());
     db.drop().await;
 }
+
+#[tokio::test]
+async fn surface_link_migration_backfills_verified_dms_and_preserves_bindings_without_inventory() {
+    for inventory_populated in [true, false] {
+        let Some(db) = Scratch::new().await else {
+            return;
+        };
+        for migration in sqlx::migrate!("./migrations")
+            .iter()
+            .filter(|m| m.version < 13)
+        {
+            db.pool.execute(migration.sql.as_ref()).await.unwrap();
+        }
+        db.pool.execute(
+            "INSERT INTO users (email, status, created_at, updated_at) VALUES
+               ('verified@example.test', 'active', now(), now()),
+               ('unverified@example.test', 'active', now(), now());
+             INSERT INTO user_identities (user_id, provider, subject, email, email_verified, created_at, updated_at)
+               SELECT id, 'okta', id::text, upper(email), email = 'verified@example.test', now(), now() FROM users;
+             INSERT INTO principals (foreign_id, kind, console_user_id, slack_user_id, slack_team_id, slack_email,
+                                     created_by_id, created_at, updated_at)
+               SELECT email, 'slack_dm', id,
+                      CASE WHEN email = 'verified@example.test' THEN 'U000000001' ELSE 'U000000002' END,
+                      'T000000001', email, id, now(), now()
+               FROM users;",
+        ).await.unwrap();
+        if inventory_populated {
+            db.pool.execute(
+                "INSERT INTO slack_bot_channels (team_id, channel_id, bot_user_id, name, created_at, updated_at)
+                 VALUES ('T000000001', 'C000000001', 'U000000003', 'general', now(), now())",
+            ).await.unwrap();
+        }
+        db.pool
+            .execute(include_str!("../migrations/0013_user_surface_links.sql"))
+            .await
+            .unwrap();
+        let rows: Vec<(String, bool, Option<String>)> = sqlx::query_as(
+            "SELECT p.foreign_id, p.console_user_id IS NOT NULL, l.source FROM principals p
+             LEFT JOIN user_surface_links l ON l.subject = p.slack_user_id
+             WHERE p.kind = 'slack_dm' ORDER BY p.foreign_id",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("unverified@example.test".into(), !inventory_populated, None),
+                (
+                    "verified@example.test".into(),
+                    true,
+                    inventory_populated.then(|| "verified_email_match".into())
+                ),
+            ]
+        );
+        db.drop().await;
+    }
+}

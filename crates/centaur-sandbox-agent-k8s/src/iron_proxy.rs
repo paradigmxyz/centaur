@@ -31,6 +31,9 @@ use crate::{
 };
 
 const IRON_PROXY_LABEL: &str = "centaur.ai/iron-proxy";
+pub(crate) const IRON_CONTROL_LABELS_ANNOTATION: &str = "centaur.ai/iron-control-proxy-labels";
+const IRON_CONTROL_SLACK_VERSIONS_ANNOTATION: &str =
+    "centaur.ai/iron-control-slack-config-versions";
 const IRON_CONTROL_PROXY_ID_ANNOTATION: &str = "centaur.ai/iron-control-proxy-id";
 const FIREWALL_CA_MOUNT_PATH: &str = "/firewall-certs";
 pub(crate) const FIREWALL_CA_CERT_PATH: &str = "/firewall-certs/ca-cert.pem";
@@ -359,17 +362,22 @@ impl AgentSandboxBackend {
         let pg = self.resolved_pg_for_recreation(Some(&sandbox));
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
         let observability_enabled = sandbox_observability_enabled(&sandbox);
-        Ok(Some(self.resolved_iron_proxy_for_principal(
-            id,
-            principal_id,
-            requester_principal_id,
-            BTreeMap::new(),
-            ResolvedIronProxyRuntime {
-                pg,
-                replace_placeholders,
-                observability_enabled,
-            },
-        )?))
+        Ok(Some(
+            self.resolved_iron_proxy_for_principal(
+                id,
+                principal_id,
+                requester_principal_id,
+                annotations
+                    .and_then(|annotations| annotations.get(IRON_CONTROL_LABELS_ANNOTATION))
+                    .and_then(|labels| serde_json::from_str(labels).ok())
+                    .unwrap_or_default(),
+                ResolvedIronProxyRuntime {
+                    pg,
+                    replace_placeholders,
+                    observability_enabled,
+                },
+            )?,
+        ))
     }
 
     fn resolved_iron_proxy_for_principal(
@@ -501,8 +509,19 @@ impl AgentSandboxBackend {
             return Ok(());
         };
         self.wait_until_proxy_running(id).await?;
+        let versions = self
+            .linked_slack_config_versions(
+                id,
+                &resolved.principal_id,
+                resolved.requester_principal_id.as_deref(),
+                &resolved.labels,
+            )
+            .await;
         self.wait_for_cold_proxy_principal_applied(id, &resolved.principal_id)
             .await;
+        if let Some(versions) = versions {
+            self.record_linked_slack_versions(id, &versions).await;
+        }
         Ok(())
     }
 
@@ -865,10 +884,21 @@ impl AgentSandboxBackend {
             .lock()
             .await
             .insert(id.as_str().to_owned(), proxy.id);
-        self.patch_iron_control_principal_annotation(id, principal_id, requester_principal_id)
-            .await?;
+        self.patch_iron_control_principal_annotation(
+            id,
+            principal_id,
+            requester_principal_id,
+            labels,
+        )
+        .await?;
+        let versions = self
+            .linked_slack_config_versions(id, principal_id, requester_principal_id, labels)
+            .await;
         self.wait_for_proxy_principal_applied(id, principal_id)
             .await;
+        if let Some(versions) = versions {
+            self.record_linked_slack_versions(id, &versions).await;
+        }
         Ok(())
     }
 
@@ -878,6 +908,7 @@ impl AgentSandboxBackend {
         principal_id: &str,
         requester_principal_id: Option<&str>,
         labels: &BTreeMap<String, String>,
+        refresh_config: bool,
     ) -> SandboxResult<()> {
         if self.config.iron_proxy.is_none() {
             return Ok(());
@@ -891,25 +922,45 @@ impl AgentSandboxBackend {
                 .get(id.as_str())
                 .await
                 .map_err(|err| map_kube_error("get sandbox for proxy principal check", err))?;
-            if proxy_binding_matches(
-                sandbox.metadata.annotations.as_ref(),
-                principal_id,
-                requester_principal_id,
-                labels,
-            ) {
-                return Ok(());
+            let annotations = sandbox.metadata.annotations.as_ref();
+            let binding_changed =
+                !proxy_binding_matches(annotations, principal_id, requester_principal_id, labels);
+            if binding_changed {
+                self.config
+                    .iron_control
+                    .client
+                    .assign_proxy_principal(&proxy_id, principal_id, requester_principal_id, labels)
+                    .await
+                    .map_err(|err| {
+                        SandboxError::backend_source("iron-control assign proxy", err)
+                    })?;
+                self.patch_iron_control_principal_annotation(
+                    id,
+                    principal_id,
+                    requester_principal_id,
+                    labels,
+                )
+                .await?;
             }
 
-            let iron_control = &self.config.iron_control;
-            iron_control
-                .client
-                .assign_proxy_principal(&proxy_id, principal_id, requester_principal_id, labels)
-                .await
-                .map_err(|err| SandboxError::backend_source("iron-control assign proxy", err))?;
-            self.patch_iron_control_principal_annotation(id, principal_id, requester_principal_id)
-                .await?;
-            self.wait_for_proxy_principal_applied(id, principal_id)
+            let versions = self
+                .linked_slack_config_versions(id, principal_id, requester_principal_id, labels)
                 .await;
+            let previous = annotations
+                .and_then(|annotations| annotations.get(IRON_CONTROL_SLACK_VERSIONS_ANNOTATION))
+                .map_or("", String::as_str);
+            let versions_changed = versions
+                .as_ref()
+                .is_some_and(|versions| versions != previous);
+            if binding_changed || versions_changed || refresh_config {
+                self.wait_for_proxy_principal_applied(id, principal_id)
+                    .await;
+                if (versions_changed || binding_changed)
+                    && let Some(versions) = versions
+                {
+                    self.record_linked_slack_versions(id, &versions).await;
+                }
+            }
             return Ok(());
         }
 
@@ -925,8 +976,13 @@ impl AgentSandboxBackend {
             labels,
         )
         .await?;
-        self.patch_iron_control_principal_annotation(id, principal_id, requester_principal_id)
-            .await?;
+        self.patch_iron_control_principal_annotation(
+            id,
+            principal_id,
+            requester_principal_id,
+            labels,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1040,7 +1096,7 @@ impl AgentSandboxBackend {
                 );
             }
             Ok(ProxyAck::ManagementUnavailable) => {
-                tracing::info!(
+                tracing::warn!(
                     sandbox_id = id.as_str(),
                     "iron-proxy management API is unavailable (image without \
                      managed status support?); using the fixed reassign delay"
@@ -1342,11 +1398,58 @@ impl AgentSandboxBackend {
         Ok(())
     }
 
+    // Sample before the barrier so a concurrent update during the sync is
+    // still detected by the next turn. The annotation records a completed
+    // best-effort barrier, including the existing timeout fallback.
+    async fn linked_slack_config_versions(
+        &self,
+        id: &SandboxId,
+        principal: &str,
+        requester: Option<&str>,
+        labels: &BTreeMap<String, String>,
+    ) -> Option<String> {
+        if !labels.contains_key("centaur.slack_channel_id") {
+            return None;
+        }
+        match self
+            .config
+            .iron_control
+            .client
+            .linked_slack_config_versions(principal, requester)
+            .await
+        {
+            Ok(versions) if versions.is_empty() => Some(String::new()),
+            Ok(versions) => {
+                Some(serde_json::to_string(&versions).expect("integer config versions serialize"))
+            }
+            Err(error) => {
+                tracing::warn!(sandbox_id = id.as_str(), %error, "could not read Slack proxy config versions");
+                None
+            }
+        }
+    }
+
+    async fn record_linked_slack_versions(&self, id: &SandboxId, versions: &str) {
+        let patch = Patch::Merge(json!({
+            "metadata": { "annotations": {
+                IRON_CONTROL_SLACK_VERSIONS_ANNOTATION: (!versions.is_empty()).then_some(versions)
+            }}
+        }));
+        if let Err(error) = self
+            .sandboxes()
+            .patch(id.as_str(), &PatchParams::default(), &patch)
+            .await
+        {
+            tracing::warn!(sandbox_id = id.as_str(), %error, "could not record Slack proxy config versions");
+        }
+    }
+
     async fn patch_iron_control_principal_annotation(
         &self,
         id: &SandboxId,
         principal_id: &str,
         requester_principal_id: Option<&str>,
+        labels: &BTreeMap<String, String>,
     ) -> SandboxResult<()> {
         // A merge-patch null removes the requester annotation, so "no
         // requester" and "absent annotation" stay indistinguishable for the
@@ -1356,6 +1459,7 @@ impl AgentSandboxBackend {
                 "annotations": {
                     crate::IRON_CONTROL_PRINCIPAL_ANNOTATION: principal_id,
                     crate::IRON_CONTROL_REQUESTER_ANNOTATION: requester_principal_id,
+                    IRON_CONTROL_LABELS_ANNOTATION: proxy_labels_annotation(labels),
                 },
             },
         }));
@@ -2644,9 +2748,8 @@ fn iron_proxy_labels(id: &SandboxId, observability_enabled: bool) -> BTreeMap<St
 
 /// Whether a sandbox's annotations already record the requested proxy binding,
 /// so the ensure path can skip a redundant reassignment. An absent requester
-/// annotation means "no requester" and compares equal to `None`, keeping
-/// label-less (non-Slack) sessions on the skip path. Any label
-/// refresh always reassigns, mirroring the pre-requester behavior.
+/// annotation means "no requester". An absent labels annotation is equivalent
+/// to an empty label map.
 fn proxy_binding_matches(
     annotations: Option<&BTreeMap<String, String>>,
     principal_id: &str,
@@ -2659,7 +2762,12 @@ fn proxy_binding_matches(
         .and_then(|annotations| annotations.get(crate::IRON_CONTROL_REQUESTER_ANNOTATION));
     assigned_principal.map(String::as_str) == Some(principal_id)
         && assigned_requester.map(String::as_str) == requester_principal_id
-        && labels.is_empty()
+        && annotations.and_then(|annotations| annotations.get(IRON_CONTROL_LABELS_ANNOTATION))
+            == proxy_labels_annotation(labels).as_ref()
+}
+
+pub(crate) fn proxy_labels_annotation(labels: &BTreeMap<String, String>) -> Option<String> {
+    (!labels.is_empty()).then(|| serde_json::to_string(labels).expect("proxy labels serialize"))
 }
 
 #[cfg(test)]
@@ -2790,7 +2898,7 @@ mod tests {
             &no_labels
         ));
 
-        // Principal mismatch and non-empty labels always reassign.
+        // A principal or label change requires reassignment.
         assert!(!proxy_binding_matches(
             Some(&both),
             "prn_else",
@@ -2799,6 +2907,17 @@ mod tests {
         ));
         assert!(!proxy_binding_matches(
             Some(&both),
+            "prn_conv",
+            Some("prn_req"),
+            &labels
+        ));
+        let mut labeled = both;
+        labeled.insert(
+            IRON_CONTROL_LABELS_ANNOTATION.to_owned(),
+            proxy_labels_annotation(&labels).unwrap(),
+        );
+        assert!(proxy_binding_matches(
+            Some(&labeled),
             "prn_conv",
             Some("prn_req"),
             &labels

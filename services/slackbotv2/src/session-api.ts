@@ -844,17 +844,17 @@ type RequesterIdentity = {
   slackUserName?: string
 }
 
-type RequesterIdentityCacheEntry = {
-  expiresAtMs: number
-  identity: RequesterIdentity
-}
+type Cached<T> = { expiresAtMs: number; value: T }
 
-const REQUESTER_IDENTITY_CACHE_SUCCESS_TTL_MS = 6 * 60 * 60 * 1000
-const REQUESTER_IDENTITY_CACHE_MISS_TTL_MS = 10 * 60 * 1000
-const requesterIdentityCache = new Map<string, RequesterIdentityCacheEntry>()
+const SLACK_USER_CACHE_TTL_MS = 5 * 60 * 1000
+const GITHUB_PROFILE_SUCCESS_TTL_MS = 6 * 60 * 60 * 1000
+const GITHUB_PROFILE_MISS_TTL_MS = 10 * 60 * 1000
+const slackUserCache = new Map<string, Cached<JsonObject>>()
+const githubProfileCache = new Map<string, Cached<ReturnType<typeof extractGithubHandleFromSlackProfile>>>()
 
 export function clearRequesterIdentityCacheForTests(): void {
-  requesterIdentityCache.clear()
+  slackUserCache.clear()
+  githubProfileCache.clear()
 }
 
 type ConversationNameCacheEntry = {
@@ -1101,124 +1101,98 @@ async function resolveRequesterIdentity(
   }
   if (!identity.slackUserId) return identity
 
-  const cacheKey = requesterIdentityCacheKey(message, identity.slackUserId)
-  const cached = cacheKey ? cachedRequesterIdentity(cacheKey) : undefined
-  if (cached) return mergeRequesterIdentity(identity, cached)
-
-  const profile = await fetchSlackUserProfile(options, identity.slackUserId)
-  if (!profile) {
-    identity.githubUnavailableReason = 'Slack profile could not be fetched'
-    cacheRequesterIdentity(cacheKey, identity)
-    return identity
+  const userId = identity.slackUserId
+  const cacheKey = JSON.stringify([
+    options.slackApiUrl,
+    options.botSlug ?? null,
+    options.slackHomeTeamId,
+    messageSlackTeamId(message),
+    userId
+  ])
+  const cachedUser = freshCacheEntry(slackUserCache, cacheKey)
+  const cachedGithub = freshCacheEntry(githubProfileCache, cacheKey)
+  const [user, githubProfile] = await Promise.all([
+    cachedUser ? cachedUser.value : fetchSlackUserInfo(options, userId),
+    cachedGithub ? null : fetchSlackUserProfile(options, userId)
+  ])
+  if (!cachedUser && user) {
+    slackUserCache.set(cacheKey, { expiresAtMs: Date.now() + SLACK_USER_CACHE_TTL_MS, value: user })
   }
-
+  const profile = isJsonObject(user?.profile) ? user.profile : undefined
   identity.slackDisplayName =
-    stringValue(profile.display_name)
-    ?? stringValue(profile.real_name)
-    ?? stringValue(profile.name)
+    stringValue(profile?.display_name)
+    ?? stringValue(profile?.real_name)
+    ?? stringValue(user?.name)
     ?? identity.slackDisplayName
-  // users.info `team_id` is the user's home workspace — authoritative over
-  // event-derived teams, which can name the delivery workspace for Slack
-  // Connect senders. The DM principal foreign id is keyed on this value.
-  identity.slackTeamId = stringValue(profile.team_id) ?? identity.slackTeamId
+  // users.info identifies the actor's home team. An event can name the
+  // workspace that received a Slack Connect message instead.
+  identity.slackTeamId = stringValue(user?.team_id) ?? identity.slackTeamId
+  identity.slackUserName = stringValue(user?.name) ?? identity.slackUserName
   if (
-    options.slackHomeTeamId
-    && stringValue(profile.team_id) === options.slackHomeTeamId
+    user
+    && options.slackHomeTeamId
+    && user.team_id === options.slackHomeTeamId
+    && !user.deleted
+    && !user.is_bot
+    && !user.is_app_user
+    && !user.is_stranger
+    && !user.is_restricted
+    && !user.is_ultra_restricted
   ) {
-    identity.slackEmail = stringValue(profile.email) ?? identity.slackEmail
+    identity.slackEmail = stringValue(profile?.email)
   }
-  identity.slackUserName = stringValue(profile.name) ?? identity.slackUserName
 
-  const github = extractGithubHandleFromSlackProfile(profile)
+  const github = cachedGithub?.value ?? extractGithubHandleFromSlackProfile({
+    custom_fields: githubProfile?.custom_fields ?? profile?.custom_fields ?? null,
+    fields: githubProfile?.fields ?? profile?.fields ?? null
+  })
+  if (!cachedGithub) {
+    const ttl = github.handle ? GITHUB_PROFILE_SUCCESS_TTL_MS : GITHUB_PROFILE_MISS_TTL_MS
+    githubProfileCache.set(cacheKey, { expiresAtMs: Date.now() + ttl, value: github })
+  }
   if (github.handle) {
     identity.githubHandle = github.handle
     identity.githubHandleSource = github.source ?? 'Slack profile custom field'
   } else {
     identity.githubUnavailableReason = github.reason
   }
-  cacheRequesterIdentity(cacheKey, identity)
   return identity
 }
 
-function requesterIdentityCacheKey(
-  message: SlackbotV2ApiMessage,
-  slackUserId: string
-): string | undefined {
-  const teamId = messageSlackTeamId(message)
-  return teamId ? `slack:${teamId}:${slackUserId}` : `slack:${slackUserId}`
-}
-
-function cachedRequesterIdentity(cacheKey: string): RequesterIdentity | undefined {
-  const cached = requesterIdentityCache.get(cacheKey)
-  if (!cached) return undefined
-  if (cached.expiresAtMs <= Date.now()) {
-    requesterIdentityCache.delete(cacheKey)
+function freshCacheEntry<T>(cache: Map<string, Cached<T>>, key: string): Cached<T> | undefined {
+  const entry = cache.get(key)
+  if (entry && entry.expiresAtMs <= Date.now()) {
+    cache.delete(key)
     return undefined
   }
-  return cached.identity
+  return entry
 }
 
-function cacheRequesterIdentity(cacheKey: string | undefined, identity: RequesterIdentity): void {
-  if (!cacheKey) return
-  const ttlMs = identity.githubHandle
-    ? REQUESTER_IDENTITY_CACHE_SUCCESS_TTL_MS
-    : REQUESTER_IDENTITY_CACHE_MISS_TTL_MS
-  requesterIdentityCache.set(cacheKey, {
-    expiresAtMs: Date.now() + ttlMs,
-    identity: { ...identity }
-  })
+async function fetchSlackUserInfo(options: SlackbotV2Options, userId: string): Promise<JsonObject | null> {
+  const payload = await getSlackUserData(options, 'users.info', { user: userId })
+  const user = payload?.user
+  return isJsonObject(user) && user.id === userId ? user : null
 }
 
-function mergeRequesterIdentity(
-  fallback: RequesterIdentity,
-  cached: RequesterIdentity
-): RequesterIdentity {
-  return {
-    ...fallback,
-    ...cached,
-    slackDisplayName: cached.slackDisplayName ?? fallback.slackDisplayName,
-    slackEmail: cached.slackEmail ?? fallback.slackEmail,
-    slackMention: fallback.slackMention ?? cached.slackMention,
-    // Cached identities carry the profile-verified team; the fallback's team
-    // is message-derived and home-gated (see homeGatedTeamId).
-    slackTeamId: cached.slackTeamId ?? fallback.slackTeamId,
-    slackUserId: fallback.slackUserId ?? cached.slackUserId,
-    slackUserName: cached.slackUserName ?? fallback.slackUserName
-  }
+async function fetchSlackUserProfile(options: SlackbotV2Options, userId: string): Promise<JsonObject | null> {
+  const payload = await getSlackUserData(options, 'users.profile.get', { include_labels: 'true', user: userId })
+  return isJsonObject(payload?.profile) ? payload.profile : null
 }
 
-async function fetchSlackUserProfile(
+async function getSlackUserData(
   options: SlackbotV2Options,
-  userId: string
+  method: string,
+  params: Record<string, string>
 ): Promise<JsonObject | null> {
-  const token = options.botToken
-  if (!token) return null
-  if (options.fetch && !options.slackApiUrl) return null
+  if (!options.botToken || (options.fetch && !options.slackApiUrl)) return null
   try {
-    const [userPayload, profilePayload] = await Promise.all([
-      slackApiGet(options, 'users.info', { user: userId }),
-      slackApiGet(options, 'users.profile.get', { include_labels: 'true', user: userId })
-    ])
-    const user = isJsonObject(userPayload?.user) ? userPayload.user : undefined
-    const userProfile = isJsonObject(user?.profile) ? user.profile : undefined
-    const profile = isJsonObject(profilePayload?.profile) ? profilePayload.profile : userProfile
-    if (!user && !profile) return null
-    return {
-      ...(user ?? {}),
-      ...(userProfile ?? {}),
-      ...(profile ?? {}),
-      ...(profile?.fields ? { fields: profile.fields } : {}),
-      ...(profile?.custom_fields ? { custom_fields: profile.custom_fields } : {})
-    }
+    return await slackApiGet(options, method, params)
   } catch (error) {
     traceLog(
       options,
       'slackbotv2_slack_user_profile_lookup_failed',
       undefined,
-      {
-        error: errorMessage(error),
-        slack_user_id: userId
-      },
+      { error: errorMessage(error), method, slack_user_id: params.user },
       'warn'
     )
     return null

@@ -557,6 +557,11 @@ async fn upsert_credential(
         .begin()
         .await
         .map_err(|error| UpsertFailure::Internal("begin", error.to_string()))?;
+    sqlx::query_scalar::<_, i64>("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|error| UpsertFailure::Internal("lock_user", error.to_string()))?;
     if app.shared {
         lock_oauth_app_row(&mut tx, &app.slug)
             .await
@@ -1044,6 +1049,134 @@ fn redirect(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn surface_link_and_oauth_upsert_reconcile_concurrently() {
+        use centaur_console_db::areas::surface_links::{
+            LinkOutcome, VerifiedSurfaceClaim, ensure_verified_surface_link,
+        };
+
+        crate::console::areas::oauth::tests_db::init_env();
+        let Some(pool) = crate::console::tests_db::test_pool().await else {
+            return;
+        };
+        let mut bytes = [0; 12];
+        getrandom::fill(&mut bytes).unwrap();
+        let nonce = hex::encode_upper(bytes);
+        let subject = format!("U{nonce}");
+        let team = format!("T{nonce}");
+        let email = format!("actor-{nonce}@example.test");
+        let user_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (email, status, created_at, updated_at)
+             VALUES ($1, 'active', now(), now()) RETURNING id",
+        )
+        .bind(&email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let user = centaur_console_db::find_console_user(&pool, user_id)
+            .await
+            .unwrap()
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO user_identities (user_id, provider, subject, email, email_verified, created_at, updated_at)
+             VALUES ($1, 'okta', $2, $2, true, now(), now())",
+        )
+        .bind(user_id)
+        .bind(&email)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO slack_bot_channels (team_id, channel_id, bot_user_id, name, created_at, updated_at)
+             VALUES ($1, 'C000000001', 'U000000001', 'general', now(), now())",
+        )
+        .bind(&team)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let principal_id: i64 = sqlx::query_scalar(
+            "INSERT INTO principals (kind, slack_user_id, slack_team_id, created_by_id, created_at, updated_at)
+             VALUES ('slack_dm', $1, $2, $3, now(), now()) RETURNING id",
+        )
+        .bind(&subject)
+        .bind(&team)
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let app_slug = format!("race-{}", nonce.to_lowercase());
+        sqlx::query(
+            "INSERT INTO oauth_apps (slug, provider, client_id, owner_only, provider_config, created_by_id, created_at, updated_at)
+             VALUES ($1, 'custom', 'fixture', true, $2, $3, now(), now())",
+        )
+        .bind(&app_slug)
+        .bind(json!({
+            "authorization_endpoint": "https://idp.example.test/authorize",
+            "token_endpoint": "https://idp.example.test/token",
+            "resource": "https://api.example.test/mcp"
+        }))
+        .bind(user_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let app = centaur_console_db::areas::oauth::find_oauth_app_by_slug(&pool, &app_slug)
+            .await
+            .unwrap()
+            .unwrap();
+        let provider = Provider::from_app(&app).unwrap();
+        let result = CodeExchangeResult {
+            access_token: "fixture".into(),
+            refresh_token: None,
+            expires_in: None,
+            scope: None,
+            id_token: None,
+            response: json!({}),
+        };
+        let identity = Identity {
+            subject: "account".into(),
+            email: Some("different@example.test".into()),
+            name: None,
+            labels: Map::new(),
+            team_id: None,
+        };
+        let claim = VerifiedSurfaceClaim {
+            provider: "slack",
+            subject: &subject,
+            team_id: &team,
+            email: &email,
+        };
+        let (link, saved) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                ensure_verified_surface_link(&pool, &claim, &[]),
+                upsert_credential(&pool, &app, &provider, &user, &[], &result, &identity),
+            )
+        })
+        .await
+        .expect("both writes finished under the same user lock");
+        assert_eq!(link.unwrap(), LinkOutcome::Linked);
+        let credential_id = saved
+            .map_err(|error| match error {
+                UpsertFailure::Internal(stage, detail) => format!("{stage}: {detail}"),
+                UpsertFailure::SaveFailed(reason) => reason.to_owned(),
+                UpsertFailure::AccountMismatch | UpsertFailure::Concurrent => {
+                    "unexpected conflict".to_owned()
+                }
+            })
+            .unwrap();
+        let granted: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM grants g JOIN static_secrets s ON s.id = g.static_secret_id
+                WHERE g.principal_id = $1 AND s.broker_credential_id = $2
+            )",
+        )
+        .bind(principal_id)
+        .bind(credential_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(granted);
+    }
 
     fn config() -> ConsoleSessionConfig {
         ConsoleSessionConfig::from_settings(

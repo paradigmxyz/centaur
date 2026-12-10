@@ -1114,6 +1114,198 @@ mod tests {
         assert!(body.get("linear").is_none());
     }
 
+    #[tokio::test]
+    async fn slack_execute_links_only_admitted_actors_and_refreshes_only_after_repair() {
+        use centaur_iron_control::{IronControlClient, SessionRegistrar};
+        use centaur_session_runtime::{SessionPrincipalAdmission, SessionRuntime};
+        use centaur_session_sqlx::{TextSearchBackend, migrate};
+
+        let Some(console) = crate::console::tests_db::test_pool().await else {
+            return;
+        };
+        let Ok(session_url) = std::env::var("SESSION_SQLX_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "session test database is required in CI"
+            );
+            return;
+        };
+        let sessions = PgPool::connect(&session_url).await.unwrap();
+        migrate(
+            &mut sessions.acquire().await.unwrap(),
+            TextSearchBackend::Postgres,
+        )
+        .await
+        .unwrap();
+
+        let mut bytes = [0; 12];
+        getrandom::fill(&mut bytes).unwrap();
+        let nonce = hex::encode_upper(bytes);
+        let subject = format!("U{nonce}");
+        let team = format!("T{nonce}");
+        let email = format!("actor-{nonce}@example.test");
+        let key = format!("slack:{team}:D{nonce}:1700000000.000001");
+        let path = format!("/api/session/{}", urlencoding::encode(&key));
+        let metadata = json!({
+            "slack_user_id": subject,
+            "slack_team_id": team,
+            "slack_home_team_id": team,
+            "slack_user_email": email,
+        });
+        let owner: i64 = sqlx::query_scalar(
+            "WITH u AS (
+                 INSERT INTO users (email, status, created_at, updated_at)
+                 VALUES ($1, 'active', now(), now()) RETURNING id
+             )
+             INSERT INTO user_identities (user_id, provider, subject, email, email_verified, created_at, updated_at)
+             SELECT id, 'okta', $1, $1, true, now(), now() FROM u RETURNING user_id",
+        )
+        .bind(&email)
+        .fetch_one(&console)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO slack_bot_channels (team_id, channel_id, bot_user_id, name, created_at, updated_at)
+             VALUES ($1, 'C000000001', 'U000000001', 'general', now(), now())",
+        )
+        .bind(&team)
+        .execute(&console)
+        .await
+        .unwrap();
+        let registrar = SessionRegistrar::new(IronControlClient::new(console.clone()));
+        let runtime = SessionRuntime::new(
+            PgSessionStore::new(sessions.clone()),
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+            registrar.clone(),
+        )
+        .with_session_principal_admission(SessionPrincipalAdmission::Preapproved);
+        let state = AppState::ready(runtime, None, test_auth_with_slack());
+        let app = build_router_with_app_state(state.clone().with_console_db(console.clone()));
+        let post = |app: axum::Router, uri: String, body: Value| async move {
+            app.oneshot(
+                Request::post(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer test-slackbot-key")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(
+            post(app.clone(), path.clone(), json!({ "metadata": metadata }))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM user_surface_links WHERE user_id = $1")
+                .bind(owner)
+                .fetch_one(&console)
+                .await
+                .unwrap();
+        assert_eq!(count, 0);
+
+        let approved = registrar
+            .resolve_session(&key, Some(&metadata), true)
+            .await
+            .unwrap();
+        let principal = centaur_console_db::decode_oid("prn", &approved.id).unwrap();
+        sqlx::query(
+            "INSERT INTO user_surface_links (user_id, provider, subject, team_id, source, created_at, updated_at)
+             VALUES ($1, 'slack', $2, $3, 'admin_link', now(), now())",
+        )
+        .bind(owner).bind(&subject).bind(&team).execute(&console).await.unwrap();
+        let secret: i64 = sqlx::query_scalar(
+            "WITH app AS (
+                 INSERT INTO oauth_apps (slug, provider, owner_only, client_id, created_by_id, created_at, updated_at)
+                 VALUES ($1, 'custom', true, 'fixture', $2, now(), now()) RETURNING id
+             ), credential AS (
+                 INSERT INTO broker_credentials (oauth_app_id, token_endpoint, created_by_id, created_at, updated_at)
+                 SELECT id, 'https://idp.example.test/token', $2, now(), now() FROM app RETURNING id
+             )
+             INSERT INTO static_secrets (broker_credential_id, created_by_id, created_at, updated_at)
+             SELECT id, $2, now(), now() FROM credential RETURNING id",
+        )
+        .bind(format!("slack-execute-{nonce}")).bind(owner).fetch_one(&console).await.unwrap();
+
+        assert_eq!(
+            post(app.clone(), path.clone(), json!({ "metadata": metadata }))
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        let quick_timeout = sqlx::postgres::PgPoolOptions::new()
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::query("SET lock_timeout = '100ms'")
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect_with(console.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let with_link_failure = build_router_with_app_state(state.with_console_db(quick_timeout));
+        for (app, expected_refresh, lock_owner) in [
+            (app.clone(), true, false),
+            (app, false, false),
+            (with_link_failure, false, true),
+        ] {
+            let mut held = console.begin().await.unwrap();
+            if lock_owner {
+                sqlx::query("SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE")
+                    .bind(owner)
+                    .execute(&mut *held)
+                    .await
+                    .unwrap();
+            }
+            let response = post(
+                app,
+                format!("{path}/execute"),
+                json!({
+                    "metadata": metadata,
+                    "input_lines": ["{}"],
+                }),
+            )
+            .await;
+            held.rollback().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "lock_owner={lock_owner}");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            let execution_id = body["execution_id"].as_str().unwrap();
+            let request: Value = sqlx::query_scalar(
+                "SELECT request FROM session_executions WHERE execution_id = $1",
+            )
+            .bind(execution_id)
+            .fetch_one(&sessions)
+            .await
+            .unwrap();
+            PgSessionStore::new(sessions.clone())
+                .complete_execution(execution_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                request["metadata"]["refresh_proxy_config"].as_bool(),
+                expected_refresh.then_some(true)
+            );
+        }
+        let repaired: bool = sqlx::query_scalar(
+            "SELECT p.console_user_id = $2 AND EXISTS (
+                SELECT 1 FROM grants WHERE principal_id = p.id AND static_secret_id = $3
+            ) FROM principals p WHERE p.id = $1",
+        )
+        .bind(principal)
+        .bind(owner)
+        .bind(secret)
+        .fetch_one(&console)
+        .await
+        .unwrap();
+        assert!(repaired);
+    }
+
     #[derive(Default)]
     struct TestBackend {
         next_id: AtomicU64,
@@ -1134,7 +1326,10 @@ mod tests {
         }
 
         async fn open_io(&self, _id: &SandboxId) -> SandboxResult<SandboxIo> {
-            unreachable!("router construction should not open sandbox I/O")
+            Err(SandboxError::Unsupported {
+                backend: self.name(),
+                operation: "open_io",
+            })
         }
 
         async fn status(&self, _id: &SandboxId) -> SandboxResult<SandboxStatus> {

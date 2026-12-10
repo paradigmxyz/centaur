@@ -21,7 +21,7 @@ use centaur_console_db::{
     ConsoleUserStatus,
     FieldErrors,
     Principal,
-    areas::automation as db,
+    areas::{automation as db, surface_links::slack_principal_link_is_current},
     model::{
         self, ConsoleModel, ScheduledTask as ScheduledTaskModel, Skill as SkillModel,
         User as UserModel,
@@ -754,18 +754,10 @@ async fn sandbox_owner(
         }
         return Ok(Ok((db::TaskOwner::Channel(principal.id), false)));
     }
-    let Some(user_id) = principal.console_user_id else {
-        return Ok(Err(sandbox_forbidden()));
-    };
-    let user = centaur_console_db::find_console_user(pool, user_id)
-        .await
-        .map_err(internal)?;
-    Ok(
-        match user.filter(|user| user.status == ConsoleUserStatus::Active) {
-            Some(user) => Ok((db::TaskOwner::Author(user.id), personal)),
-            None => Err(sandbox_forbidden()),
-        },
-    )
+    Ok(match active_principal_user(pool, &principal).await? {
+        Some(user) => Ok((db::TaskOwner::Author(user.id), personal)),
+        None => Err(sandbox_forbidden()),
+    })
 }
 
 /// The Slack user who sent the current turn, when the request may act for a
@@ -812,25 +804,9 @@ async fn personal_channel_author(
     let Some(requester) = channel_requester(pool, context).await? else {
         return Ok(None);
     };
-    let Some(user_id) = requester.console_user_id else {
-        return Ok(None);
-    };
-    let Some(user) = centaur_console_db::find_console_user(pool, user_id)
-        .await
-        .map_err(internal)?
-    else {
-        return Ok(None);
-    };
-    if user.status != ConsoleUserStatus::Active {
-        return Ok(None);
-    }
-    let policy = db::slack_policy_for_user(pool, user.id)
-        .await
-        .map_err(internal)?;
-    let matches = policy.slack_user_id.as_deref().is_some_and(|identity| {
-        !identity.is_empty() && requester.slack_user_id.as_deref() == Some(identity)
-    });
-    Ok(matches.then_some(user.id))
+    Ok(active_principal_user(pool, &requester)
+        .await?
+        .map(|user| user.id))
 }
 
 /// The one 403 every refused sandbox actor gets.
@@ -2139,9 +2115,23 @@ async fn sandbox_linked_user(
     let Some(principal) = sandbox_principal(pool, context).await? else {
         return Ok(None);
     };
+    active_principal_user(pool, &principal).await
+}
+
+async fn active_principal_user(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+) -> Result<Option<ConsoleUser>, ApiError> {
     let Some(user_id) = principal.console_user_id else {
         return Ok(None);
     };
+    if principal.kind == "slack_dm"
+        && !slack_principal_link_is_current(pool, principal.id, user_id)
+            .await
+            .map_err(internal)?
+    {
+        return Ok(None);
+    }
     let user = centaur_console_db::find_console_user(pool, user_id)
         .await
         .map_err(internal)?;

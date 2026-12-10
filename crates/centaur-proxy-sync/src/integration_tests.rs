@@ -978,12 +978,31 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     .fetch_one(&f.pool)
     .await
     .unwrap();
+    let subject = format!("U{}", f.unique.to_uppercase());
+    sqlx::query(
+        "INSERT INTO user_identities (user_id, provider, subject, email_verified, created_at, updated_at)
+         VALUES ($1, 'okta', $1::bigint::text, true, now(), now())",
+    )
+    .bind(user)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_surface_links (user_id, provider, subject, team_id, source, created_at, updated_at)
+         VALUES ($1, 'slack', $2, 'T0DELEGATE', 'admin_link', now(), now())",
+    )
+    .bind(user)
+    .bind(&subject)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     let principal: i64 = sqlx::query_scalar(
         "INSERT INTO principals \
-            (foreign_id, kind, slack_team_id, console_user_id, created_by_id, created_at, updated_at) \
-         VALUES ($1, 'slack_dm', 'T-delegate', $2, $3, now(), now()) RETURNING id",
+            (foreign_id, kind, slack_team_id, slack_user_id, console_user_id, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'slack_dm', 'T0DELEGATE', $2, $3, $4, now(), now()) RETURNING id",
     )
     .bind(f.name("delegate"))
+    .bind(&subject)
     .bind(user)
     .bind(f.admin)
     .fetch_one(&f.pool)
@@ -992,7 +1011,7 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     sqlx::query(
         "INSERT INTO slack_bot_channels \
             (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
-         VALUES ('T-delegate', $1, 'general', 'U-bot', now(), now())",
+         VALUES ('T0DELEGATE', $1, 'general', 'U-bot', now(), now())",
     )
     .bind(f.name("channel"))
     .execute(&f.pool)
@@ -1028,6 +1047,15 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
             .unwrap()
             .contains(&json!("console.delegate"))
     );
+
+    sqlx::query("DELETE FROM user_surface_links WHERE user_id = $1")
+        .bind(user)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let body = f.sync(&token).await;
+    let claims = decode_sandbox_token(&body["secrets"][0]);
+    assert_eq!(claims["console_delegate"], false);
 }
 
 const CODEMODE_ENDPOINT: &str = "/api/v1/proxy/tenant_config";
@@ -2330,6 +2358,24 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
     )
     .await;
     let token = f.proxy(Some(channel), Some(actor), json!({})).await;
+    assert_eq!(secret_hosts(&f.sync(&token).await), vec!["tenant.mcp.test"]);
+
+    // A surface link grants the same actor access without a Slack login.
+    sqlx::query("DELETE FROM user_identities WHERE provider = 'slack' AND subject = $1")
+        .bind(&subject)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(secret_hosts(&f.sync(&token).await).is_empty());
+    sqlx::query(
+        "INSERT INTO user_surface_links (user_id, provider, subject, team_id, source, created_at, updated_at)
+         VALUES ($1, 'slack', $2, 'T000000001', 'verified_email_match', now(), now())",
+    )
+    .bind(f.admin)
+    .bind(&subject)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     assert_eq!(secret_hosts(&f.sync(&token).await), vec!["tenant.mcp.test"]);
 
     sqlx::query("UPDATE principals SET slack_team_id = 'T000000002' WHERE id = $1")

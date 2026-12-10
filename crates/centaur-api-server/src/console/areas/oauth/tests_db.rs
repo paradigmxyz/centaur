@@ -39,7 +39,7 @@ const AR_SALT: &str = "oauth-area-test-encryption-salt";
 
 static ENV: Once = Once::new();
 
-fn init_env() {
+pub(super) fn init_env() {
     ENV.call_once(|| {
         // SAFETY: this runs once, before any test in this module reads these
         // variables, and every value is stable for the process lifetime.

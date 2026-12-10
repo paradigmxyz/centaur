@@ -47,8 +47,13 @@ SELECT
 FROM granted
 JOIN ssh_key_secrets AS k ON k.id = granted.ssh_key_secret_id
 JOIN secret_sources AS s ON s.ssh_key_secret_id = k.id
+JOIN principals AS principal ON principal.id = $1
 LEFT JOIN users AS owner ON owner.id = k.owner_id
-WHERE k.owner_id IS NULL OR owner.status = 'active'
+WHERE k.owner_id IS NULL OR (
+    owner.status = 'active' AND (principal.kind <> 'slack_dm'
+        OR (principal.console_user_id = k.owner_id
+            AND k.owner_id = linked_slack_console_user(principal.slack_user_id, principal.slack_team_id)))
+)
 ORDER BY granted.priority DESC, k.id";
 
 /// Every SSH key granted to `principal_id`, directly or through its roles,

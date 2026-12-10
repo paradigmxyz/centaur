@@ -539,6 +539,9 @@ pub struct WorkflowSandboxCleanupReport {
     pub failed: Vec<DrainFailure>,
 }
 
+/// Internal execution metadata requesting a proxy config barrier on reuse.
+pub const REFRESH_PROXY_CONFIG: &str = "refresh_proxy_config";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExecuteSessionInput {
     pub idempotency_key: Option<String>,
@@ -739,6 +742,7 @@ struct EnsureSessionSandboxRequest<'a> {
     iron_control_principal: Option<&'a str>,
     requester_principal: Option<&'a str>,
     proxy_labels: &'a BTreeMap<String, String>,
+    refresh_proxy_config: bool,
     desired_capabilities: &'a SessionSandboxCapabilities,
     execution_id: &'a str,
 }
@@ -2223,6 +2227,10 @@ impl SessionRuntime {
                     iron_control_principal: session.iron_control_principal.as_deref(),
                     requester_principal: requester_principal_id.as_deref(),
                     proxy_labels: &session.proxy_labels,
+                    refresh_proxy_config: requester_metadata.as_ref()
+                        .and_then(|metadata| metadata.get(REFRESH_PROXY_CONFIG))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                     desired_capabilities: &desired_capabilities,
                     execution_id: &execution.execution_id,
                 })
@@ -3415,6 +3423,7 @@ impl SessionRuntime {
             iron_control_principal,
             requester_principal,
             proxy_labels,
+            refresh_proxy_config,
             desired_capabilities,
             execution_id,
         } = request;
@@ -3489,6 +3498,7 @@ impl SessionRuntime {
                                         principal_id,
                                         requester_principal,
                                         proxy_labels,
+                                        refresh_proxy_config,
                                     )
                                     .await?;
                             }
@@ -3545,6 +3555,7 @@ impl SessionRuntime {
                                                 principal_id,
                                                 requester_principal,
                                                 proxy_labels,
+                                                refresh_proxy_config,
                                             )
                                             .await?;
                                     }
@@ -11395,7 +11406,13 @@ mod adoption_tests {
         ));
     }
 
-    type ProxyEnsure = (String, String, Option<String>, BTreeMap<String, String>);
+    type ProxyEnsure = (
+        String,
+        String,
+        Option<String>,
+        BTreeMap<String, String>,
+        bool,
+    );
 
     pub(crate) struct MockBackend {
         ios: Mutex<VecDeque<SandboxIo>>,
@@ -11614,12 +11631,14 @@ mod adoption_tests {
             principal_id: &str,
             requester_principal_id: Option<&str>,
             labels: &BTreeMap<String, String>,
+            refresh_config: bool,
         ) -> SandboxResult<()> {
             self.proxy_ensures.lock().unwrap().push((
                 id.as_str().to_owned(),
                 principal_id.to_owned(),
                 requester_principal_id.map(ToOwned::to_owned),
                 labels.clone(),
+                refresh_config,
             ));
             Ok(())
         }
@@ -12821,6 +12840,7 @@ mod adoption_tests {
                     iron_control_principal: None,
                     requester_principal: None,
                     proxy_labels: &BTreeMap::new(),
+                    refresh_proxy_config: false,
                     desired_capabilities: desired,
                     execution_id: &self.execution_id,
                 })
@@ -13191,6 +13211,7 @@ mod adoption_tests {
                 iron_control_principal: Some("principal-existing"),
                 requester_principal: None,
                 proxy_labels: &proxy_labels,
+                refresh_proxy_config: true,
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,
             })
@@ -13204,7 +13225,8 @@ mod adoption_tests {
                 "sbx-existing".to_owned(),
                 "principal-existing".to_owned(),
                 None,
-                proxy_labels
+                proxy_labels,
+                true
             )]
         );
         reset_test_store(&store).await;
@@ -13804,6 +13826,7 @@ mod adoption_tests {
                 iron_control_principal: None,
                 requester_principal: None,
                 proxy_labels: &BTreeMap::new(),
+                refresh_proxy_config: false,
                 desired_capabilities: &SessionSandboxCapabilities::default_enabled(),
                 execution_id: &execution_id,
             })

@@ -13,8 +13,8 @@ use super::{
     PrincipalError, PrincipalRow, ROLE_COLUMNS, ROLE_RESERVED_PREFIX, Result, RolePayload, RoleRow,
     principal_defaults,
 };
-use crate::areas::reconciliation;
 use crate::areas::secrets::Grantee;
+use crate::areas::{automation, reconciliation};
 use crate::model::{self, ConsoleModel};
 use crate::timestamp;
 use crate::validation::{ValidateFields, Validation};
@@ -181,26 +181,14 @@ impl PrincipalDraft {
         Ok(())
     }
 
-    /// Links the console user by Slack email, called only when the body carried
-    /// a `slack_email` key.
     async fn link_console_user(&mut self, conn: &mut PgConnection) -> Result<()> {
-        if self.kind.as_deref() != Some("slack_dm") {
-            return Ok(());
-        }
-        let Some(email) = self
-            .slack_email
-            .as_deref()
-            .map(str::trim)
-            .filter(|email| !email.is_empty())
-        else {
-            return Ok(());
-        };
-        self.console_user_id =
-            sqlx::query_scalar("SELECT id FROM users WHERE email = $1 AND email <> $2")
-                .bind(email.to_lowercase())
-                .bind(crate::SYSTEM_USER_EMAIL)
-                .fetch_optional(conn)
+        if self.kind.as_deref() == Some("slack_dm") {
+            self.console_user_id = sqlx::query_scalar("SELECT linked_slack_console_user($1, $2)")
+                .bind(self.slack_user_id.as_deref())
+                .bind(self.slack_team_id.as_deref())
+                .fetch_one(conn)
                 .await?;
+        }
         Ok(())
     }
 
@@ -441,13 +429,23 @@ async fn persist_principal(
 ) -> Result<PrincipalRow> {
     draft.apply(write);
     draft.apply_defaults(conn).await?;
-    if write.slack_email.is_some() {
-        draft.link_console_user(conn).await?;
-    }
+    draft.link_console_user(conn).await?;
     draft.apply_sandbox_repo_cache_label();
     validate_principal(conn, &mut draft).await?;
     if !was_new && !draft.any_field_changed() && write.slack_channel_permissions.is_none() {
         return Ok(draft.original.expect("existing principal"));
+    }
+    let new_slack_owner = draft.console_user_id.filter(|owner| {
+        draft.kind.as_deref() == Some("slack_dm")
+            && (was_new
+                || draft
+                    .original
+                    .as_ref()
+                    .is_some_and(|row| row.console_user_id != Some(*owner)))
+    });
+    if let Some(owner) = new_slack_owner {
+        // Keep the same lock order as surface linking and personal key writes.
+        automation::lock_user_for_reconciliation(conn, owner).await?;
     }
     let row = persist_principal_row(conn, &draft).await?;
     if let Some(permissions) = &write.slack_channel_permissions {
@@ -460,6 +458,9 @@ async fn persist_principal(
         .await?;
     }
     reconciliation::apply_for_principal(conn, row.id).await?;
+    if let Some(owner) = new_slack_owner {
+        automation::apply_personal_ssh_key_grants_in_tx(conn, owner).await?;
+    }
     Ok(row)
 }
 

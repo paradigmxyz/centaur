@@ -10,4 +10,5 @@ pub mod principals;
 pub mod reconciliation;
 pub mod role_profiles;
 pub mod secrets;
+pub mod surface_links;
 pub mod teams;

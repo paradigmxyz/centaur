@@ -369,6 +369,28 @@ impl IronControlClient {
         proxy_from_row(row, None)
     }
 
+    /// Cache versions for linked Slack actors that contribute to a proxy.
+    pub async fn linked_slack_config_versions(
+        &self,
+        principal: &str,
+        requester: Option<&str>,
+    ) -> Result<Vec<(i64, i64)>> {
+        let ids: Vec<i64> = std::iter::once(principal)
+            .chain(requester)
+            .filter_map(|oid| decode_oid(PRINCIPAL_OID_PREFIX, oid))
+            .collect();
+        Ok(sqlx::query_as(
+            "SELECT id, sync_config_cache_version FROM principals
+             WHERE id = ANY($1) AND kind = 'slack_dm'
+               AND console_user_id = linked_slack_console_user(slack_user_id, slack_team_id)
+             ORDER BY id",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(centaur_console_db::Error::from)?)
+    }
+
     /// Deregister a proxy by OID.
     pub async fn delete_proxy(&self, id: &str) -> Result<()> {
         let proxy_id = decode_oid(PROXY_OID_PREFIX, id).ok_or_else(|| not_found("proxy", id))?;

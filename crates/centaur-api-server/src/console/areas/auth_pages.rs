@@ -6,6 +6,7 @@
 
 mod mcp_oauth;
 mod sso;
+pub(crate) use sso::sso_email_domains;
 
 use crate::{
     AppState,

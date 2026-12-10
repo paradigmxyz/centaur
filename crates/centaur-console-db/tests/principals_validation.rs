@@ -250,12 +250,11 @@ async fn an_update_only_revalidates_the_fields_it_changes() {
 /// matches a Console user, an explicit non-matching email clears the link, and
 /// an omitted (or blank) email leaves the stored link alone.
 #[tokio::test]
-async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
+async fn a_slack_dm_upsert_cannot_link_a_console_user_from_principal_input() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
     let admin_email = format!("validation-{}@example.com", fixture.unique);
-    let unmatched_email = format!("unmatched-{}@example.com", fixture.unique);
     let foreign_id = fixture.name("dm-link");
 
     let (view, was_new) = upsert_principal(
@@ -263,7 +262,7 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
         &foreign_id,
         &PrincipalWrite {
             kind: Some(Some("slack_dm".to_owned())),
-            slack_email: Some(Some(admin_email.clone())),
+            slack_email: Some(Some(admin_email)),
             ..PrincipalWrite::default()
         },
         fixture.user_id,
@@ -271,78 +270,8 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     .await
     .unwrap();
     assert!(was_new);
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // An omitted email never re-runs the lookup, so the link survives.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            name: Some(Some("Renamed".to_owned())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // A supplied email with no matching Console user clears the previous link.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(unmatched_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
     assert_eq!(view.row.console_user_id, None);
 
-    // A supplied matching email links again.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(admin_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // An explicit null (or blank) email is blank, so it keeps the link.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(None),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // A direct console_user_id still sets and clears the link when no email is
-    // supplied; the email lookup never runs in that case.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            console_user_id: Some(None),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, None);
     let (view, _) = upsert_principal(
         &fixture.pool,
         &foreign_id,
@@ -354,24 +283,7 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     )
     .await
     .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // Only a `slack_dm` principal has the Slack email bridge.
-    let (view, was_new) = upsert_principal(
-        &fixture.pool,
-        &fixture.name("channel-link"),
-        &PrincipalWrite {
-            kind: Some(Some("slack_channel".to_owned())),
-            slack_email: Some(Some(admin_email)),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert!(was_new);
     assert_eq!(view.row.console_user_id, None);
-
     fixture.cleanup().await;
 }
 

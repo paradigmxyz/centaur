@@ -22,7 +22,7 @@ pub(crate) mod sandbox;
 pub(crate) mod session_cookie;
 mod static_files;
 #[cfg(test)]
-mod tests_db;
+pub(crate) mod tests_db;
 
 use axum::{
     Router,
