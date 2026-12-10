@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { createLinearAdapter } from "@chat-adapter/linear";
 
 import {
   installLinearTokenRefresh,
@@ -138,6 +139,57 @@ describe("LinearAppTokenSource", () => {
     expect(server.requests).toHaveLength(2);
   });
 
+  it("keeps using the cached token when an early renewal fails", async () => {
+    let now = 0;
+    const server = tokenServer(() =>
+      Response.json({ access_token: "tok-1", expires_in: 7_200 }),
+    );
+    const tokens = source(server, { now: () => now });
+    expect(await tokens.getToken()).toBe("tok-1");
+
+    // Inside the renewal window, the token endpoint is down.
+    now = 61 * 60 * 1000;
+    server.respond = () => new Response("unavailable", { status: 503 });
+    expect(await tokens.getToken()).toBe("tok-1");
+    expect(server.requests).toHaveLength(2);
+
+    // Once Linear rejects it, the cached token is not handed out again.
+    await expect(tokens.refresh("tok-1")).rejects.toThrow("HTTP 503");
+    await expect(tokens.getToken()).rejects.toThrow("HTTP 503");
+
+    // Past real expiry, a failed renewal is an error too.
+    const late = source(
+      tokenServer(() =>
+        Response.json({ access_token: "tok-1", expires_in: 7_200 }),
+      ),
+      { now: () => now },
+    );
+    now = 0;
+    await late.getToken();
+    now = 2 * 60 * 60 * 1000 + 1;
+    (late as unknown as { fetchImpl: LinearbotFetch }).fetchImpl = async () =>
+      new Response("unavailable", { status: 503 });
+    await expect(late.getToken()).rejects.toThrow("HTTP 503");
+  });
+
+  it("times out a stalled token request", async () => {
+    const stalled: LinearbotFetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(init.signal?.reason),
+        );
+      });
+    const tokens = new LinearAppTokenSource({
+      clientId: "client-1",
+      clientSecret: SECRET,
+      fetch: stalled,
+      mintTimeoutMs: 20,
+    });
+    const error = await tokens.getToken().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(LinearTokenMintError);
+    expect((error as Error).message).toContain("token request failed");
+  });
+
   it("rejects a response without an access token", async () => {
     const tokens = source(tokenServer(() => Response.json({})));
     await expect(tokens.getToken()).rejects.toThrow("no access_token");
@@ -206,6 +258,76 @@ describe("installLinearTokenRefresh", () => {
   });
 });
 
+describe("installLinearTokenRefresh on the adapter's Linear client", () => {
+  // The adapter pins its own @linear/sdk. Its model methods (createComment,
+  // createAgentActivity, ...) go through `request`, which throws the raw
+  // GraphQLClientError rather than a parsed LinearError.
+  it("retries an SDK model call after a 401", async () => {
+    const valid = new Set(["tok-2"]);
+    const seen: string[] = [];
+    const linearServer = Bun.serve({
+      port: 0,
+      fetch: (request) => {
+        const token = (request.headers.get("authorization") ?? "").replace(
+          /^Bearer /,
+          "",
+        );
+        seen.push(token);
+        if (!valid.has(token)) {
+          return Response.json(
+            {
+              errors: [
+                {
+                  message: "Authentication required, not authenticated",
+                  extensions: { type: "authentication error" },
+                },
+              ],
+            },
+            { status: 401 },
+          );
+        }
+        return Response.json({
+          data: {
+            agentActivityCreate: {
+              success: true,
+              lastSyncId: 1,
+              agentActivity: { id: "activity-1" },
+            },
+          },
+        });
+      },
+    });
+    try {
+      const server = tokenServer();
+      const tokens = source(server);
+      const adapter = createLinearAdapter({
+        accessToken: "placeholder",
+        apiUrl: `http://127.0.0.1:${linearServer.port}/graphql`,
+        webhookSecret: "unused",
+      });
+      const client = (
+        adapter as unknown as {
+          linearClient: {
+            client: RefreshableGraphQLClient;
+            createAgentActivity(input: unknown): Promise<{ success: boolean }>;
+          };
+        }
+      ).linearClient;
+      installLinearTokenRefresh(client.client, tokens);
+
+      const result = await client.createAgentActivity({
+        agentSessionId: "session-1",
+        content: { type: "thought", body: "working" },
+      });
+      expect(result.success).toBe(true);
+      expect(seen).toEqual(["tok-1", "tok-2"]);
+      expect(server.requests).toHaveLength(2);
+    } finally {
+      linearServer.stop(true);
+    }
+  });
+});
+
 describe("isLinearAuthError", () => {
   it("matches HTTP 401 and GraphQL authentication errors only", () => {
     expect(isLinearAuthError({ status: 401 })).toBe(true);
@@ -217,6 +339,24 @@ describe("isLinearAuthError", () => {
     ).toBe(true);
     expect(
       isLinearAuthError({ status: 400, errors: [{ type: "InvalidInput" }] }),
+    ).toBe(false);
+    // The raw GraphQLClientError thrown by the SDK's `request` path.
+    expect(isLinearAuthError({ response: { status: 401 } })).toBe(true);
+    expect(
+      isLinearAuthError({
+        response: {
+          status: 400,
+          errors: [{ extensions: { type: "authentication error" } }],
+        },
+      }),
+    ).toBe(true);
+    expect(
+      isLinearAuthError({
+        response: {
+          status: 400,
+          errors: [{ extensions: { type: "invalid input" } }],
+        },
+      }),
     ).toBe(false);
     expect(isLinearAuthError({ status: 403 })).toBe(false);
     expect(isLinearAuthError(new Error("network"))).toBe(false);

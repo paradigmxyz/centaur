@@ -79,9 +79,18 @@ comments, add reactions, and move workflow status on owned issues.
   option that keeps working past expiry with nobody touching it. Each pod mints its own token;
   Linear allows several valid tokens at once. All Linear calls, the adapter's included, use the
   same token. If minting fails, linearbot logs `linearbot_linear_token_mint_failed` with the HTTP
-  status and Linear's OAuth error, then waits 30 seconds before trying again. Enable client
-  credentials in the app's settings. The scopes requested default to
+  status and Linear's OAuth error, then waits 30 seconds before trying again. Until the first
+  token is minted, webhooks get a 503 so Linear redelivers them. A token request times out after
+  10 seconds. Enable client credentials in the app's settings. The scopes requested default to
   `read,write,app:assignable,app:mentionable`; set `LINEAR_CLIENT_SCOPES` to change them.
+
+  Two limits come from Linear:
+  - A client-credentials token only works in the workspace where the OAuth app was created. For an
+    app installed in another workspace, use that install's `LINEAR_ACCESS_TOKEN` instead.
+  - Tokens for the same app coexist only while they have the same scopes. Minting with different
+    scopes revokes the app's existing tokens. Every pod, and anything else minting for this app,
+    must use the same `LINEAR_CLIENT_SCOPES`. To change them, stop the old pods before starting
+    pods with the new scopes, rather than rolling them over.
 - **OAuth `actor=app` token** (`LINEAR_ACCESS_TOKEN`). Runs the bot as an app with a token minted
   ahead of time. linearbot cannot replace it, so the bot stops replying when it expires until
   someone stores a new one.

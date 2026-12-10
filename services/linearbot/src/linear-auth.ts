@@ -28,8 +28,11 @@ export const DEFAULT_LINEAR_APP_SCOPES = [
   "app:mentionable",
 ];
 
-// Refresh early so a token never expires mid-request.
-const EXPIRY_MARGIN_MS = 60 * 60 * 1000;
+// Renew early so a token never expires mid-request.
+const RENEW_MARGIN_MS = 60 * 60 * 1000;
+// A stalled token endpoint must not hold every Linear caller past Linear's
+// webhook deadline.
+const DEFAULT_MINT_TIMEOUT_MS = 10_000;
 // After a failed mint, callers reuse that failure for this long instead of
 // calling Linear's token endpoint again, so a bad secret or an outage cannot
 // turn every webhook into a token request.
@@ -45,6 +48,7 @@ export type LinearAppTokenSourceOptions = LinearClientCredentials & {
   fetch?: LinearbotFetch;
   logger?: Logger;
   mintRetryIntervalMs?: number;
+  mintTimeoutMs?: number;
   now?: () => number;
   tokenUrl?: string;
 };
@@ -60,7 +64,13 @@ export class LinearTokenMintError extends Error {
   }
 }
 
-type CachedToken = { value: string; expiresAt: number | null };
+type CachedToken = {
+  value: string;
+  /** When to start renewing; null when Linear sent no expiry. */
+  renewAt: number | null;
+  /** When Linear stops accepting the token; null when unknown. */
+  expiresAt: number | null;
+};
 
 export class LinearAppTokenSource {
   private readonly clientId: string;
@@ -69,6 +79,7 @@ export class LinearAppTokenSource {
   private readonly fetchImpl: LinearbotFetch;
   private readonly logger: Logger;
   private readonly mintRetryIntervalMs: number;
+  private readonly mintTimeoutMs: number;
   private readonly now: () => number;
   private readonly tokenUrl: string;
 
@@ -93,6 +104,7 @@ export class LinearAppTokenSource {
     this.logger = options.logger ?? noopLogger;
     this.mintRetryIntervalMs =
       options.mintRetryIntervalMs ?? DEFAULT_MINT_RETRY_INTERVAL_MS;
+    this.mintTimeoutMs = options.mintTimeoutMs ?? DEFAULT_MINT_TIMEOUT_MS;
     this.now = options.now ?? Date.now;
     this.tokenUrl = options.tokenUrl ?? LINEAR_OAUTH_TOKEN_URL;
   }
@@ -105,10 +117,25 @@ export class LinearAppTokenSource {
   /** The cached token, minting one if none is cached or it is near expiry. */
   async getToken(): Promise<string> {
     const token = this.token;
-    if (token && (token.expiresAt === null || this.now() < token.expiresAt)) {
+    if (token && (token.renewAt === null || this.now() < token.renewAt)) {
       return token.value;
     }
-    return this.mint();
+    try {
+      return await this.mint();
+    } catch (error) {
+      // A failed early renewal: the cached token still works until it
+      // expires, so keep using it. refresh() drops a token Linear rejected,
+      // so this never hands out a revoked token.
+      if (
+        token &&
+        this.token === token &&
+        token.expiresAt !== null &&
+        this.now() < token.expiresAt
+      ) {
+        return token.value;
+      }
+      throw error;
+    }
   }
 
   /**
@@ -139,9 +166,7 @@ export class LinearAppTokenSource {
           expires_in_days:
             token.expiresAt === null
               ? null
-              : Math.round(
-                  (token.expiresAt + EXPIRY_MARGIN_MS - this.now()) / 86_400_000,
-                ),
+              : Math.round((token.expiresAt - this.now()) / 86_400_000),
         });
         return token.value;
       },
@@ -168,8 +193,11 @@ export class LinearAppTokenSource {
   }
 
   private async requestToken(): Promise<CachedToken> {
+    // The signal also bounds reading the body.
+    const signal = AbortSignal.timeout(this.mintTimeoutMs);
     const response = await this.fetchImpl(this.tokenUrl, {
       method: "POST",
+      signal,
       headers: { "content-type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
         grant_type: "client_credentials",
@@ -204,12 +232,15 @@ export class LinearAppTokenSource {
       );
     }
     const expiresIn = body.expires_in;
+    if (typeof expiresIn !== "number" || expiresIn <= 0) {
+      return { value: accessToken, renewAt: null, expiresAt: null };
+    }
+    const expiresAt = this.now() + expiresIn * 1000;
     return {
       value: accessToken,
-      expiresAt:
-        typeof expiresIn === "number" && expiresIn > 0
-          ? this.now() + expiresIn * 1000 - EXPIRY_MARGIN_MS
-          : null,
+      // Short-lived tokens renew halfway instead of immediately.
+      renewAt: expiresAt - Math.min(RENEW_MARGIN_MS, (expiresIn * 1000) / 2),
+      expiresAt,
     };
   }
 }
@@ -264,17 +295,36 @@ export function installLinearTokenRefresh(
 
 /**
  * True when Linear rejected the credentials: HTTP 401, or a GraphQL error of
- * type AuthenticationError. Other 4xx responses are not retried.
+ * type "authentication error". Other 4xx responses are not retried.
+ *
+ * Two error shapes reach the wrapper. `rawRequest` throws a parsed LinearError
+ * (`status`, `errors[].type` = "AuthenticationError"). `request` throws the
+ * raw GraphQLClientError (`response.status`, `response.errors[].extensions`);
+ * the SDK only parses it after the wrapper has seen it.
  */
 export function isLinearAuthError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const { status, errors } = error as {
+  const { status, errors, response } = error as {
     status?: unknown;
-    errors?: Array<{ type?: unknown }>;
+    errors?: unknown;
+    response?: { status?: unknown; errors?: unknown };
   };
-  if (status === 401) return true;
-  return (
-    Array.isArray(errors) &&
-    errors.some((entry) => entry?.type === "AuthenticationError")
-  );
+  if (status === 401 || response?.status === 401) return true;
+  return hasAuthGraphQLError(errors) || hasAuthGraphQLError(response?.errors);
+}
+
+function hasAuthGraphQLError(errors: unknown): boolean {
+  if (!Array.isArray(errors)) return false;
+  return errors.some((entry) => {
+    const { type, extensions } = (entry ?? {}) as {
+      type?: unknown;
+      extensions?: { type?: unknown; code?: unknown };
+    };
+    return (
+      type === "AuthenticationError" ||
+      extensions?.code === "AUTHENTICATION_ERROR" ||
+      (typeof extensions?.type === "string" &&
+        extensions.type.toLowerCase() === "authentication error")
+    );
+  });
 }

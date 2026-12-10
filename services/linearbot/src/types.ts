@@ -1,5 +1,8 @@
 import type { ReasoningEffortPolicy } from "./reasoning-effort";
-import type { LinearClientCredentials } from "./linear-auth";
+import type {
+  LinearAppTokenSource,
+  LinearClientCredentials,
+} from "./linear-auth";
 
 import type { RustSessionStreamEvent } from "@centaur/harness-events";
 import type { CodexAppServerToChatStreamOptions } from "@centaur/rendering";
@@ -123,6 +126,11 @@ export type LinearbotOptions = {
   linearClientCredentials?: LinearClientCredentials;
   /** Override the Linear OAuth token endpoint (tests/emulation). */
   linearOAuthTokenUrl?: string;
+  /**
+   * A prebuilt token source, used instead of building one from
+   * linearClientCredentials (tests/emulation).
+   */
+  linearTokenSource?: LinearAppTokenSource;
   /**
    * Personal API key fallback: runs the same comment-thread model as a regular
    * Linear user instead of an app (no OAuth install required).

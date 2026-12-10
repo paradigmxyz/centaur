@@ -283,6 +283,10 @@ if secret_exists centaur-infra-env; then
     if [[ -n "${LINEAR_CLIENT_ID:-}" ]]; then
       patch_data+=("\"LINEAR_CLIENT_ID\":\"$(printf '%s' "$LINEAR_CLIENT_ID" | base64 | tr -d '\n')\"")
       patch_data+=("\"LINEAR_CLIENT_SECRET\":\"$(printf '%s' "$LINEAR_CLIENT_SECRET" | base64 | tr -d '\n')\"")
+    else
+      # Token-only config: drop a client left by an earlier run, or linearbot
+      # would keep preferring it over the token supplied now.
+      patch_data+=("\"LINEAR_CLIENT_ID\":null" "\"LINEAR_CLIENT_SECRET\":null")
     fi
     if [[ -n "${LINEAR_ACCESS_TOKEN:-}" ]]; then
       patch_data+=("\"LINEAR_ACCESS_TOKEN\":\"$(printf '%s' "$LINEAR_ACCESS_TOKEN" | base64 | tr -d '\n')\"")

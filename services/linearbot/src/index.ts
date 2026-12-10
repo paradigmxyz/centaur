@@ -128,15 +128,17 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
   // client_credentials wins over a static token: it is the only mode that
   // survives token expiry. The adapter gets a placeholder token; the refresh
   // wrapper below sets the real Authorization header on every request.
-  const tokenSource = options.linearClientCredentials
-    ? new LinearAppTokenSource({
-        ...options.linearClientCredentials,
-        logger,
-        ...(options.linearOAuthTokenUrl
-          ? { tokenUrl: options.linearOAuthTokenUrl }
-          : {}),
-      })
-    : undefined;
+  const tokenSource =
+    options.linearTokenSource ??
+    (options.linearClientCredentials
+      ? new LinearAppTokenSource({
+          ...options.linearClientCredentials,
+          logger,
+          ...(options.linearOAuthTokenUrl
+            ? { tokenUrl: options.linearOAuthTokenUrl }
+            : {}),
+        })
+      : undefined);
   const linear = createLinearAdapter({
     ...(tokenSource
       ? { accessToken: CLIENT_CREDENTIALS_PLACEHOLDER_TOKEN }
@@ -214,8 +216,8 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
     try {
       // Mint first: the adapter swallows a failed identity lookup, which would
       // leave the bot initialized without knowing who it is. A failed mint
-      // leaves init pending, and the next webhook retries it (the token source
-      // rate-limits mint attempts).
+      // leaves init pending; the webhook handler answers 503 and the next
+      // delivery retries (the token source rate-limits mint attempts).
       await tokenSource?.getToken();
       await chat.initialize();
       const identity = await resolveBotIdentity(linear, logger);
@@ -234,6 +236,15 @@ export function createLinearbot(options: LinearbotOptions): Linearbot {
   const handleLinearWebhook = async (c: Context) => {
     const rawBody = await c.req.raw.clone().text();
     await ensureChatInitialized();
+    if (tokenSource && !chatInitialized) {
+      // No token yet. Dispatching anyway would let the chat SDK initialize the
+      // adapter on its own; the adapter swallows the failed identity lookup,
+      // and the SDK never initializes again, so the bot would run without its
+      // user id until restart. Ask Linear to redeliver instead.
+      return new globalThis.Response("linear token unavailable", {
+        status: 503,
+      });
+    }
     const awaitHandoff = shouldAwaitLinearHandoff(rawBody);
     const handoffTasks: Promise<unknown>[] = [];
     const context: LinearbotRequestContext = {
