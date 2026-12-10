@@ -1,16 +1,16 @@
 ---
 title: Architecture
-description: How Centaur runs agents with an API, Postgres, sandbox pods, tools, workflows, and iron-proxy.
+description: How Agent K runs agents with an API, Postgres, sandbox pods, tools, workflows, and iron-proxy.
 ---
 
 # Architecture
 
-Centaur accepts Slack and API requests, stores each turn, assigns an isolated
+Agent K accepts Slack and API requests, stores each turn, assigns an isolated
 runtime, exposes approved tools, injects credentials through a proxy, and keeps
 an event trail clients can replay.
 
 <figure className="architecture-figure">
-  <img src="/brand/architecture.svg" alt="Centaur architecture — ingress, durable control plane, isolated execution, tools, workflows, and controlled egress" />
+  <img src="/brand/architecture.svg" alt="Agent K architecture — ingress, durable control plane, isolated execution, tools, workflows, and controlled egress" />
 </figure>
 
 ## Planes
@@ -42,17 +42,17 @@ the client contract; Slack and other clients should reconnect with
 
 ## Slackbot ingress
 
-Slack talks to Centaur through the Slack Events API. The public request URL is
+Slack talks to Agent K through the Slack Events API. The public request URL is
 the Slackbot webhook, usually:
 
 ```text
 https://api.acme.com/api/webhooks/slack
 ```
 
-The webhook does not use a Centaur API key. Slack signs every request with
+The webhook does not use an Agent K API key. Slack signs every request with
 `X-Slack-Signature` and `X-Slack-Request-Timestamp`; the Slackbot validates that
 HMAC signature with `SLACK_SIGNING_SECRET` before it routes the event to the API.
-After validation, the Slackbot calls Centaur's api-rs session API with
+After validation, the Slackbot calls Agent K's api-rs session API with
 `SLACKBOT_API_KEY`.
 
 During a Slack delivery, the API owns the execution state while Slackbot owns

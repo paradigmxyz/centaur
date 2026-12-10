@@ -1,16 +1,16 @@
 ---
-title: Running Centaur on a Mac Mini-style setup
-description: Run Centaur on k3s with a Mac Mini, small VPS, or similar always-on host.
+title: Running Agent K on a Mac Mini-style setup
+description: Run Agent K on k3s with a Mac Mini, small VPS, or similar always-on host.
 ---
 
-# Running Centaur on a Mac Mini-style setup
+# Running Agent K on a Mac Mini-style setup
 
-The easiest way to run Centaur outside a developer laptop is a small always-on
+The easiest way to run Agent K outside a developer laptop is a small always-on
 machine with k3s. This can be a Mac Mini running Linux, a DigitalOcean droplet,
 another simple VPS, or a spare Linux box. You do not need a managed Kubernetes
 cluster to get started.
 
-Centaur publishes development images to GHCR. On a single small host, the
+Agent K publishes development images to GHCR. On a single small host, the
 simplest setup is to point the local chart at those images instead of building
 and importing images into k3s' container runtime.
 
@@ -48,7 +48,7 @@ images into k3s containerd.
 
 ## 1. Install k3s
 
-Run these commands on the machine that will host Centaur:
+Run these commands on the machine that will host Agent K:
 
 ```bash
 curl -sfL https://get.k3s.io | sh -
@@ -62,7 +62,7 @@ this cluster automatically.
 
 ## 2. Install local tools
 
-Install Docker plus the command-line tools Centaur's local workflow expects:
+Install Docker plus the command-line tools Agent K's local workflow expects:
 
 ```bash
 brew install just kubectl helm jq
@@ -72,7 +72,7 @@ If `brew` is not available on your Linux host, install Docker, `just`,
 `kubectl`, `helm`, and `jq` from your package manager or their upstream
 installers.
 
-Clone Centaur on the host:
+Clone Agent K on the host:
 
 ```bash
 git clone <repo-url>
@@ -108,7 +108,7 @@ Then create the Kubernetes Secret:
 just bootstrap-secrets
 ```
 
-## 5. Deploy Centaur
+## 5. Deploy Agent K
 
 Deploy the Helm chart with the GHCR image values:
 
@@ -135,7 +135,7 @@ verification steps.
 
 ## 6. Optional: expose local Slackbot with a tunnel
 
-If you are running Centaur only on your laptop, Slack cannot reach the in-cluster
+If you are running Agent K only on your laptop, Slack cannot reach the in-cluster
 Slackbot service directly. Use any HTTPS tunnel that can forward to localhost,
 such as Cloudflare Tunnel, ngrok, zrok, or Tailscale Funnel. For example, with
 Cloudflare Tunnel, forward Slackbot to localhost and expose it with a temporary

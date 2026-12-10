@@ -61,7 +61,7 @@ export function AccountMenu({ me }: { me: Me }) {
               <span className="truncate text-sm font-medium" title={me.user.email}>
                 {me.user.email}
               </span>
-              <span className="text-xs text-muted-foreground">Centaur Console</span>
+              <span className="text-xs text-muted-foreground">Agent K Console</span>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
             <DropdownMenuItem

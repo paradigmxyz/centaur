@@ -425,14 +425,14 @@ const threadData: ThreadData[] = [
 ]
 
 function BotAvatar({ accent }: { glyph?: string; accent: string }) {
-  // Centaur bot avatar — uses the rounded-square Slack icon mark instead of
+  // Agent K bot avatar — uses the rounded-square Slack icon mark instead of
   // a colored letter so it reads as the real product mark inside the demo.
   return (
     <div
       className="thread-panel-avatar thread-panel-avatar-bot"
       style={{ '--thread-accent': accent } as CSSProperties}
     >
-      <img src="/brand/slack-icon.svg" alt="Centaur" />
+      <img src="/brand/slack-icon.svg" alt="Agent K" />
     </div>
   )
 }
@@ -455,7 +455,7 @@ function Avatar({
 
 function TypingDots() {
   return (
-    <span className="thread-panel-typing" aria-label="Centaur is typing">
+    <span className="thread-panel-typing" aria-label="Agent K is typing">
       <span />
       <span />
       <span />
@@ -883,7 +883,7 @@ function ThreadDetail({
 export default function ThreadPanel({
   accent = '#28c26a',
   speed = 34,
-  botName = 'Centaur',
+  botName = 'Agent K',
   botGlyph = 'C',
 }: {
   accent?: string

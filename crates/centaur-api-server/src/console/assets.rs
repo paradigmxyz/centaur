@@ -36,11 +36,18 @@ const ASSETS: &[Asset] = &[
         content_type: "font/woff2",
     },
     Asset {
-        name: "centaur-lockup-white.svg",
+        name: "agent-k-lockup.svg",
         bytes: include_bytes!(
-            "../../../../services/console/public/assets/oauth-page/centaur-lockup-white.svg"
+            "../../../../services/console/public/assets/oauth-page/agent-k-lockup.svg"
         ),
         content_type: "image/svg+xml",
+    },
+    Asset {
+        name: "agent-k-mark.png",
+        bytes: include_bytes!(
+            "../../../../services/console/public/assets/oauth-page/agent-k-mark.png"
+        ),
+        content_type: "image/png",
     },
     Asset {
         name: "GEIST-LICENSE.txt",

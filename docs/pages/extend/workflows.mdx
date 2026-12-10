@@ -1,11 +1,11 @@
 ---
 title: Creating Workflows
-description: Add durable Centaur workflows with checkpointed steps, sleeps, events, child workflows, and agent turns.
+description: Add durable Agent K workflows with checkpointed steps, sleeps, events, child workflows, and agent turns.
 ---
 
 # Creating Workflows
 
-Workflows are Python handlers that run through Centaur's durable workflow
+Workflows are Python handlers that run through Agent K's durable workflow
 engine. They are useful when the task is longer than one agent turn: polling,
 branching, retries, waiting for external events, or coordinating multiple agent
 runs.
@@ -146,7 +146,7 @@ reviews = await ctx.run_agents(
 )
 ```
 
-Every agent needs a unique, non-empty `name`. Centaur assigns each one a
+Every agent needs a unique, non-empty `name`. Agent K assigns each one a
 separate workflow-owned session and stable idempotency keys. The maximum
 concurrency defaults to 4 and may be set from 1 through 16. A batch supports up
 to 32 agents.
@@ -463,7 +463,7 @@ For GitHub, set the webhook secret to the same value as
 GitHub's default `application/x-www-form-urlencoded` payloads also work when
 that content type is listed in `allowed_content_types`.
 
-Webhook requests do not use Centaur API keys. The API verifies the provider
+Webhook requests do not use Agent K API keys. The API verifies the provider
 signature before creating workflow state. `HmacAuth.github(...)` verifies
 `X-Hub-Signature-256`; a plain `HmacAuth(...)` can be used for other
 SHA-256 HMAC providers that sign the raw request body. During local development
@@ -490,12 +490,12 @@ WEBHOOKS = [
 ```
 
 Set `FEED_WEBHOOK_SECRET` in the API deployment to the provider's signing
-secret (normally a `whsec_`-prefixed, base64-encoded value). Centaur requires
+secret (normally a `whsec_`-prefixed, base64-encoded value). Agent K requires
 the `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers, verifies
 the `v1` signature over the exact raw body, supports space-separated signatures
 for key rotation, and rejects timestamps outside a five-minute window. Using
 `webhook-id` as the trigger key also gives retries the same durable workflow
-identity. Auth schemes are selected by `auth.type`; Centaur does not infer one
+identity. Auth schemes are selected by `auth.type`; Agent K does not infer one
 from the headers.
 
 The workflow receives input in this shape:
@@ -522,7 +522,7 @@ The workflow receives input in this shape:
 Sensitive headers such as signatures, cookies, authorization, and API keys are
 removed before the workflow input is persisted. `trigger_key` controls
 idempotency; prefer a provider delivery header like `X-GitHub-Delivery`. If no
-trigger key is configured, Centaur uses the raw body SHA-256 hash.
+trigger key is configured, Agent K uses the raw body SHA-256 hash.
 
 The webhook endpoint returns `202` when it creates a new run and `200` when the
 same trigger key maps to an existing run.

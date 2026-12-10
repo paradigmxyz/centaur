@@ -1,7 +1,7 @@
 {
   "name": "centaur",
   "interface": {
-    "displayName": "Centaur"
+    "displayName": "Agent K"
   },
   "plugins": [
     {

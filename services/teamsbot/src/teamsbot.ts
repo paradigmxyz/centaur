@@ -138,7 +138,7 @@ export class TeamsbotService {
       }),
     };
     if (!text && message.attachments.length === 0) {
-      await thread.post('Send a message or attach a file and I will pass it to Centaur.');
+      await thread.post('Send a message or attach a file and I will pass it to Agent K.');
       return;
     }
 

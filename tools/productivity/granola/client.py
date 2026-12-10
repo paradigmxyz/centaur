@@ -399,6 +399,6 @@ def _client() -> GranolaMcpClient | GranolaClient:
                 "No working Granola backend.\n"
                 f"MCP ({MCP_URL}): {mcp_error}\n"
                 f"REST ({API_BASE}): {rest_error}\n"
-                "Connect Granola via the Centaur console OAuth flow (MCP), "
+                "Connect Granola via the Agent K Console OAuth flow (MCP), "
                 "or set GRANOLA_API_KEY (Enterprise REST API)."
             ) from mcp_error

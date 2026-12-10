@@ -47,7 +47,7 @@ pub async fn system_user_id(pool: &PgPool) -> Result<i64> {
         let row: Option<(i64, bool)> = sqlx::query_as(
             "WITH created AS ( \
                INSERT INTO users (email, name, status, admin, created_at, updated_at) \
-               VALUES ($1, 'Centaur', 'active', false, \
+               VALUES ($1, 'Agent K', 'active', false, \
                        now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
                ON CONFLICT (email) DO NOTHING RETURNING id, false AS has_password) \
              SELECT id, has_password FROM created \

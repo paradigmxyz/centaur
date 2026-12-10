@@ -4,7 +4,7 @@ export const sidebar = [
   {
     text: 'Start',
     items: [
-      { text: 'What is Centaur?', link: '/what-is-centaur' },
+      { text: 'What is Agent K?', link: '/what-is-centaur' },
       { text: 'Quickstart', link: '/quickstart' },
       { text: 'Mac Mini-style setup', link: '/mac-mini-setup' },
       { text: 'Deploying in Production', link: '/deploying-in-production' },
@@ -21,7 +21,7 @@ export const sidebar = [
     ],
   },
   {
-    text: 'Extend Centaur',
+    text: 'Extend Agent K',
     items: [
       { text: 'ACME example', link: '/extend/acme-example' },
       { text: 'Using an overlay', link: '/extend/overlay' },
@@ -39,7 +39,7 @@ export const sidebar = [
   {
     text: 'Secrets',
     items: [
-      { text: 'How is Centaur securing my secrets?', link: '/security' },
+      { text: 'How is Agent K securing my secrets?', link: '/security' },
       { text: '1Password', link: '/secrets/onepassword' },
       { text: 'Environment Variables', link: '/secrets/environment' },
       { text: 'Advanced Permissioning', link: '/secrets/advanced-permissioning' },

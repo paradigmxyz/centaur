@@ -238,7 +238,7 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
               )}
             />
             <p className="text-xs text-muted-foreground">
-              Public channels are always available. Private channels require both you and the Centaur bot to be members.
+              Public channels are always available. Private channels require both you and the Agent K bot to be members.
             </p>
           </div>
         )}

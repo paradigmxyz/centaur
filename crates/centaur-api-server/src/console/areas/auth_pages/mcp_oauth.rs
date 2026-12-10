@@ -1067,14 +1067,15 @@ fn consent_html(
     format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\">\n\
     <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n\
-    <title>Authorize MCP Client · Centaur Console</title>\n\
+    <title>Authorize MCP Client · Agent K Console</title>\n\
     <meta name=\"color-scheme\" content=\"dark light\">\n\
     <meta name=\"theme-color\" content=\"#0a0a0c\" media=\"(prefers-color-scheme: dark)\">\n\
     <meta name=\"theme-color\" content=\"#ffffff\" media=\"(prefers-color-scheme: light)\">\n\
     <link rel=\"icon\" href=\"/icon.svg\" type=\"image/svg+xml\">\n\
     <link rel=\"stylesheet\" href=\"{css}\">\n  </head>\n\n  <body>\n\
     <main class=\"oauth-main\">\n      <div class=\"oauth-column\">\n\
-<div class=\"oauth-header\">\n  <img src=\"{logo}\" alt=\"Centaur\" class=\"oauth-logo\" width=\"497\" height=\"127\">\n\
+<div class=\"oauth-header\">\n  <img src=\"{logo}\" alt=\"\" class=\"oauth-mark\" width=\"256\" height=\"256\">\n\
+  <p class=\"oauth-wordmark\">Agent K</p>\n\
   <p class=\"oauth-subtitle\">Authorize MCP access.</p>\n</div>\n\n\
 <section class=\"oauth-card\" aria-labelledby=\"oauth-client-name\">\n  <div>\n\
     <h1 id=\"oauth-client-name\" class=\"oauth-client-name\">{client}</h1>\n\
@@ -1089,7 +1090,7 @@ fn consent_html(
     </div>\n  </form>\n</section>\n\
       </div>\n    </main>\n  </body>\n</html>\n",
         css = asset_path("oauth.css"),
-        logo = asset_path("centaur-lockup-white.svg"),
+        logo = asset_path("agent-k-mark.png"),
         client = escape_html(client_name),
         host = escape_html(redirect_host),
         resource = escape_html(resource),

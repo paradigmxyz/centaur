@@ -34,7 +34,7 @@ default `connectors`). A root that is not mounted is skipped (logged at `info`),
 overlays a principal cannot see do not break startup; loading with no connectors
 at all is an error. `--tools slack,crunchbase` limits what a cell sees; the HTTP
 API sends a per-request policy instead. Every CLI command also applies the
-deployment filter a Centaur sandbox sets, `TOOL_ALLOWLIST` and
+deployment filter an Agent K sandbox sets, `TOOL_ALLOWLIST` and
 `TOOL_BLOCKLIST` (comma-separated connector names, as api-rs sends them to
 `serve`); `--tools` narrows that allowlist and never widens it.
 `list`, `search` and `load` are the CLI forms of the MCP tools
@@ -49,7 +49,7 @@ There is no principal argument: which principal a runner serves, and so which
 credentials iron-proxy injects, is set by where it runs.
 
 `context` (`ctx.context` for connectors) is the calling context connectors
-route on, such as Slack's direct or Centaur path. A session sandbox reads the
+route on, such as Slack's direct or Agent K path. A session sandbox reads the
 file harness-server writes (`--context-file`, default `~/.centaur/sandbox.json`).
 A Code Mode sandbox has none, so `serve` builds the same shape from Console's
 `GET /api/v1/sandbox/permissions` through iron-proxy, with `harness: "codemode"`
@@ -199,7 +199,7 @@ Use cloud browsers.
 ### Files
 
 With `--files-dir`, connectors get `ctx.files`, rooted at that directory: in a
-Centaur sandbox, the agent's workspace. Without it `ctx.files` is `null`.
+Agent K sandbox, the agent's workspace. Without it `ctx.files` is `null`.
 Cells never get file access; they pass paths between tools.
 
 - `read`, `readText`, `write`, `stat`, `pdfInfo`, `pdfText`. Paths are relative to the root or

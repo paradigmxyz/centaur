@@ -1,4 +1,4 @@
-# Centaur welcomes search engines and AI assistants that respect robots.txt.
+# Agent K welcomes search engines and AI assistants that respect robots.txt.
 # Documentation pages are designed to be crawled and cited from the canonical site.
 
 User-agent: *

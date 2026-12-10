@@ -1653,7 +1653,7 @@ Returns `201`. The plaintext proxy `token` (`iprx_...`) is included **only** in 
 }
 ```
 
-`name` is required. `principal_id` is optional: omit it to create an unassigned proxy (`status` is then `unassigned`, `principal_id` and `principal_assigned_at` are `null`). `labels` is optional and defaults to `{}`; keys and values must be strings. Labels initialized by Centaur's Slack API path use the `centaur.` prefix. When supplied, a missing principal returns `404`.
+`name` is required. `principal_id` is optional: omit it to create an unassigned proxy (`status` is then `unassigned`, `principal_id` and `principal_assigned_at` are `null`). `labels` is optional and defaults to `{}`; keys and values must be strings. Labels initialized by Agent K's Slack API path use the `centaur.` prefix. When supplied, a missing principal returns `404`.
 
 ### Assign, swap, or clear the principal
 
@@ -2050,7 +2050,7 @@ Console-only actions:
 - `owner_only` apps give each user their own connection, which serves only that user (see the `owner_only` field of [OAuth apps](#oauth-apps)).
 - `presets` lists presets whose app does not exist yet (a provider preset is also hidden once any app uses its provider); empty for non-admins. `inputs` lists the values the admin enters to set one up.
 
-`DELETE /api/v1/console/integrations/connections/:id` (any active user) disconnects one of the caller's own connections to a personal app, by credential OID. The tokens are cleared and the credential marked dead first, so proxy sync and token-broker stop using it; then, when the provider has a revocation endpoint (a `custom` app's `revocation_endpoint`), both tokens are revoked there (RFC 7009). Returns `200` with `data: { id, outcome }`, where `outcome` is `revoked`, `local_only` (no revocation endpoint), or `failed` (revocation failed; access in Centaur is still removed). `404` for a credential the caller did not make or of a shared app. Connecting again revives it.
+`DELETE /api/v1/console/integrations/connections/:id` (any active user) disconnects one of the caller's own connections to a personal app, by credential OID. The tokens are cleared and the credential marked dead first, so proxy sync and token-broker stop using it; then, when the provider has a revocation endpoint (a `custom` app's `revocation_endpoint`), both tokens are revoked there (RFC 7009). Returns `200` with `data: { id, outcome }`, where `outcome` is `revoked`, `local_only` (no revocation endpoint), or `failed` (revocation failed; access in Agent K is still removed). `404` for a credential the caller did not make or of a shared app. Connecting again revives it.
 - `ssh_key.configured` reports whether the caller saved a personal SSH key.
 
 #### Console principals
@@ -2354,13 +2354,13 @@ nothing. The response matches `GET`.
 
 #### Slack Connect workspaces
 
-The allowlist of external Slack workspaces whose messages and actions Centaur
+The allowlist of external Slack workspaces whose messages and actions Agent K
 accepts. api-rs stores it, Slackbot reads it, and the console proxies it.
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/v1/console/system_settings/slack_external_teams` | `{"data": {"slack_external_team_ids": ["T0…"]}}`. Returns `503` if the Centaur API is unreachable. |
-| `PUT` | `/api/v1/console/system_settings/slack_external_teams` | `{"data": {"slack_external_team_ids": [...]}}` replaces the whole list; the value may also be one string split on whitespace and commas. Returns the stored list. A Centaur API validation error (HTTP 400) returns `422` with its message; any other failure returns `503`. |
+| `GET` | `/api/v1/console/system_settings/slack_external_teams` | `{"data": {"slack_external_team_ids": ["T0…"]}}`. Returns `503` if the Agent K API is unreachable. |
+| `PUT` | `/api/v1/console/system_settings/slack_external_teams` | `{"data": {"slack_external_team_ids": [...]}}` replaces the whole list; the value may also be one string split on whitespace and commas. Returns the stored list. An Agent K API validation error (HTTP 400) returns `422` with its message; any other failure returns `503`. |
 
 ### Console scheduled tasks
 

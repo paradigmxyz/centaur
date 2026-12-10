@@ -1,6 +1,6 @@
 # discordbot
 
-Discord chat ingress for the Centaur agent. Mirrors `slackbotv2` (streamed, session-backed
+Discord chat ingress for the Agent K agent. Mirrors `slackbotv2` (streamed, session-backed
 replies to `@`-mentions) using Vercel's Chat SDK Discord adapter. The session logic is a
 deliberate clone of `services/slackbotv2` kept in sync manually (there is no shared package);
 the Rust `api-rs` control plane is unchanged (`discord:…` thread keys flow through identically).

@@ -74,7 +74,7 @@ const SANDBOX_OTLP_PASSTHROUGH_ENV_KEYS: [&str; 4] = [
 
 #[derive(Debug, Parser)]
 #[command(
-    about = "Run the Centaur API Rust session control plane",
+    about = "Run the Agent K API Rust session control plane",
     after_help = "Run `centaur-api-server migrate --help` to apply database migrations without starting the server."
 )]
 pub(crate) struct Args {

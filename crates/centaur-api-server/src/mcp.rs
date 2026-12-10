@@ -263,7 +263,7 @@ fn finish_mcp_tool_span(span: &Span, status: &str) {
 fn mcp_whoami_tool() -> Value {
     json!({
         "name": "centaur_whoami",
-        "description": "Show the authenticated Centaur MCP principal and token metadata.",
+        "description": "Show the authenticated Agent K MCP principal and token metadata.",
         "inputSchema": {
             "type": "object",
             "properties": {},

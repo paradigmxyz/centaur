@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { SidebarInset, SidebarProvider, useSidebar } from "@/components/ui/sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { navigation } from "@/lib/api";
-import lockup from "@/assets/centaur-lockup-white.svg";
+import mark from "@/assets/agent-k-mark.png";
 
 export function ShellLoading() {
   return (
@@ -107,10 +107,11 @@ function MobileTopBar() {
       </Button>
       <Link
         to="/"
-        aria-label="Centaur Console"
-        className="flex min-w-0 items-center rounded-md p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
+        aria-label="Agent K Console"
+        className="flex min-w-0 items-center gap-2 rounded-md p-1 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50"
       >
-        <img src={lockup} alt="Centaur" width={497} height={127} className="logo-themed h-5 w-auto" />
+        <img src={mark} alt="" width={128} height={128} className="size-6" />
+        <span className="text-base font-semibold tracking-tight">Agent K</span>
       </Link>
     </div>
   );

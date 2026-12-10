@@ -1,16 +1,16 @@
 ---
 title: Quickstart
-description: Boot Centaur locally and verify the control plane.
+description: Boot Agent K locally and verify the control plane.
 ---
 
 # Quickstart
 
-This guide gets you from a fresh checkout to a working local Centaur stack. You
+This guide gets you from a fresh checkout to a working local Agent K stack. You
 do not need a full production Kubernetes installation for local setup: a
 lightweight k3s-based cluster is enough. The happy path is: point `kubectl` at
 that cluster, bootstrap the required infra Secret, run `just up`, verify the
 API, then run one agent turn without Slack. If you want the easiest small-host
-path first, start with [Running Centaur on a Mac Mini-style
+path first, start with [Running Agent K on a Mac Mini-style
 setup](/mac-mini-setup).
 
 If you want an agent to drive setup with you, point it at these docs: every page
@@ -32,7 +32,7 @@ as long as `kubectl` points at that local cluster and it can run the Helm chart.
 The [Mac Mini-style setup guide](/mac-mini-setup) walks through the k3s path
 and includes notes for macOS/kind local evaluation.
 
-Check the target before booting Centaur:
+Check the target before booting Agent K:
 
 ```bash
 kubectl config current-context

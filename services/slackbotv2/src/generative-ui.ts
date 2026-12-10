@@ -58,7 +58,7 @@ void _interactiveButton
 export const generativeUiCatalog = defineCatalog(schema, { components: generativeUiComponents })
 
 const FENCE_RULES = [
-  'Centaur delivers your answer as Slack markdown. To add a card, put the JSONL patches above (or one complete flat spec object with "root" and "elements") inside a single fenced code block tagged json-render anywhere in your final answer. This fence is the one exception to the no-code-fences rule; prose outside the fence stays markdown.',
+  'Agent K delivers your answer as Slack markdown. To add a card, put the JSONL patches above (or one complete flat spec object with "root" and "elements") inside a single fenced code block tagged json-render anywhere in your final answer. This fence is the one exception to the no-code-fences rule; prose outside the fence stays markdown.',
   'Use at most one json-render block per answer. Only use a card when the data has a shape a component serves better than prose: row data, a trend, or a few key figures.',
   'Do not emit a card when the user asked for plain text only, no interactive blocks or no dashboards.',
   'Buttons that trigger actions are not available. For next steps, use LinkButton with a URL.'

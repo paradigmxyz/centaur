@@ -1,4 +1,4 @@
-# Centaur SDK
+# Agent K SDK
 
 Lightweight toolkit for building Centaur-compatible tools.
 

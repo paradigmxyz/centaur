@@ -167,13 +167,6 @@
   }
 }
 
-/* The Centaur lockup is white; invert it on the light theme. */
-@utility logo-themed {
-  html:not(.dark) & {
-    filter: invert(1);
-  }
-}
-
 /* Sonner's own focus style is a faint dark shadow that disappears on the dark
    theme; give toasts and their buttons the console's focus ring instead. */
 [data-sonner-toaster] [data-sonner-toast]:focus-visible,

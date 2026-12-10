@@ -1,4 +1,4 @@
-Centaur K3s chart installed.
+Agent K K3s chart installed.
 
 Important follow-ups:
 

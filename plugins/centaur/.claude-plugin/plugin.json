@@ -1,6 +1,6 @@
 {
   "name": "centaur",
-  "description": "Use an authenticated Centaur deployment from Claude Code.",
+  "description": "Use an authenticated Agent K deployment from Claude Code.",
   "version": "0.1.0",
   "author": {
     "name": "Paradigm",
@@ -13,8 +13,8 @@
   "userConfig": {
     "mcp_url": {
       "type": "string",
-      "title": "Centaur MCP URL",
-      "description": "The HTTPS URL of your Centaur deployment's /mcp endpoint.",
+      "title": "Agent K MCP URL",
+      "description": "The HTTPS URL of your Agent K deployment's /mcp endpoint.",
       "required": true
     }
   },

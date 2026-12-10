@@ -1,6 +1,6 @@
 # Hand image
 
-`services/hand` builds the slim image a Centaur hand runs: a Linux box with a
+`services/hand` builds the slim image an Agent K hand runs: a Linux box with a
 shell, Git, GitHub CLI, and `centaur-hand`, which serves nanocode's Codex
 workspace tools (`exec_command`, `write_stdin`, `apply_patch`, `job_*`) over
 HTTP. Code Mode cells call them as `tools.hand.<name>(...)`. It is not the

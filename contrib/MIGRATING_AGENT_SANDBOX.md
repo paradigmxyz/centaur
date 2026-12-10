@@ -337,7 +337,7 @@ kubectl --context <ctx> get pods,svc,cm,pvc,netpol -A -o json \
 ```
 
 If the owning Sandbox still exists, point the reference at `v1beta1`;
-otherwise delete the object (Centaur's carry a `centaur.ai/sandbox-id`
+otherwise delete the object (Agent K's carry a `centaur.ai/sandbox-id`
 label).
 
 ### `kubectl get sandboxes` fails with `the server could not find the requested resource`

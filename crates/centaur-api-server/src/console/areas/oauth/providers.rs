@@ -1401,7 +1401,7 @@ pub(crate) async fn register_client(
     request: &RegistrationRequest,
 ) -> Result<(String, String), ExchangeError> {
     let body = json!({
-        "client_name": "Centaur",
+        "client_name": "Agent K",
         "redirect_uris": [request.redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],

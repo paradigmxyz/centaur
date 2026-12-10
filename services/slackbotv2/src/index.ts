@@ -811,7 +811,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         message: {
           attachments: [],
           author: {
-            fullName: 'Centaur Watch',
+            fullName: 'Agent K Watch',
             isBot: true,
             isMe: false,
             userId: 'centaur-watch',
@@ -5543,7 +5543,7 @@ function titleFromMessage(text: string, userName = 'centaur'): string {
     .replace(new RegExp(`^\\s*@?${escapeRegExp(userName)}\\b[:,]?\\s*`, 'i'), '')
     .replace(/^@\S+\s+/, '')
     .trim()
-  return clipOneLine(mentionless || 'Centaur task', 80)
+  return clipOneLine(mentionless || 'Agent K task', 80)
 }
 
 function clipOneLine(value: string, max: number): string {

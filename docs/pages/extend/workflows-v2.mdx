@@ -1,6 +1,6 @@
 ---
 title: Workflows v2 Migration
-description: Migrate Centaur workflows to the api-rs Absurd workflow runtime and sandboxed Python workflow host.
+description: Migrate Agent K workflows to the api-rs Absurd workflow runtime and sandboxed Python workflow host.
 ---
 
 # Workflows v2 Migration
@@ -133,7 +133,7 @@ result = await ctx.agent_turn(
 ```
 
 The workflow host sandbox is separate from the agent sandbox. The workflow
-handler coordinates the run; the agent turn runs through the normal Centaur
+handler coordinates the run; the agent turn runs through the normal Agent K
 session runtime.
 
 `ctx.agent_turn(...)` resolves to the execution record, not to the answer. Read
@@ -176,7 +176,7 @@ WORKFLOW_PRINCIPAL = True
 ```
 
 The API derives and registers the `workflow-nightly-report` principal in the
-Centaur Console and runs that workflow's host sandbox under it. Grant only the
+Agent K Console and runs that workflow's host sandbox under it. Grant only the
 roles or secrets that workflow needs:
 
 ```bash

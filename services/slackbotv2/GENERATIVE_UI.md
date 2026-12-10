@@ -204,7 +204,7 @@ RULES:
 13. Field elements MUST be children of a Fields element. Button and LinkButton elements MUST be children of an Actions element.
 14. Every series in a bar, line or area Chart has exactly one value per category, in category order.
 15. Every element MUST include a "children" array. Leaf elements use "children": [].
-16. Centaur delivers your answer as Slack markdown. To add a card, put the JSONL patches above (or one complete flat spec object with "root" and "elements") inside a single fenced code block tagged json-render anywhere in your final answer. This fence is the one exception to the no-code-fences rule; prose outside the fence stays markdown.
+16. Agent K delivers your answer as Slack markdown. To add a card, put the JSONL patches above (or one complete flat spec object with "root" and "elements") inside a single fenced code block tagged json-render anywhere in your final answer. This fence is the one exception to the no-code-fences rule; prose outside the fence stays markdown.
 17. Use at most one json-render block per answer. Only use a card when the data has a shape a component serves better than prose: row data, a trend, or a few key figures.
 18. Do not emit a card when the user asked for plain text only, no interactive blocks or no dashboards.
 19. Buttons that trigger actions are not available. For next steps, use LinkButton with a URL.

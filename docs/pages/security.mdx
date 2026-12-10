@@ -1,14 +1,14 @@
 ---
-title: How is Centaur securing my secrets?
-description: "Centaur's threat model and the mechanisms that defend against it: sandbox isolation, NetworkPolicy egress restriction, and iron-proxy secret binding."
+title: How is Agent K securing my secrets?
+description: "Agent K's threat model and the mechanisms that defend against it: sandbox isolation, NetworkPolicy egress restriction, and iron-proxy secret binding."
 ---
 
-# How is Centaur securing my secrets?
+# How is Agent K securing my secrets?
 
-Centaur runs untrusted code on behalf of users: agent harnesses execute
+Agent K runs untrusted code on behalf of users: agent harnesses execute
 model-generated commands, tools fetch and act on external data, and
 prompts can be influenced by anyone whose content reaches the thread.
-This page describes what Centaur defends against and the mechanisms
+This page describes what Agent K defends against and the mechanisms
 that do the defending.
 
 ## Threat model
@@ -27,7 +27,7 @@ The realistic threats are:
   potential to try to extract, log, or misuse the credentials a tool
   needs to do its job.
 
-Centaur is not trying to defend against a fully privileged attacker
+Agent K is not trying to defend against a fully privileged attacker
 already on the host or in the cluster control plane. The model is
 defense in depth for what runs inside the sandbox.
 
@@ -44,7 +44,7 @@ processes, or networking.
 ### Network policy
 
 The Helm chart applies a default-deny NetworkPolicy to every pod in
-the namespace. Sandbox pods can only communicate with the Centaur
+the namespace. Sandbox pods can only communicate with the Agent K
 API and their own dedicated per-sandbox iron-proxy pod. Nothing else
 in the cluster or on the internet is directly reachable. Because
 iron-proxy is per-sandbox rather than shared, a compromise of one
@@ -103,7 +103,7 @@ secrets = [
 ]
 ```
 
-The Centaur Console assigns each sandbox proxy to a principal derived from its
+The Agent K Console assigns each sandbox proxy to a principal derived from its
 user, channel, issue, conversation, or workflow. The proxy receives only the
 secrets granted directly to that principal or inherited from its roles. See
 [Advanced Permissioning](/secrets/advanced-permissioning) for the setup and
@@ -143,7 +143,7 @@ See [Creating Tools](/extend/tools) for the full schema.
 Sandboxes never hold the Slack app's bot token. Slack access takes one of two
 paths:
 
-- **Channels go through the Centaur API.** The Slack tool's proxied methods
+- **Channels go through the Agent K API.** The Slack tool's proxied methods
   call `/api/slack/*` on the API server, which uses the bot token server-side.
   iron-proxy injects the principal's Console-issued token on those requests.
   The API allows a channel only if it is public and the Slack app is a member,
@@ -181,7 +181,7 @@ and what credentials it reached for.
 A few honest caveats:
 
 - **A shared backing store still requires careful grants.** Credentials may
-  live together in one Kubernetes Secret or 1Password vault, but the Centaur
+  live together in one Kubernetes Secret or 1Password vault, but the Agent K
   Console scopes their use by principal, role, and request rules. The `infra`
   role is assigned to new principals by default so they can run a harness.
   Operators must configure tool roles, direct grants, default roles, and
@@ -193,7 +193,7 @@ A few honest caveats:
   you want maximal security, lock down the allowlist up front.
 - **Agents have broad permissions inside the sandbox.** They can
   read and write the sandbox filesystem, run shell commands, and
-  call any Centaur tool their API token allows. The containment is
+  call any Agent K tool their API token allows. The containment is
   at the sandbox boundary, not inside it.
 - **Undesirable agent behavior in general.** Network and credential
   controls limit the blast radius (real keys cannot leak, credentialed
