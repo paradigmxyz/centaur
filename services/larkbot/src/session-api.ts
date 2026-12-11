@@ -2,6 +2,7 @@ import type { RustSessionStreamEvent } from "@centaur/harness-events";
 import { isRetryableCodexErrorNotification } from "@centaur/rendering";
 import type { Adapter, Attachment, Logger, Message } from "chat";
 import { extractLarkMessageMeta, parseLarkThreadKey } from "./lark-allowlist";
+import { formatCardTableAsMarkdown } from "./lark-card";
 import type {
   ForwardSessionInput,
   JsonObject,
@@ -43,8 +44,36 @@ export const DEFAULT_SESSION_API_TIMEOUT_MS = 30_000;
 /** Maximum sub-messages expanded from a Lark `merge_forward` bundle. */
 const MAX_MERGE_FORWARD_ITEMS = 50;
 
-/** Maximum page size fetched when backfilling a Lark reply thread's initial context. */
-const INITIAL_CONTEXT_PAGE_LIMIT = 50;
+/** Maximum concurrent attachment resource downloads per process. */
+const MAX_CONCURRENT_ATTACHMENT_DOWNLOADS = 3;
+
+/** Maximum attachments extracted from child items of a `merge_forward` bundle. */
+const MAX_MERGE_FORWARD_ATTACHMENTS = 8;
+
+class DownloadSemaphore {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolve) => this.waiters.push(resolve));
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.waiters.shift();
+      next?.();
+    }
+  }
+}
+
+const attachmentDownloadSemaphore = new DownloadSemaphore(
+  MAX_CONCURRENT_ATTACHMENT_DOWNLOADS,
+);
 
 /**
  * Largest JSON codex input line emitted inline. Larger attachments are streamed
@@ -104,6 +133,9 @@ type ContextFetchThread = {
   };
 };
 
+/** Maximum page size fetched when backfilling a Lark reply thread's initial context. */
+const INITIAL_CONTEXT_PAGE_LIMIT = 50;
+
 const PLACEHOLDER_INTERACTIVE_TEXT = "[interactive card]";
 
 /**
@@ -149,6 +181,19 @@ function collectLarkCardLines(node: unknown, lines: string[]): void {
 
   const obj = node as Record<string, unknown>;
   const tag = typeof obj.tag === "string" ? obj.tag : undefined;
+  if (tag === "table") {
+    const mdTable = formatCardTableAsMarkdown(obj);
+    if (mdTable) lines.push(mdTable);
+    return;
+  }
+  if (tag === "chart") {
+    const spec = isJsonObject(obj.chart_spec) ? obj.chart_spec : undefined;
+    const titleObj = spec && isJsonObject(spec.title) ? spec.title : undefined;
+    const chartTitle =
+      stringValue(titleObj?.text) ?? stringValue(spec?.title);
+    if (chartTitle) lines.push(`[chart: ${chartTitle}]`);
+    return;
+  }
   if (
     tag === "plain_text" ||
     tag === "lark_md" ||
@@ -320,6 +365,40 @@ function extractRawResources(
       ? [{ type: msgType, fileKey, fileName: stringValue(obj.file_name) }]
       : [];
   }
+  if (msgType === "post") {
+    const resources: LarkResourceDescriptor[] = [];
+    const seen = new Set<string>();
+    const visit = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item);
+        return;
+      }
+      const record = node as Record<string, unknown>;
+      if (record.tag === "img") {
+        const key = stringValue(record.image_key);
+        if (key && !seen.has(`image:${key}`)) {
+          seen.add(`image:${key}`);
+          resources.push({ type: "image", fileKey: key });
+        }
+      } else if (record.tag === "media") {
+        const key = stringValue(record.file_key);
+        if (key && !seen.has(`file:${key}`)) {
+          seen.add(`file:${key}`);
+          resources.push({
+            type: "file",
+            fileKey: key,
+            fileName: stringValue(record.file_name),
+          });
+        }
+      }
+      for (const value of Object.values(record)) {
+        if (value && typeof value === "object") visit(value);
+      }
+    };
+    visit(obj);
+    return resources;
+  }
   return [];
 }
 
@@ -393,6 +472,14 @@ async function serializeRawMessageItem(
   subItems?: readonly LarkRawMessageItem[],
 ): Promise<LarkbotApiMessage> {
   const messageId = item.message_id ?? "";
+  let resolvedSubItems = subItems;
+  if (item.msg_type === "merge_forward" && (!resolvedSubItems || resolvedSubItems.length <= 1) && messageId) {
+    resolvedSubItems = await fetchRawMessageItems(
+      channel,
+      messageId,
+      options.logger ?? noopLogger,
+    );
+  }
   const resources = extractRawResources(item.msg_type, item.body?.content);
   const maxBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
   const attachments: LarkbotApiAttachment[] = [];
@@ -404,6 +491,23 @@ async function serializeRawMessageItem(
         maxBytes,
       }),
     );
+  }
+  if (item.msg_type === "merge_forward" && resolvedSubItems && resolvedSubItems.length > 1) {
+    for (const child of resolvedSubItems) {
+      if (attachments.length >= MAX_MERGE_FORWARD_ATTACHMENTS) break;
+      const childId = child.message_id ?? "";
+      if (!childId || childId === messageId) continue;
+      for (const childRes of extractRawResources(child.msg_type, child.body?.content)) {
+        if (attachments.length >= MAX_MERGE_FORWARD_ATTACHMENTS) break;
+        attachments.push(
+          await serializeLarkResource(childId, childRes, {
+            channel,
+            download: options.downloadAttachments !== false,
+            maxBytes,
+          }),
+        );
+      }
+    }
   }
   const senderId = item.sender?.id ?? "";
   const isMe =
@@ -429,8 +533,8 @@ async function serializeRawMessageItem(
   let text: string;
   if (item.msg_type === "merge_forward") {
     text =
-      (subItems && subItems.length > 1
-        ? extractLarkMergeForwardText(subItems, messageId)
+      (resolvedSubItems && resolvedSubItems.length > 1
+        ? extractLarkMergeForwardText(resolvedSubItems, messageId)
         : undefined) ??
       (messageId
         ? await fetchRawMessageText(
@@ -465,35 +569,59 @@ async function serializeRawMessageItem(
   };
 }
 
-async function fetchRawMessageText(
+async function fetchRawMessageItems(
   channel: LarkChannelLike | null | undefined,
   messageId: string,
   logger: Logger,
-): Promise<string | undefined> {
-  const getMessage = channel?.rawClient?.im?.v1?.message?.get;
-  if (typeof getMessage !== "function") return undefined;
-  try {
-    const res = await getMessage({ path: { message_id: messageId } });
-    const items = res.data?.items ?? [];
-    const item = items[0];
-    if (!item) return undefined;
-    if (item.msg_type === "merge_forward" && items.length > 1) {
-      const merged = extractLarkMergeForwardText(items, messageId);
-      if (merged) return merged;
+): Promise<LarkRawMessageItem[]> {
+  if (typeof channel?.fetchRawMessage === "function") {
+    try {
+      return await channel.fetchRawMessage(messageId, {
+        cardContentType: "user_card_content",
+      });
+    } catch (error) {
+      logger.debug("larkbot_context_raw_message_fetch_failed", {
+        error: errorMessage(error),
+        message_id: messageId,
+      });
+      return [];
     }
-    const text = extractLarkRawMessageText(
-      item.msg_type,
-      item.body?.content,
-      item.mentions,
-    );
-    return text || undefined;
+  }
+  const getMessage = channel?.rawClient?.im?.v1?.message?.get;
+  if (typeof getMessage !== "function") return [];
+  try {
+    const res = await getMessage({
+      path: { message_id: messageId },
+      params: { card_msg_content_type: "user_card_content" },
+    });
+    return res.data?.items ?? [];
   } catch (error) {
     logger.debug("larkbot_context_raw_message_fetch_failed", {
       error: errorMessage(error),
       message_id: messageId,
     });
-    return undefined;
+    return [];
   }
+}
+
+async function fetchRawMessageText(
+  channel: LarkChannelLike | null | undefined,
+  messageId: string,
+  logger: Logger,
+): Promise<string | undefined> {
+  const items = await fetchRawMessageItems(channel, messageId, logger);
+  const item = items[0];
+  if (!item) return undefined;
+  if (item.msg_type === "merge_forward" && items.length > 1) {
+    const merged = extractLarkMergeForwardText(items, messageId);
+    if (merged) return merged;
+  }
+  const text = extractLarkRawMessageText(
+    item.msg_type,
+    item.body?.content,
+    item.mentions,
+  );
+  return text || undefined;
 }
 
 /**
@@ -562,36 +690,29 @@ export async function collectInitialContext(
         byId.set(currentMessage.id, currentSerialized);
         // If a long topic exceeded page_size or Lark omitted the root card from
         // the thread container listing, backfill root/parent via message.get.
-        const getMessage = channel?.rawClient?.im?.v1?.message?.get;
-        if (typeof getMessage === "function") {
-          for (const targetId of new Set(
-            [effectiveRootId, effectiveParentId].filter(
-              (id): id is string => typeof id === "string" && id.length > 0 && !byId.has(id),
-            ),
-          )) {
-            try {
-              const single = await getMessage({ path: { message_id: targetId } });
-              const rawItemsList = single.data?.items ?? [];
-              const rawItem = rawItemsList[0];
-              if (rawItem?.message_id) {
-                byId.set(
-                  rawItem.message_id,
-                  await serializeRawMessageItem(
-                    rawItem,
-                    thread.id,
-                    options,
-                    channel,
-                    rawItemsList,
-                  ),
-                );
-              }
-            } catch (error) {
-              logger.debug("larkbot_context_raw_root_fetch_failed", {
-                error: errorMessage(error),
-                root_id: targetId,
-                thread_id: thread.id,
-              });
-            }
+        for (const targetId of new Set(
+          [effectiveRootId, effectiveParentId].filter(
+            (id): id is string =>
+              typeof id === "string" && id.length > 0 && !byId.has(id),
+          ),
+        )) {
+          const rawItemsList = await fetchRawMessageItems(
+            channel,
+            targetId,
+            logger,
+          );
+          const rawItem = rawItemsList[0];
+          if (rawItem?.message_id) {
+            byId.set(
+              rawItem.message_id,
+              await serializeRawMessageItem(
+                rawItem,
+                thread.id,
+                options,
+                channel,
+                rawItemsList,
+              ),
+            );
           }
         }
         return Array.from(byId.values()).sort(
@@ -655,31 +776,20 @@ export async function collectInitialContext(
         });
       }
     }
-    if (!fetched && typeof channel?.rawClient?.im?.v1?.message?.get === "function") {
-      try {
-        const res = await channel.rawClient.im.v1.message.get({
-          path: { message_id: targetId },
-        });
-        const rawItemsList = res.data?.items ?? [];
-        const rawItem = rawItemsList[0];
-        if (rawItem?.message_id) {
-          rawBackfilledById.set(
-            rawItem.message_id,
-            await serializeRawMessageItem(
-              rawItem,
-              thread.id,
-              options,
-              channel,
-              rawItemsList,
-            ),
-          );
-        }
-      } catch (error) {
-        logger.debug("larkbot_context_raw_root_fetch_failed", {
-          error: errorMessage(error),
-          root_id: targetId,
-          thread_id: thread.id,
-        });
+    if (!fetched) {
+      const rawItemsList = await fetchRawMessageItems(channel, targetId, logger);
+      const rawItem = rawItemsList[0];
+      if (rawItem?.message_id) {
+        rawBackfilledById.set(
+          rawItem.message_id,
+          await serializeRawMessageItem(
+            rawItem,
+            thread.id,
+            options,
+            channel,
+            rawItemsList,
+          ),
+        );
       }
     }
   }
@@ -709,9 +819,49 @@ export async function collectInitialContext(
         serializedItem.text.trim() === "" ||
         serializedItem.text.trim() === PLACEHOLDER_INTERACTIVE_TEXT);
     if (needsRawHydration) {
-      const hydrated = await fetchRawMessageText(channel, item.id, logger);
-      if (hydrated) {
-        serializedItem.text = hydrated;
+      const rawItems = await fetchRawMessageItems(channel, item.id, logger);
+      const rootRaw = rawItems[0];
+      if (rootRaw) {
+        const hydratedText =
+          rootRaw.msg_type === "merge_forward" && rawItems.length > 1
+            ? extractLarkMergeForwardText(rawItems, item.id)
+            : extractLarkRawMessageText(
+                rootRaw.msg_type,
+                rootRaw.body?.content,
+                rootRaw.mentions,
+              );
+        if (hydratedText) {
+          serializedItem.text = hydratedText;
+        }
+        if (
+          rootRaw.msg_type === "merge_forward" &&
+          rawItems.length > 1 &&
+          serializedItem.attachments.length === 0
+        ) {
+          const maxBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+          for (const child of rawItems) {
+            if (serializedItem.attachments.length >= MAX_MERGE_FORWARD_ATTACHMENTS) {
+              break;
+            }
+            const childId = child.message_id ?? "";
+            if (!childId || childId === item.id) continue;
+            for (const childRes of extractRawResources(
+              child.msg_type,
+              child.body?.content,
+            )) {
+              if (serializedItem.attachments.length >= MAX_MERGE_FORWARD_ATTACHMENTS) {
+                break;
+              }
+              serializedItem.attachments.push(
+                await serializeLarkResource(childId, childRes, {
+                  channel,
+                  download: options.downloadAttachments !== false,
+                  maxBytes,
+                }),
+              );
+            }
+          }
+        }
       }
     }
     serializedById.set(item.id, serializedItem);
@@ -800,33 +950,212 @@ async function serializeLarkResource(
     type: attachmentType,
   };
 
-  if (!input.download || !input.channel?.downloadResourceWithMeta) {
+  const canStreamResource =
+    typeof input.channel?.rawClient?.im?.v1?.messageResource?.get ===
+    "function";
+  if (
+    !input.download ||
+    (!canStreamResource && !input.channel?.downloadResourceWithMeta)
+  ) {
     return serialized;
   }
 
   try {
     const resourceKind = resource.type === "image" ? "image" : "file";
-    const { buffer, contentType } = await input.channel.downloadResourceWithMeta(
-      messageId,
-      resource.fileKey,
-      resourceKind,
+    const downloaded = await attachmentDownloadSemaphore.run(() =>
+      downloadLarkResourceBounded(
+        input.channel!,
+        messageId,
+        resource.fileKey,
+        resourceKind,
+        input.maxBytes,
+      ),
     );
-    serialized.size = buffer.length;
+    serialized.size = downloaded.size;
     serialized.mimeType =
-      contentType ?? defaultMimeForResource(resource.type);
-    if (buffer.length > input.maxBytes) {
+      downloaded.contentType ?? defaultMimeForResource(resource.type);
+    if (downloaded.tooLarge) {
       serialized.fetchError = attachmentTooLargeError(
-        buffer.length,
+        downloaded.size,
         input.maxBytes,
       );
       return serialized;
     }
-    serialized.dataBase64 = buffer.toString("base64");
+    serialized.dataBase64 = downloaded.buffer!.toString("base64");
   } catch (error) {
     serialized.fetchError = errorMessage(error);
   }
 
   return serialized;
+}
+
+/**
+ * Re-download missing `dataBase64` payloads on persisted `pendingContextMessages`
+ * using their saved `fetchMetadata` (`{ messageId, fileKey }`) right before execution.
+ */
+export async function rehydrateContextAttachments(
+  messages: readonly LarkbotApiMessage[],
+  options: Pick<LarkbotOptions, "downloadAttachments" | "maxAttachmentBytes">,
+  channel?: LarkChannelLike | null,
+): Promise<LarkbotApiMessage[]> {
+  if (options.downloadAttachments === false || !channel || messages.length === 0) {
+    return [...messages];
+  }
+  const maxBytes = options.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+  const out: LarkbotApiMessage[] = [];
+  for (const msg of messages) {
+    if (msg.attachments.length === 0) {
+      out.push(msg);
+      continue;
+    }
+    let changed = false;
+    const nextAttachments: LarkbotApiAttachment[] = [];
+    for (const att of msg.attachments) {
+      const messageId = att.fetchMetadata?.messageId;
+      const fileKey = att.fetchMetadata?.fileKey;
+      if (!att.dataBase64 && !att.fetchError && messageId && fileKey) {
+        const resourceType: LarkResourceDescriptor["type"] =
+          att.type === "image"
+            ? "image"
+            : att.type === "audio"
+              ? "audio"
+              : att.type === "video"
+                ? "video"
+                : "file";
+        const reloaded = await serializeLarkResource(
+          messageId,
+          { type: resourceType, fileKey, fileName: att.name },
+          { channel, download: true, maxBytes },
+        );
+        nextAttachments.push({ ...att, ...reloaded });
+        changed = true;
+      } else {
+        nextAttachments.push(att);
+      }
+    }
+    out.push(changed ? { ...msg, attachments: nextAttachments } : msg);
+  }
+  return out;
+}
+
+async function downloadLarkResourceBounded(
+  channel: LarkChannelLike,
+  messageId: string,
+  fileKey: string,
+  resourceKind: "image" | "file",
+  maxBytes: number,
+): Promise<{
+  buffer?: Buffer;
+  contentType?: string;
+  size: number;
+  tooLarge: boolean;
+}> {
+  const getResource = channel.rawClient?.im?.v1?.messageResource?.get;
+  if (typeof getResource === "function") {
+    const raw = await getResource({
+      path: { message_id: messageId, file_key: fileKey },
+      params: { type: resourceKind },
+    });
+    const contentType = extractResponseContentType(raw);
+    if (
+      raw &&
+      typeof raw === "object" &&
+      "getReadableStream" in raw &&
+      typeof (raw as { getReadableStream?: unknown }).getReadableStream ===
+        "function"
+    ) {
+      const stream = (
+        raw as {
+          getReadableStream: () => NodeJS.ReadableStream & {
+            destroy?: () => void;
+          };
+        }
+      ).getReadableStream();
+      return await readBoundedStream(stream, maxBytes, contentType);
+    }
+    const buf = extractRawDownloadBuffer(raw);
+    if (buf) {
+      return buf.length > maxBytes
+        ? { contentType, size: buf.length, tooLarge: true }
+        : { buffer: buf, contentType, size: buf.length, tooLarge: false };
+    }
+  }
+
+  const { buffer, contentType } = await channel.downloadResourceWithMeta!(
+    messageId,
+    fileKey,
+    resourceKind,
+  );
+  return buffer.length > maxBytes
+    ? { contentType, size: buffer.length, tooLarge: true }
+    : { buffer, contentType, size: buffer.length, tooLarge: false };
+}
+
+function readBoundedStream(
+  stream: NodeJS.ReadableStream & { destroy?: () => void },
+  maxBytes: number,
+  contentType?: string,
+): Promise<{
+  buffer?: Buffer;
+  contentType?: string;
+  size: number;
+  tooLarge: boolean;
+}> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    stream.on("data", (chunk: unknown) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(chunk as Uint8Array);
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        chunks.length = 0;
+        stream.destroy?.();
+        resolve({ contentType, size: total, tooLarge: true });
+        return;
+      }
+      chunks.push(buf);
+    });
+    stream.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve({
+        buffer: Buffer.concat(chunks, total),
+        contentType,
+        size: total,
+        tooLarge: false,
+      });
+    });
+    stream.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+  });
+}
+
+function extractResponseContentType(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const headers = (raw as { headers?: Record<string, unknown> }).headers;
+  if (!headers || typeof headers !== "object") return undefined;
+  const val = headers["content-type"] ?? headers["Content-Type"];
+  if (typeof val !== "string") return undefined;
+  return val.split(";", 1)[0]?.trim().toLowerCase() || undefined;
+}
+
+function extractRawDownloadBuffer(raw: unknown): Buffer | undefined {
+  if (Buffer.isBuffer(raw)) return raw;
+  if (raw instanceof Uint8Array) return Buffer.from(raw);
+  if (raw && typeof raw === "object" && "data" in raw) {
+    const data = (raw as { data?: unknown }).data;
+    if (Buffer.isBuffer(data)) return data;
+    if (data instanceof Uint8Array) return Buffer.from(data);
+  }
+  return undefined;
 }
 
 function defaultMimeForResource(type: LarkResourceDescriptor["type"]): string {
@@ -893,15 +1222,16 @@ export async function forwardToSessionApi(
   options: LarkbotOptions,
   input: ForwardSessionInput,
   callbacks: ForwardSessionApiCallbacks = {},
-): Promise<void> {
+): Promise<{ steering?: LarkbotAppendSteering }> {
   const createStartedAtMs = nowMs();
   await createSession(options, input);
   traceLog(options, "larkbot_session_create_complete", input.trace, {
     phase_ms: elapsedMs(createStartedAtMs),
   });
+  let steering: LarkbotAppendSteering | undefined;
   if (input.messages.length > 0) {
     const appendStartedAtMs = nowMs();
-    const steering = await appendSessionMessages(
+    steering = await appendSessionMessages(
       options,
       input.threadId,
       input.messages,
@@ -918,6 +1248,7 @@ export async function forwardToSessionApi(
       message_count: 0,
     });
   }
+  return { steering };
 }
 
 /** Interrupt the active execution on a Lark session thread. */
@@ -954,6 +1285,11 @@ export async function executeSessionTurn(
     input.threadId,
     input.executeMessage,
     input.executeContextMessages,
+    {
+      model: input.model,
+      provider: input.provider,
+      reasoning: input.reasoning,
+    },
   );
   traceLog(options, "larkbot_session_execute_complete", input.trace, {
     execution_id: execution.execution_id,
@@ -1016,14 +1352,69 @@ async function createSession(
   options: LarkbotOptions,
   input: Pick<
     ForwardSessionInput,
-    "actorUserId" | "chatType" | "conversationName" | "threadId"
+    | "actorUserId"
+    | "chatType"
+    | "conversationName"
+    | "harnessType"
+    | "personaId"
+    | "threadId"
   >,
 ): Promise<void> {
+  const defaultHarness = options.defaultHarnessType?.trim() || "codex";
+  const explicitHarness = input.harnessType?.trim() || undefined;
+  const response = await postCreateSession(
+    options,
+    input,
+    explicitHarness,
+    explicitHarness ? undefined : defaultHarness,
+    explicitHarness ? "restart" : undefined,
+  );
+  if (response.ok) return;
+
+  // When using default_harness_type against a thread already pinned to another
+  // harness, preserve the existing harness instead of failing with 409.
+  if (!explicitHarness && response.status === 409) {
+    const body = await response.text().catch(() => "");
+    const existingHarness = existingHarnessFromConflict(body);
+    if (existingHarness && existingHarness !== defaultHarness) {
+      const retry = await postCreateSession(
+        options,
+        input,
+        existingHarness,
+        undefined,
+        undefined,
+      );
+      await ensureApiOk(retry, "create session", options);
+      return;
+    }
+    throw new SessionApiError({
+      action: "create session",
+      body,
+      retryable: false,
+      status: response.status,
+      statusText: response.statusText,
+    });
+  }
+  await ensureApiOk(response, "create session", options);
+}
+
+async function postCreateSession(
+  options: LarkbotOptions,
+  input: Pick<
+    ForwardSessionInput,
+    "actorUserId" | "chatType" | "conversationName" | "personaId" | "threadId"
+  >,
+  harnessType: string | undefined,
+  defaultHarnessType: string | undefined,
+  onHarnessConflict: "restart" | undefined,
+): Promise<Response> {
   const fetchFn = options.fetch ?? fetch;
   const name = input.conversationName?.trim();
   const { chatId } = parseLarkThreadKey(input.threadId);
   const body: LarkbotCreateSessionRequest = {
-    harness_type: "codex",
+    ...(harnessType
+      ? { harness_type: harnessType }
+      : { default_harness_type: defaultHarnessType ?? "codex" }),
     metadata: {
       source: "larkbot",
       platform: "lark",
@@ -1033,8 +1424,10 @@ async function createSession(
       ...(input.actorUserId ? { user_id: input.actorUserId } : {}),
       ...(name ? { lark_conversation_name: name } : {}),
     },
+    ...(input.personaId ? { persona_id: input.personaId } : {}),
+    ...(onHarnessConflict ? { on_harness_conflict: onHarnessConflict } : {}),
   };
-  const response = await fetchWithTimeout(
+  return fetchWithTimeout(
     fetchFn,
     apiSessionUrl(options.apiUrl, input.threadId),
     {
@@ -1045,7 +1438,19 @@ async function createSession(
     sessionApiTimeoutMs(options),
     "create session",
   );
-  await ensureApiOk(response, "create session", options);
+}
+
+function existingHarnessFromConflict(body: string): string | undefined {
+  try {
+    const payload = JSON.parse(body);
+    if (isJsonObject(payload)) {
+      const existing = stringValue(payload.existing_harness);
+      if (existing) return existing;
+    }
+  } catch {
+    // Fall through to message regex.
+  }
+  return /already exists with harness_type ([A-Za-z0-9_-]+)/.exec(body)?.[1];
 }
 
 async function appendSessionMessages(
@@ -1088,12 +1493,18 @@ async function executeSession(
   threadId: string,
   message: LarkbotApiMessage,
   contextMessages?: LarkbotApiMessage[],
+  turnOptions?: { model?: string; provider?: string; reasoning?: string },
 ): Promise<LarkbotExecuteSessionResponse> {
   const fetchFn = options.fetch ?? fetch;
   const body: LarkbotExecuteSessionRequest = {
     idempotency_key: message.id,
     metadata: sessionMetadata(message, { action: "execute" }),
-    input_lines: toCodexInputLines(message, threadId, contextMessages),
+    input_lines: toCodexInputLines(
+      message,
+      threadId,
+      contextMessages,
+      turnOptions,
+    ),
     ...(options.idleTimeoutMs === undefined
       ? {}
       : { idle_timeout_ms: options.idleTimeoutMs }),
@@ -1298,6 +1709,7 @@ export function toCodexInputLines(
   message: LarkbotApiMessage,
   threadId: string,
   contextMessages?: LarkbotApiMessage[],
+  turnOptions?: { model?: string; provider?: string; reasoning?: string },
 ): string[] {
   const staged = new Map<LarkbotApiAttachment, string>();
   const lines: string[] = [];
@@ -1308,6 +1720,7 @@ export function toCodexInputLines(
       threadId,
       staged,
       contextMessages,
+      turnOptions,
     );
     if (
       inlineLine.length <= MAX_CODEX_INPUT_LINE_CHARS &&
@@ -1320,7 +1733,13 @@ export function toCodexInputLines(
     lines.push(...stagedAttachmentInputLines(attachment, stagedAttachmentId));
   }
   lines.push(
-    toCodexInputLineWithStaged(message, threadId, staged, contextMessages),
+    toCodexInputLineWithStaged(
+      message,
+      threadId,
+      staged,
+      contextMessages,
+      turnOptions,
+    ),
   );
   return lines;
 }
@@ -1343,11 +1762,15 @@ function toCodexInputLineWithStaged(
   threadId: string,
   staged: Map<LarkbotApiAttachment, string>,
   contextMessages?: LarkbotApiMessage[],
+  turnOptions?: { model?: string; provider?: string; reasoning?: string },
 ): string {
   return JSON.stringify({
     type: "user",
     thread_key: threadId,
     trace_metadata: sessionMetadata(message, { action: "execute" }),
+    ...(turnOptions?.model ? { model: turnOptions.model } : {}),
+    ...(turnOptions?.provider ? { provider: turnOptions.provider } : {}),
+    ...(turnOptions?.reasoning ? { reasoning: turnOptions.reasoning } : {}),
     message: {
       role: "user",
       content: codexInputContent(message, staged, contextMessages),
@@ -1609,7 +2032,7 @@ async function* parseSessionEventStream(
     }
     if (event.event === "session.execution_cancelled") {
       yield {
-        data: { error: sessionErrorMessage(event, "Execution cancelled") },
+        data: sessionEventData(event),
         event: event.event,
         eventId: event.id,
         eventKind: event.event,

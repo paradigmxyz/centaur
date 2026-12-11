@@ -13,10 +13,11 @@ describe("createGatewayController", () => {
     let initialized = false;
 
     const channel: LarkChannelLike = {
-      on(event: string, handler: (...args: unknown[]) => void) {
-        (handlers[event] ??= []).push(handler);
+      on(event: string, handler: (...args: never[]) => unknown) {
+        const fn = handler as (...args: unknown[]) => void;
+        (handlers[event] ??= []).push(fn);
         return () => {
-          handlers[event] = (handlers[event] ?? []).filter((h) => h !== handler);
+          handlers[event] = (handlers[event] ?? []).filter((h) => h !== fn);
         };
       },
     };

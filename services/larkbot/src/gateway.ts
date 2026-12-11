@@ -11,11 +11,15 @@ export type GatewayAdapterLike = {
 export type GatewayStartOptions = {
   /** Awaited before `chat.initialize()` so transient state-store startup errors retry cleanly. */
   beforeInitialize?: () => Promise<void>;
+  /** Called immediately after `chat.initialize()` succeeds so channel hooks attach once connected. */
+  afterInitialize?: () => void;
 };
 
 export type GatewayController = {
   /** True once initialized and the WebSocket connection has not gone stale. */
   isActive(): boolean;
+  /** Mark the gateway unrecoverable (e.g. from keepalive watchdog) so `/health` fails liveness. */
+  markUnrecoverable(error?: unknown): void;
   /** Initialize Chat SDK (opening the Lark WebSocket connection) and track liveness. */
   start(
     chat: Chat,
@@ -30,6 +34,8 @@ type GatewayControllerDeps = {
   logger: Logger;
   /** Override for tests — defaults to `process.exit`. */
   onFatalEnd?: () => void;
+  /** Optional counter hook invoked on WebSocket `reconnecting` events. */
+  onReconnecting?: () => void;
   /** Override for tests — defaults to `Date.now`. */
   now?: () => number;
 };
@@ -41,6 +47,7 @@ export function createGatewayController(
   const onFatalEnd = deps.onFatalEnd ?? (() => process.exit(1));
   const now = deps.now ?? Date.now;
   let active = false;
+  let unrecoverable = false;
   let shuttingDown = false;
   let disconnectedAtMs: number | null = null;
   let connectedChat: Chat | null = null;
@@ -59,7 +66,15 @@ export function createGatewayController(
     now() - disconnectedAtMs <= GATEWAY_DISCONNECT_STALE_MS;
 
   return {
-    isActive: () => active && isConnectionFresh(),
+    isActive: () => active && !unrecoverable && isConnectionFresh(),
+
+    markUnrecoverable(error?: unknown) {
+      unrecoverable = true;
+      active = false;
+      logger.error("larkbot_gateway_unrecoverable", {
+        error: error === undefined ? "keepalive watchdog triggered" : errorMessage(error),
+      });
+    },
 
     async start(chat, adapter, options) {
       connectedChat = chat;
@@ -67,6 +82,7 @@ export function createGatewayController(
         await options?.beforeInitialize?.();
         if (shuttingDown) return;
         await chat.initialize();
+        options?.afterInitialize?.();
       } catch (error) {
         active = false;
         if (!shuttingDown) {
@@ -82,6 +98,7 @@ export function createGatewayController(
       if (channel?.on) {
         const unsubReconnecting = channel.on("reconnecting", () => {
           markConnected(false);
+          deps.onReconnecting?.();
           logger.warn("larkbot_gateway_reconnecting");
         });
         if (typeof unsubReconnecting === "function") {

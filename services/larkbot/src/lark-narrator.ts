@@ -20,7 +20,7 @@ export type LarkNarratorChunk = Exclude<
 >;
 
 /** Terminal state the run's reaction settles into. */
-export type LarkNarratorOutcome = "done" | "failed" | "retrying";
+export type LarkNarratorOutcome = "done" | "failed" | "retrying" | "stopped";
 
 // Valid Lark/Feishu `emoji_type` identifiers supported by `@larksuite/vercel-chat-adapter`.
 export const LARK_REACTION_WORKING = "Typing";
@@ -29,6 +29,7 @@ export const LARK_REACTION_FAILED = "CrossMark";
 export const LARK_REACTION_RATE_LIMITED = "OneSecond";
 export const LARK_REACTION_CONTENTLESS = "WHAT";
 export const LARK_REACTION_STEERED = "OK";
+export const LARK_REACTION_STOPPED = "OK";
 
 const NARRATOR_MESSAGE_MAX_CHARS = 3_500;
 const NARRATOR_BLURB_MAX_CHARS = 600;
@@ -38,10 +39,13 @@ const NARRATOR_SUMMARY_MAX_CHARS = 50;
 const NARRATOR_MIN_POST_GAP_MS = 1_500;
 const NARRATOR_MIN_CARD_UPDATE_GAP_MS = 1_200;
 const NARRATOR_DEFAULT_HEARTBEAT_MS = 4_000;
+const NARRATOR_DEFAULT_ELAPSED_REFRESH_MS = 5_000;
 const NARRATOR_MAX_POSTS = 12;
 const NARRATOR_MAX_CARD_UPDATES = 120;
 const NARRATOR_MAX_VISIBLE_TASKS = 8;
-const NARRATOR_MIN_BLURB_CHARS = 12;
+const NARRATOR_MIN_BLURB_CHARS_ASCII = 12;
+const NARRATOR_MIN_BLURB_CHARS_CJK = 4;
+const CJK_PATTERN = /[\u3400-\u9fff]/;
 
 type ProgressTaskStatus = "pending" | "in_progress" | "complete" | "error";
 
@@ -52,15 +56,27 @@ type ProgressTask = {
   detail?: string;
 };
 
-type ProgressCardState = "running" | "done" | "failed" | "retrying";
+type ProgressCardState = "running" | "done" | "failed" | "retrying" | "stopped";
 
 export type LarkNarratorOptions = {
   channel?: LarkChannelLike | null;
+  /** Interval in ms to refresh elapsed time on an active progress card; 0 disables. */
+  elapsedRefreshMs?: number;
+  /** Optional compact metadata footer rendered on the progress card (e.g. harness / model). */
+  footerNote?: string;
   /** Delay before posting an initial waiting card if no progress arrives yet; 0 disables. */
   initialHeartbeatMs?: number;
   logger: Logger;
   maxPosts?: number;
   minPostGapMs?: number;
+  /** Optional callback invoked when CardKit progress card creation degrades to postMessage. */
+  onCardkitFallback?: () => void;
+  /** Reply inside a Lark topic thread when sending the progress card. */
+  replyInThread?: boolean;
+  /** Centaur session thread key carried in the card's Stop button payload. */
+  sessionThreadKey?: string;
+  /** Show interactive Stop button on the live progress card. Defaults to true. */
+  showStopButton?: boolean;
   /** Enable in-place CardKit 2.0 progress card updates when channel supports CardKit. */
   useProgressCard?: boolean;
 };
@@ -85,6 +101,12 @@ export class LarkNarrator {
   private readonly maxPosts: number;
   private readonly reactionMessageId: string;
   private readonly startedAtMs: number;
+  private readonly elapsedRefreshMs: number;
+  private readonly footerNote?: string;
+  private readonly onCardkitFallback?: () => void;
+  private readonly replyInThread: boolean;
+  private readonly sessionThreadKey: string;
+  private readonly showStopButton: boolean;
   private cardMode: boolean;
 
   private pendingParts = new Map<string, string>();
@@ -99,7 +121,6 @@ export class LarkNarrator {
   private postedCount = 0;
   private droppedBlurbs = 0;
   private lastFlushAtMs = 0;
-  private sawError = false;
   private answerStarted = false;
 
   private cardId: string | null = null;
@@ -111,6 +132,7 @@ export class LarkNarrator {
 
   private timer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
+  private elapsedTimer: ReturnType<typeof setInterval> | null = null;
   private chain: Promise<void> = Promise.resolve();
   private finished = false;
 
@@ -130,6 +152,14 @@ export class LarkNarrator {
     this.maxPosts = options.maxPosts ?? NARRATOR_MAX_POSTS;
     this.reactionMessageId = message.id;
     this.startedAtMs = nowMs();
+    this.elapsedRefreshMs =
+      options.elapsedRefreshMs ??
+      (this.cardMode ? NARRATOR_DEFAULT_ELAPSED_REFRESH_MS : 0);
+    this.footerNote = options.footerNote;
+    this.onCardkitFallback = options.onCardkitFallback;
+    this.replyInThread = options.replyInThread === true;
+    this.sessionThreadKey = options.sessionThreadKey ?? thread.id;
+    this.showStopButton = options.showStopButton !== false;
 
     const heartbeatMs =
       options.initialHeartbeatMs ??
@@ -157,10 +187,15 @@ export class LarkNarrator {
     return narrator;
   }
 
-  /** Cancel the waiting heartbeat once the final answer card begins streaming. */
+  /** Cancel the waiting heartbeat and flip an active progress card header to "Writing answer...". */
   markAnswerStarted(): void {
+    if (this.answerStarted) return;
     this.answerStarted = true;
     this.clearHeartbeat();
+    if (this.cardMode && this.cardId && !this.finished) {
+      this.cardDirty = true;
+      this.scheduleFlush();
+    }
   }
 
   /** Record server-side activity summaries (`renderer.status`) or `session.progress_update`. */
@@ -169,7 +204,7 @@ export class LarkNarrator {
     const trimmed = text.trim();
     if (!trimmed || trimmed === this.lastStatus) return;
     this.lastStatus = trimmed;
-    if (trimmed.length < NARRATOR_MIN_BLURB_CHARS) return;
+    if (!meetsMinBlurbLength(trimmed)) return;
     this.latestStatus = truncateBlurb(trimmed);
     this.clearHeartbeat();
     if (this.cardMode) {
@@ -201,7 +236,7 @@ export class LarkNarrator {
     this.clearHeartbeat();
 
     if (this.cardMode) {
-      if (bounded.trim().length >= NARRATOR_MIN_BLURB_CHARS) {
+      if (meetsMinBlurbLength(bounded.trim())) {
         this.cardDirty = true;
         this.scheduleFlush();
       }
@@ -232,7 +267,6 @@ export class LarkNarrator {
       return;
     }
     if (chunk.type !== "task_update") return;
-    if (chunk.status === "error") this.sawError = true;
     if (chunk.title === "Thinking") {
       if (chunk.details) {
         this.thinking(
@@ -279,7 +313,7 @@ export class LarkNarrator {
     ) {
       this.postedFallbackTaskIds.add(next.id);
       const line = formatFallbackTaskLine(next);
-      if (line.length >= NARRATOR_MIN_BLURB_CHARS) {
+      if (meetsMinBlurbLength(line)) {
         this.queuedBlurbs.push(truncateBlurb(line));
         this.scheduleFlush();
       }
@@ -291,15 +325,22 @@ export class LarkNarrator {
     if (this.finished) return;
     this.finished = true;
     this.clearHeartbeat();
+    this.clearElapsedTimer();
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    const failed =
-      outcome === "failed" || (outcome === "done" && this.sawError);
+    const failed = outcome === "failed";
+    const stopped = outcome === "stopped";
     if (this.cardMode) {
       const terminalState: ProgressCardState =
-        outcome === "retrying" ? "retrying" : failed ? "failed" : "done";
+        outcome === "retrying"
+          ? "retrying"
+          : stopped
+            ? "stopped"
+            : failed
+              ? "failed"
+              : "done";
       if (this.cardId || this.hasProgressContent()) {
         if (terminalState === "done" || terminalState === "failed") {
           for (const task of this.tasksById.values()) {
@@ -317,7 +358,11 @@ export class LarkNarrator {
     if (outcome !== "retrying") {
       this.enqueueReaction(
         "add",
-        failed ? LARK_REACTION_FAILED : LARK_REACTION_DONE,
+        failed
+          ? LARK_REACTION_FAILED
+          : stopped
+            ? LARK_REACTION_STOPPED
+            : LARK_REACTION_DONE,
       );
       this.enqueueReaction("remove", LARK_REACTION_WORKING);
     }
@@ -336,6 +381,28 @@ export class LarkNarrator {
     }
   }
 
+  private startElapsedTimer(): void {
+    if (this.elapsedTimer || this.finished || this.elapsedRefreshMs <= 0) {
+      return;
+    }
+    this.elapsedTimer = setInterval(() => {
+      if (this.finished || !this.cardMode || !this.cardId) {
+        this.clearElapsedTimer();
+        return;
+      }
+      this.cardDirty = true;
+      this.flushNow();
+    }, this.elapsedRefreshMs);
+    this.elapsedTimer.unref?.();
+  }
+
+  private clearElapsedTimer(): void {
+    if (this.elapsedTimer) {
+      clearInterval(this.elapsedTimer);
+      this.elapsedTimer = null;
+    }
+  }
+
   private hasProgressContent(): boolean {
     return (
       Boolean(this.latestStatus) ||
@@ -349,7 +416,7 @@ export class LarkNarrator {
   private latestThinkingExcerpt(): string {
     if (!this.latestThinkingId) return "";
     const raw = (this.thinkingById.get(this.latestThinkingId) ?? "").trim();
-    if (raw.length < NARRATOR_MIN_BLURB_CHARS) return "";
+    if (!meetsMinBlurbLength(raw)) return "";
     if (raw.length <= NARRATOR_BLURB_MAX_CHARS) return raw;
     return `…${raw.slice(-(NARRATOR_BLURB_MAX_CHARS - 1)).trimStart()}`;
   }
@@ -366,7 +433,7 @@ export class LarkNarrator {
   private flushPendingText(): void {
     const text = this.pendingText();
     this.pendingParts = new Map();
-    if (text.length < NARRATOR_MIN_BLURB_CHARS) return;
+    if (!meetsMinBlurbLength(text)) return;
     this.queuedBlurbs.push(truncateBlurb(text));
   }
 
@@ -411,15 +478,22 @@ export class LarkNarrator {
       if (!this.cardId) {
         try {
           const { cardId } = await channel.createCard!(cardJson);
-          await channel.send!(
-            chatId,
-            { cardId },
-            rootId ? { replyTo: rootId } : undefined,
-          );
+          const sendOpts = rootId
+            ? {
+                replyTo: rootId,
+                ...(this.replyInThread ? { replyInThread: true } : {}),
+              }
+            : undefined;
+          await channel.send!(chatId, { cardId }, sendOpts);
           this.cardId = cardId;
           this.lastCardSignature = signature;
+          if (!isTerminal) {
+            this.startElapsedTimer();
+          }
         } catch (error) {
           this.cardMode = false;
+          this.clearElapsedTimer();
+          this.onCardkitFallback?.();
           this.logger.warn("larkbot_narrator_card_fallback", {
             error: errorMessage(error),
             thread_id: this.thread.id,
@@ -453,20 +527,34 @@ export class LarkNarrator {
     state: ProgressCardState,
   ): Record<string, unknown> {
     const elapsed = formatElapsed(Math.max(0, nowMs() - this.startedAtMs));
-    const stepCount = this.tasksById.size;
+    const tasks = Array.from(this.tasksById.values());
+    const stepCount = tasks.length;
+    const warningSteps = tasks.filter((t) => t.status === "error").length;
     const stepSuffix =
-      stepCount > 0 ? ` · ${stepCount} ${stepCount === 1 ? "step" : "steps"}` : "";
+      stepCount > 0
+        ? ` · ${stepCount} ${stepCount === 1 ? "step" : "steps"}${
+            state === "done" && warningSteps > 0
+              ? ` (${warningSteps} ${warningSteps === 1 ? "warning" : "warnings"})`
+              : ""
+          }`
+        : "";
 
     let headerTitle: string;
-    let template: "wathet" | "green" | "red";
+    let template: "wathet" | "green" | "red" | "orange";
     if (state === "done") {
       headerTitle = `✅ Done${stepSuffix} · ${elapsed}`;
       template = "green";
+    } else if (state === "stopped") {
+      headerTitle = `⏹ Stopped${stepSuffix} · ${elapsed}`;
+      template = "orange";
     } else if (state === "failed") {
       headerTitle = `❌ Failed${stepSuffix} · ${elapsed}`;
       template = "red";
     } else if (state === "retrying") {
       headerTitle = `⏳ Retrying... · ${elapsed}`;
+      template = "wathet";
+    } else if (this.answerStarted) {
+      headerTitle = `✍️ Writing answer... · ${elapsed}`;
       template = "wathet";
     } else {
       const headline = this.latestStatus
@@ -484,7 +572,7 @@ export class LarkNarrator {
       this.latestStatus.length > NARRATOR_HEADER_MAX_CHARS - 16;
     if (
       this.latestStatus &&
-      (state !== "running" || statusTruncatedInHeader)
+      (state !== "running" || statusTruncatedInHeader || this.answerStarted)
     ) {
       sections.push(quoteProgress(this.latestStatus));
     }
@@ -493,7 +581,6 @@ export class LarkNarrator {
       sections.push(quoteProgress(thinking));
     }
 
-    const tasks = Array.from(this.tasksById.values());
     if (tasks.length > 0) {
       const hiddenCount = Math.max(0, tasks.length - NARRATOR_MAX_VISIBLE_TASKS);
       const visible = tasks.slice(-NARRATOR_MAX_VISIBLE_TASKS);
@@ -510,10 +597,61 @@ export class LarkNarrator {
     const emptyBody =
       state === "done"
         ? "_Completed._"
-        : state === "failed"
-          ? "_Execution failed._"
-          : "_Waiting for agent activity..._";
+        : state === "stopped"
+          ? "_Stopped by user._"
+          : state === "failed"
+            ? "_Execution failed._"
+            : "_Waiting for agent activity..._";
     const bodyMarkdown = clipMessage(sections.join("\n\n") || emptyBody);
+
+    const elements: Array<Record<string, unknown>> = [];
+    if ((state === "done" || state === "stopped") && sections.length > 0) {
+      elements.push({
+        tag: "collapsible_panel",
+        expanded: false,
+        header: {
+          title: {
+            tag: "plain_text",
+            content:
+              stepCount > 0
+                ? `Execution trace (${stepCount} ${stepCount === 1 ? "step" : "steps"}, ${elapsed})`
+                : `Execution trace (${elapsed})`,
+          },
+        },
+        elements: [
+          {
+            tag: "markdown",
+            content: bodyMarkdown,
+          },
+        ],
+      });
+    } else {
+      elements.push({
+        tag: "markdown",
+        content: bodyMarkdown,
+      });
+    }
+
+    if (state === "running" && this.showStopButton) {
+      elements.push({
+        tag: "button",
+        text: { tag: "plain_text", content: "⏹ Stop" },
+        type: "danger_filled",
+        size: "small",
+        value: {
+          action: "stop_execution",
+          sessionThreadKey: this.sessionThreadKey,
+          threadId: this.thread.id,
+        },
+      });
+    }
+
+    if (this.footerNote) {
+      elements.push({
+        tag: "note",
+        elements: [{ tag: "plain_text", content: this.footerNote }],
+      });
+    }
 
     return {
       schema: "2.0",
@@ -531,12 +669,7 @@ export class LarkNarrator {
         template,
       },
       body: {
-        elements: [
-          {
-            tag: "markdown",
-            content: bodyMarkdown,
-          },
-        ],
+        elements,
       },
     };
   }
@@ -873,6 +1006,13 @@ function truncateInline(text: string, maxChars: number): string {
 function truncateBlurb(text: string): string {
   if (text.length <= NARRATOR_BLURB_MAX_CHARS) return text;
   return `${sliceSurrogateSafe(text, NARRATOR_BLURB_MAX_CHARS - 1).trimEnd()}…`;
+}
+
+function meetsMinBlurbLength(text: string): boolean {
+  const minChars = CJK_PATTERN.test(text)
+    ? NARRATOR_MIN_BLURB_CHARS_CJK
+    : NARRATOR_MIN_BLURB_CHARS_ASCII;
+  return text.length >= minChars;
 }
 
 function clipMessage(content: string): string {

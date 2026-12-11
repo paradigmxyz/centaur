@@ -76,8 +76,8 @@ describe("LarkNarrator", () => {
     ]);
   });
 
-  // Ensures in-stream error tasks downgrade a "done" outcome to CrossMark and retrying preserves Typing without throwing on reaction failures.
-  it("downgrades done with error task to CrossMark and preserves Typing on retry", async () => {
+  // Ensures intermediate tool step errors do not falsely fail a completed turn, while explicit "failed" settles to CrossMark, "stopped" settles cleanly, and "retrying" preserves Typing without throwing on reaction failures.
+  it("keeps done green after transient step error, marks failed with CrossMark, and preserves Typing on retry", async () => {
     const reactions: Array<{ action: string; emoji: string }> = [];
     const thread = {
       id: "lark:oc_group_1:om_trigger_1",
@@ -95,18 +95,30 @@ describe("LarkNarrator", () => {
       },
     } as unknown as Thread;
 
+    const warnedNarrator = LarkNarrator.start(thread, makeMessage(), {
+      logger: noopLogger,
+      minPostGapMs: 0,
+    });
+    warnedNarrator.update({
+      id: "task-1",
+      status: "error",
+      title: "grep exited 1",
+      type: "task_update",
+    });
+    await warnedNarrator.finish("done");
+
+    expect(reactions).toEqual([
+      { action: "add", emoji: LARK_REACTION_WORKING },
+      { action: "add", emoji: LARK_REACTION_DONE },
+      { action: "remove", emoji: LARK_REACTION_WORKING },
+    ]);
+
+    reactions.length = 0;
     const failedNarrator = LarkNarrator.start(thread, makeMessage(), {
       logger: noopLogger,
       minPostGapMs: 0,
     });
-    failedNarrator.update({
-      id: "task-1",
-      status: "error",
-      title: "Tool failed",
-      type: "task_update",
-    });
-    await failedNarrator.finish("done");
-
+    await failedNarrator.finish("failed");
     expect(reactions).toEqual([
       { action: "add", emoji: LARK_REACTION_WORKING },
       { action: "add", emoji: LARK_REACTION_FAILED },
@@ -136,7 +148,11 @@ describe("LarkNarrator", () => {
         return { cardId: "card_live_1" };
       },
       async send(to, input, opts) {
-        sentRefs.push({ to, cardId: input.cardId, opts });
+        sentRefs.push({
+          to,
+          cardId: "cardId" in input ? input.cardId : "",
+          opts,
+        });
         return { messageId: "om_card_msg_1" };
       },
       async updateCardById(cardId, cardJson, sequence) {
@@ -199,14 +215,93 @@ describe("LarkNarrator", () => {
 
     const finalCard = updatedCards[updatedCards.length - 1]!.cardJson as {
       header: { title: { content: string }; template: string };
-      body: { elements: Array<{ content: string }> };
+      body: {
+        elements: Array<{
+          tag: string;
+          expanded?: boolean;
+          elements?: Array<{ content: string }>;
+          content?: string;
+        }>;
+      };
     };
     expect(finalCard.header.template).toBe("green");
     expect(finalCard.header.title.content).toContain("Done · 1 step");
-    const body = finalCard.body.elements[0]!.content;
+    const panel = finalCard.body.elements[0]!;
+    expect(panel.tag).toBe("collapsible_panel");
+    expect(panel.expanded).toBe(false);
+    const body = panel.elements?.[0]?.content ?? "";
     expect(body).toContain("**Plan:** Triage crash loop");
     expect(body).toContain("Inspecting pod restarts and container logs");
     expect(body).toContain("✅ **Command #1** — `kubectl get pods -n prod`");
+    // Live running card had Stop button; completed card removes it.
+    const initialElements = (
+      createdCards[0] as { body: { elements: Array<{ tag: string }> } }
+    ).body.elements;
+    expect(initialElements.some((e) => e.tag === "button")).toBe(true);
+    expect(finalCard.body.elements.some((e) => e.tag === "button")).toBe(false);
+  });
+
+  // Validates markAnswerStarted header transition, CJK short blurb support, stopped card state, and metadata footer rendering.
+  it("switches header to Writing answer, accepts short CJK blurbs, and renders stopped state with footer", async () => {
+    const created: Array<Record<string, unknown>> = [];
+    const updated: Array<{ cardJson: Record<string, unknown> }> = [];
+    const channel: LarkChannelLike = {
+      async createCard(cardJson) {
+        created.push(cardJson);
+        return { cardId: "card_zh_1" };
+      },
+      async send() {
+        return { messageId: "om_zh_1" };
+      },
+      async updateCardById(_id, cardJson) {
+        updated.push({ cardJson });
+      },
+    };
+    const thread = {
+      id: "lark:oc_group_1:om_zh_trigger",
+      adapter: {
+        async addReaction() {},
+        async removeReaction() {},
+        async postMessage() {
+          return { id: "om_p", threadId: "lark:oc_group_1:om_zh_trigger", raw: {} };
+        },
+      },
+    } as unknown as Thread;
+
+    const narrator = LarkNarrator.start(thread, makeMessage("om_zh_trigger"), {
+      channel,
+      elapsedRefreshMs: 0,
+      footerNote: "claudecode · claude-opus-5-5",
+      initialHeartbeatMs: 0,
+      logger: noopLogger,
+      minPostGapMs: 0,
+      useProgressCard: true,
+    });
+    // Short 6-char Chinese status passes CJK blurb threshold.
+    narrator.status("正在查询日志");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(created).toHaveLength(1);
+    narrator.markAnswerStarted();
+    await new Promise((r) => setTimeout(r, 10));
+    const writingCard = updated[updated.length - 1]!.cardJson as {
+      header: { title: { content: string } };
+      body: { elements: Array<{ tag: string; elements?: Array<{ content: string }> }> };
+    };
+    expect(writingCard.header.title.content).toContain("Writing answer...");
+    expect(
+      writingCard.body.elements.some(
+        (e) =>
+          e.tag === "note" &&
+          e.elements?.[0]?.content === "claudecode · claude-opus-5-5",
+      ),
+    ).toBe(true);
+
+    await narrator.finish("stopped");
+    const stoppedCard = updated[updated.length - 1]!.cardJson as {
+      header: { title: { content: string }; template: string };
+    };
+    expect(stoppedCard.header.template).toBe("orange");
+    expect(stoppedCard.header.title.content).toContain("Stopped");
   });
 
   // Verifies the waiting heartbeat fires when silent, cancels when final answers start early, and falls back to blockquote posts when CardKit createCard fails.

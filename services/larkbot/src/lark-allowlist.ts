@@ -1,5 +1,81 @@
+import { readFileSync } from "node:fs";
 import type { Logger, Message } from "chat";
 import type { LarkbotOptions, LarkResourceDescriptor } from "./types";
+
+type AllowlistFileSnapshot = {
+  chatAllowlist: string[];
+  dmAllowlist: string[];
+  triggerBotAllowlist: string[];
+  userAllowlist: string[];
+};
+
+const EMPTY_FILE_SNAPSHOT: AllowlistFileSnapshot = {
+  chatAllowlist: [],
+  dmAllowlist: [],
+  triggerBotAllowlist: [],
+  userAllowlist: [],
+};
+
+const allowlistCacheByPath = new Map<
+  string,
+  { loadedAtMs: number; snapshot: AllowlistFileSnapshot }
+>();
+
+const ALLOWLIST_FILE_CACHE_TTL_MS = 10_000;
+
+/** Clear cached allowlist file snapshots (for tests). */
+export function clearAllowlistFileCacheForTests(): void {
+  allowlistCacheByPath.clear();
+}
+
+function loadAllowlistFile(
+  filePath: string | undefined,
+  logger?: Logger,
+): AllowlistFileSnapshot {
+  const path = filePath?.trim();
+  if (!path) return EMPTY_FILE_SNAPSHOT;
+  const now = Date.now();
+  const cached = allowlistCacheByPath.get(path);
+  if (cached && now - cached.loadedAtMs < ALLOWLIST_FILE_CACHE_TTL_MS) {
+    return cached.snapshot;
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Record<
+      string,
+      unknown
+    >;
+    const snapshot: AllowlistFileSnapshot = {
+      chatAllowlist: parseStringArray(parsed.chatAllowlist ?? parsed.chats),
+      dmAllowlist: parseStringArray(parsed.dmAllowlist ?? parsed.dms),
+      triggerBotAllowlist: parseStringArray(
+        parsed.triggerBotAllowlist ?? parsed.triggerBots,
+      ),
+      userAllowlist: parseStringArray(parsed.userAllowlist ?? parsed.users),
+    };
+    allowlistCacheByPath.set(path, { loadedAtMs: now, snapshot });
+    return snapshot;
+  } catch (error) {
+    logger?.warn("larkbot_allowlist_file_read_failed", {
+      error: error instanceof Error ? error.message : String(error),
+      path,
+    });
+    return cached?.snapshot ?? EMPTY_FILE_SNAPSHOT;
+  }
+}
+
+function parseStringArray(value: unknown): string[] {
+  if (typeof value === "string") return splitEnvList(value);
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function uniqueMerge(base: readonly string[], extra: readonly string[]): string[] {
+  if (extra.length === 0) return [...base];
+  return Array.from(new Set([...base, ...extra]));
+}
 
 export type LarkMessageMeta = {
   chatId?: string;
@@ -254,30 +330,62 @@ export function areLarkAllowlistsEmpty(options: LarkbotOptions): boolean {
 }
 
 export function resolveChatAllowlist(options: LarkbotOptions): string[] {
-  return [
-    ...(options.chatAllowlist ??
-      splitEnvList(process.env.LARKBOT_CHAT_ALLOWLIST)),
-  ];
+  const file = loadAllowlistFile(
+    options.allowlistFile ?? process.env.LARKBOT_ALLOWLIST_FILE,
+    options.logger,
+  );
+  return uniqueMerge(
+    options.chatAllowlist ?? splitEnvList(process.env.LARKBOT_CHAT_ALLOWLIST),
+    file.chatAllowlist,
+  );
 }
 
 export function resolveDmAllowlist(options: LarkbotOptions): string[] {
-  return [
-    ...(options.dmAllowlist ?? splitEnvList(process.env.LARKBOT_DM_ALLOWLIST)),
-  ];
+  const file = loadAllowlistFile(
+    options.allowlistFile ?? process.env.LARKBOT_ALLOWLIST_FILE,
+    options.logger,
+  );
+  return uniqueMerge(
+    options.dmAllowlist ?? splitEnvList(process.env.LARKBOT_DM_ALLOWLIST),
+    file.dmAllowlist,
+  );
 }
 
 export function resolveUserAllowlist(options: LarkbotOptions): string[] {
-  return [
-    ...(options.userAllowlist ??
-      splitEnvList(process.env.LARKBOT_USER_ALLOWLIST)),
-  ];
+  const file = loadAllowlistFile(
+    options.allowlistFile ?? process.env.LARKBOT_ALLOWLIST_FILE,
+    options.logger,
+  );
+  return uniqueMerge(
+    options.userAllowlist ?? splitEnvList(process.env.LARKBOT_USER_ALLOWLIST),
+    file.userAllowlist,
+  );
 }
 
 export function resolveTriggerBotAllowlist(options: LarkbotOptions): string[] {
-  return [
-    ...(options.triggerBotAllowlist ??
-      splitEnvList(process.env.LARKBOT_TRIGGER_BOT_ALLOWLIST)),
-  ];
+  const file = loadAllowlistFile(
+    options.allowlistFile ?? process.env.LARKBOT_ALLOWLIST_FILE,
+    options.logger,
+  );
+  return uniqueMerge(
+    options.triggerBotAllowlist ??
+      splitEnvList(process.env.LARKBOT_TRIGGER_BOT_ALLOWLIST),
+    file.triggerBotAllowlist,
+  );
+}
+
+/** Fail-closed authorization check for interactive card button clicks (`card.action.trigger`). */
+export function isAllowedLarkCardOperator(
+  input: { chatId: string; operatorOpenId: string },
+  options: LarkbotOptions,
+): boolean {
+  const operatorId = input.operatorOpenId.trim();
+  const chatId = input.chatId.trim();
+  if (!operatorId || !chatId) return false;
+  if (resolveDmAllowlist(options).includes(operatorId)) return true;
+  if (!resolveChatAllowlist(options).includes(chatId)) return false;
+  const userAllowlist = resolveUserAllowlist(options);
+  return userAllowlist.length === 0 || userAllowlist.includes(operatorId);
 }
 
 const STOP_COMMAND_EN_PATTERN = new RegExp(

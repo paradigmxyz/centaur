@@ -88,6 +88,12 @@ class FakeLarkChannel {
     await handler(nm);
   }
 
+  async emitCardAction(evt: unknown): Promise<unknown> {
+    const handler = this.handlers.get("cardAction");
+    if (!handler) throw new Error("no cardAction handler registered");
+    return await handler(evt);
+  }
+
   async send(
     to: string,
     input: unknown,
@@ -1101,11 +1107,20 @@ describe("larkbot end-to-end", () => {
       channel.createdCards[0]
     ) as {
       header: { title: { content: string }; template: string };
-      body: { elements: Array<{ content: string }> };
+      body: {
+        elements: Array<{
+          tag: string;
+          expanded?: boolean;
+          elements?: Array<{ content: string }>;
+        }>;
+      };
     };
     expect(lastCard.header.template).toBe("green");
     expect(lastCard.header.title.content).toContain("Done · 1 step");
-    const body = lastCard.body.elements[0]!.content;
+    const panel = lastCard.body.elements[0]!;
+    expect(panel.tag).toBe("collapsible_panel");
+    expect(panel.expanded).toBe(false);
+    const body = panel.elements?.[0]?.content ?? "";
     expect(body).toContain("Inspecting crash loop events in prod namespace");
     expect(body).toContain("Checking container exit code and recent OOM events.");
     expect(body).toContain("kubectl describe pod api-0 -n prod");
@@ -1173,5 +1188,274 @@ describe("larkbot end-to-end", () => {
       `thread-state:${threadKey}`,
     );
     expect(stateAfterStop?.activeExecution).toBe(false);
+  });
+
+  // Verifies empty-text @Bot replies to an interactive card execute using the hydrated card context instead of being skipped as contentless.
+  it("executes empty-text @Bot reply to a parent alert card instead of skipping as contentless", async () => {
+    await bootBot();
+    channel.rawMessagesById.set("om_alert_parent", {
+      message_id: "om_alert_parent",
+      msg_type: "interactive",
+      create_time: String(Date.now() - 5000),
+      body: {
+        content: JSON.stringify({
+          title: "P1 High Latency Alert",
+          elements: [[{ tag: "text", text: "gateway-perps lag 8.2s" }]],
+        }),
+      },
+      sender: { id: "cli_alert", sender_type: "app" },
+    });
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "",
+        mentionedBot: true,
+        messageId: "om_empty_mention",
+        replyToMessageId: "om_alert_parent",
+        rootId: "om_alert_parent",
+      }),
+    );
+
+    await waitFor(() => sessionApi.executes.length === 1);
+    const inputLine = JSON.parse(sessionApi.executes[0]!.body.input_lines[0]!) as {
+      message: { content: Array<{ text?: string }> };
+    };
+    const combined = inputLine.message.content.map((c) => c.text ?? "").join("\n");
+    expect(combined).toContain("P1 High Latency Alert");
+    expect(combined).toContain("gateway-perps lag 8.2s");
+  });
+
+  // Verifies that when steering returns no_active_execution on an explicit @Bot turn, larkbot clears stale activeExecution and starts a new execution instead of dropping the request.
+  it("promotes explicit @Bot turns to execute when steering reports no_active_execution", async () => {
+    const { state } = await bootBot();
+    const threadKey = "lark:oc_group_1:om_stale_run";
+    await state.subscribe(threadKey);
+    await state.set(`thread-state:${threadKey}`, {
+      activeExecution: true,
+      activeExecutionStartedAt: Date.now(),
+      forwardedMessageIds: ["om_stale_run"],
+      historyForwarded: true,
+    });
+    sessionApi.appendSteeringResponse = { status: "no_active_execution" };
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "please check again",
+        mentionedBot: true,
+        messageId: "om_retry_mention",
+        rootId: "om_stale_run",
+      }),
+    );
+
+    await waitFor(() => sessionApi.executes.length === 1);
+    expect(sessionApi.executes[0]?.threadKey).toBe(threadKey);
+  });
+
+  // Validates native CardKit 2.0 VChart delivery for ```lark-card replies without opening an empty streaming card, plus interactive Stop button cardAction handling with Toast.
+  it("renders ```lark-card blocks as a single native CardKit 2.0 card and handles interactive Stop button clicks", async () => {
+    const { bot } = await bootBot();
+    bot.attachChannelHooks();
+
+    const patrolCard = {
+      schema: "2.0",
+      header: {
+        title: { tag: "plain_text", content: "Daily Health Patrol · 2026-12-10" },
+        template: "green",
+      },
+      body: {
+        elements: [
+          { tag: "markdown", content: "All core services healthy." },
+          {
+            tag: "chart",
+            chart_spec: {
+              type: "line",
+              title: { text: "Gateway State Lag" },
+              data: { values: [{ t: "08:00", v: 0.11, service: "gateway" }] },
+              xField: "t",
+              yField: "v",
+              seriesField: "service",
+            },
+          },
+        ],
+      },
+    };
+    sessionApi.customSseFrames = [
+      `id: 1\nevent: session.output.line\ndata: ${JSON.stringify({
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: "lark:oc_group_1:om_patrol_req",
+          turnId: "exec-card-1",
+          itemId: "msg-card-1",
+          delta: `\`\`\`lark-card\n${JSON.stringify(patrolCard)}\n\`\`\``,
+        },
+      })}\n\n`,
+      `id: 2\nevent: session.execution_completed\ndata: ${JSON.stringify({
+        result_text: `\`\`\`lark-card\n${JSON.stringify(patrolCard)}\n\`\`\``,
+      })}\n\n`,
+    ];
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        content: "跑昨日巡检",
+        mentionedBot: true,
+        messageId: "om_patrol_req",
+      }),
+    );
+
+    await waitFor(() =>
+      channel.sentMessages.some(
+        (m) => typeof m.input === "object" && m.input !== null && "card" in m.input,
+      ),
+    );
+    expect(channel.streamedMessages).toHaveLength(0);
+    const sentCard = channel.sentMessages.find(
+      (m) => typeof m.input === "object" && m.input !== null && "card" in m.input,
+    );
+    expect((sentCard?.input as { card: unknown }).card).toEqual(patrolCard);
+
+    // Clicking Stop button authorizes operator, posts /interrupt, and returns native Toast.
+    const toast = await channel.emitCardAction({
+      chatId: "oc_group_1",
+      messageId: "om_card_1",
+      operator: { openId: "ou_user_1" },
+      action: {
+        tag: "button",
+        value: {
+          action: "stop_execution",
+          sessionThreadKey: "lark:oc_group_1:om_patrol_req",
+          threadId: "lark:oc_group_1:om_patrol_req",
+        },
+      },
+    });
+    expect(toast).toEqual({
+      toast: { type: "info", content: "Stopping execution..." },
+    });
+    expect(sessionApi.interrupts).toHaveLength(1);
+
+    // Unauthorized operator receives error toast without calling /interrupt.
+    const denied = await channel.emitCardAction({
+      chatId: "oc_other_group",
+      messageId: "om_card_2",
+      operator: { openId: "ou_stranger" },
+      action: {
+        tag: "button",
+        value: { action: "stop_execution", threadId: "lark:oc_other_group:om_2" },
+      },
+    });
+    expect(denied).toEqual({
+      toast: { type: "error", content: "You are not authorized for this action." },
+    });
+    expect(sessionApi.interrupts).toHaveLength(1);
+  });
+
+  // Validates DM chat session mode (shared multi-turn context + /new rotation), POST /internal/trigger auth/allowlist/delivery, and GET /metrics output.
+  it("supports continuous DM chat sessions with /new, /internal/trigger, and /metrics", async () => {
+    const { bot } = await bootBot({
+      dmSessionMode: "chat",
+      internalTriggerToken: "secret-trigger-token",
+    });
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        chatId: "oc_dm_1",
+        chatType: "p2p",
+        content: "first DM turn",
+        mentionedBot: false,
+        messageId: "om_dm_a",
+        senderId: "ou_alice",
+      }),
+    );
+    await waitFor(() => sessionApi.executes.length === 1);
+    expect(sessionApi.executes[0]?.threadKey).toBe("lark:oc_dm_1:");
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        chatId: "oc_dm_1",
+        chatType: "p2p",
+        content: "/new",
+        mentionedBot: false,
+        messageId: "om_dm_new",
+        senderId: "ou_alice",
+      }),
+    );
+    await waitFor(() =>
+      channel.sentMessages.some((m) =>
+        JSON.stringify(m.input).includes("Started a new session"),
+      ),
+    );
+
+    await channel.emitMessage(
+      makeNormalizedMessage({
+        chatId: "oc_dm_1",
+        chatType: "p2p",
+        content: "second DM turn after reset",
+        mentionedBot: false,
+        messageId: "om_dm_b",
+        senderId: "ou_alice",
+      }),
+    );
+    await waitFor(() => sessionApi.executes.length === 2);
+    expect(sessionApi.executes[1]?.threadKey).toBe("lark:oc_dm_1:dm-1");
+
+    // Unauthorized internal trigger is rejected with 401; unallowlisted chat with 403; allowlisted chat runs and delivers.
+    const unauth = await bot.app.request("/internal/trigger", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chatId: "oc_group_1", prompt: "daily patrol" }),
+    });
+    expect(unauth.status).toBe(401);
+
+    const forbidden = await bot.app.request("/internal/trigger", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer secret-trigger-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ chatId: "oc_not_allowed", prompt: "daily patrol" }),
+    });
+    expect(forbidden.status).toBe(403);
+
+    const ok = await bot.app.request("/internal/trigger", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer secret-trigger-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ chatId: "oc_group_1", prompt: "daily patrol" }),
+    });
+    expect(ok.status).toBe(200);
+    const triggerJson = (await ok.json()) as { ok: boolean; chatId: string };
+    expect(triggerJson.ok).toBe(true);
+    expect(triggerJson.chatId).toBe("oc_group_1");
+
+    const deliverCard = {
+      schema: "2.0",
+      header: { title: { tag: "plain_text", content: "Workflow Patrol" }, template: "green" },
+      body: { elements: [{ tag: "markdown", content: "All green" }] },
+    };
+    const deliverRes = await bot.app.request("/internal/deliver", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer secret-trigger-token",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        chatId: "oc_group_1",
+        content: `\`\`\`lark-card\n${JSON.stringify(deliverCard)}\n\`\`\``,
+      }),
+    });
+    expect(deliverRes.status).toBe(200);
+    const deliverJson = (await deliverRes.json()) as {
+      ok: boolean;
+      cardsSent: number;
+    };
+    expect(deliverJson.ok).toBe(true);
+    expect(deliverJson.cardsSent).toBe(1);
+
+    const metricsRes = await bot.app.request("/metrics");
+    expect(metricsRes.status).toBe(200);
+    const metricsBody = await metricsRes.text();
+    expect(metricsBody).toContain("larkbot_active_live_renders");
+    expect(metricsBody).toContain("larkbot_messages_total");
   });
 });

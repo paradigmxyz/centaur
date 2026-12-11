@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import { describe, expect, it } from "bun:test";
 import type { Message } from "chat";
 import {
@@ -11,6 +12,7 @@ import {
   interruptSessionExecution,
   isContentlessApiMessage,
   isRetryableSessionApiError,
+  rehydrateContextAttachments,
   SessionApiError,
   serializeAttachment,
   serializeMessage,
@@ -827,5 +829,188 @@ describe("forwardToSessionApi and executeSessionTurn", () => {
     );
     expect(interruptBody).toEqual({ reason: "user stop" });
     expect(interrupted.interrupted).toBe(true);
+  });
+
+  // Validates default_harness_type forwarding, 409 HarnessConflict retry fallback, and model/reasoning/persona pass-through.
+  it("sends default_harness_type, retries 409 HarnessConflict with existing harness, and forwards turn overrides", async () => {
+    const createBodies: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    const conflictFetch: LarkbotFetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<
+        string,
+        unknown
+      >;
+      createBodies.push(body);
+      attempt += 1;
+      if (attempt === 1) {
+        return new Response(
+          JSON.stringify({ existing_harness: "claudecode" }),
+          { status: 409, statusText: "Conflict" },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    await forwardToSessionApi(
+      {
+        ...baseOptions,
+        defaultHarnessType: "codex",
+        fetch: conflictFetch,
+      },
+      {
+        afterEventId: 0,
+        messages: [],
+        onEventId: () => undefined,
+        personaId: "sre",
+        threadId: "lark:oc_group_1:om_conflict",
+      },
+    );
+
+    expect(createBodies).toEqual([
+      expect.objectContaining({
+        default_harness_type: "codex",
+        persona_id: "sre",
+      }),
+      expect.objectContaining({
+        harness_type: "claudecode",
+        persona_id: "sre",
+      }),
+    ]);
+    expect(createBodies[0]?.harness_type).toBeUndefined();
+
+    const lines = toCodexInputLines(
+      {
+        attachments: [],
+        author: {
+          fullName: "Alice",
+          isBot: false,
+          isMe: false,
+          userId: "ou_1",
+          userName: "alice",
+        },
+        id: "om_1",
+        isMention: true,
+        raw: {},
+        text: "check latency",
+        threadId: "lark:oc_group_1:om_1",
+        timestamp: "2026-12-11T00:00:00.000Z",
+      },
+      "lark:oc_group_1:om_1",
+      undefined,
+      { model: "claude-opus-5-5", reasoning: "high" },
+    );
+    const parsedLine = JSON.parse(lines[0]!) as Record<string, unknown>;
+    expect(parsedLine.model).toBe("claude-opus-5-5");
+    expect(parsedLine.reasoning).toBe("high");
+  });
+
+  // Verifies stream-bounded attachment downloads abort early on oversize payloads, pendingContextMessages attachments rehydrate from fetchMetadata, and Card 2.0 table/chart elements extract cleanly.
+  it("aborts oversized resource streams early, rehydrates stripped context attachments, and extracts Card 2.0 tables/charts", async () => {
+    let destroyed = false;
+    const channel: LarkChannelLike = {
+      rawClient: {
+        im: {
+          v1: {
+            messageResource: {
+              async get() {
+                const stream = new Readable({
+                  read() {
+                    this.push(Buffer.alloc(60, 0x41));
+                  },
+                });
+                const origDestroy = stream.destroy.bind(stream);
+                stream.destroy = ((err?: Error) => {
+                  destroyed = true;
+                  return origDestroy(err);
+                }) as typeof stream.destroy;
+                return {
+                  headers: { "content-type": "image/png" },
+                  getReadableStream: () => stream,
+                };
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const msg = makeMessage({
+      id: "om_big_img",
+      text: "",
+      resources: [{ type: "image", fileKey: "img_big" }],
+    });
+    const serialized = await serializeMessage(
+      msg,
+      { downloadAttachments: true, maxAttachmentBytes: 100 },
+      channel,
+    );
+    expect(destroyed).toBe(true);
+    expect(serialized.attachments[0]?.dataBase64).toBeUndefined();
+    expect(serialized.attachments[0]?.fetchError).toContain("too large");
+
+    const smallChannel: LarkChannelLike = {
+      async downloadResourceWithMeta() {
+        return { buffer: Buffer.from("pngbytes"), contentType: "image/png" };
+      },
+    };
+    const rehydrated = await rehydrateContextAttachments(
+      [
+        {
+          attachments: [
+            {
+              fetchMetadata: { fileKey: "img_small", messageId: "om_prev" },
+              mimeType: "image/png",
+              name: "shot.png",
+              type: "image",
+            },
+          ],
+          author: {
+            fullName: "Bob",
+            isBot: false,
+            isMe: false,
+            userId: "ou_2",
+            userName: "bob",
+          },
+          id: "om_prev",
+          isMention: false,
+          raw: undefined,
+          text: "",
+          threadId: "lark:oc_group_1:om_root",
+          timestamp: "2026-12-11T00:00:00.000Z",
+        },
+      ],
+      { downloadAttachments: true, maxAttachmentBytes: 1024 },
+      smallChannel,
+    );
+    expect(rehydrated[0]?.attachments[0]?.dataBase64).toBe(
+      Buffer.from("pngbytes").toString("base64"),
+    );
+
+    const cardText = extractLarkInteractiveCardText(
+      JSON.stringify({
+        schema: "2.0",
+        header: { title: { tag: "plain_text", content: "Daily Patrol" } },
+        body: {
+          elements: [
+            {
+              tag: "chart",
+              chart_spec: { title: { text: "Gateway Perps Lag" } },
+            },
+            {
+              tag: "table",
+              columns: [
+                { name: "svc", display_name: "Service" },
+                { name: "lag", display_name: "Lag" },
+              ],
+              rows: [{ svc: "ws-mm", lag: "85ms" }],
+            },
+          ],
+        },
+      }),
+    );
+    expect(cardText).toContain("Daily Patrol");
+    expect(cardText).toContain("[chart: Gateway Perps Lag]");
+    expect(cardText).toContain("| Service | Lag |");
+    expect(cardText).toContain("| ws-mm | 85ms |");
   });
 });

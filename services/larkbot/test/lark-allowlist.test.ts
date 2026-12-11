@@ -1,12 +1,18 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "bun:test";
 import type { Message } from "chat";
 import {
   areLarkAllowlistsEmpty,
+  clearAllowlistFileCacheForTests,
   extractLarkMessageMeta,
+  isAllowedLarkCardOperator,
   isAllowedLarkMessage,
   isLarkDmMessage,
   isLarkStopCommand,
   parseLarkThreadKey,
+  resolveChatAllowlist,
 } from "../src/lark-allowlist";
 import type { LarkbotOptions } from "../src/types";
 import { noopLogger } from "../src/utils";
@@ -298,5 +304,47 @@ describe("isLarkStopCommand", () => {
     expect(isLarkStopCommand("")).toBe(false);
     expect(isLarkStopCommand("stop pod crash loop in prod")).toBe(false);
     expect(isLarkStopCommand("怎么停止这个服务")).toBe(false);
+  });
+
+  // Validates hot-reloading allowlists from LARKBOT_ALLOWLIST_FILE unioned with static options and fail-closed card operator checks.
+  it("merges hot-reloaded allowlistFile entries and authorizes card action operators", () => {
+    clearAllowlistFileCacheForTests();
+    const dir = mkdtempSync(join(tmpdir(), "lark-allowlist-"));
+    const file = join(dir, "allowlist.json");
+    try {
+      writeFileSync(
+        file,
+        JSON.stringify({
+          chatAllowlist: ["oc_hot_group"],
+          dmAllowlist: ["ou_hot_dm"],
+        }),
+      );
+      const opts = baseOptions({
+        allowlistFile: file,
+        chatAllowlist: ["oc_static"],
+      });
+      expect(resolveChatAllowlist(opts)).toEqual(["oc_static", "oc_hot_group"]);
+      expect(
+        isAllowedLarkCardOperator(
+          { chatId: "oc_hot_group", operatorOpenId: "ou_any" },
+          opts,
+        ),
+      ).toBe(true);
+      expect(
+        isAllowedLarkCardOperator(
+          { chatId: "oc_unknown", operatorOpenId: "ou_hot_dm" },
+          opts,
+        ),
+      ).toBe(true);
+      expect(
+        isAllowedLarkCardOperator(
+          { chatId: "oc_unknown", operatorOpenId: "ou_stranger" },
+          opts,
+        ),
+      ).toBe(false);
+    } finally {
+      clearAllowlistFileCacheForTests();
+      rmSync(dir, { force: true, recursive: true });
+    }
   });
 });

@@ -1157,8 +1157,16 @@ larkbot:
   dmAllowlist: ""
   # Optional sender open IDs allowed inside allowlisted group chats; empty admits all group members.
   userAllowlist: ""
+  # Optional bot/app open IDs explicitly allowed to trigger or append context.
+  triggerBotAllowlist: ""
+  # DM session grouping: "chat" (continuous DM conversation, /new to reset) or "thread" (per-message).
+  dmSessionMode: thread
+  # Log verbosity: debug | info | warn | error.
+  logLevel: info
   streamAnswers: true
   downloadAttachments: true
+  # Optional PEM CA bundle mounted via NODE_EXTRA_CA_CERTS for private/on-prem Lark domains.
+  extraCaCertificates: ""
   extraEnv: {}
   resources: {}
 

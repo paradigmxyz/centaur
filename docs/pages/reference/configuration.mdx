@@ -193,9 +193,18 @@ per-execution idle timeout; deletion is controlled by sandbox max lifetime.
 | `LARKBOT_STATE_KEY_PREFIX` | Runtime env. | Postgres state namespace; defaults to `centaur-larkbot`. |
 | `LARK_APP_ID`, `LARK_APP_SECRET` | Secret. | Required Lark/Feishu self-built app credentials. |
 | `LARK_DOMAIN` | `larkbot.domain`. | Open-platform domain: `"lark"` (`open.larksuite.com`, default), `"feishu"` (`open.feishu.cn`), or a private `https://` origin. |
-| `LARKBOT_CHAT_ALLOWLIST`, `LARKBOT_DM_ALLOWLIST`, `LARKBOT_USER_ALLOWLIST` | `larkbot.chatAllowlist`, `larkbot.dmAllowlist`, `larkbot.userAllowlist`. | Comma/space-separated allowlists. Fail-closed: empty `chatAllowlist` and `dmAllowlist` ignore all Lark messages. |
-| `LARKBOT_STREAM_ANSWERS` | `larkbot.streamAnswers`. | Streams answers via Lark CardKit 2.0 (falls back to markdown posts when unavailable); defaults to `true`. |
-| `LARKBOT_DOWNLOAD_ATTACHMENTS` | `larkbot.downloadAttachments`. | Downloads received Lark images/files into base64 payloads; defaults to `true`. |
+| `LARKBOT_CHAT_ALLOWLIST`, `LARKBOT_DM_ALLOWLIST`, `LARKBOT_USER_ALLOWLIST`, `LARKBOT_TRIGGER_BOT_ALLOWLIST` | `larkbot.chatAllowlist`, `larkbot.dmAllowlist`, `larkbot.userAllowlist`, `larkbot.triggerBotAllowlist`. | Comma/space-separated allowlists. Fail-closed: empty `chatAllowlist` and `dmAllowlist` ignore all Lark messages. |
+| `LARKBOT_ALLOWLIST_FILE` | Runtime env. | Optional JSON file polled for hot-reloaded allowlist additions (unioned with env allowlists without Pod restart). |
+| `LARKBOT_DEFAULT_HARNESS` | `sandbox.harnessEngine`. | Default harness requested via `default_harness_type` for new sessions (`codex`, `claudecode`, etc.); personas and explicit inline flags still take precedence. |
+| `LARKBOT_DM_SESSION_MODE` | `larkbot.dmSessionMode`. | DM session grouping: `"chat"` shares one continuous session per DM (use `/new` to reset); `"thread"` (default) isolates each top-level message. |
+| `LARKBOT_CHAT_DEFAULTS` | Runtime env. | Optional JSON map of `chat_id` (or `"*"`) to default `{ harness, model, persona, provider, reasoning }` overrides. |
+| `LARKBOT_LOG_LEVEL` | `larkbot.logLevel`. | Structured JSON log level (`debug`, `info`, `warn`, `error`); defaults to `info`. |
+| `LARKBOT_SESSION_API_TIMEOUT_MS`, `LARKBOT_HTTP_TIMEOUT_MS` | Runtime env. | Per-request timeout in ms for Centaur session API calls and outbound Lark REST calls; default `30000`. |
+| `LARKBOT_STREAM_ANSWERS` | `larkbot.streamAnswers`. | Streams answers and in-place CardKit 2.0 progress cards (with Stop button and auto-collapse on completion); falls back to markdown posts when unavailable. Defaults to `true`. |
+| `LARKBOT_DOWNLOAD_ATTACHMENTS`, `LARKBOT_MAX_ATTACHMENT_BYTES` | `larkbot.downloadAttachments` / runtime env. | Stream-bounded download of received Lark images/files into base64 payloads; defaults to `true` and `25 MiB`. |
+| `LARKBOT_RESOLVE_SENDER_NAMES`, `LARKBOT_REPLY_IN_THREAD`, `LARKBOT_WELCOME_ON_JOIN` | Runtime env. | Resolve sender display names (`true`), reply inside topic threads (`false`), and post onboarding hints on group join (`false`). |
+| `LARKBOT_SCHEDULES` | Runtime env. | Optional JSON array of built-in recurring schedules (`[{ name, chatId, time, timezone, prompt }]`) deduplicated per day in Postgres. |
+| `LARKBOT_INTERNAL_TRIGGER_TOKEN` | Secret / runtime env. | Optional bearer token enabling `POST /internal/trigger` and `/internal/deliver` for allowlisted chats. |
 | `SESSION_IDLE_TIMEOUT_MS`, `SESSION_MAX_DURATION_MS` | Runtime env. | Forwarded to api-rs execute. |
 
 ## Sandbox

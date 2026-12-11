@@ -6,73 +6,86 @@ same durable session contract as `slackbotv2` and `discordbot`.
 
 ## Behavior
 
-- **Group `@`-mention** → subscribes to the message thread (`lark:{chatId}:{rootId}`)
-  and streams the agent's reply back in that reply chain.
+- **Group `@`-mention** → subscribes to the message thread (`lark:{chatId}:{rootId}`),
+  hydrates thread/card/`merge_forward` context, and streams progress + answer back
+  in that reply chain.
 - **Group follow-up in a subscribed thread** → non-mention replies append context
-  to the durable session; mentioning the bot triggers a new execution turn.
-- **Direct message (`p2p`)** → allowlisted users can message the bot directly
-  without `@`-mentioning it.
-- **Progress & streaming** → adds a `Typing` reaction on start, posts throttled
-  activity summaries as blockquotes, streams the answer via Lark CardKit 2.0
-  (falling back to rich-text markdown `postMessage` if CardKit is disabled or
-  lacks permission), and settles the reaction to `DONE` or `CrossMark`.
+  (or live-steer an active run with an `OK` reaction); mentioning the bot triggers
+  a new execution turn and rehydrates any buffered thread attachments.
+- **Direct messages (1:1 `p2p`)** → execute directly without requiring an `@`-mention.
+  Set `LARKBOT_DM_SESSION_MODE=chat` for continuous multi-turn DM conversations
+  (use `/new` or `/reset` to start a fresh session), or keep `thread` to isolate
+  each top-level message.
+- **Live CardKit 2.0 progress & native cards** → streams thinking/tool steps into
+  a single in-place CardKit 2.0 progress card with a live elapsed timer, an
+  interactive **⏹ Stop** button (`card.action.trigger`), and an auto-collapsing
+  `collapsible_panel` upon completion. Assistant replies fenced in ```` ```lark-card ````
+  render as native CardKit 2.0 cards (including VChart `chart`, `table`, `column_set`,
+  and `collapsible_panel` elements) with automatic Markdown fallback.
+- **Interrupt & commands** → reply `stop` / `cancel` / `停止` or click **⏹ Stop** to
+  interrupt an active run; use `/new`, `/status`, `/help`, and inline overrides
+  (`--claude`, `--codex`, `--opus`, `--sonnet`, `--model <id>`, `-rsn <effort>`,
+  `--persona <id>`).
+- **Outbound WebSocket only** → uses Lark's long-connection event & card-action
+  transport with keepalive watchdog and graceful shutdown drain. No public webhook
+  URL or Ingress is required.
 
-## Ingress model
+## Configuration
 
-Lark/Feishu delivers events over an **outbound WebSocket long connection**, so
-no public HTTP ingress is required. The service only exposes `GET /health` for
-Kubernetes probes.
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `LARK_APP_ID` | yes | — | Lark / Feishu self-built app ID |
+| `LARK_APP_SECRET` | yes | — | Lark / Feishu self-built app secret |
+| `LARKBOT_DATABASE_URL` | yes* | — | Postgres URL for `@chat-adapter/state-pg` (*falls back to `DATABASE_URL` / `POSTGRES_URL`) |
+| `CENTAUR_API_URL` | no | `http://127.0.0.1:8080` | Centaur `api-rs` base URL |
+| `LARKBOT_API_KEY` | no | — | Bearer token for `api-rs` (scoped to `lark:` sessions) |
+| `LARK_DOMAIN` | no | `lark` | `"lark"`, `"feishu"`, or a private `https://` origin |
+| `LARKBOT_USER_NAME` | no | `centaur` | Bot display/mention handle |
+| `LARKBOT_CHAT_ALLOWLIST` | no** | empty | Comma/space-separated group `chat_id`s (`oc_*`) |
+| `LARKBOT_DM_ALLOWLIST` | no** | empty | Comma/space-separated user `open_id`s (`ou_*`) |
+| `LARKBOT_USER_ALLOWLIST` | no | empty | Optional sender `open_id` allowlist inside allowlisted groups |
+| `LARKBOT_TRIGGER_BOT_ALLOWLIST` | no | empty | Optional bot/app sender IDs allowed to trigger or append |
+| `LARKBOT_ALLOWLIST_FILE` | no | — | Optional JSON file polled for hot-reloaded allowlist additions |
+| `LARKBOT_DEFAULT_HARNESS` | no | `codex` | Default harness passed as `default_harness_type` for new sessions |
+| `LARKBOT_DM_SESSION_MODE` | no | `thread` | `"chat"` (continuous DM + `/new`) or `"thread"` (per-message) |
+| `LARKBOT_CHAT_DEFAULTS` | no | — | JSON map of `chat_id` (or `"*"`) to default harness/model/persona/reasoning |
+| `LARKBOT_LOG_LEVEL` | no | `info` | Structured log level (`debug`, `info`, `warn`, `error`) |
+| `LARKBOT_STREAM_ANSWERS` | no | `true` | Stream answers & progress cards via CardKit 2.0 |
+| `LARKBOT_DOWNLOAD_ATTACHMENTS` | no | `true` | Stream-bounded download of received Lark images/files |
+| `LARKBOT_MAX_ATTACHMENT_BYTES` | no | `26214400` | Per-attachment size cap in bytes (25 MiB) |
+| `LARKBOT_SESSION_API_TIMEOUT_MS` | no | `30000` | Timeout in ms for Centaur session API requests |
+| `LARKBOT_HTTP_TIMEOUT_MS` | no | `30000` | Timeout in ms for outbound Lark Open API calls |
+| `LARKBOT_RESOLVE_SENDER_NAMES` | no | `true` | Resolve display names via cached chat roster lookups |
+| `LARKBOT_REPLY_IN_THREAD` | no | `false` | Send replies inside Lark topic threads when available |
+| `LARKBOT_WELCOME_ON_JOIN` | no | `false` | Post a brief onboarding hint when added to a group |
+| `LARKBOT_SCHEDULES` | no | — | Optional JSON array of built-in daily schedules (`[{ name, chatId, time, timezone, prompt }]`, Postgres-deduped) |
+| `LARKBOT_INTERNAL_TRIGGER_TOKEN` | no | — | Optional bearer token enabling `POST /internal/trigger` and `/internal/deliver` |
+| `LARKBOT_STATE_KEY_PREFIX` | no | `centaur-larkbot` | Postgres state table key prefix |
+| `LARKBOT_MAX_CONCURRENT_EXECUTIONS_PER_CHAT` | no | `3` | Per-chat cap on concurrently executing runs |
+| `PORT` | no | `3001` | HTTP server port (`/health`, `/metrics`, optional `/internal/trigger`) |
 
-> **Run exactly one replica.** Multiple pods on the same Lark app credentials
-> split event delivery across connections. Deploy with `replicas: 1` and
-> `strategy: Recreate`.
+**Fail-closed**: if both `LARKBOT_CHAT_ALLOWLIST` and `LARKBOT_DM_ALLOWLIST`
+(and any `LARKBOT_ALLOWLIST_FILE`) are empty, the bot stays inert and ignores
+all inbound messages.
 
-## Environment
+## Lark / Feishu App Setup
 
-| Var | Required | Notes |
-|-----|----------|-------|
-| `LARK_APP_ID` | Yes | Lark/Feishu self-built app ID (`cli_*`). |
-| `LARK_APP_SECRET` | Yes | Lark/Feishu app secret. |
-| `LARK_DOMAIN` | – | `"lark"` (`open.larksuite.com`, default), `"feishu"` (`open.feishu.cn`), or a private `https://` origin. |
-| `LARKBOT_CHAT_ALLOWLIST` | Yes for groups | Comma/space-separated group `chat_id`s (`oc_*`). Fail-closed when empty. |
-| `LARKBOT_DM_ALLOWLIST` | Yes for DMs | Comma/space-separated user `open_id`s (`ou_*`) permitted to DM the bot. Fail-closed when empty. |
-| `LARKBOT_USER_ALLOWLIST` | – | Optional sender `open_id` allowlist enforced inside allowlisted group chats. |
-| `LARKBOT_TRIGGER_BOT_ALLOWLIST` | – | Optional bot author IDs allowed to trigger/append despite being bot-authored. |
-| `LARKBOT_API_KEY` | – | Scoped bearer token sent to `api-rs` (restricted to `lark:` sessions). |
-| `CENTAUR_API_URL` | – | `api-rs` base URL (default `http://127.0.0.1:8080`). |
-| `LARKBOT_DATABASE_URL` / `DATABASE_URL` / `POSTGRES_URL` | Yes | Postgres state store for subscriptions, thread state, and render recovery leases. |
-| `LARKBOT_USER_NAME` | – | Bot display name (default `centaur`). |
-| `LARKBOT_STATE_KEY_PREFIX` | – | Postgres state key prefix (default `centaur-larkbot`). |
-| `LARKBOT_STREAM_ANSWERS` | – | Set `false` to disable CardKit 2.0 streaming and post finalized markdown messages instead. |
-| `LARKBOT_DOWNLOAD_ATTACHMENTS` | – | Set `false` to skip downloading received Lark images/files into base64 payloads. |
-| `LARKBOT_MAX_ATTACHMENT_BYTES` | – | Maximum bytes per downloaded attachment (default 25 MiB). |
-| `LARKBOT_MAX_CONCURRENT_EXECUTIONS_PER_CHAT` | – | Per-chat concurrency limit (default 3). |
-| `LARKBOT_ACTIVE_EXECUTION_TTL_MS` | – | Staleness TTL for persisted `activeExecution` state (default 30 min). |
-| `PORT` | – | Health server port (default `3001`). |
-| `SESSION_IDLE_TIMEOUT_MS` / `SESSION_MAX_DURATION_MS` | – | Forwarded to `api-rs` execute. |
+1. Create a self-built app in the Lark Developer Console (`LARK_DOMAIN=lark`)
+   or Feishu Open Platform (`LARK_DOMAIN=feishu`).
+2. Enable the **Bot** capability and grant permissions:
+   - Required: `im:message`, `im:message:send_as_bot`, `im:message.group_msg`,
+     `im:message.p2p_msg:readonly`, `im:message:readonly`, `im:chat:readonly`,
+     `im:resource`, `cardkit:card:write`
+   - Recommended: `im:chat.members:readonly` (display names), `im:message.reactions:write_only`
+3. Under **Events & Callbacks**, choose **Receive events through persistent
+   connection (WebSocket)**, subscribe to `im.message.receive_v1` (and optionally
+   `im.chat.member.bot.added_v1`), and enable the `card.action.trigger` callback
+   for interactive Stop buttons.
+4. Publish the app version and invite the bot to an allowlisted group.
 
-## Lark / Feishu app setup
-
-1. Create a self-built app at [open.larksuite.com/app](https://open.larksuite.com/app)
-   (Lark, `LARK_DOMAIN=lark`) or [open.feishu.cn/app](https://open.feishu.cn/app)
-   (Feishu, `LARK_DOMAIN=feishu`).
-2. Enable the **Bot** capability and note **App ID** (`LARK_APP_ID`) and
-   **App Secret** (`LARK_APP_SECRET`).
-3. Under **Events & Callbacks**, choose **Long Connection** (WebSocket) and
-   subscribe to `im.message.receive_v1`.
-4. Grant permissions:
-   - `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`
-   - `im:message.group_msg` (optional, for backfilling prior replies in a thread)
-   - `im:resource` (optional, for downloading user attachments)
-   - `im:chat:readonly` (optional, for resolving chat display names)
-   - `cardkit:card:write` (optional, for native CardKit 2.0 streaming; falls back to markdown posts when absent)
-5. Publish a version of the app and configure `LARKBOT_CHAT_ALLOWLIST` and/or
-   `LARKBOT_DM_ALLOWLIST`.
-
-## Develop / test
+## Development
 
 ```bash
-bun run check:types
-bun test test
-bun run dev
+pnpm --filter larkbot run check:types
+pnpm --filter larkbot test
 ```
