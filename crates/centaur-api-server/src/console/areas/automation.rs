@@ -830,6 +830,12 @@ struct SandboxTaskData {
     delivery_channel: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable_field")]
     cron_expression: Option<Option<String>>,
+    /// The IANA timezone the schedule is read in.
+    #[serde(default, deserialize_with = "nullable_field")]
+    timezone: Option<Option<String>>,
+    /// A one-time run, as an ISO 8601 time with an offset; `null` cancels it.
+    #[serde(default, deserialize_with = "nullable_field")]
+    run_at: Option<Option<String>>,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "nullable_field")]
@@ -851,12 +857,27 @@ async fn sandbox_draft(
     data: &SandboxTaskData,
     creating: bool,
 ) -> Result<Result<db::TaskDraft, ConsoleError>, ApiError> {
+    let run_at = match &data.run_at {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) if raw.trim().is_empty() => Some(None),
+        Some(Some(raw)) => match chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+            Ok(time) => Some(Some(time.with_timezone(&chrono::Utc))),
+            Err(_) => {
+                return Ok(Err(ConsoleError::unprocessable(
+                    "run_at must be an ISO 8601 time with an offset, such as 2026-01-05T09:00:00-05:00",
+                )));
+            }
+        },
+    };
     let mut draft = db::TaskDraft {
         name: data.name.clone().map(|name| name.unwrap_or_default()),
         prompt: data.prompt.clone().map(|prompt| prompt.unwrap_or_default()),
         enabled: data.enabled,
         delivery_channel: data.delivery_channel.clone(),
         cron_expression: data.cron_expression.clone(),
+        timezone: data.timezone.clone(),
+        run_at,
         harness: data.harness.clone(),
         model: data.model.clone(),
         reasoning: data.reasoning.clone(),

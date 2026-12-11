@@ -50,6 +50,22 @@ const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
+const SCHEDULE_TOO_FREQUENT: &str = "must leave at least an hour between runs";
+const SCHEDULE_LIMIT_REACHED: &str = "limit reached: an owner can have at most 10 scheduled tasks";
+const RUN_AT_WITH_SCHEDULE: &str = "cannot be combined with a schedule";
+const RUN_AT_PAST: &str = "must be in the future";
+const RUN_AT_TOO_FAR: &str = "must be within 7 days";
+/// How far ahead a one-time run may be set.
+pub const MAX_RUN_AT_AHEAD: time::Duration = time::Duration::days(7);
+/// The shortest gap a schedule may leave between two runs.
+pub const MIN_SCHEDULE_INTERVAL: chrono::Duration = chrono::Duration::hours(1);
+/// How many upcoming runs the interval rule checks.
+const SCHEDULE_INTERVAL_RUNS: usize = 50;
+/// The most tasks with a schedule one owner (a user or a channel) may hold.
+/// Manual tasks do not count.
+pub const MAX_SCHEDULES_PER_OWNER: i64 = 10;
+/// How many upcoming runs a sandbox payload lists.
+const PAYLOAD_UPCOMING_RUNS: usize = 3;
 /// The harness wire values accepted by `ctx.agent_turn`
 /// (`centaur_session_core::HarnessType`).
 const HARNESS_TYPES: [&str; 7] = [
@@ -69,7 +85,7 @@ const REASONING_LEVELS: [&str; 8] = [
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
      cron_expression, timezone, enabled, harness, model, reasoning, next_run_at, \
-     last_enqueued_at, last_run_id, last_run_at, last_error, created_at, updated_at";
+     run_at, last_enqueued_at, last_run_id, last_run_at, last_error, created_at, updated_at";
 
 /// A `scheduled_tasks` row. Timestamps are naive UTC.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
@@ -91,6 +107,9 @@ pub struct ScheduledTask {
     /// default.
     pub reasoning: Option<String>,
     pub next_run_at: Option<PrimitiveDateTime>,
+    /// The one time a task without a schedule runs by itself; `None` for
+    /// recurring and manual tasks.
+    pub run_at: Option<PrimitiveDateTime>,
     pub last_enqueued_at: Option<PrimitiveDateTime>,
     pub last_run_id: Option<String>,
     pub last_run_at: Option<PrimitiveDateTime>,
@@ -457,6 +476,12 @@ pub struct SandboxTaskPayload {
     pub reasoning: Option<String>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub next_run_at: Option<PrimitiveDateTime>,
+    /// The schedule's next few runs, whether or not the task is enabled, so a
+    /// disabled task can be reviewed before it is turned on.
+    pub upcoming_runs: Vec<String>,
+    /// The one-time run of a task without a schedule.
+    #[serde(with = "crate::timestamp::primitive_option")]
+    pub run_at: Option<PrimitiveDateTime>,
     #[serde(with = "crate::timestamp::primitive_option")]
     pub last_enqueued_at: Option<PrimitiveDateTime>,
     pub last_run_id: Option<String>,
@@ -484,6 +509,24 @@ impl From<&ScheduledTask> for SandboxTaskPayload {
             model: task.model.clone(),
             reasoning: task.reasoning.clone(),
             next_run_at: task.next_run_at,
+            upcoming_runs: match task.run_at {
+                // A one-time run that is still ahead.
+                Some(run_at)
+                    if task.cron_expression.is_none() && run_at > crate::timestamp::now() =>
+                {
+                    vec![crate::timestamp::format_primitive(run_at)]
+                }
+                _ => upcoming_runs(
+                    task.cron_expression.as_deref(),
+                    task.timezone.as_deref(),
+                    chrono::Utc::now(),
+                    PAYLOAD_UPCOMING_RUNS,
+                )
+                .into_iter()
+                .map(|run| crate::timestamp::format(crate::timestamp::from_chrono(run)))
+                .collect(),
+            },
+            run_at: task.run_at,
             last_enqueued_at: task.last_enqueued_at,
             last_run_id: task.last_run_id.clone(),
             last_run_at: task.last_run_at,
@@ -717,6 +760,12 @@ pub struct TaskDraft {
     pub enabled: Option<bool>,
     pub delivery_channel: Option<Option<String>>,
     pub cron_expression: Option<Option<String>>,
+    /// The IANA timezone the schedule is read in. A blank value goes back to
+    /// [`DEFAULT_TIMEZONE`].
+    pub timezone: Option<Option<String>>,
+    /// A one-time run for a task without a schedule, at most
+    /// [`MAX_RUN_AT_AHEAD`] from now. `Some(None)` cancels it.
+    pub run_at: Option<Option<chrono::DateTime<chrono::Utc>>>,
     pub harness: Option<Option<String>>,
     pub model: Option<Option<String>>,
     pub reasoning: Option<Option<String>>,
@@ -1115,6 +1164,15 @@ async fn save_task(
                 .flatten();
         candidate.delivery_channel = channel.unwrap_or_default().trim().to_owned();
     }
+    if let Some(timezone) = draft.timezone {
+        candidate.timezone = timezone
+            .map(|timezone| timezone.trim().to_owned())
+            .filter(|timezone| !timezone.is_empty());
+    }
+    if let Some(run_at) = draft.run_at {
+        candidate.run_at =
+            run_at.map(|time| crate::timestamp::datetime(crate::timestamp::from_chrono(time)));
+    }
     // `before_validation :set_default_timezone`
     if candidate
         .timezone
@@ -1123,6 +1181,19 @@ async fn save_task(
     {
         candidate.timezone = Some(DEFAULT_TIMEZONE.to_owned());
     }
+    // The schedule rules apply to a schedule this write sets or changes, so a
+    // task saved before a rule existed can still be renamed or disabled.
+    let schedule = ScheduleChange {
+        changed: existing.as_ref().is_none_or(|existing| {
+            existing.cron_expression != candidate.cron_expression
+                || existing.timezone != candidate.timezone
+        }),
+        gained: candidate.cron_expression.is_some()
+            && existing
+                .as_ref()
+                .is_none_or(|existing| existing.cron_expression.is_none()),
+        run_at_changed: existing.as_ref().and_then(|existing| existing.run_at) != candidate.run_at,
+    };
     // `before_validation :refresh_next_run_at, if: :schedule_requires_refresh?`
     let refresh = !candidate.enabled
         || candidate.next_run_at.is_none()
@@ -1134,9 +1205,12 @@ async fn save_task(
             .map(|existing| existing.cron_expression.as_ref())
             != Some(candidate.cron_expression.as_ref())
         || existing.as_ref().map(|existing| existing.timezone.as_ref())
-            != Some(candidate.timezone.as_ref());
+            != Some(candidate.timezone.as_ref())
+        || schedule.run_at_changed;
     if refresh {
-        candidate.next_run_at = if candidate.enabled {
+        candidate.next_run_at = if !candidate.enabled {
+            None
+        } else if candidate.cron_expression.is_some() {
             candidate
                 .cron_expression
                 .clone()
@@ -1149,7 +1223,12 @@ async fn save_task(
                         .map(|time| crate::timestamp::datetime(crate::timestamp::from_chrono(time)))
                 })
         } else {
-            None
+            // A one-time run that is still ahead and has not started. One whose
+            // time passed while the task was disabled does not run late.
+            let enqueued = existing.as_ref().and_then(|task| task.last_enqueued_at);
+            candidate.run_at.filter(|run_at| {
+                *run_at > crate::timestamp::now() && enqueued.is_none_or(|at| at < *run_at)
+            })
         };
     }
 
@@ -1158,6 +1237,7 @@ async fn save_task(
         owner,
         &candidate,
         existing.as_ref().map(|task| task.id),
+        schedule,
     )
     .await?;
     if !errors.is_empty() {
@@ -1176,6 +1256,7 @@ async fn save_task(
                 || existing.model != candidate.model
                 || existing.reasoning != candidate.reasoning
                 || existing.next_run_at != candidate.next_run_at
+                || existing.run_at != candidate.run_at
         }
         None => true,
     };
@@ -1202,6 +1283,7 @@ async fn save_task(
                         "model",
                         "reasoning",
                         "next_run_at",
+                        "run_at",
                     ],
                 )
             );
@@ -1216,6 +1298,7 @@ async fn save_task(
                 .bind(&candidate.model)
                 .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
+                .bind(candidate.run_at)
                 .bind(existing.id)
                 .fetch_one(&mut *tx)
                 .await?
@@ -1241,6 +1324,7 @@ async fn save_task(
                     "model",
                     "reasoning",
                     "next_run_at",
+                    "run_at",
                 ],
                 TASK_COLUMNS,
             );
@@ -1257,6 +1341,7 @@ async fn save_task(
                 .bind(&candidate.model)
                 .bind(&candidate.reasoning)
                 .bind(candidate.next_run_at)
+                .bind(candidate.run_at)
                 .fetch_one(&mut *tx)
                 .await?
         }
@@ -1310,6 +1395,9 @@ struct Candidate {
     reasoning: Option<String>,
     #[garde(skip)]
     next_run_at: Option<PrimitiveDateTime>,
+    // Checked against the clock in [`validate`].
+    #[garde(skip)]
+    run_at: Option<PrimitiveDateTime>,
 }
 
 impl From<Option<ScheduledTask>> for Candidate {
@@ -1326,6 +1414,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 model: task.model,
                 reasoning: task.reasoning,
                 next_run_at: task.next_run_at,
+                run_at: task.run_at,
             },
             None => Self {
                 name: None,
@@ -1338,6 +1427,7 @@ impl From<Option<ScheduledTask>> for Candidate {
                 model: None,
                 reasoning: None,
                 next_run_at: None,
+                run_at: None,
             },
         }
     }
@@ -1396,17 +1486,105 @@ mod task_rules {
     }
 }
 
-/// The task validations: [`Candidate`]'s field rules, then the two that need the
-/// database: a name another task of the same owner already holds, and a
-/// destination the owner cannot deliver to.
+/// What a write does to a task's schedule.
+#[derive(Clone, Copy, Debug)]
+struct ScheduleChange {
+    /// The cron expression or timezone differs from the stored row, or the
+    /// task is new.
+    changed: bool,
+    /// The task has a schedule and had none before this write.
+    gained: bool,
+    /// The one-time run differs from the stored row.
+    run_at_changed: bool,
+}
+
+/// The next `count` runs of a schedule after `after`, oldest first. Empty for
+/// a manual task or a schedule that does not parse.
+pub fn upcoming_runs(
+    cron_expression: Option<&str>,
+    timezone: Option<&str>,
+    after: chrono::DateTime<chrono::Utc>,
+    count: usize,
+) -> Vec<chrono::DateTime<chrono::Utc>> {
+    let Some(schedule) = cron_expression
+        .filter(|cron| !cron.trim().is_empty())
+        .and_then(|cron| Schedule::parse(cron, timezone.unwrap_or(DEFAULT_TIMEZONE)).ok())
+    else {
+        return Vec::new();
+    };
+    let mut runs = Vec::with_capacity(count);
+    let mut cursor = after;
+    while runs.len() < count {
+        let Some(next) = schedule.next_after(cursor) else {
+            break;
+        };
+        runs.push(next);
+        cursor = next;
+    }
+    runs
+}
+
+/// Whether any two of the schedule's next runs are closer than
+/// [`MIN_SCHEDULE_INTERVAL`].
+fn schedule_too_frequent(cron_expression: &str, timezone: Option<&str>) -> bool {
+    let runs = upcoming_runs(
+        Some(cron_expression),
+        timezone,
+        chrono::Utc::now(),
+        SCHEDULE_INTERVAL_RUNS,
+    );
+    runs.windows(2)
+        .any(|pair| pair[1] - pair[0] < MIN_SCHEDULE_INTERVAL)
+}
+
+/// The task validations: [`Candidate`]'s field rules, then the ones that need
+/// the clock or the database: a schedule that runs too often, an owner already
+/// at the schedule limit, a name another task of the same owner already holds,
+/// and a destination the owner cannot deliver to.
 async fn validate(
     tx: &mut Transaction<'static, Postgres>,
     owner: TaskOwner,
     candidate: &Candidate,
     exclude_id: Option<i64>,
+    schedule: ScheduleChange,
 ) -> Result<FieldErrors> {
     let mut validation = Validation::new();
     validation.check(candidate);
+    if let Some(run_at) = candidate.run_at {
+        let now = crate::timestamp::now();
+        if candidate.cron_expression.is_some() {
+            validation.add("run_at", RUN_AT_WITH_SCHEDULE);
+        } else if schedule.run_at_changed && run_at <= now {
+            validation.add("run_at", RUN_AT_PAST);
+        } else if schedule.run_at_changed && run_at > now + MAX_RUN_AT_AHEAD {
+            validation.add("run_at", RUN_AT_TOO_FAR);
+        }
+    }
+    if let Some(cron) = candidate.cron_expression.as_deref() {
+        if schedule.changed && schedule_too_frequent(cron, candidate.timezone.as_deref()) {
+            validation.add("cron_expression", SCHEDULE_TOO_FREQUENT);
+        }
+        if schedule.gained {
+            let id = exclude_id.unwrap_or_default();
+            let column = match owner {
+                TaskOwner::Author(_) => "author_id",
+                TaskOwner::Channel(_) => "principal_id",
+            };
+            let (TaskOwner::Author(owner_id) | TaskOwner::Channel(owner_id)) = owner;
+            let scheduled: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM scheduled_tasks \
+                 WHERE {column} = $1 AND id <> $2 \
+                   AND cron_expression IS NOT NULL AND btrim(cron_expression) <> ''"
+            )))
+            .bind(owner_id)
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if scheduled >= MAX_SCHEDULES_PER_OWNER {
+                validation.add("cron_expression", SCHEDULE_LIMIT_REACHED);
+            }
+        }
+    }
     // The name is unique per owner, by author or by principal.
     if let Some(name) = candidate.name.as_deref().filter(|name| !name.is_empty()) {
         let id = exclude_id.unwrap_or_default();
@@ -3680,6 +3858,7 @@ mod tests {
             model: None,
             reasoning: None,
             next_run_at: None,
+            run_at: None,
         }
     }
 

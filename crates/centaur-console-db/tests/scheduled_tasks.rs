@@ -766,3 +766,328 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     assert_eq!(cleared_rest.harness, None);
     assert_eq!(cleared_rest.reasoning, None);
 }
+
+#[tokio::test]
+async fn task_writes_enforce_the_schedule_rules() {
+    use centaur_console_db::areas::automation::{
+        MAX_SCHEDULES_PER_OWNER, TaskDraft, TaskOwner, create_task, sandbox_payload, update_task,
+    };
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let pool = &fixture.admin_pool;
+    let owner = TaskOwner::Author(fixture.author);
+    let draft = |name: &str, cron: Option<&str>| TaskDraft {
+        name: Some(format!("{name} {}", fixture.unique)),
+        prompt: Some("Summarize open incidents.".to_owned()),
+        delivery_channel: Some(Some(channel.clone())),
+        cron_expression: cron.map(|cron| Some(cron.to_owned())),
+        ..TaskDraft::default()
+    };
+    let attributes = |write: &centaur_console_db::areas::automation::TaskWrite| -> Vec<String> {
+        write
+            .errors
+            .entries()
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    };
+
+    // A task stored before the rules existed can still be renamed.
+    let legacy = fixture
+        .task(Owner::Author, &channel, Some("*/5 * * * *"), None)
+        .await;
+    let renamed = update_task(
+        pool,
+        owner,
+        legacy,
+        TaskDraft {
+            name: Some(format!("Legacy {}", fixture.unique)),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .expect("owned task");
+    assert!(renamed.task.is_some(), "{:?}", attributes(&renamed));
+
+    // Runs closer than an hour are refused, whether every half hour or twice
+    // inside one hour of the day.
+    for cron in ["*/30 * * * *", "0,30 9 * * *"] {
+        let refused = create_task(pool, owner, draft("Frequent", Some(cron)))
+            .await
+            .unwrap();
+        assert!(refused.task.is_none(), "{cron} was accepted");
+        assert_eq!(attributes(&refused), ["cron_expression"], "{cron}");
+    }
+    // Changing the legacy task's schedule applies the rule to it too.
+    let rescheduled = update_task(
+        pool,
+        owner,
+        legacy,
+        TaskDraft {
+            cron_expression: Some(Some("*/10 * * * *".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .expect("owned task");
+    assert_eq!(attributes(&rescheduled), ["cron_expression"]);
+
+    // Exactly an hour apart is allowed.
+    let hourly = create_task(pool, owner, draft("Hourly", Some("0 * * * *")))
+        .await
+        .unwrap();
+    assert!(hourly.task.is_some(), "{:?}", attributes(&hourly));
+
+    // The schedule is read in the timezone the write names.
+    let eastern = create_task(
+        pool,
+        owner,
+        TaskDraft {
+            timezone: Some(Some(" America/New_York ".to_owned())),
+            ..draft("Eastern", Some("0 9 * * 1-5"))
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .expect("valid task");
+    assert_eq!(eastern.timezone.as_deref(), Some("America/New_York"));
+    let unknown_zone = create_task(
+        pool,
+        owner,
+        TaskDraft {
+            timezone: Some(Some("Mars/Phobos".to_owned())),
+            ..draft("Unknown zone", Some("0 9 * * 1-5"))
+        },
+    )
+    .await
+    .unwrap();
+    assert!(attributes(&unknown_zone).contains(&"timezone".to_owned()));
+
+    // A task created disabled has no next run, and still lists its upcoming
+    // runs so it can be reviewed before it is enabled.
+    let paused = create_task(
+        pool,
+        owner,
+        TaskDraft {
+            enabled: Some(false),
+            ..draft("Paused", Some("0 9 * * 1-5"))
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .expect("valid task");
+    assert!(paused.next_run_at.is_none());
+    let payload = sandbox_payload(&paused);
+    assert_eq!(payload.upcoming_runs.len(), 3);
+    let manual = create_task(pool, owner, draft("Manual", None))
+        .await
+        .unwrap()
+        .task
+        .expect("valid task");
+    assert!(sandbox_payload(&manual).upcoming_runs.is_empty());
+
+    // The owner holds four tasks with a schedule now: legacy, hourly, eastern
+    // and paused. Fill up to the limit.
+    for index in 4..MAX_SCHEDULES_PER_OWNER {
+        let filled = create_task(
+            pool,
+            owner,
+            draft(&format!("Fill {index}"), Some("0 9 * * *")),
+        )
+        .await
+        .unwrap();
+        assert!(filled.task.is_some(), "{:?}", attributes(&filled));
+    }
+    let over = create_task(pool, owner, draft("Over", Some("0 9 * * *")))
+        .await
+        .unwrap();
+    assert!(over.task.is_none());
+    assert_eq!(attributes(&over), ["cron_expression"]);
+    // A manual task does not count, and cannot gain a schedule at the limit.
+    let another_manual = create_task(pool, owner, draft("Another manual", None))
+        .await
+        .unwrap();
+    assert!(another_manual.task.is_some());
+    let gained = update_task(
+        pool,
+        owner,
+        manual.id,
+        TaskDraft {
+            cron_expression: Some(Some("0 9 * * *".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .expect("owned task");
+    assert_eq!(attributes(&gained), ["cron_expression"]);
+    // A task that already has a schedule can still change it at the limit.
+    let moved = update_task(
+        pool,
+        owner,
+        hourly.task.expect("valid task").id,
+        TaskDraft {
+            cron_expression: Some(Some("0 10 * * *".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .expect("owned task");
+    assert!(moved.task.is_some(), "{:?}", attributes(&moved));
+}
+
+#[tokio::test]
+async fn a_one_time_run_starts_once_and_leaves_a_manual_task() {
+    use centaur_console_db::areas::automation::{
+        TaskDraft, TaskOwner, create_task, sandbox_payload, update_task,
+    };
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let pool = &fixture.admin_pool;
+    let owner = TaskOwner::Author(fixture.author);
+    let now = Utc::now();
+    let draft = |name: &str, run_at: DateTime<Utc>| TaskDraft {
+        name: Some(format!("{name} {}", fixture.unique)),
+        prompt: Some("Wish me a happy birthday.".to_owned()),
+        delivery_channel: Some(Some(channel.clone())),
+        run_at: Some(Some(run_at)),
+        ..TaskDraft::default()
+    };
+    let attributes = |write: &centaur_console_db::areas::automation::TaskWrite| -> Vec<String> {
+        write
+            .errors
+            .entries()
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    };
+
+    // The time must be ahead, within a week, and not beside a schedule.
+    let past = create_task(
+        pool,
+        owner,
+        draft("Past", now - chrono::Duration::minutes(1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(attributes(&past), ["run_at"]);
+    let far = create_task(pool, owner, draft("Far", now + chrono::Duration::days(8)))
+        .await
+        .unwrap();
+    assert_eq!(attributes(&far), ["run_at"]);
+    let both = create_task(
+        pool,
+        owner,
+        TaskDraft {
+            cron_expression: Some(Some("0 9 * * *".to_owned())),
+            ..draft("Both", now + chrono::Duration::minutes(10))
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(attributes(&both), ["run_at"]);
+
+    // A valid one is due at its time and listed as the upcoming run.
+    let due_at = now + chrono::Duration::minutes(10);
+    let reminder = create_task(pool, owner, draft("Reminder", due_at))
+        .await
+        .unwrap()
+        .task
+        .expect("valid task");
+    assert_eq!(reminder.next_run_at, reminder.run_at);
+    assert!(reminder.run_at.is_some());
+    assert_eq!(sandbox_payload(&reminder).upcoming_runs.len(), 1);
+
+    // Disabling it clears the due time; enabling it again restores it.
+    let toggle = |enabled: bool| {
+        update_task(
+            pool,
+            owner,
+            reminder.id,
+            TaskDraft {
+                enabled: Some(enabled),
+                ..TaskDraft::default()
+            },
+        )
+    };
+    let disabled = toggle(false).await.unwrap().unwrap().task.unwrap();
+    assert!(disabled.next_run_at.is_none());
+    let enabled = toggle(true).await.unwrap().unwrap().task.unwrap();
+    assert_eq!(enabled.next_run_at, reminder.run_at);
+
+    // Nothing starts before the time; one run starts at it, and none after.
+    let starts = Starter::ok();
+    let early = scheduled_tasks::run_due(&fixture.pool, now, starts.start())
+        .await
+        .unwrap();
+    assert!(early.is_empty());
+    let at_time = due_at + chrono::Duration::seconds(30);
+    let outcomes = scheduled_tasks::run_due(&fixture.pool, at_time, starts.start())
+        .await
+        .unwrap();
+    assert!(matches!(outcomes.as_slice(), [Outcome::Started { .. }]));
+    let later = scheduled_tasks::run_due(
+        &fixture.pool,
+        at_time + chrono::Duration::hours(1),
+        starts.start(),
+    )
+    .await
+    .unwrap();
+    assert!(later.is_empty());
+    assert_eq!(starts.requests().len(), 1);
+
+    // A write after it ran does not bring the run back.
+    let renamed = update_task(
+        pool,
+        owner,
+        reminder.id,
+        TaskDraft {
+            name: Some(format!("Renamed {}", fixture.unique)),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .task
+    .unwrap();
+    assert!(renamed.next_run_at.is_none());
+
+    // Clearing the time cancels a pending run.
+    let pending = create_task(pool, owner, draft("Pending", due_at))
+        .await
+        .unwrap()
+        .task
+        .expect("valid task");
+    let cancelled = update_task(
+        pool,
+        owner,
+        pending.id,
+        TaskDraft {
+            run_at: Some(None),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .task
+    .unwrap();
+    assert!(cancelled.run_at.is_none());
+    assert!(cancelled.next_run_at.is_none());
+}

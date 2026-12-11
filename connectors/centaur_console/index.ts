@@ -82,6 +82,10 @@ export interface ScheduledTask {
   /** Reasoning level the run's agent turn requests; null runs the harness default. */
   reasoning?: string | null;
   next_run_at?: string | null;
+  /** The schedule's next few runs (UTC), listed even while the task is disabled. */
+  upcoming_runs?: string[];
+  /** The one-time run of a task without a schedule; null otherwise. */
+  run_at?: string | null;
   last_enqueued_at?: string | null;
   last_run_id?: string | null;
   last_run_at?: string | null;
@@ -424,9 +428,13 @@ export async function scheduled_task(
 
 /**
  * Create a scheduled task owned by the caller. Omit `cron_expression` for a manual (run-on-demand)
- * task; otherwise pass five cron fields, interpreted in Pacific Time. Omit `delivery_channel` to
- * deliver to the caller's DM, or to the current channel in a Slack channel thread. `enabled`
- * defaults to true. Pass `owner: "me"` in a Slack channel thread to create the task for the person
+ * task; otherwise pass five cron fields, interpreted in `timezone` (an IANA name such as
+ * `America/New_York`; Pacific Time when omitted). Runs must be at least an hour apart, and an owner
+ * can hold at most 10 tasks with a schedule. Omit `delivery_channel` to deliver to the caller's DM,
+ * or to the current channel in a Slack channel thread. `enabled` defaults to true; pass `false` to
+ * create the task paused, read its `upcoming_runs`, and enable it once the user confirms. For a
+ * one-off ("remind me in 10 minutes"), omit `cron_expression` and pass `run_at`, an ISO 8601 time
+ * with an offset at most 7 days ahead: the task runs once at that time and is manual afterwards. Pass `owner: "me"` in a Slack channel thread to create the task for the person
  * who sent the current message instead of the channel: it runs with their permissions and always
  * delivers to their DM (any other `delivery_channel` is refused). It cannot target anyone else, and
  * such tasks are listed and managed from that person's DM, not the channel. Set `harness` (codex,
@@ -439,6 +447,8 @@ export async function create_scheduled_task(
     name: string;
     prompt: string;
     cron_expression?: string;
+    timezone?: string;
+    run_at?: string;
     delivery_channel?: string;
     enabled?: boolean;
     owner?: "me";
@@ -454,6 +464,8 @@ export async function create_scheduled_task(
     cron_expression: args.cron_expression === undefined ? null : args.cron_expression,
     enabled: args.enabled === undefined ? true : args.enabled,
   };
+  if (args.timezone !== undefined) data.timezone = args.timezone;
+  if (args.run_at !== undefined) data.run_at = args.run_at;
   if (args.delivery_channel !== undefined) data.delivery_channel = args.delivery_channel;
   if (args.owner !== undefined) data.owner = args.owner;
   if (args.harness !== undefined) data.harness = args.harness;
@@ -473,7 +485,9 @@ export async function create_scheduled_task(
 
 /**
  * Update selected fields of an owned scheduled task; omitted fields are kept. Pass
- * `cron_expression: ""` to remove the schedule and leave a manual task, and `harness: ""`,
+ * `cron_expression: ""` to remove the schedule and leave a manual task, `timezone` to change the
+ * IANA timezone the schedule is read in, `run_at` to set a one-time run (`run_at: ""` cancels
+ * it), and `harness: ""`,
  * `model: ""`, or `reasoning: ""` to go back to the deployment default. Channel tasks always keep
  * delivering to their channel.
  */
@@ -483,6 +497,8 @@ export async function update_scheduled_task(
     name?: string;
     prompt?: string;
     cron_expression?: string;
+    timezone?: string;
+    run_at?: string;
     delivery_channel?: string;
     enabled?: boolean;
     harness?: string;
@@ -496,6 +512,8 @@ export async function update_scheduled_task(
     "name",
     "prompt",
     "cron_expression",
+    "timezone",
+    "run_at",
     "delivery_channel",
     "enabled",
     "harness",
