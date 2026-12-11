@@ -3105,28 +3105,40 @@ async fn handle_python_context_request(
         }
         Some("ctx.agent_turn") => {
             let args = message.get("args").cloned().unwrap_or_else(|| json!({}));
-            match run_python_agent_turn(
-                session_runtime.clone(),
-                ctx,
-                input,
-                args,
-                &request_id,
-                None,
-            )
-            .await
-            {
-                Ok(value) => Ok(value),
-                Err(error) => Err(error.to_string()),
-            }
-        }
-        Some("ctx.run_agents") => {
-            match run_python_agent_batch(session_runtime.clone(), ctx, input, message, &request_id)
+            match python_replay_call_key(ctx, "ctx.agent_turn").await {
+                Ok(call_key) => match run_python_agent_turn(
+                    session_runtime.clone(),
+                    ctx,
+                    input,
+                    args,
+                    &call_key,
+                    None,
+                )
                 .await
-            {
-                Ok(value) => Ok(value),
-                Err(error) => Err(error.to_string()),
+                {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error.to_string()),
+                },
+                Err(error) => Err(error),
             }
         }
+        Some("ctx.run_agents") => match python_replay_call_key(ctx, "ctx.run_agents").await {
+            Ok(call_key) => {
+                match run_python_agent_batch(
+                    session_runtime.clone(),
+                    ctx,
+                    input,
+                    message,
+                    &call_key,
+                )
+                .await
+                {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            Err(error) => Err(error),
+        },
         Some("ctx.workflow.start") => {
             match start_python_child_workflow(message, input, workflow_client).await {
                 Ok(value) => Ok(value),
@@ -3146,14 +3158,17 @@ async fn handle_python_context_request(
             )
             .await
         }
-        Some("ctx.post_to_slack") => {
-            match post_python_slack_message(message, ctx, &request_id, slack_bot_token_resolver)
-                .await
-            {
-                Ok(value) => Ok(value),
-                Err(error) => Err(error.to_string()),
+        Some("ctx.post_to_slack") => match python_replay_call_key(ctx, "ctx.post_to_slack").await {
+            Ok(call_key) => {
+                match post_python_slack_message(message, ctx, &call_key, slack_bot_token_resolver)
+                    .await
+                {
+                    Ok(value) => Ok(value),
+                    Err(error) => Err(error.to_string()),
+                }
             }
-        }
+            Err(error) => Err(error),
+        },
         other => Err(format!("unsupported context request type {other:?}")),
     };
     Ok(match result {
@@ -3170,6 +3185,24 @@ async fn handle_python_context_request(
             "error": error,
         }),
     })
+}
+
+/// Returns a key for a side-effecting Python context call that is the same on
+/// every replay of the workflow body.
+///
+/// The host's RPC `request_id` comes from a per-process counter that also counts
+/// step reads and writes, so it shifts when a resumed run reads cached steps
+/// instead of running them. Keying agent sessions, message ids and execution
+/// idempotency on it made every resume after `ctx.sleep` start the same agents
+/// again. Absurd numbers same-named steps in call order, which replays
+/// identically, so its checkpoint name is used instead. The step is never
+/// completed: it only reserves the name, and the agent turn's own idempotency
+/// keys return the first execution's result on replay.
+async fn python_replay_call_key(ctx: &TaskContext, kind: &str) -> Result<String, String> {
+    ctx.begin_step::<Value>(kind)
+        .await
+        .map(|handle| handle.checkpoint_name)
+        .map_err(|error| error.to_string())
 }
 
 async fn start_python_child_workflow(
