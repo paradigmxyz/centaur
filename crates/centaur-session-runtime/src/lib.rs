@@ -78,6 +78,7 @@ const STEERING_STARTUP_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_PIPE_MAX_REATTACH_ATTEMPTS: u32 = 3;
 const SESSION_PIPE_REATTACH_DELAY: Duration = Duration::from_millis(500);
 const SESSION_PIPE_CREATED_REATTACH_TIMEOUT: Duration = Duration::from_secs(15);
+const STDOUT_LIVENESS_TIMEOUT: Duration = Duration::from_secs(180);
 const STDOUT_OWNER_LEASE: Duration = Duration::from_secs(45);
 const STDOUT_OWNER_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 const EXECUTION_HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -197,6 +198,7 @@ pub struct SessionRuntime {
     session_title_rerun_requested: SessionTitleThreadSet,
     capacity: Option<Arc<SandboxCapacityController>>,
     stdout_owner_id: String,
+    stdout_liveness_timeout: Duration,
     /// Set once a shutdown handoff begins; fences new stdout-owner claims
     /// so an execution cannot start on a control plane that is about to
     /// exit and release its leases.
@@ -619,6 +621,7 @@ struct RuntimeContext {
     dispatching_executions: DispatchingExecutions,
     execution_spans: ExecutionSpanRegistry,
     stdout_owner_id: String,
+    stdout_liveness_timeout: Duration,
 }
 
 struct SandboxCapacityController {
@@ -775,6 +778,7 @@ impl SessionRuntime {
             session_title_rerun_requested: Arc::new(DashSet::new()),
             capacity: None,
             stdout_owner_id: format!("api-rs-{}", uuid::Uuid::new_v4().simple()),
+            stdout_liveness_timeout: STDOUT_LIVENESS_TIMEOUT,
             shutting_down: Arc::new(AtomicBool::new(false)),
             execution_admission: Arc::new(RwLock::new(())),
             codemode: None,
@@ -853,6 +857,12 @@ impl SessionRuntime {
         self
     }
 
+    #[cfg(test)]
+    fn with_stdout_liveness_timeout(mut self, timeout: Duration) -> Self {
+        self.stdout_liveness_timeout = timeout;
+        self
+    }
+
     pub fn with_personas(mut self, personas: PersonaRegistry) -> Self {
         self.personas = Some(Arc::new(personas));
         self
@@ -913,6 +923,7 @@ impl SessionRuntime {
             dispatching_executions: self.dispatching_executions.clone(),
             execution_spans: self.execution_spans.clone(),
             stdout_owner_id: self.stdout_owner_id.clone(),
+            stdout_liveness_timeout: self.stdout_liveness_timeout,
         }
     }
 
@@ -5004,6 +5015,13 @@ enum StdoutPumpEnd {
         execution: Box<SessionExecution>,
         lines_pumped: u64,
     },
+    /// The stream went quiet while an execution was active and the sandbox's
+    /// recorded output holds lines this pump never received.
+    StalledWithMissedOutput {
+        execution: Box<SessionExecution>,
+        lines_pumped: u64,
+        recorded_lines: usize,
+    },
 }
 
 struct StdoutPumpLoop {
@@ -5094,16 +5112,37 @@ fn spawn_stdout_pump_loop(state: StdoutPumpLoop) {
         } = state;
         let mut reattach_attempts = 0_u32;
         let mut last_reattach_detail = "stdout reattach attempts exhausted".to_owned();
+        let mut delivered_baseline: Option<(String, usize)> = None;
 
         'pump: loop {
-            let result =
-                run_stdout_pump(ctx.clone(), thread_key.clone(), &sandbox_id, stdout, guard).await;
+            let result = run_stdout_pump(
+                ctx.clone(),
+                thread_key.clone(),
+                &sandbox_id,
+                stdout,
+                guard,
+                delivered_baseline.clone(),
+            )
+            .await;
+            let mut stalled = false;
+            if !matches!(result, Ok(StdoutPumpEnd::StalledWithMissedOutput { .. })) {
+                delivered_baseline = None;
+            }
             let (execution, lines_pumped) = match result {
                 Ok(StdoutPumpEnd::Idle) => break,
                 Ok(StdoutPumpEnd::EofActiveExecution {
                     execution,
                     lines_pumped,
                 }) => (execution, lines_pumped),
+                Ok(StdoutPumpEnd::StalledWithMissedOutput {
+                    execution,
+                    lines_pumped,
+                    recorded_lines,
+                }) => {
+                    stalled = true;
+                    delivered_baseline = Some((execution.execution_id.clone(), recorded_lines));
+                    (execution, lines_pumped)
+                }
                 Err(error) => {
                     warn!(
                         component = COMPONENT_SESSION_RUNTIME,
@@ -5147,20 +5186,21 @@ fn spawn_stdout_pump_loop(state: StdoutPumpLoop) {
                 break;
             }
 
-            if recover_detached_terminal_output(&ctx, &thread_key, &sandbox_id, &execution)
-                .await
-                .unwrap_or_else(|error| {
-                    warn!(
-                        component = COMPONENT_SESSION_RUNTIME,
-                        event = "session_stdout_recovery_failed",
-                        thread_key = %thread_key,
-                        sandbox_id = %sandbox_id,
-                        execution_id = %execution.execution_id,
-                        %error,
-                        "failed to recover detached stdout from recorded output"
-                    );
-                    false
-                })
+            if !stalled
+                && recover_detached_terminal_output(&ctx, &thread_key, &sandbox_id, &execution)
+                    .await
+                    .unwrap_or_else(|error| {
+                        warn!(
+                            component = COMPONENT_SESSION_RUNTIME,
+                            event = "session_stdout_recovery_failed",
+                            thread_key = %thread_key,
+                            sandbox_id = %sandbox_id,
+                            execution_id = %execution.execution_id,
+                            %error,
+                            "failed to recover detached stdout from recorded output"
+                        );
+                        false
+                    })
             {
                 break;
             }
@@ -5370,21 +5410,34 @@ async fn reattach_session_pipe(
     }
 }
 
+enum DetachedRecovery {
+    Recovered,
+    MissedOutput { recorded_lines: usize },
+    Quiet,
+}
+
 async fn recover_detached_terminal_output(
     ctx: &RuntimeContext,
     thread_key: &ThreadKey,
     sandbox_id: &str,
     execution: &SessionExecution,
 ) -> Result<bool, SessionRuntimeError> {
-    let since = execution.started_at.unwrap_or(execution.created_at);
+    let recovery = recover_detached_output(ctx, thread_key, sandbox_id, execution, None).await?;
+    Ok(matches!(recovery, DetachedRecovery::Recovered))
+}
+
+async fn recover_detached_output(
+    ctx: &RuntimeContext,
+    thread_key: &ThreadKey,
+    sandbox_id: &str,
+    execution: &SessionExecution,
+    delivered_lines: Option<usize>,
+) -> Result<DetachedRecovery, SessionRuntimeError> {
+    let since = SystemTime::from(execution.started_at.unwrap_or(execution.created_at));
     let id = SandboxId::new(sandbox_id);
-    let lines = match ctx
-        .manager
-        .read_output_since(&id, Some(SystemTime::from(since)))
-        .await
-    {
+    let lines = match ctx.manager.read_output_since(&id, Some(since)).await {
         Ok(lines) => lines,
-        Err(SandboxError::Unsupported { .. }) => return Ok(false),
+        Err(SandboxError::Unsupported { .. }) => return Ok(DetachedRecovery::Quiet),
         Err(error) => {
             warn!(
                 component = COMPONENT_SESSION_RUNTIME,
@@ -5395,12 +5448,28 @@ async fn recover_detached_terminal_output(
                 %error,
                 "failed to read recorded sandbox output; reattaching live"
             );
-            return Ok(false);
+            return Ok(DetachedRecovery::Quiet);
         }
     };
 
-    let Some(terminal) = terminal_output_from_lines(&lines) else {
-        return Ok(false);
+    let lines = if delivered_lines.is_some() {
+        let Some(scoped) = lines_from_latest_turn_start(&lines) else {
+            return Ok(DetachedRecovery::Quiet);
+        };
+        scoped
+    } else {
+        &lines[..]
+    };
+
+    let Some(terminal) = terminal_output_from_lines(lines) else {
+        let recorded_lines = lines
+            .iter()
+            .filter(|line| serde_json::from_str::<Value>(line).is_ok_and(|value| value.is_object()))
+            .count();
+        if delivered_lines.is_some_and(|delivered| recorded_lines > delivered) {
+            return Ok(DetachedRecovery::MissedOutput { recorded_lines });
+        }
+        return Ok(DetachedRecovery::Quiet);
     };
 
     info!(
@@ -5429,7 +5498,7 @@ async fn recover_detached_terminal_output(
         terminal,
     )
     .await?;
-    Ok(true)
+    Ok(DetachedRecovery::Recovered)
 }
 
 async fn fail_detached_execution(
@@ -5467,6 +5536,7 @@ async fn run_stdout_pump(
     sandbox_id: &str,
     stdout: SandboxRead,
     _guard: SandboxIoGuard,
+    mut delivered_baseline: Option<(String, usize)>,
 ) -> Result<StdoutPumpEnd, SessionRuntimeError> {
     let span = info_span!(
         "centaur.api_rs.session.stdout_pump",
@@ -5489,7 +5559,76 @@ async fn run_stdout_pump(
         let mut output_state = StdoutPumpState::default();
         let mut reported_lost_stdout_ownership = HashSet::new();
         let mut line_count = 0_u64;
-        while let Some(line) = stdout.next().await {
+        let mut execution_lines: (Option<String>, usize) = (None, 0);
+        loop {
+            let next = match tokio::time::timeout(ctx.stdout_liveness_timeout, stdout.next()).await
+            {
+                Ok(next) => next,
+                Err(_) => {
+                    let Some(execution) = ctx.store.active_execution_for_thread(&thread_key).await?
+                    else {
+                        continue;
+                    };
+                    let delivered = delivered_baseline
+                        .as_ref()
+                        .filter(|(id, _)| *id == execution.execution_id)
+                        .map_or(0, |(_, lines)| *lines)
+                        .saturating_add(
+                            Some(execution.execution_id.as_str())
+                                .filter(|id| execution_lines.0.as_deref() == Some(*id))
+                                .map_or(0, |_| execution_lines.1),
+                        );
+                    let recovery = recover_detached_output(
+                        &ctx,
+                        &thread_key,
+                        sandbox_id,
+                        &execution,
+                        Some(delivered),
+                    )
+                    .await
+                    .unwrap_or_else(|error| {
+                        warn!(
+                            component = COMPONENT_SESSION_RUNTIME,
+                            event = "session_stdout_liveness_recovery_failed",
+                            thread_key = %thread_key,
+                            sandbox_id,
+                            execution_id = %execution.execution_id,
+                            %error,
+                            "failed to inspect recorded output after stdout went quiet"
+                        );
+                        DetachedRecovery::Quiet
+                    });
+                    match recovery {
+                        DetachedRecovery::Recovered => {
+                            ctx.execution_spans.lock().await.remove(&execution.execution_id);
+                            output_state.forget(&execution.execution_id);
+                            execution_lines = (None, 0);
+                            delivered_baseline = None;
+                        }
+                        DetachedRecovery::MissedOutput { recorded_lines } => {
+                            warn!(
+                                component = COMPONENT_SESSION_RUNTIME,
+                                event = "session_stdout_stalled_with_missed_output",
+                                thread_key = %thread_key,
+                                sandbox_id,
+                                execution_id = %execution.execution_id,
+                                recorded_lines,
+                                "stdout went quiet while recorded output holds undelivered lines; reattaching"
+                            );
+                            return Ok(StdoutPumpEnd::StalledWithMissedOutput {
+                                execution: Box::new(execution),
+                                lines_pumped: line_count,
+                                recorded_lines,
+                            });
+                        }
+                        DetachedRecovery::Quiet => {}
+                    }
+                    continue;
+                }
+            };
+            let Some(line) = next else {
+                break;
+            };
             let line = match line {
                 Ok(line) => line,
                 Err(error) => {
@@ -5512,6 +5651,14 @@ async fn run_stdout_pump(
             let execution_id = active_execution
                 .as_ref()
                 .map(|execution| execution.execution_id.as_str());
+            if let Some(id) = execution_id
+                && output_value.as_ref().is_some_and(Value::is_object)
+            {
+                if execution_lines.0.as_deref() != Some(id) {
+                    execution_lines = (Some(id.to_owned()), 0);
+                }
+                execution_lines.1 += 1;
+            }
             let Some(output_execution_id) = output_state.execution_for_line(execution_id, &line)
             else {
                 // Output no execution owns never reaches a client: a harness
@@ -7911,6 +8058,19 @@ fn max_duration_from_execution(execution: &SessionExecution) -> Option<Duration>
 /// Folds recorded sandbox output the same way the live stdout pump does,
 /// returning the first terminal outcome (with its accumulated final answer)
 /// if the recorded history already contains the end of the turn.
+fn lines_from_latest_turn_start(lines: &[String]) -> Option<&[String]> {
+    let start = lines.iter().rposition(|line| {
+        serde_json::from_str::<Value>(line).is_ok_and(|value| {
+            value.get("method").and_then(Value::as_str) == Some("turn/started")
+                || matches!(
+                    value.get("type").and_then(Value::as_str),
+                    Some("turn.started" | "run.started")
+                )
+        })
+    })?;
+    Some(&lines[start..])
+}
+
 fn terminal_output_from_lines(lines: &[String]) -> Option<TerminalOutput> {
     let mut final_answer_text = FinalAnswerText::default();
     for line in lines {
@@ -11142,6 +11302,7 @@ mod adoption_tests {
     pub(crate) struct MockBackend {
         ios: Mutex<VecDeque<SandboxIo>>,
         recorded_output: std::sync::Mutex<Vec<String>>,
+        output_since: std::sync::Mutex<Vec<Option<SystemTime>>>,
         open_count: AtomicUsize,
         create_started: tokio::sync::Notify,
         create_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -11166,6 +11327,7 @@ mod adoption_tests {
             Self {
                 ios: Mutex::new(VecDeque::new()),
                 recorded_output: std::sync::Mutex::new(recorded_output),
+                output_since: std::sync::Mutex::new(Vec::new()),
                 open_count: AtomicUsize::new(0),
                 create_started: tokio::sync::Notify::new(),
                 create_gate: std::sync::Mutex::new(None),
@@ -11202,6 +11364,10 @@ mod adoption_tests {
             let gate = Arc::new(tokio::sync::Notify::new());
             *self.create_gate.lock().unwrap() = Some(gate.clone());
             gate
+        }
+
+        fn output_since(&self) -> Vec<Option<SystemTime>> {
+            self.output_since.lock().unwrap().clone()
         }
 
         fn set_recorded_output(&self, recorded_output: Vec<String>) {
@@ -11306,8 +11472,9 @@ mod adoption_tests {
         async fn read_output_since(
             &self,
             _id: &SandboxId,
-            _since: Option<SystemTime>,
+            since: Option<SystemTime>,
         ) -> SandboxResult<Vec<String>> {
+            self.output_since.lock().unwrap().push(since);
             Ok(self.recorded_output.lock().unwrap().clone())
         }
 
@@ -13644,6 +13811,250 @@ mod adoption_tests {
         );
         assert_eq!(backend.opens(), 1);
         reset_test_store(&store).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdout_stall_recovers_terminal_output_from_recorded_logs() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:stall-recorded-{}", uuid::Uuid::new_v4())).unwrap();
+        let execution_id = orphaned_execution(&store, &thread_key, Some("sbx-stall"), true).await;
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, _stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+
+        let runtime = runtime_with(&store, backend.clone())
+            .with_stdout_liveness_timeout(Duration::from_millis(200));
+        claim_test_stdout_owner(&runtime, &execution_id).await;
+        runtime
+            .ensure_session_pipe(&thread_key, "sbx-stall")
+            .await
+            .expect("open initial pipe");
+        let mut recorded = completed_output_lines("Prior turn answer.");
+        recorded.push(r#"{"type":"turn.started","turn_id":"turn-2"}"#.to_owned());
+        recorded.extend(completed_output_lines("Recovered from a silent stall."));
+        backend.set_recorded_output(recorded);
+
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        let all = events(&store, &thread_key).await;
+        assert!(
+            all.iter()
+                .any(|event| event.event_type == "session.stdout_pump_recovered"),
+            "expected recorded-output recovery event"
+        );
+        assert!(
+            !all.iter()
+                .any(|event| event.event_type == "session.stdout_pump_reattached"),
+            "recovered terminal output should keep the live stream"
+        );
+        assert_eq!(backend.opens(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdout_quiet_turn_stays_attached_without_recovery() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:quiet-turn-{}", uuid::Uuid::new_v4())).unwrap();
+        let execution_id = orphaned_execution(&store, &thread_key, Some("sbx-quiet"), true).await;
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+
+        let runtime = runtime_with(&store, backend.clone())
+            .with_stdout_liveness_timeout(Duration::from_millis(100));
+        claim_test_stdout_owner(&runtime, &execution_id).await;
+        runtime
+            .ensure_session_pipe(&thread_key, "sbx-quiet")
+            .await
+            .expect("open initial pipe");
+
+        sleep(Duration::from_millis(600)).await;
+        let quiet = events(&store, &thread_key).await;
+        assert!(
+            !quiet.iter().any(|event| matches!(
+                event.event_type.as_str(),
+                "session.stdout_pump_recovered"
+                    | "session.stdout_pump_reattached"
+                    | "session.execution_failed"
+                    | "session.execution_completed"
+            )),
+            "a quiet turn with no recorded output must be left alone"
+        );
+
+        stdout
+            .write_all(&completed_output_bytes("Finished after a quiet spell."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        assert_eq!(backend.opens(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdout_stderr_noise_in_logs_is_not_missed_output() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:stderr-noise-{}", uuid::Uuid::new_v4())).unwrap();
+        let execution_id = orphaned_execution(&store, &thread_key, Some("sbx-noise"), true).await;
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+
+        let runtime = runtime_with(&store, backend.clone())
+            .with_stdout_liveness_timeout(Duration::from_millis(100));
+        claim_test_stdout_owner(&runtime, &execution_id).await;
+        runtime
+            .ensure_session_pipe(&thread_key, "sbx-noise")
+            .await
+            .expect("open initial pipe");
+
+        let turn_started = r#"{"type":"turn.started","turn_id":"turn-1"}"#;
+        stdout
+            .write_all(format!("{turn_started}\n").as_bytes())
+            .await
+            .unwrap();
+        backend.set_recorded_output(vec![
+            "warning: unrelated stderr".to_owned(),
+            turn_started.to_owned(),
+            "still not stdout".to_owned(),
+        ]);
+        sleep(Duration::from_millis(600)).await;
+        let quiet = events(&store, &thread_key).await;
+        assert!(
+            !quiet.iter().any(|event| matches!(
+                event.event_type.as_str(),
+                "session.stdout_pump_recovered"
+                    | "session.stdout_pump_reattached"
+                    | "session.execution_failed"
+                    | "session.execution_completed"
+            )),
+            "stderr noise in recorded logs must be left alone"
+        );
+
+        let started_at = store
+            .active_execution_for_thread(&thread_key)
+            .await
+            .unwrap()
+            .and_then(|execution| execution.started_at)
+            .expect("running execution has a start time");
+        let floor = SystemTime::from(started_at);
+        let queried = backend.output_since();
+        assert!(
+            !queried.is_empty(),
+            "liveness check should read recorded output"
+        );
+        assert!(
+            queried
+                .iter()
+                .all(|since| since.is_some_and(|since| since >= floor)),
+            "liveness reads must start no earlier than the execution start"
+        );
+
+        stdout
+            .write_all(&completed_output_bytes("Finished after a quiet spell."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        assert_eq!(backend.opens(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdout_prior_turn_terminal_in_same_second_is_not_recovered() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:prior-turn-{}", uuid::Uuid::new_v4())).unwrap();
+        let execution_id = orphaned_execution(&store, &thread_key, Some("sbx-prior"), true).await;
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (io, mut stdout, _stdin) = mock_io();
+        backend.push_io(io).await;
+
+        let runtime = runtime_with(&store, backend.clone())
+            .with_stdout_liveness_timeout(Duration::from_millis(100));
+        claim_test_stdout_owner(&runtime, &execution_id).await;
+        runtime
+            .ensure_session_pipe(&thread_key, "sbx-prior")
+            .await
+            .expect("open initial pipe");
+
+        let turn_started = r#"{"type":"turn.started","turn_id":"turn-2"}"#;
+        stdout
+            .write_all(format!("{turn_started}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut recorded = completed_output_lines("Prior turn answer.");
+        recorded.push(turn_started.to_owned());
+        backend.set_recorded_output(recorded);
+        sleep(Duration::from_millis(600)).await;
+        let quiet = events(&store, &thread_key).await;
+        assert!(
+            !quiet.iter().any(|event| matches!(
+                event.event_type.as_str(),
+                "session.stdout_pump_recovered"
+                    | "session.stdout_pump_reattached"
+                    | "session.execution_failed"
+                    | "session.execution_completed"
+            )),
+            "a prior turn terminal must not complete the active execution"
+        );
+
+        stdout
+            .write_all(&completed_output_bytes("Finished after a quiet spell."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        assert_eq!(backend.opens(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stdout_stall_with_missed_output_reattaches() {
+        let Some(store) = test_store().await else {
+            return;
+        };
+        let _serial = TEST_LOCK.lock().await;
+        let thread_key =
+            ThreadKey::parse(format!("test:stall-missed-{}", uuid::Uuid::new_v4())).unwrap();
+        let execution_id = orphaned_execution(&store, &thread_key, Some("sbx-missed"), true).await;
+
+        let backend = Arc::new(MockBackend::new(SandboxStatus::Running, Vec::new()));
+        let (first_io, _first_stdout, _first_stdin) = mock_io();
+        let (second_io, mut second_stdout, _second_stdin) = mock_io();
+        backend.push_io(first_io).await;
+        backend.push_io(second_io).await;
+
+        let runtime = runtime_with(&store, backend.clone())
+            .with_stdout_liveness_timeout(Duration::from_millis(200));
+        claim_test_stdout_owner(&runtime, &execution_id).await;
+        runtime
+            .ensure_session_pipe(&thread_key, "sbx-missed")
+            .await
+            .expect("open initial pipe");
+        backend.set_recorded_output(vec![
+            r#"{"type":"turn.started","turn_id":"turn-1"}"#.to_owned(),
+            r#"{"type":"thread.started","thread_id":"mock-thread"}"#.to_owned(),
+        ]);
+
+        wait_for_event(&store, &thread_key, "session.stdout_pump_reattached").await;
+        second_stdout
+            .write_all(&completed_output_bytes("Completed after stall reattach."))
+            .await
+            .unwrap();
+        wait_for_event(&store, &thread_key, "session.execution_completed").await;
+        assert_eq!(backend.opens(), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
