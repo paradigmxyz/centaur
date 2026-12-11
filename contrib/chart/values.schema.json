@@ -594,7 +594,7 @@
         "proactivity": {
           "type": "object",
           "properties": {
-            "enabled": { "type": "boolean" },
+            "policy": { "type": "string", "enum": ["when_mentioned", "always", "single_player"] },
             "classifier": { "type": "string", "minLength": 1 },
             "model": { "type": "string", "minLength": 1 },
             "openaiBaseUrl": { "type": "string" },

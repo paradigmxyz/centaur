@@ -153,6 +153,7 @@ export type {
   ProactiveClassifierInput,
   ProactiveDecision,
   ProactiveThreadMessage,
+  ProactivityPolicy,
   SlackbotV2,
   SlackbotV2ApiAttachment,
   SlackbotV2ApiAuthor,
@@ -1091,6 +1092,10 @@ async function handleProactiveMessage(
           proactiveThreadHistory(thread, message)
         )
       : []
+    if (proactivity.policy === 'single_player' && !isSinglePlayerThread(earlier, message)) {
+      record('skip_multiplayer')
+      return
+    }
     const history = earlier.filter(item => !burstIds.has(item.id)).map(proactiveThreadMessage)
     const burst = earlier.filter(item => burstIds.has(item.id)).map(proactiveThreadMessage)
     if (burst.length > 0) decisionFields.burst_messages = burst.length + 1
@@ -1240,6 +1245,26 @@ function proactiveSkipReason(
   if (proactiveLayers(rules, state).length === 0) return 'not_eligible'
   if (!message.text.trim()) return 'empty'
   return undefined
+}
+
+/**
+ * Whether at most one non-bot participant has spoken in the thread so far.
+ * Bot messages (including Centaur's own and automated alerts) do not make a
+ * thread multiplayer.
+ */
+function isSinglePlayerThread(
+  earlier: readonly ChatMessage[],
+  current: ChatMessage
+): boolean {
+  const participants = new Set<string>()
+  for (const item of [...earlier, current]) {
+    if (item.author.isMe === true || item.author.isBot === true) continue
+    const id = item.author.userId || item.author.userName || item.author.fullName
+    if (!id) continue
+    participants.add(id)
+    if (participants.size > 1) return false
+  }
+  return true
 }
 
 /**

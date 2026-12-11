@@ -260,6 +260,8 @@ export type MessageOverridesStrategy = (
   input: MessageOverridesStrategyInput
 ) => Promise<MessageOverridesStrategyResult>
 
+export type ProactivityPolicy = 'when_mentioned' | 'always' | 'single_player'
+
 export type SlackbotV2ProactivityOptions = {
   classifier: ProactiveClassifier
   /**
@@ -268,6 +270,12 @@ export type SlackbotV2ProactivityOptions = {
    * message at once.
    */
   debounceMs?: number
+  /**
+   * Which threads may receive proactive replies:
+   * - `always`: any eligible thread, including multiplayer threads (default).
+   * - `single_player`: only threads with at most one non-bot participant.
+   */
+  policy?: Exclude<ProactivityPolicy, 'when_mentioned'>
   /** Rules that remove the need for a mention. See proactivity-rules.ts. */
   rules?: ProactivityRules
   /** Deadline for one classifier decision; a late decision declines. Defaults to 2s. */

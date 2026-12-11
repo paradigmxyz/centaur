@@ -5573,7 +5573,8 @@ describe('proactive replies', () => {
     decide: (input: ProactiveClassifierInput) => ProactiveDecision | Promise<ProactiveDecision>,
     overrides: Partial<Parameters<typeof createSlackbotV2>[0]> = {},
     rules?: ProactivityRules,
-    debounceMs?: number
+    debounceMs?: number,
+    policy?: 'always' | 'single_player'
   ): ProactiveClassifierInput[] {
     const calls: ProactiveClassifierInput[] = []
     bot = createTestBot({
@@ -5583,6 +5584,7 @@ describe('proactive replies', () => {
           return decide(input)
         },
         debounceMs,
+        policy,
         rules
       },
       ...overrides
@@ -5592,8 +5594,12 @@ describe('proactive replies', () => {
 
   // A proactive turn renders after the webhook's scheduled work settles, so
   // wait for the thread to go idle before the next message.
-  async function reply(text: string, threadTs: string): Promise<void> {
-    const delivery = await sendMessage(text, { threadTs })
+  async function reply(
+    text: string,
+    threadTs: string,
+    client: WebClient = slack
+  ): Promise<void> {
+    const delivery = await sendMessage(text, { client, threadTs })
     expect(delivery.response.status).toBe(200)
     await delivery.finished()
     await waitFor(async () =>
@@ -6161,6 +6167,82 @@ describe('proactive replies', () => {
     await reply('and after that?', threadTs)
     expect(calls).toHaveLength(3)
     expect(calls[2]!.message.text).toBe('and after that?')
+  })
+
+  it('single_player replies proactively in single-user threads and skips multiplayer threads', async () => {
+    const calls = createProactiveBot(() => ({ respond: true }), {}, undefined, undefined, 'single_player')
+    const threadTs = await mentionThread('Single-player context.')
+
+    // Same user follows up without mentioning the bot -> classified and answered.
+    await reply('what about staging?', threadTs)
+    expect(calls).toHaveLength(1)
+    expect(codexApi.executes).toHaveLength(2)
+
+    // A second human replies in the thread -> multiplayer, skipped without calling classifier.
+    await reply('looks fine to me', threadTs, slackB)
+    expect(calls).toHaveLength(1)
+    expect(codexApi.executes).toHaveLength(2)
+
+    // Original user follows up unmentioned now that the thread is multiplayer -> still skipped.
+    await reply('can you double check?', threadTs)
+    expect(calls).toHaveLength(1)
+    expect(codexApi.executes).toHaveLength(2)
+
+    // Explicit @mention in the multiplayer thread still works.
+    await reply(`<@${BOT_USER_ID}> please check anyway`, threadTs)
+    expect(calls).toHaveLength(1)
+    expect(codexApi.executes).toHaveLength(3)
+  })
+
+  it('single_player skips proactive replies when another human started the thread', async () => {
+    const calls = createProactiveBot(() => ({ respond: true }), {}, undefined, undefined, 'single_player')
+    const parent = await postUserMessage('Bob started this thread.', undefined, slackB)
+    const mention = await sendMessage(`<@${BOT_USER_ID}> take a look`, { threadTs: parent.ts })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+    expect(codexApi.executes).toHaveLength(1)
+
+    await reply('any update?', parent.ts)
+    expect(calls).toHaveLength(0)
+    expect(codexApi.executes).toHaveLength(1)
+  })
+
+  it('single_player allows top-level rule matches and ignores bot-authored root messages', async () => {
+    const deployRules = [{ name: 'deploy', when: 'A question about a deploy.' }]
+    const calls = createProactiveBot(
+      () => ({ respond: true, rule: 'deploy' }),
+      {},
+      { default: deployRules },
+      undefined,
+      'single_player'
+    )
+
+    // Top-level unmentioned message has a single human author -> rule matches.
+    const topLevel = await sendMessage('did the deploy go out?')
+    expect(topLevel.response.status).toBe(200)
+    await topLevel.finished()
+    await waitFor(async () =>
+      (await bot.chat.getState().get<Record<string, unknown>>(`thread-state:${threadKey(topLevel.ts)}`))
+        ?.activeExecution !== true
+    )
+    expect(calls).toHaveLength(1)
+    expect(codexApi.executes).toHaveLength(1)
+
+    // Once a second human speaks in that thread, neither rules nor mentioned-thread proactivity fire.
+    await reply('yeah it did', topLevel.ts, slackB)
+    expect(calls).toHaveLength(1)
+    expect(codexApi.executes).toHaveLength(1)
+
+    // A thread started by a bot with one human participant is still single-player.
+    const botRoot = await postUserMessage('Alert: high latency', undefined, slackBot)
+    const mention = await sendMessage(`<@${BOT_USER_ID}> investigate`, { threadTs: botRoot.ts })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+    expect(codexApi.executes).toHaveLength(2)
+
+    await reply('what about p99?', botRoot.ts)
+    expect(calls).toHaveLength(3)
+    expect(codexApi.executes).toHaveLength(3)
   })
 })
 

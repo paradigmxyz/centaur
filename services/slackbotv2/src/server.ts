@@ -1,5 +1,5 @@
 import pg from 'pg'
-import { createSlackbotV2, type SlackbotV2Options } from './index'
+import { createSlackbotV2, type ProactivityPolicy, type SlackbotV2Options } from './index'
 import { createBotRegistry } from './bot-registry'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
@@ -157,6 +157,7 @@ console.log(
     enabled_harnesses: enabledHarnesses,
     generative_ui_enabled: options.generativeUi?.enabled === true,
     generative_ui_limits: options.generativeUi?.limits,
+    proactivity_policy: options.proactivity?.policy ?? 'when_mentioned',
     proactivity_classifier: options.proactivity ? proactivityClassifierBackend() : undefined,
     proactivity_debounce_ms: options.proactivity?.debounceMs,
     proactivity_default_rules: options.proactivity ? options.proactivity.rules?.default?.length ?? 0 : undefined,
@@ -264,11 +265,23 @@ function proactivityClassifierBackend(): string {
   return stringEnv('SLACKBOTV2_PROACTIVITY_CLASSIFIER', 'openai').toLowerCase()
 }
 
+function proactivityPolicy(): ProactivityPolicy {
+  const value = stringEnv('SLACKBOTV2_PROACTIVITY_POLICY', 'when_mentioned').toLowerCase()
+  if (value === 'when_mentioned' || value === 'always' || value === 'single_player') {
+    return value
+  }
+  throw new Error(
+    `SLACKBOTV2_PROACTIVITY_POLICY must be "when_mentioned", "always", or "single_player" (got "${value}")`
+  )
+}
+
 function createProactivityOptions(): SlackbotV2Options['proactivity'] {
-  if (!booleanEnv('SLACKBOTV2_PROACTIVITY_ENABLED', false)) return undefined
+  const policy = proactivityPolicy()
+  if (policy === 'when_mentioned') return undefined
   return {
     classifier: createProactiveClassifier(proactivityClassifierBackend()),
     debounceMs: optionalNumberEnv('SLACKBOTV2_PROACTIVITY_DEBOUNCE_MS'),
+    policy,
     rules: proactivityRules(),
     timeoutMs: optionalNumberEnv('SLACKBOTV2_PROACTIVITY_TIMEOUT_MS')
   }
