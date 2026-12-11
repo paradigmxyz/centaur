@@ -207,8 +207,9 @@ function parse_participants(text: string): Person[] {
 
 /** "Jul 8, 2026 5:30 PM GMT+2" to "2026-07-08T17:30:00+02:00"; anything else is returned as sent. */
 function parse_meeting_date(raw: string): string {
-  const suffix = /^(.*) GMT([+-]?\d+)?$/.exec(raw);
-  if (!suffix) return raw;
+  const trimmed = raw.trim();
+  const suffix = /^(.*) GMT([+-]?\d+)?$/.exec(trimmed);
+  if (!suffix) return trimmed;
   const parts = /^([A-Z][a-z]{2}) (\d{1,2}), (\d{4}) (\d{1,2}):(\d{2}) (AM|PM)$/.exec(suffix[1].trim());
   if (!parts) return raw;
   const offset_hours = Number(suffix[2] ?? "0");
@@ -230,19 +231,21 @@ function parse_meeting_date(raw: string): string {
 /** Parse the MCP `meetings_data` XML text into REST-shaped notes. */
 function parse_meetings(text: string): Note[] {
   const notes: Note[] = [];
-  const re = /<meeting\b([^>]*)>([\s\S]*?)<\/meeting>/g;
+  const re = /<meeting\b((?:[^>"']|"[^"]*"|'[^']*')*?)(?:\/>|>([\s\S]*?)<\/meeting>)/g;
   let match = re.exec(text);
   while (match) {
     const attrs = attributes(match[1]);
-    if (attrs.id && attrs.title && attrs.date) {
-      const attendees = parse_participants(child_text(match[2], "known_participants") ?? "");
+    const date = attrs.meeting_at || attrs.date;
+    if (attrs.id && attrs.title && date) {
+      const body = match[2] ?? "";
+      const attendees = parse_participants(child_text(body, "known_participants") ?? "");
       const creatorIndex = attendees.findIndex((attendee) => attendee.name?.includes("(note creator)"));
       const owner = creatorIndex >= 0 ? attendees[creatorIndex] : attendees[0];
-      const summary = child_text(match[2], "summary");
+      const summary = child_text(body, "summary");
       notes.push({
         id: attrs.id,
         title: attrs.title,
-        created_at: parse_meeting_date(attrs.date),
+        created_at: parse_meeting_date(date),
         owner: owner
           ? {
               name: (owner.name ?? "").replace("(note creator)", "").split(" from ")[0].trim(),
