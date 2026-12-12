@@ -420,4 +420,80 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn a_retried_turn_survives_an_intermediate_run_failed_event() {
+        let mut projector = Projector::new("sess", "slack:T:C:1");
+        let running = json!({"type": "running", "request_id": "exe_retry"});
+        projector.project(&entry(1, "exe_retry", 1_000, &running));
+
+        let commentary = agent(
+            "assistant.delta",
+            json!({"item_id": "c1", "phase": "commentary", "text": "Checking..."}),
+        );
+        assert_eq!(
+            kinds(&projector.project(&entry(2, "exe_retry", 1_100, &commentary))),
+            ["item/started", "item/agentMessage/delta"]
+        );
+
+        // nanocode emits a per-attempt `run.failed` before TurnInbox retries.
+        // It must not emit a premature `turn/completed` or mark the turn finished.
+        let attempt_failed = agent("run.failed", json!({"status": "failed"}));
+        assert!(
+            projector
+                .project(&entry(3, "exe_retry", 1_200, &attempt_failed))
+                .is_empty()
+        );
+
+        // The retried attempt logs `running` again, runs tools, and finishes.
+        assert!(
+            projector
+                .project(&entry(4, "exe_retry", 1_300, &running))
+                .is_empty()
+        );
+        let tool_call = agent(
+            "tool.call",
+            json!({"call_id": "call-1", "tool": "centaur_execute", "arguments": {"code": "return 1"}}),
+        );
+        assert_eq!(
+            kinds(&projector.project(&entry(5, "exe_retry", 1_400, &tool_call))),
+            ["item/started"]
+        );
+        let tool_result = agent(
+            "tool.result",
+            json!({"call_id": "call-1", "status": "completed", "result": "1"}),
+        );
+        assert_eq!(
+            kinds(&projector.project(&entry(6, "exe_retry", 1_500, &tool_result))),
+            ["item/completed"]
+        );
+
+        let answer = agent(
+            "assistant.delta",
+            json!({"item_id": "a1", "phase": "final_answer", "text": "Done"}),
+        );
+        assert_eq!(
+            kinds(&projector.project(&entry(7, "exe_retry", 1_600, &answer))),
+            [
+                "item/started",
+                "item/agentMessage/delta",
+                "session.first_token"
+            ]
+        );
+
+        let result = json!({
+            "type": "result",
+            "request_id": "exe_retry",
+            "status": "completed",
+            "ok": {"message": "Done"},
+        });
+        let end = projector.project(&entry(8, "exe_retry", 1_700, &result));
+        assert_eq!(
+            kinds(&end),
+            ["turn/completed", "session.execution_completed"]
+        );
+        let turn: Value = serde_json::from_str(&end[0].data).unwrap();
+        assert_eq!(turn["params"]["turn"]["status"], "completed");
+        assert!(end[1].terminal);
+    }
 }
