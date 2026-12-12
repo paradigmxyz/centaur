@@ -8,6 +8,8 @@ on:
       - .github/workflows/evals.yml
       - evals/**
       # Production code the eval providers import at runtime.
+      - harness/catalog.json
+      - packages/model-catalog/**
       - services/slackbotv2/src/message-overrides-strategy.ts
       - services/slackbotv2/src/overrides.ts
       - services/slackbotv2/src/proactive-classifier.ts
@@ -47,7 +49,9 @@ jobs:
           run_install: false
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir .. install --filter slackbotv2 --frozen-lockfile
 
       - name: Run evals
         env:

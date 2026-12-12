@@ -8,93 +8,16 @@
  * out of the shared `@centaur/rendering` package used by Discord/Teams.
  */
 
-import { configuredModels, configuredModelReasoning, findConfiguredModel } from './model-catalog'
+import {
+  HARNESS_DISPLAY_NAMES,
+  REASONING_DISPLAY_NAMES,
+  configuredModelReasoning,
+  configuredModels,
+  findConfiguredModel,
+  reasoningForBuiltInModel
+} from '@centaur/model-catalog'
 import claudeSettings from '../../../harness/claude/settings.json'
 import codexConfig from '../../../harness/codex/config.toml'
-
-const HARNESS_DISPLAY_NAMES: Record<string, string> = {
-  amp: 'Amp',
-  claudecode: 'Claude Code',
-  codex: 'Codex',
-  nanocode: 'Nanocode',
-  pi: 'Pi',
-  omp: 'OMP'
-}
-
-const REASONING_DISPLAY_NAMES: Record<string, string> = {
-  none: 'None',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'XHigh',
-  max: 'Max',
-  ultra: 'Ultra'
-}
-
-const STANDARD_CODEX_REASONING_EFFORTS = new Set([
-  'none',
-  'low',
-  'medium',
-  'high',
-  'xhigh'
-])
-const PRO_CODEX_REASONING_EFFORTS = new Set(['medium', 'high', 'xhigh'])
-const CODEX_MODEL_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
-const GPT_5_6_REASONING_EFFORTS = new Set([
-  ...STANDARD_CODEX_REASONING_EFFORTS,
-  'max'
-])
-const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra'
-])
-// Claude Code `effortLevel` values; applied per turn by the harness server.
-const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
-// Pi thinking levels (`none` runs with thinking off); applied per turn by the
-// harness server. Pi clamps a level to what the selected model supports.
-// OMP uses the same levels.
-const PI_REASONING_EFFORTS = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
-// Older Claude models Claude Code limits to fewer effort levels (none for
-// models without effort support); newer models support every level.
-const NO_REASONING_EFFORTS: ReadonlySet<string> = new Set()
-const CLAUDE_NO_XHIGH_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'max'])
-const CLAUDE_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
-  'claude-haiku-4-5': NO_REASONING_EFFORTS,
-  'claude-opus-4': NO_REASONING_EFFORTS,
-  'claude-opus-4-0': NO_REASONING_EFFORTS,
-  'claude-opus-4-1': NO_REASONING_EFFORTS,
-  'claude-opus-4-5': new Set(['low', 'medium', 'high']),
-  'claude-opus-4-6': CLAUDE_NO_XHIGH_REASONING_EFFORTS,
-  'claude-sonnet-4': NO_REASONING_EFFORTS,
-  'claude-sonnet-4-0': NO_REASONING_EFFORTS,
-  'claude-sonnet-4-5': NO_REASONING_EFFORTS,
-  'claude-sonnet-4-6': CLAUDE_NO_XHIGH_REASONING_EFFORTS
-}
-const CODEX_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
-  'gpt-5.2': STANDARD_CODEX_REASONING_EFFORTS,
-  'gpt-5.2-codex': CODEX_MODEL_REASONING_EFFORTS,
-  'gpt-5.4': STANDARD_CODEX_REASONING_EFFORTS,
-  'gpt-5.4-mini': STANDARD_CODEX_REASONING_EFFORTS,
-  'gpt-5.4-nano': STANDARD_CODEX_REASONING_EFFORTS,
-  'gpt-5.4-pro': PRO_CODEX_REASONING_EFFORTS,
-  'gpt-5.5': STANDARD_CODEX_REASONING_EFFORTS,
-  'gpt-5.5-pro': PRO_CODEX_REASONING_EFFORTS,
-  'gpt-5.6-luna': GPT_5_6_REASONING_EFFORTS,
-  'gpt-5.6-sol': GPT_5_6_REASONING_EFFORTS,
-  'gpt-5.6-terra': GPT_5_6_REASONING_EFFORTS,
-  'gpt-6-astra': GPT_6_ULTRA_REASONING_EFFORTS,
-  'gpt-6-sol': GPT_5_6_REASONING_EFFORTS,
-  'gpt-6.1-sol': GPT_6_ULTRA_REASONING_EFFORTS,
-  'gpt-6.1-terra': GPT_6_ULTRA_REASONING_EFFORTS,
-  'gpt-6.2-astra': GPT_6_ULTRA_REASONING_EFFORTS,
-  'gpt-6.2-sol': GPT_6_ULTRA_REASONING_EFFORTS,
-  'gpt-6-luna': GPT_5_6_REASONING_EFFORTS
-}
 
 const CODEX_CONFIG = codexConfig as {
   model?: unknown
@@ -219,29 +142,9 @@ export function reasoningForModel(
   provider?: string | null
 ): string | undefined {
   const harness = harnessType?.trim().toLowerCase()
-  const selectedModel = model?.trim().toLowerCase()
-  const effort = reasoning?.trim().toLowerCase()
   const customModel = harness === 'codex' ? findConfiguredModel(model, provider) : undefined
   if (customModel) return configuredModelReasoning(customModel, reasoning)
-  if (harness === 'claudecode') {
-    const supported =
-      Object.entries(CLAUDE_REASONING_EFFORTS_BY_MODEL).find(
-        ([modelId]) => selectedModel === modelId || selectedModel?.startsWith(`${modelId}-20`)
-      )?.[1] ?? CLAUDE_CODE_REASONING_EFFORTS
-    return effort && supported.has(effort) ? effort : undefined
-  }
-  if (harness === 'pi' || harness === 'omp') {
-    return effort && PI_REASONING_EFFORTS.has(effort) ? effort : undefined
-  }
-  if (!selectedModel || !effort) return undefined
-  if (harness !== 'codex' && harness !== 'nanocode') return undefined
-  if (selectedModel === 'gpt-5.6') {
-    return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
-  }
-  const supported = Object.entries(CODEX_REASONING_EFFORTS_BY_MODEL).find(
-    ([modelId]) => selectedModel === modelId || selectedModel.startsWith(`${modelId}-20`)
-  )?.[1]
-  return supported?.has(effort) ? effort : undefined
+  return reasoningForBuiltInModel(harnessType, model, reasoning)
 }
 
 // Claude model IDs: family, dash-separated version, optional variant words,

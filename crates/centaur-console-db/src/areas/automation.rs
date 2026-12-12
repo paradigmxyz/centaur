@@ -50,22 +50,6 @@ const SCHEDULE_INVALID: &str = "is not a valid five-field cron schedule";
 const DELIVERY_UNAVAILABLE: &str = "is not available to the author";
 const NAME_TAKEN: &str = "has already been taken";
 const TIMEZONE_INVALID: &str = "must be an IANA timezone name";
-/// The harness wire values accepted by `ctx.agent_turn`
-/// (`centaur_session_core::HarnessType`).
-const HARNESS_TYPES: [&str; 7] = [
-    "codex",
-    "amp",
-    "claudecode",
-    "nanocode",
-    "hermes",
-    "pi",
-    "omp",
-];
-/// The canonical reasoning levels of Slack's `-rsn` flag
-/// (services/slackbotv2/src/overrides.ts).
-const REASONING_LEVELS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-];
 
 const TASK_COLUMNS: &str = "id, name, prompt, author_id, principal_id, delivery_channel, \
      cron_expression, timezone, enabled, harness, model, reasoning, next_run_at, \
@@ -1398,23 +1382,25 @@ impl From<Option<ScheduledTask>> for Candidate {
 
 /// The field rules garde has no built-in for.
 mod task_rules {
-    use super::{HARNESS_TYPES, REASONING_LEVELS, SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
+    use centaur_session_core::catalog::catalog;
+
+    use super::{SCHEDULE_INVALID, TIMEZONE_INVALID, cron_valid};
     use crate::validation::rules::INCLUSION_MESSAGE;
 
-    /// The harness is one of [`HARNESS_TYPES`].
+    /// The harness is in the canonical model catalog.
     pub(super) fn harness_included(value: &Option<String>, _: &()) -> garde::Result {
         match value.as_deref() {
-            Some(harness) if !HARNESS_TYPES.contains(&harness) => {
+            Some(harness) if !catalog().is_valid_harness(harness) => {
                 Err(garde::Error::new(INCLUSION_MESSAGE))
             }
             _ => Ok(()),
         }
     }
 
-    /// The reasoning level is one of [`REASONING_LEVELS`].
+    /// The reasoning level is in the canonical model catalog.
     pub(super) fn reasoning_included(value: &Option<String>, _: &()) -> garde::Result {
         match value.as_deref() {
-            Some(level) if !REASONING_LEVELS.contains(&level) => {
+            Some(level) if !catalog().is_valid_reasoning_level(level) => {
                 Err(garde::Error::new(INCLUSION_MESSAGE))
             }
             _ => Ok(()),
@@ -3654,12 +3640,20 @@ mod tests {
         let mut without_schedule = candidate();
         without_schedule.cron_expression = None;
         assert!(without_schedule.validate_fields().is_ok());
-        for harness in HARNESS_TYPES {
+        for harness in centaur_session_core::catalog::catalog()
+            .harnesses
+            .iter()
+            .map(|h| h.id.as_str())
+        {
             let mut with_harness = candidate();
             with_harness.harness = Some(harness.to_owned());
             assert!(with_harness.validate_fields().is_ok(), "{harness}");
         }
-        for level in REASONING_LEVELS {
+        for level in centaur_session_core::catalog::catalog()
+            .reasoning_levels
+            .iter()
+            .map(|r| r.id.as_str())
+        {
             let mut with_overrides = candidate();
             with_overrides.harness = Some("omp".to_owned());
             with_overrides.model = Some("openai/gpt-5.2".to_owned());

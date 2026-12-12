@@ -1,5 +1,13 @@
 import type { Logger } from 'chat'
-import { configuredModels, mentionsSelectionName } from './model-catalog'
+import {
+  HARNESS_CHOICES,
+  MODEL_CHOICES,
+  PROVIDER_CHOICES,
+  REASONING_CHOICES,
+  configuredModels,
+  mentionsSelectionName,
+  type Choice
+} from '@centaur/model-catalog'
 import {
   extractMessageOverrides,
   modelSelectionNames,
@@ -31,76 +39,9 @@ const INSTRUCTIONS = [
 // lookarounds keep version suffixes ("gpt5", "opus-4.7") and plurals matching
 // while ignoring longer words such as "solve" or "terraform".
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|hermes|pi|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
 
-type Choice = { description?: string; value: string }
-
-const HARNESS_CHOICES: Choice[] = ['codex', 'claudecode', 'amp', 'nanocode', 'pi', 'omp'].map(
-  value => ({ value })
-)
-
-const PROVIDER_CHOICES: Choice[] = ['responses', 'amazon-bedrock', 'openrouter'].map(value => ({
-  value
-}))
-
-const REASONING_CHOICES: Choice[] = [
-  { value: 'none', description: 'No reasoning.' },
-  { value: 'minimal', description: 'Minimal; tiny.' },
-  { value: 'low', description: 'Low; cheap, fast, quick.' },
-  { value: 'medium', description: 'Medium; normal, default.' },
-  { value: 'high', description: 'High; deep, strong, hard.' },
-  { value: 'xhigh', description: 'Extra high; intense, very hard.' },
-  { value: 'max', description: 'Max; maximum, superduper, biggest, hardest.' },
-  { value: 'ultra', description: 'Ultra.' }
-]
-
-// Descriptions carry the user-facing aliases. Each states exactly when it
-// applies so a bare family name ("sol") resolves to its default generation.
-const MODEL_CHOICES: Choice[] = [
-  { value: 'claude-fable-5', description: 'Only when the user says "fable 5" (not 5.1 or 5.2).' },
-  { value: 'claude-fable-5-1', description: 'Only when the user says "fable 5.1".' },
-  { value: 'claude-fable-5-2', description: 'Fable: plain "fable", "claude fable", or "fable 5.2".' },
-  { value: 'claude-haiku-4-5', description: 'Only when the user says "haiku 4.5".' },
-  { value: 'claude-haiku-5-5', description: 'Haiku: plain "haiku" or "haiku 5.5".' },
-  { value: 'claude-opus-4-7', description: 'Only when the user says "opus 4.7".' },
-  { value: 'claude-opus-4-8', description: 'Only when the user says "opus 4.8".' },
-  { value: 'claude-opus-5', description: 'Only when the user says "opus 5" (not 5.5, not fast).' },
-  { value: 'claude-opus-5-fast', description: 'Only when the user says "opus 5 fast".' },
-  {
-    value: 'claude-opus-5-5',
-    description:
-      'Default Claude model: plain "opus", "opus 5.5", or "claude" / "using claude:" with no other Claude model named.'
-  },
-  { value: 'claude-sonnet-4-6', description: 'Only when the user says "sonnet 4.6".' },
-  { value: 'claude-sonnet-5', description: 'Only when the user says "sonnet 5" (not 5.5).' },
-  { value: 'claude-sonnet-5-5', description: 'Sonnet: plain "sonnet" or "sonnet 5.5".' },
-  {
-    value: 'deep',
-    description: 'Amp deep model. Only when the user asks for "the deep model" or "deep mode"; naming Amp alone does not select it.'
-  },
-  {
-    value: 'fast',
-    description: 'Amp fast model. Only when the user asks for "the fast model" or "fast mode"; naming Amp alone does not select it.'
-  },
-  { value: 'gpt-5.4', description: 'Only when the user says "5.4", "gpt 5.4", or "codex 5.4" with no suffix.' },
-  { value: 'gpt-5.4-mini', description: 'Only when the user says "5.4 mini".' },
-  { value: 'gpt-5.4-nano', description: 'Only when the user says "5.4 nano".' },
-  { value: 'gpt-5.4-pro', description: 'Only when the user says "5.4 pro".' },
-  { value: 'gpt-5.5', description: 'Only when the user says "5.5", "gpt 5.5", or "codex 5.5" with no suffix.' },
-  { value: 'gpt-5.5-pro', description: 'Only when the user says "5.5 pro".' },
-  { value: 'gpt-5.6-luna', description: 'Only when the user says "5.6 luna".' },
-  { value: 'gpt-5.6-sol', description: 'Only when the user says "5.6 sol".' },
-  { value: 'gpt-5.6-terra', description: 'Only when the user says "5.6 terra".' },
-  { value: 'gpt-6-astra', description: 'Only when the user says "6 astra" (not 6.2).' },
-  { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1 or 6.2).' },
-  { value: 'gpt-6.1-sol', description: 'Only when the user says "6.1 sol".' },
-  { value: 'gpt-6.1-terra', description: 'Terra: plain "terra" or "6.1 terra".' },
-  { value: 'gpt-6.2-astra', description: 'Astra: plain "astra" or "6.2 astra".' },
-  { value: 'gpt-6.2-sol', description: 'Sol: plain "sol", "the sol model", or "6.2 sol".' },
-  { value: 'gpt-6-luna', description: 'Luna: plain "luna" or "6 luna".' }
-]
-
-function choiceQuestion(name: string, instructions: string, choices: Choice[]) {
+function choiceQuestion(name: string, instructions: string, choices: readonly Choice[]) {
   return {
     choices: [
       { value: UNSPECIFIED, description: 'The message does not explicitly request this.' },

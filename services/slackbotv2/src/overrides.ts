@@ -1,4 +1,21 @@
-import { configuredModels, findConfiguredModel, mentionsSelectionName } from './model-catalog'
+import {
+  CLAUDE_MODEL_ALIASES,
+  GPT_FAMILY_DEFAULT_ALIASES,
+  HARNESS_FLAGS,
+  MODEL_SHORTCUTS,
+  MULTI_PROVIDER_HARNESSES,
+  PROVIDER_FLAGS,
+  REASONING_EFFORTS,
+  STRATEGY_HARNESSES,
+  STRATEGY_MODEL_HARNESSES,
+  STRATEGY_PROVIDERS,
+  STRATEGY_REASONING_EFFORTS,
+  STRATEGY_REASONING_HARNESSES,
+  configuredModels,
+  findConfiguredModel,
+  mentionsSelectionName,
+  type ProviderMapping
+} from '@centaur/model-catalog'
 import { escapeRegExp } from './utils'
 
 /**
@@ -51,95 +68,6 @@ export type PersonaOverride = {
   personaId?: string
 }
 
-// Flag name -> HarnessType wire value (serde lowercase of the Rust enum).
-const HARNESS_FLAGS: Record<string, string> = {
-  amp: 'amp',
-  claude: 'claudecode',
-  'claude-code': 'claudecode',
-  claudecode: 'claudecode',
-  codex: 'codex',
-  hermes: 'hermes',
-  nanocode: 'nanocode',
-  pi: 'pi',
-  omp: 'omp'
-}
-
-// Provider flags select a model provider within the codex harness (and imply
-// it). Bedrock rides codex's built-in `amazon-bedrock` provider, whose wire
-// value is passed through as the blocks-protocol `provider` field.
-type ProviderMapping = { provider: string; harnessType: string; model?: string }
-
-const PROVIDER_FLAGS: Record<string, ProviderMapping> = {
-  bedrock: { provider: 'amazon-bedrock', harnessType: 'codex' },
-  meta: { provider: 'responses', harnessType: 'codex' }
-}
-
-// Claude model aliases, usable both as bare flags (--opus) and as --model
-// values (--model opus). Bare-flag form also implies the claude-code harness.
-const CLAUDE_MODEL_ALIASES: Record<string, string> = {
-  fable: 'claude-fable-5-2',
-  haiku: 'claude-haiku-5-5',
-  opus: 'claude-opus-5-5',
-  sonnet: 'claude-sonnet-5-5'
-}
-
-const MODEL_SHORTCUTS: Record<string, { harnessType: string; model: string }> =
-  Object.fromEntries(
-    Object.entries(CLAUDE_MODEL_ALIASES).map(([alias, model]) => [
-      alias,
-      { harnessType: 'claudecode', model }
-    ])
-  )
-
-const STRATEGY_HARNESSES = new Set(['amp', 'claudecode', 'codex', 'hermes', 'nanocode', 'pi', 'omp'])
-// Harnesses that can run OpenAI and Claude model IDs directly.
-const MULTI_PROVIDER_HARNESSES = new Set(['nanocode', 'pi'])
-const STRATEGY_PROVIDERS = new Set(['amazon-bedrock', 'openrouter', 'responses'])
-const STRATEGY_REASONING_EFFORTS = new Set([
-  'none',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra'
-])
-
-const STRATEGY_MODEL_HARNESSES: Record<string, string> = {
-  'claude-fable-5': 'claudecode',
-  'claude-fable-5-1': 'claudecode',
-  'claude-fable-5-2': 'claudecode',
-  'claude-haiku-4-5': 'claudecode',
-  'claude-haiku-5-5': 'claudecode',
-  'claude-opus-4-7': 'claudecode',
-  'claude-opus-4-8': 'claudecode',
-  'claude-opus-5': 'claudecode',
-  'claude-opus-5-fast': 'claudecode',
-  'claude-opus-5-5': 'claudecode',
-  'claude-sonnet-4-6': 'claudecode',
-  'claude-sonnet-5': 'claudecode',
-  'claude-sonnet-5-5': 'claudecode',
-  deep: 'amp',
-  fast: 'amp',
-  'gpt-5.4': 'codex',
-  'gpt-5.4-mini': 'codex',
-  'gpt-5.4-nano': 'codex',
-  'gpt-5.4-pro': 'codex',
-  'gpt-5.5': 'codex',
-  'gpt-5.5-pro': 'codex',
-  'gpt-5.6-luna': 'codex',
-  'gpt-5.6-sol': 'codex',
-  'gpt-5.6-terra': 'codex',
-  'gpt-6-astra': 'codex',
-  'gpt-6-sol': 'codex',
-  'gpt-6.1-sol': 'codex',
-  'gpt-6.1-terra': 'codex',
-  'gpt-6.2-astra': 'codex',
-  'gpt-6.2-sol': 'codex',
-  'gpt-6-luna': 'codex'
-}
-
 // Values are one horizontal-whitespace-delimited token; a newline after the
 // value starts the user's prompt, not part of the model/reasoning value.
 const FLAG_VALUE_SEPARATOR = String.raw`(?:[^\S\r\n]*=[^\S\r\n]*|[^\S\r\n]+)`
@@ -157,23 +85,6 @@ export const PERSONA_ID_PATTERN = new RegExp(`^${PERSONA_ID_SOURCE}$`)
 
 // Single dash by design: a short per-turn knob (`-rsn high`).
 const REASONING_FLAG_PATTERN = valueFlagPattern('-rsn', String.raw`[A-Za-z-]+`)
-
-// Codex reasoning efforts (turn/start `effort`), plus convenience aliases.
-const REASONING_EFFORTS: Record<string, string> = {
-  none: 'none',
-  minimal: 'minimal',
-  min: 'minimal',
-  low: 'low',
-  medium: 'medium',
-  med: 'medium',
-  high: 'high',
-  hi: 'high',
-  xhigh: 'xhigh',
-  xhi: 'xhigh',
-  'x-high': 'xhigh',
-  max: 'max',
-  ultra: 'ultra'
-}
 
 export function extractMessageOverrides(text: string): MessageOverrides {
   let cleaned = text
@@ -295,11 +206,7 @@ export function validateStrategyOverrides(
     const normalized = reasoningRaw.toLowerCase()
     if (!STRATEGY_REASONING_EFFORTS.has(normalized)) return {}
     reasoning =
-      harnessType === undefined ||
-      harnessType === 'codex' ||
-      harnessType === 'nanocode' ||
-      harnessType === 'pi' ||
-      harnessType === 'omp'
+      harnessType === undefined || STRATEGY_REASONING_HARNESSES.has(harnessType)
         ? normalized
         : undefined
   }
@@ -449,10 +356,7 @@ export function modelSelectionNames(model: string): string[] {
     const versionedName = [gpt[1], gpt[2]?.replace(/-/g, ' ')].filter(Boolean).join(' ')
     names.push(versionedName, `gpt ${versionedName}`, `gpt${versionedName}`,
       `codex ${versionedName}`, `codex${versionedName}`)
-    const defaults: Record<string, string> = {
-      'gpt-6.2-sol': 'sol', 'gpt-6.1-terra': 'terra', 'gpt-6-luna': 'luna', 'gpt-6.2-astra': 'astra'
-    }
-    if (defaults[model]) names.push(defaults[model])
+    if (GPT_FAMILY_DEFAULT_ALIASES[model]) names.push(GPT_FAMILY_DEFAULT_ALIASES[model])
   }
   const claude = /^claude-([a-z]+)-([0-9]+(?:-[0-9]+)*)(.*)$/.exec(model)
   if (claude) {

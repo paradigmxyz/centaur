@@ -708,6 +708,7 @@ dependencies = [
  "active-record-encryption",
  "base64 0.23.1",
  "bcrypt",
+ "centaur-session-core",
  "chrono",
  "chrono-tz",
  "garde",
@@ -2283,6 +2284,7 @@ name = "harness-server"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "centaur-session-core",
  "clap",
  "image",
  "libc",

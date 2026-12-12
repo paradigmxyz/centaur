@@ -19,8 +19,6 @@ use crate::validation::rules::matches;
 use crate::{FieldErrors, Result};
 
 pub const BOT_ACCESS_MODES: &[&str] = &["everyone", "roles"];
-pub const BOT_THINKING_LEVELS: &[&str] =
-    &["none", "low", "medium", "high", "xhigh", "max", "ultra"];
 pub const BOT_SLUG_PATTERN: &str = r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$";
 pub const BOT_SYSTEM_PROMPT_MAX_BYTES: usize = 32 * 1024;
 pub const BOT_MODEL_MAX_CHARS: usize = 128;
@@ -303,8 +301,11 @@ fn validate_model(model: Option<&str>, errors: &mut FieldErrors) {
 }
 
 fn validate_thinking_level(level: Option<&str>, errors: &mut FieldErrors) {
+    // Matches the canonical catalog minus `minimal`, which is excluded by the
+    // existing `bots.thinking_level` CHECK constraint (migration 0005).
     if let Some(level) = level
-        && !BOT_THINKING_LEVELS.contains(&level)
+        && (!centaur_session_core::catalog::catalog().is_valid_reasoning_level(level)
+            || level == "minimal")
     {
         errors.add("thinking_level", "is not included in the list");
     }
@@ -1208,7 +1209,12 @@ mod tests {
         validate_model(None, &mut errors);
         validate_model(Some("claude-opus-5-5"), &mut errors);
         validate_model(Some("google/gemini-4-neon"), &mut errors);
-        for level in BOT_THINKING_LEVELS {
+        for level in centaur_session_core::catalog::catalog()
+            .reasoning_levels
+            .iter()
+            .map(|r| r.id.as_str())
+            .filter(|l| *l != "minimal")
+        {
             validate_thinking_level(Some(level), &mut errors);
         }
         validate_thinking_level(None, &mut errors);

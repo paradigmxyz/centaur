@@ -313,6 +313,7 @@ FROM toolchain AS harness-server-build
 WORKDIR /home/agent/centaur-src
 COPY --chown=1001:1001 Cargo.toml Cargo.lock ./
 COPY --chown=1001:1001 crates/ crates/
+COPY --chown=1001:1001 harness/catalog.json harness/catalog.json
 # The target dir cache is shared by every build, on every branch, and cargo
 # decides freshness by mtime: a checkout older than another branch's cached
 # artifacts would ship that branch's binary. Touching the workspace sources

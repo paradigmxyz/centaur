@@ -61,54 +61,51 @@ if [ -d "$STATE_DIR" ] && [ -w "$STATE_DIR" ]; then
     export CENTAUR_PERSISTENT_STATE=1
 fi
 
+HARNESS_CONFIG_DIR="${CENTAUR_HARNESS_CONFIG_DIR:-$HOME_DIR/harness}"
 mkdir -p "$HOME_DIR/.config/amp" "$HOME_DIR/.pi/agent"
 
-# Pi: declare Gemini models newer than Pi's bundled catalog. The `google`
-# provider reads GEMINI_API_KEY, an iron-proxy placeholder in the sandbox.
-# Keep the IDs in sync with MODELS in crates/harness-server/src/pi.rs.
-cat > "$HOME_DIR/.pi/agent/models.json" <<'EOF'
-{
-  "providers": {
-    "google": {
-      "models": [
-        {
-          "id": "gemini-4-carbon",
-          "name": "Gemini 4 Carbon",
-          "api": "google-generative-ai",
-          "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-          "reasoning": true,
-          "thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": null, "max": null},
-          "input": ["text", "image"],
-          "contextWindow": 1048576,
-          "maxTokens": 32768
-        },
-        {
-          "id": "gemini-4-hydrogen",
-          "name": "Gemini 4 Hydrogen",
-          "api": "google-generative-ai",
-          "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-          "reasoning": true,
-          "thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": null, "max": null},
-          "input": ["text", "image"],
-          "contextWindow": 1048576,
-          "maxTokens": 65536
-        },
-        {
-          "id": "gemini-4-neon",
-          "name": "Gemini 4 Neon",
-          "api": "google-generative-ai",
-          "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-          "reasoning": true,
-          "thinkingLevelMap": {"off": null, "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": null, "max": null},
-          "input": ["text", "image"],
-          "contextWindow": 1048576,
-          "maxTokens": 65536
-        }
-      ]
+# Pi: declare models newer than Pi's bundled catalog from harness/catalog.json
+# (`piExternal` entries). The `google` provider reads GEMINI_API_KEY, an
+# iron-proxy placeholder in the sandbox.
+if [ -f "$HARNESS_CONFIG_DIR/catalog.json" ]; then
+    CATALOG_PATH="$HARNESS_CONFIG_DIR/catalog.json" PI_MODELS_PATH="$HOME_DIR/.pi/agent/models.json" python3 - <<'PYEOF'
+import json
+import os
+from pathlib import Path
+
+catalog = json.loads(Path(os.environ["CATALOG_PATH"]).read_text())
+pi_harness = next((h for h in catalog.get("harnesses", []) if h.get("id") == "pi"), {})
+wire_map = pi_harness.get("reasoningWireMap", {})
+pi_levels = pi_harness.get("reasoningLevels", [])
+
+providers: dict[str, dict[str, list]] = {}
+for model in catalog.get("models", []):
+    ext = model.get("piExternal")
+    if not ext:
+        continue
+    supported = set(model.get("reasoningEfforts", []))
+    thinking_level_map = {
+        wire_map.get(level, level): (wire_map.get(level, level) if level in supported else None)
+        for level in pi_levels
     }
-  }
-}
-EOF
+    entry = {
+        "id": model["id"],
+        "name": model["displayName"],
+        "api": ext["api"],
+        "baseUrl": ext["baseUrl"],
+        "reasoning": bool(supported),
+        "thinkingLevelMap": thinking_level_map,
+        "input": ext.get("input", ["text"]),
+        "contextWindow": ext["contextWindow"],
+        "maxTokens": ext["maxTokens"],
+    }
+    providers.setdefault(model["provider"], {"models": []})["models"].append(entry)
+
+Path(os.environ["PI_MODELS_PATH"]).write_text(
+    json.dumps({"providers": providers}, indent=2) + "\n"
+)
+PYEOF
+fi
 
 # ── Write harness configs (no MCP — adds ~10s startup overhead) ───────────────
 cat > "$HOME_DIR/.config/amp/settings.json" <<EOF
@@ -182,11 +179,11 @@ elif [ ! -f "$HOME_DIR/.codex/auth.json" ] && [ -f /etc/centaur/codex-auth.defau
     cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
     chmod 600 "$HOME_DIR/.codex/auth.json"
 fi
-HARNESS_CONFIG_DIR="${CENTAUR_HARNESS_CONFIG_DIR:-$HOME_DIR/harness}"
 if [ -f "$HARNESS_CONFIG_DIR/codex/config.toml" ]; then
     cp "$HARNESS_CONFIG_DIR/codex/config.toml" "$HOME_DIR/.codex/config.toml"
-    CODEX_CONFIG_PATH="$HOME_DIR/.codex/config.toml" python3 - <<'PYEOF'
+    CODEX_CONFIG_PATH="$HOME_DIR/.codex/config.toml" HARNESS_CATALOG_PATH="$HARNESS_CONFIG_DIR/catalog.json" python3 - <<'PYEOF'
 from pathlib import Path
+import json
 import os
 import sys
 
@@ -243,11 +240,18 @@ else:
 # Optional deploy-time override of the codex reasoning effort. Lets a deployment
 # (e.g. an org overlay via sandbox.extraEnv) set the default without forking the
 # baked-in config.toml. Named after codex's own config key (model_reasoning_effort)
-# and validated against its ReasoningEffort enum; an unknown value is ignored (the
+# and validated against the canonical catalog; an unknown value is ignored (the
 # config default stands) rather than written.
 effort = (os.environ.get("CODEX_MODEL_REASONING_EFFORT") or "").strip().lower()
 if effort:
-    valid = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    catalog_path = Path(os.environ.get("HARNESS_CATALOG_PATH", ""))
+    valid = set()
+    if catalog_path.is_file():
+        catalog = json.loads(catalog_path.read_text())
+        codex_harness = next(
+            (h for h in catalog.get("harnesses", []) if h.get("id") == "codex"), {}
+        )
+        valid = set(codex_harness.get("reasoningLevels", []))
     if effort not in valid:
         print(
             f"ignoring invalid CODEX_MODEL_REASONING_EFFORT={effort!r}; "

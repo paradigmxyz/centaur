@@ -13,12 +13,11 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ApiError, errorMessage, humanize } from "@/lib/api";
+import { useModelCatalog } from "@/lib/model-catalog";
 import { cn } from "@/lib/utils";
 
 import {
   deliveryChannelLoader,
-  type HarnessType,
-  type ReasoningLevel,
   type ScheduledTask,
   type ScheduledTaskInput,
   type SchedulePreset,
@@ -35,26 +34,6 @@ export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[]
 
 // Select items cannot be empty, so the form keeps "default" for "no override".
 const DEFAULT_SELECT = "default";
-const HARNESS_TYPES: HarnessType[] = ["codex", "claudecode", "amp", "nanocode", "hermes", "pi", "omp"];
-const HARNESS_LABELS: Record<HarnessType, string> = {
-  codex: "Codex",
-  claudecode: "Claude Code",
-  amp: "Amp",
-  nanocode: "Nanocode",
-  hermes: "Hermes",
-  pi: "Pi",
-  omp: "OMP",
-};
-export const HARNESS_OPTIONS: { value: HarnessType | typeof DEFAULT_SELECT; label: string }[] = [
-  { value: DEFAULT_SELECT, label: "Default" },
-  ...HARNESS_TYPES.map((harness) => ({ value: harness, label: HARNESS_LABELS[harness] })),
-];
-
-const REASONING_LEVELS: ReasoningLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
-export const REASONING_OPTIONS: { value: ReasoningLevel | typeof DEFAULT_SELECT; label: string }[] = [
-  { value: DEFAULT_SELECT, label: "Default" },
-  ...REASONING_LEVELS.map((level) => ({ value: level, label: level })),
-];
 
 // Cron weekday values, Sunday last.
 export const CUSTOM_DAYS: [string, string][] = [
@@ -83,7 +62,7 @@ const schema = z
     custom_days: z.array(z.string()),
     custom_time: z.string(),
     enabled: z.boolean(),
-    harness: z.enum([DEFAULT_SELECT, ...HARNESS_TYPES]),
+    harness: z.string(),
     model: z
       .string()
       .trim()
@@ -91,7 +70,7 @@ const schema = z
         (model) => model === "" || MODEL_PATTERN.test(model),
         "must be one model ID without spaces or a leading -",
       ),
-    reasoning: z.enum([DEFAULT_SELECT, ...REASONING_LEVELS]),
+    reasoning: z.string(),
   })
   // Rules the API would otherwise only report as a generic cron/channel error.
   .superRefine((values, ctx) => {
@@ -136,9 +115,42 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
   });
   const [channelValid, setChannelValid] = useState(true);
   const [saveError, setSaveError] = useState<unknown>(null);
+  const { data: catalog } = useModelCatalog();
   const deliveryMode = useWatch({ control: form.control, name: "delivery_mode" });
   const schedulePreset = useWatch({ control: form.control, name: "schedule_preset" });
+  const selectedHarness = useWatch({ control: form.control, name: "harness" });
   const loadOptions = deliveryChannelLoader(task.id);
+
+  const harnessOptions: { value: string; label: string }[] = [
+    { value: DEFAULT_SELECT, label: "Default" },
+    ...(catalog?.harnesses ?? []).map((h) => ({ value: h.id, label: h.displayName })),
+  ];
+  if (
+    task.harness &&
+    !harnessOptions.some((option) => option.value === task.harness)
+  ) {
+    harnessOptions.push({ value: task.harness, label: task.harness });
+  }
+
+  const activeHarnessSpec =
+    selectedHarness && selectedHarness !== DEFAULT_SELECT
+      ? catalog?.harnesses.find((h) => h.id === selectedHarness)
+      : undefined;
+  const availableReasoning = activeHarnessSpec
+    ? (catalog?.reasoningLevels ?? []).filter((r) =>
+        activeHarnessSpec.reasoningLevels.includes(r.id),
+      )
+    : (catalog?.reasoningLevels ?? []);
+  const reasoningOptions: { value: string; label: string }[] = [
+    { value: DEFAULT_SELECT, label: "Default" },
+    ...availableReasoning.map((r) => ({ value: r.id, label: r.id })),
+  ];
+  if (
+    task.reasoning &&
+    !reasoningOptions.some((option) => option.value === task.reasoning)
+  ) {
+    reasoningOptions.push({ value: task.reasoning, label: task.reasoning });
+  }
 
   const submit = form.handleSubmit(async (values) => {
     setSaveError(null);
@@ -325,7 +337,7 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
           control={form.control}
           name="harness"
           label="Harness"
-          options={HARNESS_OPTIONS}
+          options={harnessOptions}
           hint="Leave on Default to use the deployment's default harness."
         />
         <TextField
@@ -339,7 +351,7 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
           control={form.control}
           name="reasoning"
           label="Reasoning"
-          options={REASONING_OPTIONS}
+          options={reasoningOptions}
           hint="Some harnesses fail a run on a level the model doesn't support; Amp and Nanocode ignore it."
         />
       </fieldset>

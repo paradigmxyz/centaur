@@ -17,9 +17,6 @@ use crate::{
     command_from_override, user_input_to_anthropic_content,
 };
 
-/// Effort levels Claude Code accepts for its `effortLevel` setting.
-const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
 /// Claude Code drops `OTEL_*` variables from the shells its Bash tool runs, so
 /// programs the agent runs there (such as `centaur-codemode exec`) never see
 /// the OTLP exporter settings harness-server was given, and export nothing.
@@ -482,9 +479,10 @@ impl HarnessServer for ClaudeCodeHarness {
     }
 
     fn reasoning_effort(&self, requested: &str) -> Option<String> {
-        let effort = requested.trim().to_ascii_lowercase();
-        if CLAUDE_EFFORT_LEVELS.contains(&effort.as_str()) {
-            return Some(effort);
+        if let Some(effort) = centaur_session_core::catalog::catalog()
+            .wire_reasoning_for_harness("claudecode", requested)
+        {
+            return Some(effort.to_owned());
         }
         eprintln!("ignoring unsupported Claude Code effort level {requested:?}");
         None

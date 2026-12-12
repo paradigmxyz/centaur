@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.23"
+centaur-session-core.workspace = true
 clap = { version = "4.5", features = ["derive"] }
 # Decode + downscale oversized image attachments so they stay under the model
 # provider's per-image caps (Bedrock/mantle rejects images past ~5 MB / 8000 px).

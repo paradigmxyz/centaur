@@ -1,0 +1,781 @@
+{
+  "reasoningLevels": [
+    {
+      "id": "none",
+      "displayName": "None",
+      "aliases": [],
+      "classifierDescription": "No reasoning."
+    },
+    {
+      "id": "minimal",
+      "displayName": "Minimal",
+      "aliases": ["min"],
+      "classifierDescription": "Minimal; tiny."
+    },
+    {
+      "id": "low",
+      "displayName": "Low",
+      "aliases": [],
+      "classifierDescription": "Low; cheap, fast, quick."
+    },
+    {
+      "id": "medium",
+      "displayName": "Medium",
+      "aliases": ["med"],
+      "classifierDescription": "Medium; normal, default."
+    },
+    {
+      "id": "high",
+      "displayName": "High",
+      "aliases": ["hi"],
+      "classifierDescription": "High; deep, strong, hard."
+    },
+    {
+      "id": "xhigh",
+      "displayName": "XHigh",
+      "aliases": ["xhi", "x-high"],
+      "classifierDescription": "Extra high; intense, very hard."
+    },
+    {
+      "id": "max",
+      "displayName": "Max",
+      "aliases": [],
+      "classifierDescription": "Max; maximum, superduper, biggest, hardest."
+    },
+    {
+      "id": "ultra",
+      "displayName": "Ultra",
+      "aliases": [],
+      "classifierDescription": "Ultra."
+    }
+  ],
+  "harnesses": [
+    {
+      "id": "codex",
+      "displayName": "Codex",
+      "flagAliases": ["codex"],
+      "runtime": "sandbox",
+      "warmPoolSupported": true,
+      "multiProvider": false,
+      "strategyChoice": true,
+      "strategyReasoning": true,
+      "reasoningLevels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "claudecode",
+      "displayName": "Claude Code",
+      "flagAliases": ["claude", "claude-code", "claudecode"],
+      "runtime": "sandbox",
+      "warmPoolSupported": true,
+      "multiProvider": false,
+      "strategyChoice": true,
+      "strategyReasoning": false,
+      "reasoningLevels": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "amp",
+      "displayName": "Amp",
+      "flagAliases": ["amp"],
+      "runtime": "sandbox",
+      "warmPoolSupported": true,
+      "multiProvider": false,
+      "strategyChoice": true,
+      "strategyReasoning": false,
+      "reasoningLevels": []
+    },
+    {
+      "id": "nanocode",
+      "displayName": "Nanocode",
+      "flagAliases": ["nanocode"],
+      "runtime": "brain",
+      "warmPoolSupported": false,
+      "multiProvider": true,
+      "strategyChoice": true,
+      "strategyReasoning": true,
+      "reasoningLevels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "hermes",
+      "displayName": "Hermes",
+      "flagAliases": ["hermes"],
+      "runtime": "sandbox",
+      "warmPoolSupported": true,
+      "multiProvider": false,
+      "strategyChoice": false,
+      "strategyReasoning": false,
+      "reasoningLevels": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "pi",
+      "displayName": "Pi",
+      "flagAliases": ["pi"],
+      "runtime": "sandbox",
+      "warmPoolSupported": true,
+      "multiProvider": true,
+      "strategyChoice": true,
+      "strategyReasoning": true,
+      "reasoningLevels": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "reasoningWireMap": {
+        "none": "off"
+      }
+    },
+    {
+      "id": "omp",
+      "displayName": "OMP",
+      "flagAliases": ["omp"],
+      "runtime": "sandbox",
+      "warmPoolSupported": true,
+      "multiProvider": false,
+      "strategyChoice": true,
+      "strategyReasoning": true,
+      "reasoningLevels": ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      "reasoningWireMap": {
+        "none": "off"
+      }
+    }
+  ],
+  "providers": [
+    {
+      "id": "responses",
+      "flagAliases": ["meta"],
+      "impliedHarness": "codex",
+      "strategyChoice": true
+    },
+    {
+      "id": "amazon-bedrock",
+      "flagAliases": ["bedrock"],
+      "impliedHarness": "codex",
+      "strategyChoice": true
+    },
+    {
+      "id": "openrouter",
+      "flagAliases": [],
+      "impliedHarness": "codex",
+      "strategyChoice": true
+    }
+  ],
+  "models": [
+    {
+      "id": "claude-fable-5",
+      "provider": "anthropic",
+      "displayName": "Claude Fable 5",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"fable 5\" (not 5.1 or 5.2).",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-fable-5-1",
+      "provider": "anthropic",
+      "displayName": "Claude Fable 5.1",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"fable 5.1\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-fable-5-2",
+      "provider": "anthropic",
+      "displayName": "Claude Fable 5.2",
+      "primaryHarness": "claudecode",
+      "aliases": ["fable"],
+      "flagShortcut": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Fable: plain \"fable\", \"claude fable\", or \"fable 5.2\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-haiku-4-5",
+      "provider": "anthropic",
+      "displayName": "Claude Haiku 4.5",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"haiku 4.5\".",
+      "reasoningEfforts": []
+    },
+    {
+      "id": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "displayName": "Claude Haiku 5.5",
+      "primaryHarness": "claudecode",
+      "aliases": ["haiku"],
+      "flagShortcut": true,
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Haiku: plain \"haiku\" or \"haiku 5.5\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-opus-4",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 4",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": []
+    },
+    {
+      "id": "claude-opus-4-0",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 4.0",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": []
+    },
+    {
+      "id": "claude-opus-4-1",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 4.1",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": []
+    },
+    {
+      "id": "claude-opus-4-5",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 4.5",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "claude-opus-4-6",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 4.6",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high", "max"]
+    },
+    {
+      "id": "claude-opus-4-7",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 4.7",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"opus 4.7\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-opus-4-8",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 4.8",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"opus 4.8\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-opus-5",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 5",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"opus 5\" (not 5.5, not fast).",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-opus-5-fast",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 5 Fast",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"opus 5 fast\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-opus-5-5",
+      "provider": "anthropic",
+      "displayName": "Claude Opus 5.5",
+      "primaryHarness": "claudecode",
+      "aliases": ["opus"],
+      "flagShortcut": true,
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Default Claude model: plain \"opus\", \"opus 5.5\", or \"claude\" / \"using claude:\" with no other Claude model named.",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-sonnet-4",
+      "provider": "anthropic",
+      "displayName": "Claude Sonnet 4",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": []
+    },
+    {
+      "id": "claude-sonnet-4-0",
+      "provider": "anthropic",
+      "displayName": "Claude Sonnet 4.0",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": []
+    },
+    {
+      "id": "claude-sonnet-4-5",
+      "provider": "anthropic",
+      "displayName": "Claude Sonnet 4.5",
+      "primaryHarness": "claudecode",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": []
+    },
+    {
+      "id": "claude-sonnet-4-6",
+      "provider": "anthropic",
+      "displayName": "Claude Sonnet 4.6",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"sonnet 4.6\".",
+      "reasoningEfforts": ["low", "medium", "high", "max"]
+    },
+    {
+      "id": "claude-sonnet-5",
+      "provider": "anthropic",
+      "displayName": "Claude Sonnet 5",
+      "primaryHarness": "claudecode",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"sonnet 5\" (not 5.5).",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "displayName": "Claude Sonnet 5.5",
+      "primaryHarness": "claudecode",
+      "aliases": ["sonnet"],
+      "flagShortcut": true,
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Sonnet: plain \"sonnet\" or \"sonnet 5.5\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "deep",
+      "provider": "amp",
+      "displayName": "Amp Deep",
+      "primaryHarness": "amp",
+      "piSupported": false,
+      "strategyChoice": true,
+      "classifierDescription": "Amp deep model. Only when the user asks for \"the deep model\" or \"deep mode\"; naming Amp alone does not select it.",
+      "reasoningEfforts": []
+    },
+    {
+      "id": "fast",
+      "provider": "amp",
+      "displayName": "Amp Fast",
+      "primaryHarness": "amp",
+      "piSupported": false,
+      "strategyChoice": true,
+      "classifierDescription": "Amp fast model. Only when the user asks for \"the fast model\" or \"fast mode\"; naming Amp alone does not select it.",
+      "reasoningEfforts": []
+    },
+    {
+      "id": "gpt-5.2",
+      "provider": "openai",
+      "displayName": "GPT 5.2",
+      "primaryHarness": "codex",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.2-codex",
+      "provider": "openai",
+      "displayName": "GPT 5.2 Codex",
+      "primaryHarness": "codex",
+      "piSupported": false,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.4",
+      "provider": "openai",
+      "displayName": "GPT 5.4",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.4\", \"gpt 5.4\", or \"codex 5.4\" with no suffix.",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.4-mini",
+      "provider": "openai",
+      "displayName": "GPT 5.4 Mini",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.4 mini\".",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.4-nano",
+      "provider": "openai",
+      "displayName": "GPT 5.4 Nano",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.4 nano\".",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.4-pro",
+      "provider": "openai",
+      "displayName": "GPT 5.4 Pro",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.4 pro\".",
+      "reasoningEfforts": ["medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.5",
+      "provider": "openai",
+      "displayName": "GPT 5.5",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.5\", \"gpt 5.5\", or \"codex 5.5\" with no suffix.",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.5-pro",
+      "provider": "openai",
+      "displayName": "GPT 5.5 Pro",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.5 pro\".",
+      "reasoningEfforts": ["medium", "high", "xhigh"]
+    },
+    {
+      "id": "gpt-5.6-luna",
+      "provider": "openai",
+      "displayName": "Luna 5.6",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.6 luna\".",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "gpt-5.6-sol",
+      "provider": "openai",
+      "displayName": "Sol 5.6",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.6 sol\".",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "gpt-5.6-terra",
+      "provider": "openai",
+      "displayName": "Terra 5.6",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"5.6 terra\".",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "gpt-6-astra",
+      "provider": "openai",
+      "displayName": "Astra 6",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"6 astra\" (not 6.2).",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "gpt-6-sol",
+      "provider": "openai",
+      "displayName": "Sol 6",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"6 sol\" (not 6.1 or 6.2).",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "gpt-6.1-sol",
+      "provider": "openai",
+      "displayName": "Sol 6.1",
+      "primaryHarness": "codex",
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Only when the user says \"6.1 sol\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "provider": "openai",
+      "displayName": "GPT-6.1 Terra",
+      "primaryHarness": "codex",
+      "aliases": ["terra"],
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Terra: plain \"terra\" or \"6.1 terra\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "provider": "openai",
+      "displayName": "GPT-6.2 Astra",
+      "primaryHarness": "codex",
+      "aliases": ["astra"],
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Astra: plain \"astra\" or \"6.2 astra\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "provider": "openai",
+      "displayName": "GPT-6.2 Sol",
+      "primaryHarness": "codex",
+      "aliases": ["sol"],
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Sol: plain \"sol\", \"the sol model\", or \"6.2 sol\".",
+      "reasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"]
+    },
+    {
+      "id": "gpt-6-luna",
+      "provider": "openai",
+      "displayName": "GPT-6 Luna",
+      "primaryHarness": "codex",
+      "aliases": ["luna"],
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": true,
+      "classifierDescription": "Luna: plain \"luna\" or \"6 luna\".",
+      "reasoningEfforts": ["none", "low", "medium", "high", "xhigh", "max"]
+    },
+    {
+      "id": "gemini-2.5-flash",
+      "provider": "google",
+      "displayName": "Gemini 2.5 Flash",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-2.5-flash-lite",
+      "provider": "google",
+      "displayName": "Gemini 2.5 Flash Lite",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-2.5-pro",
+      "provider": "google",
+      "displayName": "Gemini 2.5 Pro",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3-flash-preview",
+      "provider": "google",
+      "displayName": "Gemini 3 Flash Preview",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.1-flash-lite",
+      "provider": "google",
+      "displayName": "Gemini 3.1 Flash Lite",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.1-flash-lite-preview",
+      "provider": "google",
+      "displayName": "Gemini 3.1 Flash Lite Preview",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.1-pro-preview",
+      "provider": "google",
+      "displayName": "Gemini 3.1 Pro Preview",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.1-pro-preview-customtools",
+      "provider": "google",
+      "displayName": "Gemini 3.1 Pro Preview Customtools",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.5-flash",
+      "provider": "google",
+      "displayName": "Gemini 3.5 Flash",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.5-flash-lite",
+      "provider": "google",
+      "displayName": "Gemini 3.5 Flash Lite",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.6-flash",
+      "provider": "google",
+      "displayName": "Gemini 3.6 Flash",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.7-flash",
+      "provider": "google",
+      "displayName": "Gemini 3.7 Flash",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-3.8-flash",
+      "provider": "google",
+      "displayName": "Gemini 3.8 Flash",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-4-argon",
+      "provider": "google",
+      "displayName": "Gemini 4 Argon",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-4-carbon",
+      "provider": "google",
+      "displayName": "Gemini 4 Carbon",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"],
+      "piExternal": {
+        "api": "google-generative-ai",
+        "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+        "input": ["text", "image"],
+        "contextWindow": 1048576,
+        "maxTokens": 32768
+      }
+    },
+    {
+      "id": "gemini-4-hydrogen",
+      "provider": "google",
+      "displayName": "Gemini 4 Hydrogen",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"],
+      "piExternal": {
+        "api": "google-generative-ai",
+        "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+        "input": ["text", "image"],
+        "contextWindow": 1048576,
+        "maxTokens": 65536
+      }
+    },
+    {
+      "id": "gemini-4-neon",
+      "provider": "google",
+      "displayName": "Gemini 4 Neon",
+      "primaryHarness": "pi",
+      "aliases": ["neon"],
+      "botRecommended": true,
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"],
+      "piExternal": {
+        "api": "google-generative-ai",
+        "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+        "input": ["text", "image"],
+        "contextWindow": 1048576,
+        "maxTokens": 65536
+      }
+    },
+    {
+      "id": "gemini-flash-latest",
+      "provider": "google",
+      "displayName": "Gemini Flash Latest",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-flash-lite-latest",
+      "provider": "google",
+      "displayName": "Gemini Flash Lite Latest",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    },
+    {
+      "id": "gemini-pro-latest",
+      "provider": "google",
+      "displayName": "Gemini Pro Latest",
+      "primaryHarness": "pi",
+      "piSupported": true,
+      "strategyChoice": false,
+      "reasoningEfforts": ["low", "medium", "high"]
+    }
+  ]
+}
