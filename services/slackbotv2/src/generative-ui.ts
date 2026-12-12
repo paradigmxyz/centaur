@@ -258,7 +258,7 @@ export function parseGenerativeUiSpec(block: string): Spec {
     try {
       parsed = JSON.parse(trimmed)
     } catch (error) {
-      throw new GenerativeUiSpecError('malformed_json', [errorText(error)])
+      throw new GenerativeUiSpecError('malformed_json', [withJsonErrorPosition(errorText(error), trimmed)])
     }
     if (looksLikePatch(parsed)) return compilePatches([parsed as Record<string, unknown>])
     return asSpec(parsed)
@@ -269,7 +269,9 @@ export function parseGenerativeUiSpec(block: string): Spec {
     try {
       parsed = JSON.parse(line)
     } catch (error) {
-      throw new GenerativeUiSpecError('malformed_json', [`line ${index + 1}: ${errorText(error)}`])
+      throw new GenerativeUiSpecError('malformed_json', [
+        `line ${index + 1}: ${withJsonErrorPosition(errorText(error), line)}`
+      ])
     }
     if (!looksLikePatch(parsed)) {
       throw new GenerativeUiSpecError('malformed_json', [
@@ -446,3 +448,144 @@ function isFenceLinePrefix(text: string): boolean {
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
+
+/**
+ * Appends where JSON.parse failed in `text`. Bun's parse errors carry no
+ * position, so the text is re-scanned to find the first offending character.
+ * Only the position and that one character are reported, never the content
+ * around it.
+ */
+export function withJsonErrorPosition(message: string, text: string): string {
+  const offset = jsonErrorOffset(text)
+  if (offset === undefined) return message
+  const before = text.slice(0, offset)
+  const line = before.split('\n').length
+  const column = offset - before.lastIndexOf('\n')
+  const found = offset < text.length ? `unexpected ${JSON.stringify(text[offset])}` : 'unexpected end of input'
+  return `${message} at line ${line}, column ${column} (offset ${offset}): ${found}`
+}
+
+/** Offset of the first JSON syntax error in `text`, or undefined when it parses. */
+export function jsonErrorOffset(text: string): number | undefined {
+  let pos = 0
+  class Failure {
+    constructor(readonly offset: number) {}
+  }
+  const fail = (at = pos): never => {
+    throw new Failure(at)
+  }
+  const skipSpace = () => {
+    while (pos < text.length && ' \t\n\r'.includes(text[pos]!)) pos++
+  }
+  const expect = (char: string) => {
+    if (text[pos] !== char) fail()
+    pos++
+  }
+  const literal = (word: string) => {
+    for (const char of word) expect(char)
+  }
+  const string = () => {
+    expect('"')
+    while (true) {
+      if (pos >= text.length) fail()
+      const char = text[pos]!
+      if (char === '"') {
+        pos++
+        return
+      }
+      if (char.charCodeAt(0) < 0x20) fail()
+      if (char === '\\') {
+        pos++
+        const escape = text[pos]
+        if (escape === 'u') {
+          pos++
+          for (let index = 0; index < 4; index++) {
+            if (!/[0-9a-fA-F]/.test(text[pos] ?? '')) fail()
+            pos++
+          }
+          continue
+        }
+        if (escape === undefined || !'"\\/bfnrt'.includes(escape)) fail()
+      }
+      pos++
+    }
+  }
+  const digits = () => {
+    if (!/[0-9]/.test(text[pos] ?? '')) fail()
+    while (/[0-9]/.test(text[pos] ?? '')) pos++
+  }
+  const number = () => {
+    if (text[pos] === '-') pos++
+    if (text[pos] === '0') pos++
+    else digits()
+    if (text[pos] === '.') {
+      pos++
+      digits()
+    }
+    if (text[pos] === 'e' || text[pos] === 'E') {
+      pos++
+      if (text[pos] === '+' || text[pos] === '-') pos++
+      digits()
+    }
+  }
+  const value = (): void => {
+    skipSpace()
+    const char = text[pos]
+    if (char === '{') {
+      pos++
+      skipSpace()
+      if (text[pos] === '}') {
+        pos++
+        return
+      }
+      while (true) {
+        skipSpace()
+        string()
+        skipSpace()
+        expect(':')
+        value()
+        skipSpace()
+        if (text[pos] === ',') {
+          pos++
+          continue
+        }
+        expect('}')
+        return
+      }
+    }
+    if (char === '[') {
+      pos++
+      skipSpace()
+      if (text[pos] === ']') {
+        pos++
+        return
+      }
+      while (true) {
+        value()
+        skipSpace()
+        if (text[pos] === ',') {
+          pos++
+          continue
+        }
+        expect(']')
+        return
+      }
+    }
+    if (char === '"') return string()
+    if (char === 't') return literal('true')
+    if (char === 'f') return literal('false')
+    if (char === 'n') return literal('null')
+    if (char === '-' || /[0-9]/.test(char ?? '')) return number()
+    fail()
+  }
+  try {
+    value()
+    skipSpace()
+    if (pos < text.length) fail()
+    return undefined
+  } catch (error) {
+    if (error instanceof Failure) return error.offset
+    throw error
+  }
+}
+
