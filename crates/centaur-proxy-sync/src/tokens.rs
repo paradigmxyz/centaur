@@ -7,7 +7,7 @@
 //! overlapping injection and no reliance on rule order.
 //!
 //! The token carries the principal's sandbox capability flags, its Slack
-//! channel lists, the four sandbox API capabilities, and `console.delegate`
+//! channel lists, a Slack DM principal's own Slack user ID, the four sandbox API capabilities, and `console.delegate`
 //! when the principal is a Slack DM in the bot's home workspace linked to an
 //! active Console admin. api-rs still re-checks the proxy -> principal binding
 //! and the delegated-admin rule on every request.
@@ -74,6 +74,10 @@ struct SlackChannels {
     upload_channels: Vec<String>,
     download_channels: Vec<String>,
     history_channels: Vec<String>,
+    /// The Slack user a DM principal acts for. api-rs posts for that person
+    /// only in channels they are a member of; channel principals have none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
 }
 
 /// The binding-specific identity fields of one sandbox token.
@@ -205,6 +209,7 @@ async fn sandbox_secret(
             upload_channels: channels.upload,
             download_channels: channels.download,
             history_channels: channels.history,
+            user_id: slack_requester_id(proxy),
         },
         console_delegate: proxy.console_delegate(),
     };
@@ -214,6 +219,16 @@ async fn sandbox_secret(
         "inject": { "header": "Authorization", "formatter": "Bearer {{ .Value }}" },
         "rules": host_rules(&state.api_hosts),
     })))
+}
+
+/// The Slack user ID of a person's DM principal. A channel principal speaks
+/// for everyone in its channel, so it carries none.
+fn slack_requester_id(proxy: &ProxyRecord) -> Option<String> {
+    (proxy.principal_field("kind").as_str() == Some("slack_dm"))
+        .then(|| proxy.principal_field("slack_user_id").as_str())
+        .flatten()
+        .filter(|user_id| !user_id.is_empty())
+        .map(str::to_owned)
 }
 
 /// Host-only rules: the sandbox token is the default credential for every
@@ -241,8 +256,49 @@ mod tests {
 
     use super::{
         CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES, host_rules,
-        window_start,
+        slack_requester_id, window_start,
     };
+    use crate::models::ProxyRecord;
+
+    fn proxy(principal: serde_json::Value) -> ProxyRecord {
+        ProxyRecord {
+            id: 1,
+            name: "sandbox-1".to_owned(),
+            labels: json!({}),
+            principal_id: Some(2),
+            requester_principal_id: None,
+            principal_assigned_at: None,
+            requester_principal_assigned_at: None,
+            principal_cache_version: None,
+            principal: Some(principal),
+            console_user_email: None,
+            console_user_id: None,
+            console_user_admin: false,
+            console_user_status: None,
+            slack_bot_home_team: true,
+            slack_history_channel_ids: json!([]),
+            has_owner_only_grant: false,
+        }
+    }
+
+    #[test]
+    fn only_a_dm_principal_carries_its_slack_user_id() {
+        assert_eq!(
+            slack_requester_id(&proxy(
+                json!({"kind": "slack_dm", "slack_user_id": "U123456789"})
+            ))
+            .as_deref(),
+            Some("U123456789")
+        );
+        for principal in [
+            json!({"kind": "slack_channel", "slack_user_id": "U123456789"}),
+            json!({"kind": "slack_dm", "slack_user_id": ""}),
+            json!({"kind": "slack_dm", "slack_user_id": null}),
+            json!({"kind": "bot"}),
+        ] {
+            assert_eq!(slack_requester_id(&proxy(principal)), None);
+        }
+    }
 
     #[test]
     fn windowed_tokens_are_stable_within_a_window() {

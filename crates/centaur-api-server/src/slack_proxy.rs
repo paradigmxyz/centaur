@@ -1,6 +1,6 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::OnceLock,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Mutex, OnceLock, PoisonError},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ApiError,
-    console::sandbox::{SandboxJwtConfig, bearer_token, verify_sandbox_token},
+    console::sandbox::{SandboxClaims, SandboxJwtConfig, bearer_token, verify_sandbox_token},
     routes::{AppState, non_empty_env, positive_env_u64},
 };
 
@@ -37,6 +37,17 @@ const SLACK_CHANNEL_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const SLACK_CHANNEL_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(60);
 const SLACK_RATE_LIMIT_MAX_RETRIES: u32 = 2;
 const SLACK_RATE_LIMIT_MAX_DELAY: Duration = Duration::from_secs(60);
+// Slack truncates message text past 40,000 characters; the rest is room for
+// the attribution line.
+const SLACK_MESSAGE_MAX_CHARS: usize = 39_900;
+const SLACK_MEMBERS_PAGE_LIMIT: u16 = 1000;
+const SLACK_POST_RATE_LIMIT: usize = 20;
+const SLACK_POST_RATE_WINDOW: Duration = Duration::from_secs(10 * 60);
+const REQUESTER_NOT_MEMBER: &str = "the requester is not a member of this Slack channel";
+const BOT_NOT_MEMBER: &str = "the bot is not a member of this Slack channel";
+const EXTERNAL_CHANNEL: &str =
+    "this Slack channel is shared with another organization and needs an explicit channel grant";
+const DIRECT_MESSAGE: &str = "a Slack DM or group DM needs an explicit channel grant";
 const SLACK_FILE_SHARE_PROPAGATION_WINDOW: Duration = Duration::from_secs(10);
 const SLACK_FILE_SHARE_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_millis(250),
@@ -58,6 +69,7 @@ fn http_client() -> &'static reqwest::Client {
 
 pub(crate) fn slack_proxy_router() -> Router<AppState> {
     Router::new()
+        .route("/api/slack/messages", post(post_slack_message))
         .route("/api/slack/files", get(get_slack_files))
         .route(
             "/api/slack/files/upload",
@@ -113,6 +125,17 @@ struct SlackFileUploadQuery {
     alt_txt: Option<String>,
     #[serde(default)]
     snippet_type: Option<String>,
+}
+
+/// The requester comes only from the sandbox token, so a body that names one
+/// is refused rather than ignored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlackMessageRequest {
+    channel_id: String,
+    text: String,
+    #[serde(default)]
+    thread_ts: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,12 +202,18 @@ struct SlackUsersQuery {
     cursor: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SlackFileProxyClaims {
     slack: SlackProxyClaims,
+    /// The principal (`sub`) the sandbox token was minted for.
+    #[serde(skip)]
+    principal: String,
+    /// The Slack user a DM principal acts for; `None` for a channel principal.
+    #[serde(skip)]
+    requester_user_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct SlackProxyClaims {
     #[serde(default)]
     upload_channels: Vec<String>,
@@ -192,6 +221,14 @@ struct SlackProxyClaims {
     download_channels: Vec<String>,
     #[serde(default)]
     history_channels: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SlackMessageResponse {
+    ok: bool,
+    channel_id: String,
+    ts: String,
+    thread_ts: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -321,6 +358,10 @@ struct SlackChannel {
     is_mpim: bool,
     #[serde(default)]
     is_member: bool,
+    #[serde(default)]
+    is_ext_shared: bool,
+    #[serde(default)]
+    is_pending_ext_shared: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -365,14 +406,9 @@ async fn upload_slack_file(
     let content_length = content_length(&headers)?;
     ensure_upload_size(content_length, config.max_upload_bytes)?;
     let client = http_client();
-    ensure_slack_channel_allowed(
-        &claims,
-        client,
-        config,
-        &query.channel_id,
-        SlackChannelPermission::Upload,
-    )
-    .await?;
+    let attribution = authorize_slack_post(&claims, client, config, &query.channel_id).await?;
+    let initial_comment =
+        with_attribution(query.initial_comment.as_deref(), attribution.as_deref());
     let upload_ticket = get_upload_url(
         client,
         config,
@@ -397,9 +433,18 @@ async fn upload_slack_file(
         &query.channel_id,
         query.thread_ts.as_deref(),
         query.title.as_deref().unwrap_or(&query.filename),
-        query.initial_comment.as_deref(),
+        initial_comment.as_deref(),
     )
     .await?;
+    tracing::info!(
+        principal = %claims.principal,
+        channel_id = %query.channel_id,
+        thread_ts = ?query.thread_ts,
+        file_id = %upload_ticket.file_id,
+        comment_chars = initial_comment.as_deref().map_or(0, |text| text.chars().count()),
+        membership_grant = attribution.is_some(),
+        "Slack file posted for a sandbox"
+    );
 
     Ok(Json(SlackFileUploadResponse {
         ok: true,
@@ -408,6 +453,225 @@ async fn upload_slack_file(
         thread_ts: query.thread_ts,
         file,
     }))
+}
+
+async fn post_slack_message(
+    headers: HeaderMap,
+    Json(request): Json<SlackMessageRequest>,
+) -> Result<Json<SlackMessageResponse>, ApiError> {
+    let claims = authorize_slack_file_proxy(&headers)?;
+    validate_slack_channel_id(&request.channel_id)?;
+    if let Some(thread_ts) = request.thread_ts.as_deref() {
+        validate_slack_thread_ts(thread_ts)?;
+    }
+    if request.text.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "message text must not be empty".to_owned(),
+        ));
+    }
+    if request.text.chars().count() > SLACK_MESSAGE_MAX_CHARS {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "message text exceeds {SLACK_MESSAGE_MAX_CHARS} characters"
+        )));
+    }
+    let config = slack_proxy_config()?;
+    let client = http_client();
+    let attribution = authorize_slack_post(&claims, client, config, &request.channel_id).await?;
+    let text = with_attribution(Some(&request.text), attribution.as_deref()).unwrap_or_default();
+    let ts = slack_post_message(
+        client,
+        config,
+        &request.channel_id,
+        &text,
+        request.thread_ts.as_deref(),
+    )
+    .await?;
+    tracing::info!(
+        principal = %claims.principal,
+        channel_id = %request.channel_id,
+        thread_ts = ?request.thread_ts,
+        ts = %ts,
+        message_chars = text.chars().count(),
+        membership_grant = attribution.is_some(),
+        "Slack message posted for a sandbox"
+    );
+
+    Ok(Json(SlackMessageResponse {
+        ok: true,
+        channel_id: request.channel_id,
+        ts,
+        thread_ts: request.thread_ts,
+    }))
+}
+
+async fn slack_post_message(
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    channel_id: &str,
+    text: &str,
+    thread_ts: Option<&str>,
+) -> Result<String, ApiError> {
+    let mut form = vec![
+        ("channel", channel_id.to_owned()),
+        ("text", text.to_owned()),
+    ];
+    if let Some(thread_ts) = thread_ts {
+        form.push(("thread_ts", thread_ts.to_owned()));
+    }
+    let value = slack_api_post_form(client, config, "chat.postMessage", &form).await?;
+    required_slack_string(&value, "ts")
+}
+
+/// Authorizes a text or file post and returns the attribution line a post
+/// carries when it is allowed only because the requester is in the channel.
+///
+/// An `upload_channels` grant needs nothing else. A Slack DM principal may
+/// also post where it and the bot are both members; channel visibility does
+/// not matter. A channel principal keeps the Upload rule.
+async fn authorize_slack_post(
+    claims: &SlackFileProxyClaims,
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    channel_id: &str,
+) -> Result<Option<String>, ApiError> {
+    if claims
+        .slack
+        .upload_channels
+        .iter()
+        .any(|allowed| allowed == channel_id)
+    {
+        return Ok(None);
+    }
+    let Some(requester) = claims.requester_user_id.as_deref() else {
+        ensure_slack_channel_allowed(
+            claims,
+            client,
+            config,
+            channel_id,
+            SlackChannelPermission::Upload,
+        )
+        .await?;
+        return Ok(None);
+    };
+    ensure_slack_post_members(client, config, channel_id, requester).await?;
+    take_slack_post_slot(&claims.principal, Instant::now())?;
+    Ok(Some(format!("Shared by <@{requester}>")))
+}
+
+/// Reads the channel live, not from the channel cache: a person who left a
+/// channel stops being able to post there at once.
+async fn ensure_slack_post_members(
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    channel_id: &str,
+    requester: &str,
+) -> Result<(), ApiError> {
+    let form = slack_channel_info_form(channel_id);
+    let value = match slack_api_call(client, config, "conversations.info", &form).await? {
+        Ok(value) => value,
+        // Slack hides a private channel from a bot that is not in it.
+        Err(error) if error == "channel_not_found" => {
+            return Err(ApiError::Forbidden(BOT_NOT_MEMBER.to_owned()));
+        }
+        Err(error) => return Err(slack_method_error("conversations.info", &error)),
+    };
+    let channel = parse_slack_channel_info(value)?;
+    let denial = if channel.is_im || channel.is_mpim {
+        Some(DIRECT_MESSAGE)
+    } else if channel.is_ext_shared || channel.is_pending_ext_shared {
+        Some(EXTERNAL_CHANNEL)
+    } else if !channel.is_member {
+        Some(BOT_NOT_MEMBER)
+    } else if !slack_channel_has_member(client, config, channel_id, requester).await? {
+        Some(REQUESTER_NOT_MEMBER)
+    } else {
+        None
+    };
+    denial.map_or(Ok(()), |reason| Err(ApiError::Forbidden(reason.to_owned())))
+}
+
+async fn slack_channel_has_member(
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    channel_id: &str,
+    user_id: &str,
+) -> Result<bool, ApiError> {
+    let mut query = SlackChannelMembersQuery {
+        limit: Some(SLACK_MEMBERS_PAGE_LIMIT),
+        cursor: None,
+    };
+    let mut seen_cursors = BTreeSet::new();
+    loop {
+        let value = slack_channel_members(client, config, channel_id, &query).await?;
+        if value
+            .get("members")
+            .and_then(Value::as_array)
+            .is_some_and(|members| members.iter().any(|id| id.as_str() == Some(user_id)))
+        {
+            return Ok(true);
+        }
+        let next_cursor = value
+            .pointer("/response_metadata/next_cursor")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if next_cursor.is_empty() {
+            return Ok(false);
+        }
+        if !seen_cursors.insert(next_cursor.to_owned()) {
+            return Err(ApiError::Internal(
+                "Slack conversations.members repeated a pagination cursor".to_owned(),
+            ));
+        }
+        query.cursor = Some(next_cursor.to_owned());
+    }
+}
+
+type SlackPostHistory = Mutex<BTreeMap<String, VecDeque<Instant>>>;
+
+fn slack_post_history() -> &'static SlackPostHistory {
+    static HISTORY: OnceLock<SlackPostHistory> = OnceLock::new();
+    HISTORY.get_or_init(Default::default)
+}
+
+/// Counts a membership-granted post against its principal's sliding window.
+// shortcut: the window is per api-rs replica, so N replicas allow N times the
+// limit; move it to Postgres if posts must be capped across replicas.
+fn take_slack_post_slot(principal: &str, now: Instant) -> Result<(), ApiError> {
+    let mut history = slack_post_history()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    history.retain(|_, posts| {
+        while posts
+            .front()
+            .is_some_and(|posted| now.saturating_duration_since(*posted) >= SLACK_POST_RATE_WINDOW)
+        {
+            posts.pop_front();
+        }
+        !posts.is_empty()
+    });
+    let posts = history.entry(principal.to_owned()).or_default();
+    if let Some(oldest) = posts
+        .front()
+        .filter(|_| posts.len() >= SLACK_POST_RATE_LIMIT)
+    {
+        let retry_after =
+            SLACK_POST_RATE_WINDOW.saturating_sub(now.saturating_duration_since(*oldest));
+        return Err(ApiError::TooManyRequests(format!(
+            "too many Slack posts from this sandbox; retry in {} s",
+            retry_after.as_secs().max(1)
+        )));
+    }
+    posts.push_back(now);
+    Ok(())
+}
+
+fn with_attribution(text: Option<&str>, attribution: Option<&str>) -> Option<String> {
+    let text = text.filter(|text| !text.trim().is_empty());
+    match (text, attribution) {
+        (Some(text), Some(attribution)) => Some(format!("{text}\n\n_{attribution}_")),
+        (None, Some(attribution)) => Some(format!("_{attribution}_")),
+        (text, None) => text.map(str::to_owned),
+    }
 }
 
 async fn download_slack_file(
@@ -1341,6 +1605,10 @@ async fn fetch_slack_channel_info(
         &slack_channel_info_form(channel_id),
     )
     .await?;
+    parse_slack_channel_info(value)
+}
+
+fn parse_slack_channel_info(value: Value) -> Result<SlackChannel, ApiError> {
     serde_json::from_value::<SlackChannelInfoResponse>(value)
         .map(|response| response.channel)
         .map_err(|error| {
@@ -1767,13 +2035,23 @@ fn authorize_slack_file_proxy(headers: &HeaderMap) -> Result<SlackFileProxyClaim
     })?;
     let claims = verify_sandbox_token(token, &config)
         .ok_or_else(|| ApiError::Unauthorized("invalid JWT".to_owned()))?;
-    Ok(SlackFileProxyClaims {
+    Ok(slack_proxy_claims(claims))
+}
+
+/// The requester is read only from the verified token, never from the request.
+fn slack_proxy_claims(claims: SandboxClaims) -> SlackFileProxyClaims {
+    SlackFileProxyClaims {
+        requester_user_id: claims
+            .slack
+            .user_id
+            .filter(|user_id| validate_slack_user_id(user_id).is_ok()),
         slack: SlackProxyClaims {
             upload_channels: claims.slack.upload_channels,
             download_channels: claims.slack.download_channels,
             history_channels: claims.slack.history_channels,
         },
-    })
+        principal: claims.sub,
+    }
 }
 
 enum SlackChannelPermission {
@@ -2201,6 +2479,7 @@ mod tests {
                 download_channels: vec![],
                 history_channels: vec![],
             },
+            ..Default::default()
         }
     }
 
@@ -2258,6 +2537,7 @@ mod tests {
                 download_channels: vec!["G123456789".to_owned(), "C123456789".to_owned()],
                 history_channels: vec!["D123456789".to_owned(), "G123456789".to_owned()],
             },
+            ..Default::default()
         };
 
         assert_eq!(
@@ -2278,6 +2558,7 @@ mod tests {
                 download_channels: vec![],
                 history_channels: vec!["C123456789".to_owned()],
             },
+            ..Default::default()
         };
         let channel = test_channel(json!({
             "id": "C123456789",
@@ -2404,6 +2685,7 @@ mod tests {
                 download_channels: vec![],
                 history_channels: vec![],
             },
+            ..Default::default()
         };
 
         for permission in [
@@ -3107,6 +3389,7 @@ mod tests {
                 download_channels: vec![CHANNEL.to_owned()],
                 history_channels: history.iter().map(|id| (*id).to_owned()).collect(),
             },
+            ..Default::default()
         };
         let permalink = |claims: SlackFileProxyClaims| {
             let config = &config;
@@ -3735,5 +4018,293 @@ mod tests {
             matches!(replies, ApiError::BadRequest(message) if message == "Slack conversations.replies failed: thread_not_found")
         );
         server.abort();
+    }
+    const REQUESTER: &str = "U0REQ00001";
+    const PRIVATE: &str = "C0PRIV0001";
+    const PUBLIC: &str = "C0PUBL0001";
+    const NO_BOT: &str = "C0NOBT0001";
+    const HIDDEN: &str = "C0HIDE0001";
+    const CONNECT: &str = "C0CONN0001";
+    const DM: &str = "D0DIRE0001";
+
+    type Recorded = Arc<std::sync::Mutex<Vec<(String, HashMap<String, String>)>>>;
+
+    /// A Slack API whose channels cover each membership case. The private
+    /// channel pages its members so the requester is only on the second page.
+    async fn membership_slack_api() -> (SlackFileProxyConfig, tokio::task::JoinHandle<()>, Recorded)
+    {
+        let recorded: Recorded = Arc::default();
+        let record = |method: &'static str, recorded: Recorded, reply: Value| {
+            axum::routing::post(
+                move |axum::Form(form): axum::Form<HashMap<String, String>>| {
+                    recorded.lock().unwrap().push((method.to_owned(), form));
+                    let reply = reply.clone();
+                    async move { axum::Json(reply) }
+                },
+            )
+        };
+        let app = axum::Router::new()
+            .route(
+                "/conversations.info",
+                axum::routing::post(
+                    |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                        let id = form["channel"].clone();
+                        let channel = match id.as_str() {
+                            PRIVATE => json!({"is_private": true, "is_member": true}),
+                            PUBLIC | "C0CHPB0001" => json!({"is_private": false, "is_member": true}),
+                            NO_BOT => json!({"is_private": false, "is_member": false}),
+                            CONNECT => json!({"is_private": false, "is_member": true, "is_ext_shared": true}),
+                            DM => json!({"is_private": true, "is_im": true, "is_member": true}),
+                            "C0CHPV0001" => json!({"is_private": true, "is_member": true}),
+                            _ => return axum::Json(json!({"ok": false, "error": "channel_not_found"})),
+                        };
+                        let mut channel = channel;
+                        channel["id"] = json!(id);
+                        axum::Json(json!({"ok": true, "channel": channel}))
+                    },
+                ),
+            )
+            .route(
+                "/conversations.members",
+                axum::routing::post(
+                    |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                        assert_eq!(form["limit"], "1000");
+                        let page = match (form["channel"].as_str(), form.get("cursor").map(String::as_str)) {
+                            (PRIVATE, None) => json!({"members": ["U0OTHER001"], "response_metadata": {"next_cursor": "page-2"}}),
+                            (PRIVATE, Some("page-2")) => json!({"members": [REQUESTER]}),
+                            (CONNECT, _) => json!({"members": [REQUESTER]}),
+                            _ => json!({"members": ["U0OTHER001"]}),
+                        };
+                        let mut page = page;
+                        page["ok"] = json!(true);
+                        axum::Json(page)
+                    },
+                ),
+            )
+            .route(
+                "/chat.postMessage",
+                record("chat.postMessage", recorded.clone(), json!({"ok": true, "ts": "1700000000.000200"})),
+            )
+            .route(
+                "/files.completeUploadExternal",
+                record("files.completeUploadExternal", recorded.clone(), json!({"ok": true, "files": [{"id": "F0FILE0001"}]})),
+            );
+        let (config, server) = spawn_slack_api(app).await;
+        (config, server, recorded)
+    }
+
+    fn requester_claims(principal: &str, requester: &str) -> SlackFileProxyClaims {
+        SlackFileProxyClaims {
+            principal: principal.to_owned(),
+            requester_user_id: Some(requester.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    fn forbidden_reason(error: ApiError) -> String {
+        match error {
+            ApiError::Forbidden(reason) => reason,
+            other => panic!("expected a 403, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_posts_text_and_files_where_the_bot_is_with_attribution() {
+        let (config, server, recorded) = membership_slack_api().await;
+        let claims = requester_claims("prn_member_post", REQUESTER);
+
+        let attribution = authorize_slack_post(&claims, http_client(), &config, PRIVATE)
+            .await
+            .unwrap();
+        assert_eq!(attribution.as_deref(), Some("Shared by <@U0REQ00001>"));
+
+        let text = with_attribution(Some("Stock is in."), attribution.as_deref()).unwrap();
+        let ts = slack_post_message(
+            http_client(),
+            &config,
+            PRIVATE,
+            &text,
+            Some("1700000000.000100"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ts, "1700000000.000200");
+
+        let comment = with_attribution(Some("Q3 figures"), attribution.as_deref());
+        complete_upload(
+            http_client(),
+            &config,
+            "F0FILE0001",
+            PRIVATE,
+            None,
+            "q3.xlsx",
+            comment.as_deref(),
+        )
+        .await
+        .unwrap();
+
+        let recorded = recorded.lock().unwrap();
+        let (_, message) = &recorded[0];
+        assert_eq!(message["channel"], PRIVATE);
+        assert_eq!(message["text"], "Stock is in.\n\n_Shared by <@U0REQ00001>_");
+        assert_eq!(message["thread_ts"], "1700000000.000100");
+        let (_, upload) = &recorded[1];
+        assert_eq!(
+            upload["initial_comment"],
+            "Q3 figures\n\n_Shared by <@U0REQ00001>_"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_membership_denial_names_who_must_join() {
+        let (config, server, recorded) = membership_slack_api().await;
+        let post = |channel: &'static str, requester: &'static str| {
+            let config = &config;
+            async move {
+                let claims = requester_claims("prn_member_denials", requester);
+                authorize_slack_post(&claims, http_client(), config, channel).await
+            }
+        };
+
+        for (channel, requester, reason) in [
+            (PRIVATE, "U0STRANGER", REQUESTER_NOT_MEMBER),
+            // Membership is the rule, not visibility.
+            (PUBLIC, REQUESTER, REQUESTER_NOT_MEMBER),
+            (NO_BOT, REQUESTER, BOT_NOT_MEMBER),
+            // Slack hides a private channel from a bot outside it; nothing joins.
+            (HIDDEN, REQUESTER, BOT_NOT_MEMBER),
+            (CONNECT, REQUESTER, EXTERNAL_CHANNEL),
+            (DM, REQUESTER, DIRECT_MESSAGE),
+        ] {
+            let error = post(channel, requester).await.unwrap_err();
+            assert_eq!(forbidden_reason(error), reason, "{channel}");
+        }
+        assert!(
+            recorded.lock().unwrap().is_empty(),
+            "a denied post reached Slack"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_upload_channel_claim_still_grants_without_membership() {
+        // No Slack API: a claim decides before any channel read.
+        let config = SlackFileProxyConfig {
+            api_url: "http://127.0.0.1:9".to_owned(),
+            bot_token: "test-token".to_owned(),
+            max_upload_bytes: 1,
+        };
+        for requester in [Some("U0STRANGER".to_owned()), None] {
+            let claims = SlackFileProxyClaims {
+                slack: SlackProxyClaims {
+                    upload_channels: vec![CONNECT.to_owned()],
+                    ..Default::default()
+                },
+                principal: "prn_claimed".to_owned(),
+                requester_user_id: requester,
+            };
+            let attribution = authorize_slack_post(&claims, http_client(), &config, CONNECT)
+                .await
+                .unwrap();
+            assert_eq!(attribution, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_principal_keeps_the_upload_rule() {
+        let (config, server, _) = membership_slack_api().await;
+        let claims = SlackFileProxyClaims {
+            principal: "prn_channel".to_owned(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            authorize_slack_post(&claims, http_client(), &config, "C0CHPB0001")
+                .await
+                .unwrap(),
+            None
+        );
+        let error = authorize_slack_post(&claims, http_client(), &config, "C0CHPV0001")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            forbidden_reason(error),
+            "JWT is not authorized to upload to this Slack channel"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn the_requester_comes_only_from_the_verified_token() {
+        let verified = |user_id: Value| -> SandboxClaims {
+            serde_json::from_value(json!({
+                "sub": "prn_123",
+                "slack": {"upload_channels": [], "user_id": user_id}
+            }))
+            .unwrap()
+        };
+        let claims = slack_proxy_claims(verified(json!(REQUESTER)));
+        assert_eq!(claims.principal, "prn_123");
+        assert_eq!(claims.requester_user_id.as_deref(), Some(REQUESTER));
+        assert_eq!(
+            slack_proxy_claims(verified(json!("not-a-user"))).requester_user_id,
+            None
+        );
+        assert_eq!(
+            slack_proxy_claims(verified(Value::Null)).requester_user_id,
+            None
+        );
+
+        for spoof in ["user_id", "requester_user_id", "requester"] {
+            let mut body = json!({"channel_id": PRIVATE, "text": "hi"});
+            body[spoof] = json!(REQUESTER);
+            assert!(
+                serde_json::from_value::<SlackMessageRequest>(body).is_err(),
+                "{spoof} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn membership_posts_are_rate_limited_per_principal() {
+        let start = Instant::now();
+        for _ in 0..SLACK_POST_RATE_LIMIT {
+            take_slack_post_slot("prn_rate_a", start).unwrap();
+        }
+        assert!(matches!(
+            take_slack_post_slot("prn_rate_a", start).unwrap_err(),
+            ApiError::TooManyRequests(_)
+        ));
+        take_slack_post_slot("prn_rate_b", start).unwrap();
+        take_slack_post_slot("prn_rate_a", start + SLACK_POST_RATE_WINDOW).unwrap();
+    }
+
+    #[test]
+    fn attribution_follows_the_text_or_stands_alone() {
+        let line = Some("Shared by <@U0REQ00001>");
+        assert_eq!(
+            with_attribution(Some("hi"), line).as_deref(),
+            Some("hi\n\n_Shared by <@U0REQ00001>_")
+        );
+        assert_eq!(
+            with_attribution(Some("  "), line).as_deref(),
+            Some("_Shared by <@U0REQ00001>_")
+        );
+        assert_eq!(with_attribution(Some("hi"), None).as_deref(), Some("hi"));
+        assert_eq!(with_attribution(None, None), None);
+    }
+
+    #[tokio::test]
+    async fn message_route_requires_jwt() {
+        let request = Json(SlackMessageRequest {
+            channel_id: PRIVATE.to_owned(),
+            text: "hi".to_owned(),
+            thread_ts: None,
+        });
+        assert!(matches!(
+            post_slack_message(HeaderMap::new(), request).await,
+            Err(ApiError::Unauthorized(_))
+        ));
     }
 }

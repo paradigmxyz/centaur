@@ -140,6 +140,9 @@ pub(crate) struct SandboxSlackClaims {
     pub(crate) download_channels: Vec<String>,
     #[serde(default)]
     pub(crate) history_channels: Vec<String>,
+    /// The Slack user a DM principal acts for; absent for channel principals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user_id: Option<String>,
 }
 
 fn string_claim<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
