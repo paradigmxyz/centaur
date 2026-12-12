@@ -606,8 +606,7 @@
               "propertyNames": { "pattern": "^[A-Z0-9]+$" },
               "additionalProperties": { "$ref": "#/definitions/slackbotv2ProactivityRules" }
             }
-          },
-          "additionalProperties": false
+          }
         },
         "metrics": {
           "type": "object",
