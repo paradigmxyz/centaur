@@ -1,7 +1,9 @@
 {{- if .Values.slackbotv2.enabled }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $proactivity := .Values.slackbotv2.proactivity -}}
-{{- $proactivityRules := and $proactivity.enabled (or $proactivity.defaultRules $proactivity.channelRules) -}}
+{{- $proactivityPolicy := $proactivity.policy | default "when_mentioned" -}}
+{{- $proactivityEnabled := ne $proactivityPolicy "when_mentioned" -}}
+{{- $proactivityRules := and $proactivityEnabled (or $proactivity.defaultRules $proactivity.channelRules) -}}
 {{- $console := include "centaur.consoleValues" . | fromYaml -}}
 {{- $slackbotV2MetricsAnnotations := dict -}}
 {{- if .Values.slackbotv2.metrics.scrapeAnnotations -}}
@@ -145,9 +147,9 @@ spec:
               value: {{ .Values.slackbotv2.messageOverridesStrategy.openaiBaseUrl | quote }}
             - name: SLACKBOTV2_MESSAGE_OVERRIDES_TIMEOUT_MS
               value: {{ .Values.slackbotv2.messageOverridesStrategy.timeoutMs | quote }}
-            - name: SLACKBOTV2_PROACTIVITY_ENABLED
-              value: {{ .Values.slackbotv2.proactivity.enabled | quote }}
-{{- if .Values.slackbotv2.proactivity.enabled }}
+            - name: SLACKBOTV2_PROACTIVITY_POLICY
+              value: {{ $proactivityPolicy | quote }}
+{{- if $proactivityEnabled }}
             - name: SLACKBOTV2_PROACTIVITY_CLASSIFIER
               value: {{ .Values.slackbotv2.proactivity.classifier | quote }}
 {{- if gt (int .Values.slackbotv2.proactivity.debounceMs) 0 }}
