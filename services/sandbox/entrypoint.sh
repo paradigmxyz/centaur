@@ -177,7 +177,12 @@ mkdir -p "$HOME_DIR/.codex"
 if [ "$CODEX_AUTH_MODE" = "access_token" ] && [ -f /etc/centaur/codex-auth.default.json ]; then
     cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
     chmod 600 "$HOME_DIR/.codex/auth.json"
-    seed-hermes-codex-auth "$HOME_DIR/.codex/auth.json" "$HOME_DIR/.hermes/auth.json"
+    # Pi's openai-codex provider reads the same broker-only placeholder, so the
+    # ChatGPT subscription works for Pi without an OPENAI_API_KEY.
+    seed-hermes-codex-auth \
+        "$HOME_DIR/.codex/auth.json" \
+        "$HOME_DIR/.hermes/auth.json" \
+        "$HOME_DIR/.pi/agent/auth.json"
 elif [ ! -f "$HOME_DIR/.codex/auth.json" ] && [ -f /etc/centaur/codex-auth.default.json ]; then
     cp /etc/centaur/codex-auth.default.json "$HOME_DIR/.codex/auth.json"
     chmod 600 "$HOME_DIR/.codex/auth.json"

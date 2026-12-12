@@ -2914,8 +2914,9 @@ impl IronProxyHarnessArgs {
     fn fragment(&self) -> Result<ProxyFragment, ServerError> {
         let engine = harness_fragment_engine_name(&self.engine);
         let auth_mode = self.resolved_auth_mode();
-        // Pi and OMP read placeholder API keys from the environment; they have
-        // no subscription (access_token) credential path.
+        // Pi and OMP default to Anthropic through placeholder API keys and have
+        // no Claude subscription (access_token) path. Pi's OpenAI subscription
+        // path rides on the Codex fragment, registered below by CODEX_AUTH_MODE.
         if matches!(self.engine, HarnessType::Pi | HarnessType::Omp)
             && auth_mode.replace('-', "_") != "api_key"
         {
