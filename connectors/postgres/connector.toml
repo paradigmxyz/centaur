@@ -1,0 +1,4 @@
+description = "Postgres: list granted PostgreSQL databases, run parameterized SQL queries, and inspect schemas through the Centaur Postgres gateway"
+
+# No secrets declared here: iron-proxy injects the principal's per-database
+# pg_dsn secret and gateway auth header on requests to CENTAUR_PG_GATEWAY_URL.

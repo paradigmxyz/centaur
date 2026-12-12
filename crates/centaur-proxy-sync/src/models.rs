@@ -10,6 +10,12 @@ use sqlx::PgPool;
 use crate::cache::SyncCache;
 
 #[derive(Clone)]
+pub(crate) struct PgGatewayConfig {
+    pub(crate) host: String,
+    pub(crate) auth_token: String,
+}
+
+#[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) ssh_targets: Vec<crate::ssh::TargetPolicy>,
     pub(crate) pool: PgPool,
@@ -22,6 +28,7 @@ pub(crate) struct AppState {
     /// route. `None` makes that route refuse every tenant token.
     pub(crate) codemode_token_verifier: Option<TurnTokenVerifier>,
     pub(crate) api_hosts: Vec<String>,
+    pub(crate) pg_gateway: Option<PgGatewayConfig>,
     pub(crate) sync_cache: Arc<SyncCache>,
     pub(crate) metrics: PrometheusHandle,
 }

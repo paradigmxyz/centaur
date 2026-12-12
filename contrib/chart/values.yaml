@@ -361,6 +361,34 @@ chartRenderer:
   tolerations: []
   resources: {}
 
+# Stateless HTTP-to-Postgres gateway backing the `postgres` Code Mode
+# connector. Off by default. iron-proxy resolves each principal's pg_dsn secret
+# and injects X-Centaur-Pg-Dsn + X-Pg-Gateway-Auth per granted database path.
+pgGateway:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: centaur-pg-gateway
+    tag: latest
+    pullPolicy: Always
+  port: 8080
+  # Existing Kubernetes Secret containing the shared X-Pg-Gateway-Auth token
+  # shared between proxy-sync and pg-gateway. Required when enabled=true.
+  existingSecretName: ""
+  existingSecretKey: "auth-token"
+  defaultTimeoutSeconds: 30
+  maxRows: 10000
+  maxResponseBytes: 4194304
+  maxConcurrency: 64
+  # Additional NetworkPolicy egress rules for private/VPC or in-cluster
+  # PostgreSQL targets (by default, only public IPv4 on ports 5432/6432 is
+  # allowed, excluding RFC1918, loopback, link-local, and reserved ranges).
+  extraEgress: []
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  resources: {}
+
 sandbox:
   image:
     repository: centaur-agent
