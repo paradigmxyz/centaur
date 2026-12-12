@@ -1,7 +1,7 @@
 {{- if .Values.slackbotv2.enabled }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $proactivity := .Values.slackbotv2.proactivity -}}
-{{- $proactivityPolicy := $proactivity.policy | default "single_player" -}}
+{{- $proactivityPolicy := $proactivity.policy | default "when_mentioned" -}}
 {{- $proactivityEnabled := ne $proactivityPolicy "when_mentioned" -}}
 {{- $proactivityRules := and $proactivityEnabled (or $proactivity.defaultRules $proactivity.channelRules) -}}
 {{- $console := include "centaur.consoleValues" . | fromYaml -}}
