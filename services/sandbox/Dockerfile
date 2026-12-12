@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM ubuntu:24.04 AS toolchain
+FROM ubuntu:26.04 AS toolchain
 
 ENV PYTHONDONTWRITEBYTECODE=1
 
@@ -25,7 +25,7 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
     --mount=type=cache,id=sandbox-apt-lib,target=/var/lib/apt,sharing=locked \
     curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
       | gpg --dearmor -o /usr/share/keyrings/llvm-snapshot.gpg \
-    && echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/resolute/ llvm-toolchain-resolute-22 main" \
       | tee /etc/apt/sources.list.d/llvm-22.list > /dev/null \
     && apt-get update && apt-get install -y --no-install-recommends \
       clang-22 lld-22 llvm-22-dev libclang-22-dev libpolly-22-dev \
@@ -58,7 +58,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     rich>=13.0.0 \
     slack-sdk==3.48.0 \
     tomli-w==1.2.0 \
-    && find /usr/local/lib/python3.12 /usr/lib/python3 -type d -name __pycache__ -prune -exec rm -rf '{}' +
+    && find /usr/local/lib/python3.* /usr/lib/python3 -type d -name __pycache__ -prune -exec rm -rf '{}' +
 
 # ── GitHub CLI + Node.js 24 (LTS) + Docker CLI + Google Cloud CLI (cached) ──
 ARG NODE_VERSION=24.24.0
@@ -169,13 +169,16 @@ ENV PI_TELEMETRY=0 \
 # this venv's interpreter; the `hermes` shim serves cron ticks + CLI use.
 # Hermes intentionally rejects wheel builds because its runtime assets depend
 # on the source-checkout layout, so install the pinned checkout editable.
-RUN git init /opt/hermes-agent \
+# The pinned ref requires Python <3.14, older than the system Python, so the
+# venv runs on a uv-managed Python 3.13.
+RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/tmp/uv UV_NO_MODIFY_PATH=1 sh \
+    && git init /opt/hermes-agent \
     && git -C /opt/hermes-agent remote add origin https://github.com/NousResearch/hermes-agent.git \
     && git -C /opt/hermes-agent fetch --depth 1 origin "${HERMES_AGENT_REF}" \
     && git -C /opt/hermes-agent checkout --detach FETCH_HEAD \
-    && python3 -m venv /opt/hermes \
-    && /opt/hermes/bin/pip install --no-cache-dir --editable /opt/hermes-agent \
-    && rm -rf /opt/hermes-agent/.git \
+    && UV_PYTHON_INSTALL_DIR=/opt/hermes-python /tmp/uv/uv venv --seed --python 3.13 /opt/hermes \
+    && /tmp/uv/uv pip install --python /opt/hermes/bin/python3 --no-cache --editable /opt/hermes-agent \
+    && rm -rf /opt/hermes-agent/.git /tmp/uv \
     && ln -s /opt/hermes/bin/hermes /usr/local/bin/hermes \
     && hermes version
 ENV HERMES_PYTHON=/opt/hermes/bin/python3
