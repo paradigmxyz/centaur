@@ -6244,6 +6244,52 @@ describe('proactive replies', () => {
     expect(calls).toHaveLength(3)
     expect(codexApi.executes).toHaveLength(3)
   })
+
+  it('single_player detects a second human beyond the 20-message classifier history window', async () => {
+    const calls = createProactiveBot(() => ({ respond: true }), {}, undefined, undefined, 'single_player')
+    const parent = await postUserMessage('Bob started this long thread.', undefined, slackB)
+    for (let i = 0; i < 22; i += 1) {
+      await postUserMessage(`Alice filler message ${i}`, parent.ts, slack)
+    }
+    const mention = await sendMessage(`<@${BOT_USER_ID}> summarize`, { threadTs: parent.ts })
+    expect(mention.response.status).toBe(200)
+    await mention.finished()
+    expect(codexApi.executes).toHaveLength(1)
+
+    await reply('anything else?', parent.ts)
+    expect(calls).toHaveLength(0)
+    expect(codexApi.executes).toHaveLength(1)
+  })
+
+  it('single_player drops an accepted proactive reply when a second human arrives mid-classification', async () => {
+    let releaseClassifier: ((decision: ProactiveDecision) => void) | undefined
+    const classifierStarted = new Promise<void>(resolve => {
+      createProactiveBot(
+        () => new Promise<ProactiveDecision>(resolveDecision => {
+          releaseClassifier = resolveDecision
+          resolve()
+        }),
+        {},
+        undefined,
+        undefined,
+        'single_player'
+      )
+    })
+    const threadTs = await mentionThread('In-flight multiplayer race context.')
+
+    const aliceFollowUp = await sendMessage('can you check staging?', { threadTs })
+    expect(aliceFollowUp.response.status).toBe(200)
+    await classifierStarted
+
+    // While Alice's classification is still pending, Bob speaks in the thread.
+    await reply('I am looking at staging now', threadTs, slackB)
+
+    // Classifier accepts Alice's earlier message, but the thread is now multiplayer.
+    releaseClassifier!({ respond: true })
+    await aliceFollowUp.finished()
+
+    expect(codexApi.executes).toHaveLength(1)
+  })
 })
 
 describe('generative UI cards', () => {

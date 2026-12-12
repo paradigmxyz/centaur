@@ -360,6 +360,12 @@ export type SlackbotV2ThreadState = {
    * false after a stop, which silences proactive replies until a mention.
    */
   proactiveEligible?: boolean
+  /** First non-bot human participant ID observed in this thread. */
+  proactiveHumanAuthorId?: string
+  /** Set once a second distinct non-bot human participant is observed in this thread. */
+  proactiveMultiplayer?: boolean
+  /** Whether Slack thread history has been scanned for pre-existing human participants. */
+  proactiveParticipantsChecked?: boolean
   /**
    * When someone pressed the mute button on a proactive reply. While set, no
    * proactive message may start or steer a turn, even one accepted before the
