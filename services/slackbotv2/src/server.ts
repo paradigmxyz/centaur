@@ -266,7 +266,7 @@ function proactivityClassifierBackend(): string {
 }
 
 function proactivityPolicy(): ProactivityPolicy {
-  const value = stringEnv('SLACKBOTV2_PROACTIVITY_POLICY', 'when_mentioned').toLowerCase()
+  const value = stringEnv('SLACKBOTV2_PROACTIVITY_POLICY', 'single_player').toLowerCase()
   if (value === 'when_mentioned' || value === 'always' || value === 'single_player') {
     return value
   }

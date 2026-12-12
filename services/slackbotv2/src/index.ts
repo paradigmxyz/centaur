@@ -234,6 +234,10 @@ const SLACK_BLOCK_ACTION_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000
 const SLACK_BLOCK_ACTION_LEASE_TTL_MS = 60 * 1000
 const PROACTIVE_CLASSIFIER_TIMEOUT_MS = 2_000
 const PROACTIVE_HISTORY_MESSAGES = 20
+// Caps the one-time Slack history scan for pre-existing human participants in single_player mode.
+const PROACTIVE_PARTICIPANT_SCAN_MAX = 100
+const PROACTIVE_PARTICIPANTS_MAX = 50
+const PROACTIVE_PARTICIPANTS_TTL_MS = 30 * 24 * 60 * 60 * 1000
 // Bounds a crashed handoff's claim; a live one releases it once its execution starts.
 const PROACTIVE_CLAIM_TTL_MS = 60 * 1000
 // How long an accepted message waits for another handoff's turn to start.
@@ -609,8 +613,8 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
 
   chat.onSubscribedMessage(async (thread, message) => {
     if (!(await isAllowedSlackMessage(message, options, logger))) return
-    if (options.proactivity?.policy === 'single_player') {
-      await recordProactiveHumanParticipant(thread, message)
+    if (isSinglePlayerPolicy(options.proactivity)) {
+      await recordProactiveHumanParticipants(state, thread.id, [message])
     }
     if (slackRichTextMentionsUser(message.raw, options.botUserId)) message.isMention = true
     if (message.isMention !== true) {
@@ -841,8 +845,8 @@ async function handleSlackMessageHandoff(
     if (!input.proactive && await handleStopCommand(thread, message, input.options, input.trigger)) {
       return
     }
-    if (input.options.proactivity?.policy === 'single_player') {
-      await recordProactiveHumanParticipant(thread, message)
+    if (isSinglePlayerPolicy(input.options.proactivity)) {
+      await recordProactiveHumanParticipants(input.state, thread.id, [message])
     }
     if (input.proactive) {
       const handoffState = (await thread.state) ?? {}
@@ -850,7 +854,10 @@ async function handleSlackMessageHandoff(
         traceLog(input.options, 'slackbotv2_proactive_handoff_muted', trace, { trigger: input.trigger })
         return
       }
-      if (input.options.proactivity?.policy === 'single_player' && handoffState.proactiveMultiplayer === true) {
+      if (
+        isSinglePlayerPolicy(input.options.proactivity)
+        && await isProactiveMultiplayer(input.state, thread.id)
+      ) {
         traceLog(input.options, 'slackbotv2_proactive_handoff_multiplayer', trace, { trigger: input.trigger })
         return
       }
@@ -1062,9 +1069,15 @@ async function handleProactiveMessage(
       ...fields
     })
   }
+  const singlePlayer = isSinglePlayerPolicy(proactivity)
   const rules = resolveProactivityRules(proactivity.rules, thread.id)
   let state = (await thread.state) ?? {}
-  let skipReason = proactiveSkipReason(rules, state, message, proactivity.policy)
+  let skipReason = proactiveSkipReason(
+    rules,
+    state,
+    message,
+    singlePlayer && await isProactiveMultiplayer(input.state, thread.id)
+  )
   if (skipReason) {
     record(`skip_${skipReason}`)
     return
@@ -1087,7 +1100,12 @@ async function handleProactiveMessage(
       record('skip_forwarded')
       return
     }
-    skipReason = proactiveSkipReason(rules, state, message, proactivity.policy)
+    skipReason = proactiveSkipReason(
+      rules,
+      state,
+      message,
+      singlePlayer && await isProactiveMultiplayer(input.state, thread.id)
+    )
     if (skipReason) {
       record(`skip_${skipReason}`)
       return
@@ -1100,34 +1118,31 @@ async function handleProactiveMessage(
   let decisions: Array<PromiseSettledResult<ProactiveDecision>>
   try {
     // A top-level message starts its thread, so it has no earlier messages.
-    const singlePlayer = proactivity.policy === 'single_player'
+    const alreadyChecked = singlePlayer
+      ? (await input.state.get<string>(proactiveHumansCheckedKey(thread.id))) === '1'
+      : true
     const historyResult = isSlackThreadReply(message)
       ? await withSlackApiTimeout(options, 'collect proactive thread history', () =>
           proactiveThreadHistory(thread, message, {
-            initialAuthorId: state.proactiveHumanAuthorId,
-            scanAllParticipants: singlePlayer && state.proactiveParticipantsChecked !== true
+            scanAllParticipants: singlePlayer && !alreadyChecked
           })
         )
       : {
           earlier: [] as ChatMessage[],
-          ...inspectSinglePlayerParticipants([], message, state.proactiveHumanAuthorId)
+          observedHumanIds: proactiveHumanIds([message])
         }
     if (singlePlayer) {
-      if (historyResult.multiplayer) {
-        await thread.setState({ proactiveMultiplayer: true, proactiveParticipantsChecked: true })
+      const multiplayer = await recordProactiveHumanIds(
+        input.state,
+        thread.id,
+        historyResult.observedHumanIds
+      )
+      if (!alreadyChecked) {
+        await input.state.set(proactiveHumansCheckedKey(thread.id), '1', PROACTIVE_PARTICIPANTS_TTL_MS)
+      }
+      if (multiplayer) {
         record('skip_multiplayer')
         return
-      }
-      if (
-        state.proactiveParticipantsChecked !== true
-        || (historyResult.humanAuthorId && !state.proactiveHumanAuthorId)
-      ) {
-        await thread.setState({
-          proactiveParticipantsChecked: true,
-          ...(historyResult.humanAuthorId && !state.proactiveHumanAuthorId
-            ? { proactiveHumanAuthorId: historyResult.humanAuthorId }
-            : {})
-        })
       }
     }
     const { earlier } = historyResult
@@ -1190,7 +1205,12 @@ async function handleProactiveMessage(
   const releaseClaim = claim.release
   try {
     // A stop, mute, second human, or another execution may have landed while the classifier ran.
-    const lateSkipReason = proactiveSkipReason(rules, (await thread.state) ?? {}, message, proactivity.policy)
+    const lateSkipReason = proactiveSkipReason(
+      rules,
+      (await thread.state) ?? {},
+      message,
+      singlePlayer && await isProactiveMultiplayer(input.state, thread.id)
+    )
     if (lateSkipReason) {
       record(`skip_${lateSkipReason}`, decisionFields)
       return
@@ -1271,57 +1291,81 @@ function proactiveRuleContext(rule: ProactivityRule): string {
   return rule.context ? `${reason} Their instructions for responding:\n${rule.context}` : reason
 }
 
+function isSinglePlayerPolicy(proactivity: SlackbotV2ProactivityOptions | undefined): boolean {
+  return proactivity !== undefined && (proactivity.policy ?? 'single_player') === 'single_player'
+}
+
 /** Why an unmentioned message gets no proactive reply, or undefined when it may. */
 function proactiveSkipReason(
   rules: ProactivityRule[] | undefined,
   state: SlackbotV2ThreadState,
   message: ChatMessage,
-  policy: SlackbotV2ProactivityOptions['policy']
+  multiplayer: boolean
 ): string | undefined {
   if (proactiveLayers(rules, state).length === 0) return 'not_eligible'
-  if (policy === 'single_player' && state.proactiveMultiplayer === true) return 'multiplayer'
+  if (multiplayer) return 'multiplayer'
   if (!message.text.trim()) return 'empty'
   return undefined
 }
 
-/** Non-bot human participant identifier, or undefined for bot messages. */
+function proactiveHumansKey(threadId: string): string {
+  return `slackbotv2:proactive:humans:${threadId}`
+}
+
+function proactiveHumansCheckedKey(threadId: string): string {
+  return `slackbotv2:proactive:humans-checked:${threadId}`
+}
+
+/** Non-bot human Slack userId, or undefined for bot messages / missing userId. */
 function proactiveHumanParticipantId(message: ChatMessage): string | undefined {
   if (message.author.isMe === true || message.author.isBot === true) return undefined
-  return message.author.userId || message.author.userName || message.author.fullName || undefined
+  return message.author.userId || undefined
+}
+
+function proactiveHumanIds(messages: readonly ChatMessage[]): string[] {
+  const ids = new Set<string>()
+  for (const item of messages) {
+    const id = proactiveHumanParticipantId(item)
+    if (id) ids.add(id)
+  }
+  return Array.from(ids)
 }
 
 /**
- * Records a non-bot human participant on thread state so single_player
- * proactivity stays accurate across history truncation and concurrent arrivals.
+ * Atomically appends unseen non-bot human userIds to a thread-scoped list outside
+ * `thread.state` so concurrent read-merge-write state updates cannot erase multiplayer.
+ * Returns whether more than one distinct human has been observed in the thread.
  */
-async function recordProactiveHumanParticipant(
-  thread: Thread<SlackbotV2ThreadState>,
-  message: ChatMessage
-): Promise<void> {
-  const id = proactiveHumanParticipantId(message)
-  if (!id) return
-  const state = (await thread.state) ?? {}
-  if (state.proactiveMultiplayer === true) return
-  if (!state.proactiveHumanAuthorId) {
-    await thread.setState({ proactiveHumanAuthorId: id })
-  } else if (state.proactiveHumanAuthorId !== id) {
-    await thread.setState({ proactiveMultiplayer: true })
+async function recordProactiveHumanIds(
+  state: StateAdapter,
+  threadId: string,
+  ids: readonly string[]
+): Promise<boolean> {
+  const key = proactiveHumansKey(threadId)
+  const existing = new Set(await state.getList<string>(key))
+  for (const id of ids) {
+    if (existing.has(id)) continue
+    await state.appendToList(key, id, {
+      maxLength: PROACTIVE_PARTICIPANTS_MAX,
+      ttlMs: PROACTIVE_PARTICIPANTS_TTL_MS
+    })
+    existing.add(id)
   }
+  return existing.size > 1
 }
 
-function inspectSinglePlayerParticipants(
-  earlier: readonly ChatMessage[],
-  current: ChatMessage,
-  initialAuthorId?: string
-): { humanAuthorId?: string; multiplayer: boolean } {
-  let soleAuthorId = initialAuthorId
-  for (const item of [...earlier, current]) {
-    const id = proactiveHumanParticipantId(item)
-    if (!id) continue
-    if (!soleAuthorId) soleAuthorId = id
-    else if (soleAuthorId !== id) return { humanAuthorId: soleAuthorId, multiplayer: true }
-  }
-  return { humanAuthorId: soleAuthorId, multiplayer: false }
+async function recordProactiveHumanParticipants(
+  state: StateAdapter,
+  threadId: string,
+  messages: readonly ChatMessage[]
+): Promise<boolean> {
+  const ids = proactiveHumanIds(messages)
+  if (ids.length === 0) return false
+  return recordProactiveHumanIds(state, threadId, ids)
+}
+
+async function isProactiveMultiplayer(state: StateAdapter, threadId: string): Promise<boolean> {
+  return new Set(await state.getList<string>(proactiveHumansKey(threadId))).size > 1
 }
 
 /**
@@ -1361,32 +1405,26 @@ async function waitForBurstEnd(
 async function proactiveThreadHistory(
   thread: Thread<SlackbotV2ThreadState>,
   current: ChatMessage,
-  options: { initialAuthorId?: string; scanAllParticipants?: boolean } = {}
-): Promise<{ earlier: ChatMessage[]; humanAuthorId?: string; multiplayer: boolean }> {
+  options: { scanAllParticipants?: boolean } = {}
+): Promise<{ earlier: ChatMessage[]; observedHumanIds: string[] }> {
   const history: ChatMessage[] = []
-  let soleAuthorId = options.initialAuthorId
-  let multiplayer = false
-  const observe = (item: ChatMessage) => {
-    const id = proactiveHumanParticipantId(item)
-    if (!id) return
-    if (!soleAuthorId) soleAuthorId = id
-    else if (soleAuthorId !== id) multiplayer = true
-  }
-  observe(current)
+  const humanIds = new Set<string>(proactiveHumanIds([current]))
+  let scanned = 0
   for await (const item of thread.messages) {
     if (item.id === current.id || compareSlackTs(item.id, current.id) > 0) continue
+    scanned += 1
     if (history.length < PROACTIVE_HISTORY_MESSAGES) history.push(item)
-    observe(item)
+    const id = proactiveHumanParticipantId(item)
+    if (id) humanIds.add(id)
     if (options.scanAllParticipants) {
-      if (multiplayer) break
+      if (humanIds.size > 1 || scanned >= PROACTIVE_PARTICIPANT_SCAN_MAX) break
     } else if (history.length >= PROACTIVE_HISTORY_MESSAGES) {
       break
     }
   }
   return {
     earlier: history.reverse(),
-    humanAuthorId: soleAuthorId,
-    multiplayer
+    observedHumanIds: Array.from(humanIds)
   }
 }
 
@@ -2157,8 +2195,8 @@ async function syncThreadMessageToSession(
     recordForward(input.mode, 'duplicate_skipped', traceStartedAtMs)
     return
   }
-  // A mute also catches proactive handoffs already past the classifier,
-  // including in-process retries.
+  // A mute or newly multiplayer thread also catches proactive handoffs already
+  // past the classifier, including in-process retries.
   if (input.proactive && proactiveMuted(state)) {
     traceLog(input.options, 'slackbotv2_forward_proactive_muted', trace)
     finishSteeringReaction(input, trace)
@@ -2166,6 +2204,19 @@ async function syncThreadMessageToSession(
       await setAssistantStatus(thread, '', input.options, trace)
     }
     recordForward(input.mode, 'muted', traceStartedAtMs)
+    return
+  }
+  if (
+    input.proactive
+    && isSinglePlayerPolicy(input.options.proactivity)
+    && await isProactiveMultiplayer(input.state, thread.id)
+  ) {
+    traceLog(input.options, 'slackbotv2_forward_proactive_multiplayer', trace)
+    finishSteeringReaction(input, trace)
+    if (input.initialAssistantStatusVisible && state.activeExecution !== true) {
+      await setAssistantStatus(thread, '', input.options, trace)
+    }
+    recordForward(input.mode, 'multiplayer', traceStartedAtMs)
     return
   }
   traceLog(input.options, 'slackbotv2_forward_started', trace, {

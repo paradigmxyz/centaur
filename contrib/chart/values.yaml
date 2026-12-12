@@ -991,9 +991,9 @@ slackbotv2:
     openaiBaseUrl: https://api.openai.com/v1
     timeoutMs: 1500
   # Proactive replies without a mention. Controlled by `policy`:
-  #   - when_mentioned (default): only reply when explicitly mentioned.
-  #   - single_player: reply proactively only in single-participant threads
-  #     (at most one non-bot user has spoken), avoiding multiplayer threads.
+  #   - single_player (default): reply proactively only in single-participant
+  #     threads (at most one non-bot user has spoken), avoiding multiplayer threads.
+  #   - when_mentioned: only reply when explicitly mentioned.
   #   - always: reply proactively in all eligible threads, including multiplayer.
   # Once mentioned in an eligible thread, the bot replies to later unmentioned
   # messages there that its built-in rules accept. Operator rules remove the
@@ -1005,7 +1005,7 @@ slackbotv2:
   # The openai classifier reads OPENAI_API_KEY from the shared secret, or
   # SLACKBOTV2_PROACTIVITY_OPENAI_API_KEY via extraEnv.
   proactivity:
-    policy: when_mentioned
+    policy: single_player
     classifier: openai
     model: gpt-6-luna
     openaiBaseUrl: https://api.openai.com/v1

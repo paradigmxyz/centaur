@@ -272,8 +272,8 @@ export type SlackbotV2ProactivityOptions = {
   debounceMs?: number
   /**
    * Which threads may receive proactive replies:
-   * - `always`: any eligible thread, including multiplayer threads (default).
-   * - `single_player`: only threads with at most one non-bot participant.
+   * - `single_player`: only threads with at most one non-bot participant (default).
+   * - `always`: any eligible thread, including multiplayer threads.
    */
   policy?: Exclude<ProactivityPolicy, 'when_mentioned'>
   /** Rules that remove the need for a mention. See proactivity-rules.ts. */
@@ -360,12 +360,6 @@ export type SlackbotV2ThreadState = {
    * false after a stop, which silences proactive replies until a mention.
    */
   proactiveEligible?: boolean
-  /** First non-bot human participant ID observed in this thread. */
-  proactiveHumanAuthorId?: string
-  /** Set once a second distinct non-bot human participant is observed in this thread. */
-  proactiveMultiplayer?: boolean
-  /** Whether Slack thread history has been scanned for pre-existing human participants. */
-  proactiveParticipantsChecked?: boolean
   /**
    * When someone pressed the mute button on a proactive reply. While set, no
    * proactive message may start or steer a turn, even one accepted before the

@@ -1,7 +1,8 @@
 {{- if .Values.slackbotv2.enabled }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $proactivity := .Values.slackbotv2.proactivity -}}
-{{- $proactivityEnabled := ne ($proactivity.policy | default "when_mentioned") "when_mentioned" -}}
+{{- $proactivityPolicy := $proactivity.policy | default "single_player" -}}
+{{- $proactivityEnabled := ne $proactivityPolicy "when_mentioned" -}}
 {{- $proactivityRules := and $proactivityEnabled (or $proactivity.defaultRules $proactivity.channelRules) -}}
 {{- $console := include "centaur.consoleValues" . | fromYaml -}}
 {{- $slackbotV2MetricsAnnotations := dict -}}
@@ -147,7 +148,7 @@ spec:
             - name: SLACKBOTV2_MESSAGE_OVERRIDES_TIMEOUT_MS
               value: {{ .Values.slackbotv2.messageOverridesStrategy.timeoutMs | quote }}
             - name: SLACKBOTV2_PROACTIVITY_POLICY
-              value: {{ $proactivity.policy | default "when_mentioned" | quote }}
+              value: {{ $proactivityPolicy | quote }}
 {{- if $proactivityEnabled }}
             - name: SLACKBOTV2_PROACTIVITY_CLASSIFIER
               value: {{ .Values.slackbotv2.proactivity.classifier | quote }}
