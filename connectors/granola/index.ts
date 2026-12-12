@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { outputPath, requireFiles, saveBytes } from "../_lib/files";
 import { query, readJson, type Params } from "../_lib/http";
 
 // Granola has two backends behind one surface:
@@ -17,6 +18,7 @@ const DEFAULT_API_BASE = "https://public-api.granola.ai";
 const DEFAULT_MCP_URL = "https://mcp.granola.ai/mcp";
 const MAX_RATE_LIMIT_RETRIES = 2;
 const MAX_PAGE_SIZE = 30;
+const DEFAULT_TRANSCRIPT_MAX_CHARS = 30_000;
 
 const NOTE_ID_RE = /^not_[A-Za-z0-9]{14}$/;
 const SHARE_ID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
@@ -77,6 +79,47 @@ export interface GranolaAccount {
 
 /** Which Granola backend a call uses. */
 export type Backend = "mcp" | "rest";
+
+/** Export format for `export_transcript`. */
+export type TranscriptFormat = "txt" | "md" | "json";
+
+/**
+ * One chunk of a meeting transcript. Pass `next_offset` back as `offset` while `has_more` is true
+ * to pull the remaining pieces.
+ */
+export interface TranscriptChunk {
+  /** Transcript utterances in this chunk. */
+  transcript: Utterance[];
+  /** Character offset where this chunk starts (0-based). */
+  offset: number;
+  /** Characters of transcript text returned in this chunk. */
+  length: number;
+  /** Total characters across the entire transcript. */
+  total_chars: number;
+  /** True when more transcript text follows this chunk. */
+  has_more: boolean;
+  /** Pass as `offset` to fetch the next chunk, or `null` when this is the last chunk. */
+  next_offset: number | null;
+}
+
+/** A transcript saved to the sandbox workspace. */
+export interface ExportedTranscript {
+  /** Normalized Granola note id or meeting UUID. */
+  note_id: string;
+  /** Export format (`txt`, `md`, or `json`). */
+  format: TranscriptFormat;
+  /** Absolute path in the sandbox workspace. */
+  path: string;
+  /** File size in bytes. */
+  bytes: number;
+  /** MIME type of the saved file. */
+  mime_type: string;
+  /** Number of utterances in the exported transcript. */
+  utterance_count: number;
+  /** Total characters across all utterance texts. */
+  total_chars: number;
+}
+
 type Vars = Record<string, unknown>;
 
 /** Which backend calls use for this caller (see the header comment). */
@@ -435,7 +478,8 @@ export async function list_all_notes(
 /**
  * One meeting note by `not_…` id, meeting UUID or notes.granola.ai share link, with title, owner,
  * attendees, summary and calendar/folder metadata. `include_transcript` adds the transcript
- * utterances.
+ * utterances; for long transcripts prefer `get_transcript` (chunked) or `export_transcript`
+ * (saved to a file).
  */
 export async function get_note(
   args: { note_id: string; include_transcript?: boolean },
@@ -461,21 +505,206 @@ async function mcp_transcript(ctx: Ctx, meeting_id: string): Promise<Utterance[]
   return text ? [{ speaker: { source: "transcript" }, text }] : [];
 }
 
+async function fetch_transcript(
+  ctx: Ctx,
+  note_ref: string,
+): Promise<{ note_id: string; transcript: Utterance[] }> {
+  if (backend(ctx) === "mcp") {
+    const meeting_id = normalize_note_ref(note_ref);
+    return { note_id: meeting_id, transcript: await mcp_transcript(ctx, meeting_id) };
+  }
+  const note_id = await resolve_note_id(ctx, note_ref);
+  const body = await rest_get(ctx, `/v1/notes/${encodeURIComponent(note_id)}`, { include: "transcript" });
+  return { note_id, transcript: body.transcript ?? [] };
+}
+
+function split_text_at_boundary(text: string, max_len: number): number {
+  if (text.length <= max_len) return text.length;
+  const min_search = Math.floor(max_len * 0.8);
+  const newline = text.lastIndexOf("\n", max_len - 1);
+  if (newline >= min_search) return newline + 1;
+  for (let i = max_len - 1; i >= min_search; i--) {
+    const code = text.charCodeAt(i);
+    if (code === 0x20 || code === 0x09 || code === 0x0d) return i + 1;
+  }
+  if (max_len > 1) {
+    const prev = text.charCodeAt(max_len - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) return max_len - 1;
+  }
+  return max_len;
+}
+
+function chunk_utterances(
+  utterances: Utterance[],
+  raw_offset?: number,
+  raw_max_chars?: number,
+): TranscriptChunk {
+  const non_empty = utterances.filter((u) => (u.text ?? "").length > 0);
+  const total_chars = non_empty.reduce((sum, u) => sum + u.text.length, 0);
+  const offset = raw_offset !== undefined && Number.isFinite(raw_offset) ? Math.max(0, Math.floor(raw_offset)) : 0;
+  const max_chars =
+    raw_max_chars !== undefined && Number.isFinite(raw_max_chars)
+      ? Math.max(1, Math.floor(raw_max_chars))
+      : DEFAULT_TRANSCRIPT_MAX_CHARS;
+
+  if (offset >= total_chars) {
+    return {
+      transcript: [],
+      offset,
+      length: 0,
+      total_chars,
+      has_more: false,
+      next_offset: null,
+    };
+  }
+
+  const chunk: Utterance[] = [];
+  let cursor = 0;
+  let consumed_chars = 0;
+  let serialized_budget = 0;
+
+  for (const utterance of non_empty) {
+    const u_start = cursor;
+    const u_end = u_start + utterance.text.length;
+    cursor = u_end;
+
+    if (u_end <= offset) continue;
+
+    const local_start = Math.max(0, offset - u_start);
+    const remaining_text = local_start === 0 ? utterance.text : utterance.text.slice(local_start);
+    const candidate: Utterance = local_start === 0 ? utterance : { ...utterance, text: remaining_text };
+    const candidate_size = JSON.stringify(candidate).length;
+
+    if (chunk.length > 0 && serialized_budget + candidate_size > max_chars) {
+      break;
+    }
+
+    if (candidate_size <= max_chars) {
+      chunk.push(candidate);
+      consumed_chars += remaining_text.length;
+      serialized_budget += candidate_size;
+      if (serialized_budget >= max_chars) break;
+      continue;
+    }
+
+    // Single utterance exceeds max_chars (for example, MCP's single-block transcript):
+    // split its text on a clean boundary so the serialized utterance fits in max_chars.
+    const overhead = JSON.stringify({ ...utterance, text: "" }).length;
+    const text_limit = max_chars > overhead ? max_chars - overhead : max_chars;
+    const take = split_text_at_boundary(remaining_text, text_limit);
+    chunk.push({ ...utterance, text: remaining_text.slice(0, take) });
+    consumed_chars += take;
+    break;
+  }
+
+  const next = offset + consumed_chars;
+  const has_more = next < total_chars;
+  return {
+    transcript: chunk,
+    offset,
+    length: consumed_chars,
+    total_chars,
+    has_more,
+    next_offset: has_more ? next : null,
+  };
+}
+
+function speaker_label(utterance: Utterance): string | null {
+  const speaker = utterance.speaker;
+  if (!speaker) return null;
+  const label = (speaker.diarized_speaker ?? speaker.source ?? "").trim();
+  return label || null;
+}
+
+function format_transcript(
+  note_id: string,
+  utterances: Utterance[],
+  format: TranscriptFormat,
+): { content: string; mime_type: string } {
+  if (format === "json") {
+    return {
+      content: `${JSON.stringify({ note_id, transcript: utterances }, null, 2)}\n`,
+      mime_type: "application/json",
+    };
+  }
+  if (
+    utterances.length === 1 &&
+    utterances[0].speaker?.source === "transcript" &&
+    !utterances[0].speaker?.diarized_speaker &&
+    !utterances[0].start_timestamp
+  ) {
+    const text = utterances[0].text;
+    return {
+      content: text.endsWith("\n") ? text : `${text}\n`,
+      mime_type: format === "md" ? "text/markdown" : "text/plain",
+    };
+  }
+  const lines = utterances.map((u) => {
+    const speaker = speaker_label(u);
+    const ts = u.start_timestamp ? `[${u.start_timestamp}] ` : "";
+    if (format === "md") {
+      return speaker ? `${ts}**${speaker}:** ${u.text}` : `${ts}${u.text}`;
+    }
+    return speaker ? `${ts}${speaker}: ${u.text}` : `${ts}${u.text}`;
+  });
+  const joined = lines.join(format === "md" ? "\n\n" : "\n");
+  return {
+    content: joined ? `${joined}\n` : "",
+    mime_type: format === "md" ? "text/markdown" : "text/plain",
+  };
+}
+
 /**
- * The transcript utterances of a meeting (id, UUID or share link). On the MCP backend the whole
- * transcript comes back as one block, so there is a single utterance with
- * `speaker.source = "transcript"`.
+ * The transcript utterances of a meeting (id, UUID or share link), chunked so long transcripts are
+ * not cut off. Returns up to `max_chars` (default 30000) serialized characters starting at character
+ * `offset` (default 0), with `total_chars`, `has_more` and `next_offset` to pull the remaining
+ * pieces. On the MCP backend the whole transcript comes back as one block (`speaker.source =
+ * "transcript"`) and is split on line/word boundaries across chunks. To save the full transcript
+ * to disk in one step, use `export_transcript`.
  */
 export async function get_transcript(
-  args: { note_id: string },
+  args: { note_id: string; offset?: number; max_chars?: number },
   ctx: Ctx,
-): Promise<{ transcript: Utterance[] }> {
-  if (backend(ctx) === "mcp") {
-    return { transcript: await mcp_transcript(ctx, normalize_note_ref(args.note_id)) };
+): Promise<TranscriptChunk> {
+  const { transcript } = await fetch_transcript(ctx, args.note_id);
+  return chunk_utterances(transcript, args.offset, args.max_chars);
+}
+
+/**
+ * Export a meeting's full transcript (id, UUID or share link) to a file in the sandbox workspace,
+ * avoiding output truncation on long meetings. `format` is `txt` (default), `md`, or `json`.
+ * `path` defaults to `downloads/granola/<note_id>-transcript.<format>`.
+ *
+ * @requires files
+ */
+export async function export_transcript(
+  args: { note_id: string; format?: TranscriptFormat; path?: string },
+  ctx: Ctx,
+): Promise<ExportedTranscript> {
+  requireFiles(ctx, "granola.export_transcript");
+  const format = args.format ?? "txt";
+  if (format !== "txt" && format !== "md" && format !== "json") {
+    throw new Error(`unsupported transcript format "${String(format)}"; expected "txt", "md", or "json"`);
   }
-  const note_id = await resolve_note_id(ctx, args.note_id);
-  const body = await rest_get(ctx, `/v1/notes/${encodeURIComponent(note_id)}`, { include: "transcript" });
-  return { transcript: body.transcript ?? [] };
+  const { note_id, transcript } = await fetch_transcript(ctx, args.note_id);
+  const { content, mime_type } = format_transcript(note_id, transcript, format);
+  const saved = await saveBytes(
+    ctx,
+    outputPath(args.path, "granola", `${note_id}-transcript.${format}`),
+    content,
+    "granola.export_transcript",
+    mime_type,
+  );
+  const total_chars = transcript.reduce((sum, u) => sum + (u.text ?? "").length, 0);
+  return {
+    note_id,
+    format,
+    path: saved.path,
+    bytes: saved.bytes,
+    mime_type,
+    utterance_count: transcript.length,
+    total_chars,
+  };
 }
 
 /**
