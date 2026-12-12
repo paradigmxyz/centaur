@@ -785,8 +785,7 @@ async fn channel_requester(
     else {
         return Ok(None);
     };
-    if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
-    {
+    if requester.kind != "user" || requester.slack_user_id.as_deref().is_none_or(str::is_empty) {
         return Ok(None);
     }
     let Some(team_id) = requester

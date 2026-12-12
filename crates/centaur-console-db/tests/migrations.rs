@@ -296,3 +296,169 @@ async fn the_system_user_is_created_once_and_does_not_block_bootstrap() {
     assert!(system_user_id(&db.pool).await.is_err());
     db.drop().await;
 }
+
+#[tokio::test]
+async fn migration_0011_unifies_console_user_and_slack_dm_principals() {
+    let Some(db) = Scratch::new().await else {
+        return;
+    };
+    // Apply migrations 0001..=0010 manually so we can seed pre-0011 data.
+    for sql in [
+        include_str!("../migrations/0001_baseline.sql"),
+        include_str!("../migrations/0002_system_settings_system_prompt.sql"),
+        include_str!("../migrations/0003_bots.sql"),
+        include_str!("../migrations/0004_skills_listed_in_prompt.sql"),
+        include_str!("../migrations/0005_bots_model_thinking.sql"),
+        include_str!("../migrations/0006_skill_readers.sql"),
+        include_str!("../migrations/0007_scheduled_task_agent_overrides.sql"),
+        include_str!("../migrations/0008_optional_slack_and_principal_default_bot.sql"),
+        include_str!("../migrations/0009_bot_editors.sql"),
+        include_str!("../migrations/0010_sync_config_cache_triggers.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
+    }
+
+    // Seed home Slack team.
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ('THOME0001', 'CHOME0001', 'general', 'UBOT00001', now(), now())",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Seed Alice (has BOTH a console_user and a slack_dm principal).
+    let alice_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, name, status, admin, created_at, updated_at)          VALUES ('alice@example.com', 'Alice', 'active', true, now(), now()) RETURNING id",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let alice_slack_p: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, slack_email, console_user_id, created_by_id, created_at, updated_at)          VALUES ('slack-user-thome0001-ualice001', 'Slack DM @Alice', 'slack_dm', 'THOME0001', 'UALICE001', 'alice@example.com', $1, $1, now(), now()) RETURNING id",
+    )
+    .bind(alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let alice_console_p: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, console_user_id, created_by_id, created_at, updated_at)          VALUES ('console-user-alice', 'Alice', 'console_user', $1, $1, now(), now()) RETURNING id",
+    )
+    .bind(alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let role_slack: i64 = sqlx::query_scalar(
+        "INSERT INTO roles (foreign_id, name, created_by_id, created_at, updated_at)          VALUES ('role-slack', 'Slack Role', $1, now(), now()) RETURNING id",
+    )
+    .bind(alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let role_mcp: i64 = sqlx::query_scalar(
+        "INSERT INTO roles (foreign_id, name, created_by_id, created_at, updated_at)          VALUES ('role-mcp', 'MCP Role', $1, now(), now()) RETURNING id",
+    )
+    .bind(alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at)          VALUES ($1, $2, now(), now()), ($3, $4, now(), now())",
+    )
+    .bind(alice_slack_p)
+    .bind(role_slack)
+    .bind(alice_console_p)
+    .bind(role_mcp)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    // Seed Bob (Slack-only home-team user, never logged into Console).
+    let bob_p: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, slack_email, created_by_id, created_at, updated_at)          VALUES ('slack-user-thome0001-ubob00001', 'Slack DM @Bob', 'slack_dm', 'THOME0001', 'UBOB00001', 'bob@example.com', $1, now(), now()) RETURNING id",
+    )
+    .bind(alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // Seed Eve (external Slack Connect user who had console_user_id linked before 0011).
+    let eve_p: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, slack_email, console_user_id, created_by_id, created_at, updated_at)          VALUES ('slack-user-text00001-ueve00001', 'Slack DM @Eve', 'slack_dm', 'TEXT00001', 'UEVE00001', 'alice@example.com', $1, $1, now(), now()) RETURNING id",
+    )
+    .bind(alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+
+    // Apply migration 0011.
+    sqlx::raw_sql(include_str!("../migrations/0011_unify_user_principals.sql"))
+        .execute(&db.pool)
+        .await
+        .unwrap();
+
+    // Alice's pair merged into alice_slack_p with kind = 'user' and both roles.
+    let alice_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE id = $1)")
+            .bind(alice_console_p)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!alice_exists);
+    let (alice_kind, alice_uid): (String, Option<i64>) =
+        sqlx::query_as("SELECT kind, console_user_id FROM principals WHERE id = $1")
+            .bind(alice_slack_p)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(alice_kind, "user");
+    assert_eq!(alice_uid, Some(alice_id));
+    let alice_roles: Vec<i64> = sqlx::query_scalar(
+        "SELECT role_id FROM principal_roles WHERE principal_id = $1 ORDER BY role_id",
+    )
+    .bind(alice_slack_p)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(alice_roles, vec![role_slack, role_mcp]);
+
+    // Bob was backfilled into users + user_identities and linked to bob_p.
+    let (bob_kind, bob_uid): (String, Option<i64>) =
+        sqlx::query_as("SELECT kind, console_user_id FROM principals WHERE id = $1")
+            .bind(bob_p)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(bob_kind, "user");
+    let bob_uid = bob_uid.expect("Bob should have an auto-created users row");
+    let (bob_email, bob_name, bob_status, bob_admin): (String, Option<String>, String, bool) =
+        sqlx::query_as("SELECT email, name, status, admin FROM users WHERE id = $1")
+            .bind(bob_uid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(bob_email, "bob@example.com");
+    assert_eq!(bob_name.as_deref(), Some("Bob"));
+    assert_eq!(bob_status, "active");
+    assert!(!bob_admin);
+    // Migration must NOT manufacture verified SSO user_identities from Slack profile email.
+    let bob_identity_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_identities WHERE user_id = $1 AND provider = 'slack')",
+    )
+    .bind(bob_uid)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert!(!bob_identity_exists);
+
+    // Eve (external Slack Connect) was unlinked from Alice and has no users row.
+    let (eve_kind, eve_uid): (String, Option<i64>) =
+        sqlx::query_as("SELECT kind, console_user_id FROM principals WHERE id = $1")
+            .bind(eve_p)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert_eq!(eve_kind, "user");
+    assert_eq!(eve_uid, None);
+
+    db.drop().await;
+}

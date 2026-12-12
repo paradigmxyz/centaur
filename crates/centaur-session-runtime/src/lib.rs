@@ -7828,6 +7828,9 @@ fn proxy_labels_from_session_metadata(
     {
         labels.insert("centaur.slack_channel_id".to_owned(), channel_id.to_owned());
     }
+    if thread_key.is_slack_dm() && !thread_key.as_str().starts_with("slack:bot:") {
+        labels.insert("centaur.slack_dm".to_owned(), "true".to_owned());
+    }
     labels
 }
 

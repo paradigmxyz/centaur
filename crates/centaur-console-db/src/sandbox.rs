@@ -1,3 +1,4 @@
+use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::{Result, decode_oid};
@@ -8,6 +9,7 @@ pub struct ConsoleProxy {
     pub id: i64,
     pub name: String,
     pub principal_id: Option<i64>,
+    pub labels: Value,
 }
 
 impl ConsoleProxy {
@@ -15,6 +17,11 @@ impl ConsoleProxy {
     /// principal; an unassigned proxy can boot and wait for assignment.
     pub fn assigned(&self) -> bool {
         self.principal_id.is_some()
+    }
+
+    /// Whether this proxy was registered for a default-bot Slack DM turn.
+    pub fn is_slack_dm(&self) -> bool {
+        self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true")
     }
 }
 
@@ -24,7 +31,7 @@ pub async fn find_console_proxy(pool: &PgPool, oid: &str) -> Result<Option<Conso
         return Ok(None);
     };
     Ok(
-        sqlx::query_as("SELECT id, name, principal_id FROM proxies WHERE id = $1")
+        sqlx::query_as("SELECT id, name, principal_id, labels FROM proxies WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?,

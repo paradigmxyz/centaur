@@ -164,8 +164,8 @@ function access(ctx: Ctx): Access {
   return credentials.some((c) => c.provider === "slack" && c.status === "live") ? "direct" : "centaur";
 }
 
-// Principals that act for one person: a Slack DM's user and a Console (MCP) user.
-const PERSONAL_PRINCIPAL_KINDS = ["slack_dm", "console_user"];
+// Principals that act for one person (Slack DM, Console, MCP, scheduled tasks).
+const PERSONAL_PRINCIPAL_KINDS = ["user"];
 
 // Routing only: the company-context service scopes results to the principal either way.
 function searchBackend(ctx: Ctx): SearchBackend | null {

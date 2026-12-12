@@ -44,7 +44,9 @@ pub(crate) async fn tenant_config(
         ),
         None => None,
     };
-    let suppress_console_delegate = claims.thread_key.starts_with("slack:bot:");
+    // Only default-bot 1:1 Slack DM turns may receive `console.delegate`;
+    // MCP tool-host, scheduled-task, channel, and named-bot turns never do.
+    let suppress_console_delegate = !is_default_bot_slack_dm_thread(&claims.thread_key);
     let Some(record) = load_principal_record(
         &state.pool,
         principal_id,
@@ -76,6 +78,24 @@ pub(crate) async fn tenant_config(
         "secrets": config_value["secrets"],
         "transforms": config_value["transforms"],
     })))
+}
+
+/// Whether `thread_key` identifies a default-bot 1:1 Slack DM conversation
+/// (`slack:[<team>:]D<id>[:<ts>]` or legacy `chat:[<team>:]D<id>[:<ts>]`).
+fn is_default_bot_slack_dm_thread(thread_key: &str) -> bool {
+    if thread_key.starts_with("slack:bot:") {
+        return false;
+    }
+    let Some(rest) = thread_key
+        .strip_prefix("slack:")
+        .or_else(|| thread_key.strip_prefix("chat:"))
+    else {
+        return false;
+    };
+    rest.split(':').any(|segment| {
+        let mut chars = segment.chars();
+        chars.next() == Some('D') && segment.len() >= 2 && chars.all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 /// The route exists only when the control-plane token is configured, and then
