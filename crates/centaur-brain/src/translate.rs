@@ -108,19 +108,11 @@ impl Turn {
             }
             "tool.call" => out.extend(self.tool_started(payload, at_ms)),
             "tool.result" => out.extend(self.tool_completed(payload, at_ms)),
-            "run.completed" => out.extend(self.finish(Ok(None))),
-            "run.failed" => {
-                let status = payload["status"].as_str().unwrap_or_default();
-                if matches!(status, "cancelled" | "canceled") {
-                    out.extend(self.finish(Err(())));
-                } else {
-                    let error = payload["error"]
-                        .as_str()
-                        .unwrap_or("turn failed")
-                        .to_owned();
-                    out.extend(self.finish(Ok(Some(error))));
-                }
-            }
+            // nanocode emits `run.failed` per attempt (including retryable and
+            // reopenable attempts before `TurnInbox` retries the same request
+            // id), and without an `error` field. `Projector::finish()` owns
+            // `turn/completed` once the durable `type: "result"` entry commits.
+            "run.completed" | "run.failed" => {}
             _ => {}
         }
         out
@@ -406,7 +398,13 @@ mod tests {
         assert_eq!(completed["params"]["item"]["text"], "Hi there");
         assert_eq!(completed["params"]["item"]["phase"], "final_answer");
 
-        let end = turn.event("run.completed", &json!({"status": "completed"}), 0);
+        // Per-attempt agent `run.completed` / `run.failed` events do not end
+        // the turn; only the durable result (`complete` / `fail` / `interrupt`) does.
+        assert!(
+            turn.event("run.completed", &json!({"status": "completed"}), 0)
+                .is_empty()
+        );
+        let end = turn.complete();
         assert_eq!(methods(&end), ["turn/completed"]);
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "completed");
         assert!(turn.fail("late").is_empty());
@@ -421,17 +419,24 @@ mod tests {
                 .event("run.error", &json!({"message": "rate limited"}), 0)
                 .is_empty()
         );
-        let end = failed.event(
-            "run.failed",
-            &json!({"status": "failed", "error": "boom"}),
-            0,
+        assert!(
+            failed
+                .event("run.failed", &json!({"status": "failed"}), 0)
+                .is_empty()
         );
+        let end = failed.fail("boom");
         let turn = &parse(&end[0])["params"]["turn"];
         assert_eq!(turn["status"], "failed");
         assert_eq!(turn["error"]["message"], "boom");
+        assert!(failed.fail("again").is_empty());
 
         let (mut cancelled, _) = Turn::start("t", "turn-2", false);
-        let end = cancelled.event("run.failed", &json!({"status": "cancelled"}), 0);
+        assert!(
+            cancelled
+                .event("run.failed", &json!({"status": "cancelled"}), 0)
+                .is_empty()
+        );
+        let end = cancelled.interrupt();
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "interrupted");
         assert!(cancelled.interrupt().is_empty());
 
