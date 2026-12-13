@@ -682,32 +682,35 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
   const handleSlackWebhook = async (c: Context) => {
     const webhookStartedAtMs = nowMs()
     const route = c.req.path
-    const rawBody = await c.req.raw.clone().text()
-    const eventType = slackWebhookEventType(rawBody)
-    const webhookFields = {
-      ...slackWebhookLogFields(rawBody),
-      slack_retry_num: c.req.header('x-slack-retry-num') || undefined,
-      slack_retry_reason: c.req.header('x-slack-retry-reason') || undefined
-    }
+    let eventType = 'unverified'
     let outcome = 'success'
     try {
-      traceLog(options, 'slackbotv2_webhook_received', undefined, {
-        body_bytes: Buffer.byteLength(rawBody, 'utf8'),
-        route,
-        ...webhookFields
-      })
-      // Verify before the policy gate: it can call api-rs and answer 503, which
-      // an unsigned request must not be able to trigger. The adapter verifies
-      // again before dispatch.
+      const rawBody = await c.req.raw.clone().text()
+      // Verify the Slack signature and timestamp before parsing the body or
+      // recording webhook telemetry. The adapter verifies again before
+      // dispatch.
       try {
         await verifySlackSignature(rawBody, c.req.raw.headers, {
           signingSecret: options.signingSecret
         })
       } catch (error) {
         outcome = 'error'
-        logger.warn('slackbotv2_webhook_signature_rejected', { error: errorMessage(error) })
+        logger.warn('slackbotv2_webhook_signature_rejected', {
+          error: errorMessage(error),
+          route
+        })
         return new globalThis.Response('Invalid signature', { status: 401 })
       }
+      eventType = slackWebhookEventType(rawBody)
+      const webhookFields = {
+        ...slackWebhookLogFields(rawBody),
+        ...slackRetryLogFields(c.req.raw.headers)
+      }
+      traceLog(options, 'slackbotv2_webhook_received', undefined, {
+        body_bytes: Buffer.byteLength(rawBody, 'utf8'),
+        route,
+        ...webhookFields
+      })
       let allowed: boolean
       try {
         allowed = await isAllowedSlackWebhookBody(rawBody, options, logger)
@@ -1478,12 +1481,60 @@ function createHandoffTrace(
   }
 }
 
+const KNOWN_SLACK_WEBHOOK_EVENT_TYPES = new Set([
+  'app_home_opened',
+  'app_mention',
+  'app_rate_limited',
+  'assistant_thread_context_changed',
+  'assistant_thread_started',
+  'block_actions',
+  'block_suggestion',
+  'channel_created',
+  'event_callback',
+  'file_shared',
+  'member_joined_channel',
+  'member_left_channel',
+  'message',
+  'message_action',
+  'reaction_added',
+  'reaction_removed',
+  'shortcut',
+  'url_verification',
+  'view_closed',
+  'view_submission'
+])
+
+const KNOWN_SLACK_RETRY_REASONS = new Set([
+  'connection_closed',
+  'connection_failed',
+  'connection_refused',
+  'dns_error',
+  'http_error',
+  'http_timeout',
+  'other',
+  'ssl_error',
+  'too_many_redirects',
+  'unknown_error'
+])
+
+const SLACK_RETRY_NUM_PATTERN = /^\d{1,3}$/
+
 function slackWebhookEventType(rawBody: string): string {
   const payload = parseSlackWebhookPayload(rawBody)
   if (!payload) return 'invalid_payload'
   const event = payload.event
-  if (isJsonObject(event)) return stringValue(event.type) ?? 'unknown'
-  return stringValue(payload.type) ?? 'unknown'
+  const rawType = isJsonObject(event) ? stringValue(event.type) : stringValue(payload.type)
+  if (!rawType) return 'unknown'
+  return KNOWN_SLACK_WEBHOOK_EVENT_TYPES.has(rawType) ? rawType : 'other'
+}
+
+function slackRetryLogFields(headers: Headers): JsonObject {
+  const rawNum = stringValue(headers.get('x-slack-retry-num'))
+  const rawReason = stringValue(headers.get('x-slack-retry-reason'))
+  return {
+    slack_retry_num: rawNum && SLACK_RETRY_NUM_PATTERN.test(rawNum) ? rawNum : undefined,
+    slack_retry_reason: rawReason && KNOWN_SLACK_RETRY_REASONS.has(rawReason) ? rawReason : undefined
+  }
 }
 
 function slackChannelCreatedJoinInput(rawBody: string): {
