@@ -2,7 +2,7 @@ import { createHmac } from 'node:crypto'
 import { describe, expect, test } from 'bun:test'
 import type { Logger } from 'chat'
 import { createMemoryState } from '@chat-adapter/state-memory'
-import { createSlackbotV2 } from '../src/index'
+import { createSlackbotV2, MAX_SLACK_WEBHOOK_BODY_BYTES } from '../src/index'
 import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
 
 describe('slackbotv2 metrics', () => {
@@ -252,6 +252,59 @@ describe('slackbotv2 metrics', () => {
     )
     expect(metricsBody).toContain(
       'slackbotv2_slack_webhook_requests_total{route="/api/webhooks/slack",event_type="other",outcome="success"} 1'
+    )
+  })
+
+  test('rejects oversized webhook bodies with 413 before signature verification', async () => {
+    resetSlackbotMetricsForTests()
+    const logs: Array<{ data?: unknown; level: string; message: string }> = []
+    const bot = createSlackbotV2({
+      apiUrl: 'http://api.test',
+      botToken: 'xoxb-test',
+      logger: captureLogger(logs),
+      recoverRenderObligationsOnStart: false,
+      signingSecret: 'secret',
+      state: createMemoryState()
+    })
+
+    const headerRejected = await bot.app.request('/api/webhooks/slack', {
+      body: '{}',
+      headers: {
+        'content-length': String(MAX_SLACK_WEBHOOK_BODY_BYTES + 1),
+        'content-type': 'application/json'
+      },
+      method: 'POST'
+    })
+    expect(headerRejected.status).toBe(413)
+
+    const chunk = new Uint8Array(64 * 1024)
+    const totalChunks = Math.ceil((MAX_SLACK_WEBHOOK_BODY_BYTES + 1) / chunk.byteLength)
+    let emittedChunks = 0
+    const streamedBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emittedChunks >= totalChunks) {
+          controller.close()
+          return
+        }
+        emittedChunks += 1
+        controller.enqueue(chunk)
+      }
+    })
+    const streamRejected = await bot.app.request('/api/slack/events', {
+      body: streamedBody,
+      headers: { 'content-type': 'application/json' },
+      method: 'POST'
+    })
+    expect(streamRejected.status).toBe(413)
+    expect(logs.some(entry => entry.message === 'slackbotv2_webhook_received')).toBe(false)
+    expect(logs.some(entry => entry.message === 'slackbotv2_webhook_signature_rejected')).toBe(false)
+
+    const metricsBody = await (await bot.app.request('/metrics')).text()
+    expect(metricsBody).toContain(
+      'slackbotv2_slack_webhook_requests_total{route="/api/webhooks/slack",event_type="unverified",outcome="error"} 1'
+    )
+    expect(metricsBody).toContain(
+      'slackbotv2_slack_webhook_requests_total{route="/api/slack/events",event_type="unverified",outcome="error"} 1'
     )
   })
 })

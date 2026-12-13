@@ -190,6 +190,7 @@ type SlackAssistantAdapter = {
   setAssistantTitle?(channelId: string, threadTs: string, title: string): Promise<void>
 }
 
+export const MAX_SLACK_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 const MAX_SLACK_MESSAGE_ATTACHMENTS = 20
 
 type SlackbotV2RequestContext = {
@@ -685,7 +686,15 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
     let eventType = 'unverified'
     let outcome = 'success'
     try {
-      const rawBody = await c.req.raw.clone().text()
+      const rawBody = await readBoundedWebhookBody(c.req.raw, MAX_SLACK_WEBHOOK_BODY_BYTES)
+      if (rawBody === null) {
+        outcome = 'error'
+        logger.warn('slackbotv2_webhook_body_too_large', {
+          max_bytes: MAX_SLACK_WEBHOOK_BODY_BYTES,
+          route
+        })
+        return new globalThis.Response('Payload too large', { status: 413 })
+      }
       // Verify the Slack signature and timestamp before parsing the body or
       // recording webhook telemetry. The adapter verifies again before
       // dispatch.
@@ -736,8 +745,13 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         waitUntil(c, promise)
       }
       const context: SlackbotV2RequestContext = { waitUntil: keepAlive }
+      const verifiedRequest = new globalThis.Request(c.req.raw.url, {
+        body: rawBody,
+        headers: c.req.raw.headers,
+        method: c.req.raw.method
+      })
       const response = await requestContext.run(context, () => {
-        return chat.webhooks.slack(c.req.raw, {
+        return chat.webhooks.slack(verifiedRequest, {
           waitUntil: promise => {
             if (awaitHandoff) {
               background.track(promise)
@@ -1518,6 +1532,45 @@ const KNOWN_SLACK_RETRY_REASONS = new Set([
 ])
 
 const SLACK_RETRY_NUM_PATTERN = /^\d{1,3}$/
+
+async function readBoundedWebhookBody(
+  request: Request,
+  maxBytes: number
+): Promise<string | null> {
+  const contentLengthHeader = request.headers.get('content-length')
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return null
+    }
+  }
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel()
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const combined = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(combined)
+}
 
 function slackWebhookEventType(rawBody: string): string {
   const payload = parseSlackWebhookPayload(rawBody)
