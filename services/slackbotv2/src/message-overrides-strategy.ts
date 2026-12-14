@@ -31,7 +31,7 @@ const INSTRUCTIONS = [
 // lookarounds keep version suffixes ("gpt5", "opus-4.7") and plurals matching
 // while ignoring longer words such as "solve" or "terraform".
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|gemini|hydrogen|neon|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
 
 type Choice = { description?: string; value: string }
 
@@ -81,6 +81,14 @@ const MODEL_CHOICES: Choice[] = [
   {
     value: 'fast',
     description: 'Amp fast model. Only when the user asks for "the fast model" or "fast mode"; naming Amp alone does not select it.'
+  },
+  {
+    value: 'gemini-4-hydrogen',
+    description: 'Hydrogen: plain "hydrogen", "gemini hydrogen", or "gemini 4 hydrogen".'
+  },
+  {
+    value: 'gemini-4-neon',
+    description: 'Neon: plain "neon", "gemini neon", or "gemini 4 neon".'
   },
   { value: 'gpt-5.4', description: 'Only when the user says "5.4", "gpt 5.4", or "codex 5.4" with no suffix.' },
   { value: 'gpt-5.4-mini', description: 'Only when the user says "5.4 mini".' },

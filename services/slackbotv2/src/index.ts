@@ -2421,7 +2421,7 @@ async function syncThreadMessageToSession(
   }).harnessType
   const modelHarness =
     isMultiProviderHarness(selectedHarnessType) &&
-    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode')
+    (rawModelHarness === 'codex' || rawModelHarness === 'claudecode' || rawModelHarness === 'nanocode')
       ? selectedHarnessType
       : rawModelHarness ?? selectedHarnessType
   if (!isHarnessEnabled(selectedHarnessType, input.options.enabledHarnesses) ||

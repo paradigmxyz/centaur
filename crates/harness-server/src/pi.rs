@@ -422,6 +422,8 @@ mod tests {
             "gpt-6.2-astra",
             "openai/gpt-6.3-astra",
             "gpt-6.1-terra",
+            "google/gemini-4-hydrogen",
+            "gemini-4-hydrogen",
             "google/gemini-4-neon",
             "gemini-4-neon",
             "google/gemini-4-carbon",
