@@ -41,6 +41,8 @@ const GITHUB_THREAD_PREFIXES: &[&str] = &[
 const LINEAR_ISSUE_KIND: &str = "linear_issue";
 const TEAMS_USER_KIND: &str = "teams_user";
 const TEAMS_CONVERSATION_KIND: &str = "teams_conversation";
+const LARK_CHAT_KIND: &str = "lark_chat";
+const LARK_USER_KIND: &str = "lark_user";
 
 /// The principal a session resolves to, as a stable upsert key plus identity
 /// fields and extensible labels.
@@ -199,6 +201,39 @@ pub fn derive_principal_with_slack_team(
                 .map(|name| format!("Teams Conversation {name}"))
                 .unwrap_or_else(|| format!("Teams Conversation {conversation_id}")),
             kind: Some(TEAMS_CONVERSATION_KIND.to_owned()),
+            slack_user_id: None,
+            slack_channel_id: None,
+            slack_team_id: None,
+            labels,
+        });
+    }
+
+    // Lark sessions use `lark:<chat_id>[:<root_id>]`. `ou_*` ids represent
+    // openDM user placeholders; `oc_*` ids uniquely identify either a group chat
+    // or a 1:1 DM conversation, so every thread in a chat shares one principal.
+    if let Some(chat_id) = parse_lark_chat_id(thread_key) {
+        let mut labels = BTreeMap::new();
+        if chat_id.starts_with("ou_") {
+            labels.insert("lark_user_id".to_owned(), chat_id.to_owned());
+            return Ok(PrincipalRef {
+                foreign_id: format!("lark-user-{}", slugify(chat_id)),
+                name: display_name
+                    .map(|name| format!("Lark User @{name}"))
+                    .unwrap_or_else(|| format!("Lark User {chat_id}")),
+                kind: Some(LARK_USER_KIND.to_owned()),
+                slack_user_id: None,
+                slack_channel_id: None,
+                slack_team_id: None,
+                labels,
+            });
+        }
+        labels.insert("lark_chat_id".to_owned(), chat_id.to_owned());
+        return Ok(PrincipalRef {
+            foreign_id: format!("lark-chat-{}", slugify(chat_id)),
+            name: display_name
+                .map(|name| format!("Lark Chat {name}"))
+                .unwrap_or_else(|| format!("Lark Chat {chat_id}")),
+            kind: Some(LARK_CHAT_KIND.to_owned()),
             slack_user_id: None,
             slack_channel_id: None,
             slack_team_id: None,
@@ -445,6 +480,19 @@ fn parse_teams_adapter_segments(thread_key: &str) -> Option<(String, String, Opt
         })
         .unwrap_or((conversation_id, None));
     Some((conversation_id, service_url, thread_id))
+}
+
+/// The Lark chat id (`oc_*` or `ou_*`) from a `lark:<chat_id>[:<root_id>]`
+/// thread key, or `None` when the key is malformed or not in the Lark namespace.
+fn parse_lark_chat_id(thread_key: &str) -> Option<&str> {
+    let rest = thread_key.strip_prefix("lark:")?;
+    let mut segments = rest.split(':').map(str::trim);
+    let chat_id = segments.next().filter(|value| !value.is_empty())?;
+    let _root_id = segments.next();
+    if segments.next().is_some() {
+        return None;
+    }
+    Some(chat_id)
 }
 
 /// Slack direct-message conversation ids start with ``D``.
@@ -783,6 +831,36 @@ mod tests {
         );
         assert_eq!(principal.kind.as_deref(), Some("teams_user"));
         assert!(!principal.labels.contains_key("kind"));
+    }
+
+    // Validates Lark group threads key on chat_id, display names override label only, openDM placeholders derive lark_user, and malformed keys fall back cleanly.
+    #[test]
+    fn lark_sessions_derive_chat_and_user_principals() {
+        let thread_a = derive_principal("lark:oc_group_1:om_root_1", Some("ou_alice"), None);
+        let thread_b =
+            derive_principal("lark:oc_group_1:om_root_2", Some("ou_bob"), Some("Eng Ops"));
+        assert_eq!(thread_a.foreign_id, "lark-chat-oc-group-1");
+        assert_eq!(thread_a.foreign_id, thread_b.foreign_id);
+        assert_eq!(thread_a.name, "Lark Chat oc_group_1");
+        assert_eq!(thread_b.name, "Lark Chat Eng Ops");
+        assert_eq!(thread_a.kind.as_deref(), Some("lark_chat"));
+        assert_eq!(
+            thread_a.labels.get("lark_chat_id").map(String::as_str),
+            Some("oc_group_1")
+        );
+
+        let user_dm = derive_principal("lark:ou_alice:", Some("ou_alice"), Some("Alice"));
+        assert_eq!(user_dm.foreign_id, "lark-user-ou-alice");
+        assert_eq!(user_dm.name, "Lark User @Alice");
+        assert_eq!(user_dm.kind.as_deref(), Some("lark_user"));
+        assert_eq!(
+            user_dm.labels.get("lark_user_id").map(String::as_str),
+            Some("ou_alice")
+        );
+
+        let malformed = derive_principal("lark:oc_1:om_1:extra", None, None);
+        assert_eq!(malformed.kind, None);
+        assert_eq!(malformed.foreign_id, "thread-lark-oc-1-om-1-extra");
     }
 
     #[test]

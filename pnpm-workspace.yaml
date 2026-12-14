@@ -4,6 +4,7 @@ packages:
   - services/linearbot
   - services/slackbotv2
   - services/discordbot
+  - services/larkbot
   - services/teamsbot
   - services/githubbot
   - services/console/web

@@ -672,6 +672,12 @@ const INGRESS_SPECS: &[IngressSpec] = &[
         platform_prefixes: &["teams:"],
         workflow_events: false,
     },
+    IngressSpec {
+        env_var: "LARKBOT_API_KEY",
+        identity: "larkbot",
+        platform_prefixes: &["lark:"],
+        workflow_events: false,
+    },
 ];
 
 struct IngressSpec {
@@ -899,6 +905,29 @@ mod tests {
                 "{thread_key}"
             );
         }
+    }
+
+    // Validates larkbot ingress spec scopes bearer keys strictly to `lark:` session thread keys.
+    #[test]
+    fn larkbot_ingress_scopes_strictly_to_lark_prefix() {
+        let larkbot = INGRESS_SPECS
+            .iter()
+            .find(|spec| spec.identity == "larkbot")
+            .expect("larkbot ingress spec");
+
+        assert_eq!(larkbot.env_var, "LARKBOT_API_KEY");
+        assert!(thread_key_matches_platform(
+            larkbot.platform_prefixes,
+            "lark:oc_group_1:om_root_1"
+        ));
+        assert!(!thread_key_matches_platform(
+            larkbot.platform_prefixes,
+            "slack:C123:1.2"
+        ));
+        assert!(!thread_key_matches_platform(
+            larkbot.platform_prefixes,
+            "larkx:oc_group_1:om_root_1"
+        ));
     }
 
     #[test]

@@ -69,6 +69,15 @@ Optional Teams ingress bootstrap (consumed when teamsbot.enabled=true):
   TEAMSBOT_API_KEY             bearer the bot sends to api-rs; auto-generated
                                once when absent (never rotated in place)
 
+Optional Lark / Feishu ingress bootstrap (consumed when larkbot.enabled=true):
+  LARK_APP_ID                  when set, seeds the larkbot keys; requires
+                               LARK_APP_SECRET (the script fails fast if missing).
+                               LARK_APP_* values are overwritten on every run so
+                               they rotate.
+  LARK_APP_SECRET              app secret from the Lark/Feishu developer console
+  LARKBOT_API_KEY              bearer the bot sends to api-rs; auto-generated
+                               once when absent (never rotated in place)
+
 Console bootstrap:
   IRON_CONTROL_DATABASE_URL    overrides the derived DSN (default points at the
                                bundled Postgres server with no database path;
@@ -173,6 +182,12 @@ if [[ -n "${TEAMS_BOT_APP_ID:-}${TEAMS_BOT_APP_PASSWORD:-}${TEAMS_BOT_APP_TENANT
   require_env TEAMS_BOT_APP_TENANT_ID
 fi
 
+# Lark keys are optional as a group; require both app id and app secret together.
+if [[ -n "${LARK_APP_ID:-}${LARK_APP_SECRET:-}" ]]; then
+  require_env LARK_APP_ID
+  require_env LARK_APP_SECRET
+fi
+
 kubectl create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 
 delete_if_forced centaur-infra-env
@@ -225,6 +240,15 @@ if secret_exists centaur-infra-env; then
     patch_data+=("\"TEAMS_BOT_APP_TENANT_ID\":\"$(printf '%s' "$TEAMS_BOT_APP_TENANT_ID" | base64 | tr -d '\n')\"")
     if ! secret_key_present TEAMSBOT_API_KEY; then
       patch_data+=("\"TEAMSBOT_API_KEY\":\"$(printf '%s' "${TEAMSBOT_API_KEY:-$(rand_hex)}" | base64 | tr -d '\n')\"")
+    fi
+  fi
+  # Lark ingress (larkbot) keys: added when LARK_APP_ID is in the env.
+  # LARK_APP_* are overwritten on each run; LARKBOT_API_KEY is generated once if absent.
+  if [[ -n "${LARK_APP_ID:-}" ]]; then
+    patch_data+=("\"LARK_APP_ID\":\"$(printf '%s' "$LARK_APP_ID" | base64 | tr -d '\n')\"")
+    patch_data+=("\"LARK_APP_SECRET\":\"$(printf '%s' "$LARK_APP_SECRET" | base64 | tr -d '\n')\"")
+    if ! secret_key_present LARKBOT_API_KEY; then
+      patch_data+=("\"LARKBOT_API_KEY\":\"$(printf '%s' "${LARKBOT_API_KEY:-$(rand_hex)}" | base64 | tr -d '\n')\"")
     fi
   fi
   # iron-control keys: top up only when absent so we never rotate them out from
@@ -331,6 +355,13 @@ else
       --from-literal=TEAMS_BOT_APP_PASSWORD="$TEAMS_BOT_APP_PASSWORD"
       --from-literal=TEAMS_BOT_APP_TENANT_ID="$TEAMS_BOT_APP_TENANT_ID"
       --from-literal=TEAMSBOT_API_KEY="${TEAMSBOT_API_KEY:-$(rand_hex)}"
+    )
+  fi
+  if [[ -n "${LARK_APP_ID:-}" ]]; then
+    secret_args+=(
+      --from-literal=LARK_APP_ID="$LARK_APP_ID"
+      --from-literal=LARK_APP_SECRET="$LARK_APP_SECRET"
+      --from-literal=LARKBOT_API_KEY="${LARKBOT_API_KEY:-$(rand_hex)}"
     )
   fi
   if [[ -n "${OP_CONNECT_TOKEN:-}" ]]; then

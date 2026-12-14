@@ -35,7 +35,7 @@ build:
       just _build-all-sequential
     else
       pids=()
-      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-hand _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-agent; do
+      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-hand _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-larkbot _build-githubbot _build-teamsbot _build-agent; do
         just "$recipe" &
         pids+=("$!")
       done
@@ -58,6 +58,7 @@ _build-all-sequential:
     just _build-slackbotv2
     just _build-linearbot
     just _build-discordbot
+    just _build-larkbot
     just _build-githubbot
     just _build-teamsbot
     just _build-agent
@@ -78,6 +79,7 @@ build-one service:
       slackbotv2) just _build-slackbotv2 ;;
       linearbot) just _build-linearbot ;;
       discordbot) just _build-discordbot ;;
+      larkbot) just _build-larkbot ;;
       githubbot) just _build-githubbot ;;
       teamsbot) just _build-teamsbot ;;
       agent|sandbox) just _build-agent ;;
@@ -121,6 +123,9 @@ _build-linearbot:
 _build-discordbot:
     {{docker_build}} -t centaur-discordbot:latest -f services/discordbot/Dockerfile .
 
+_build-larkbot:
+    {{docker_build}} -t centaur-larkbot:latest -f services/larkbot/Dockerfile .
+
 _build-githubbot:
     {{docker_build}} -t centaur-githubbot:latest -f services/githubbot/Dockerfile .
 
@@ -140,7 +145,7 @@ _build-workflow-python:
 _push-registry:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-larkbot centaur-githubbot centaur-teamsbot centaur-agent; do
       target="{{registry}}/library/${img}:latest"
       echo "pushing ${img}:latest -> ${target}..."
       docker tag "${img}:latest" "${target}"
@@ -153,7 +158,7 @@ _push-registry:
 _import-k3s:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-larkbot centaur-githubbot centaur-teamsbot centaur-agent; do
       echo "importing ${img}:latest into k3s containerd..."
       docker save "${img}:latest" | {{k3s_ctr}} images import -
     done
@@ -201,6 +206,7 @@ deploy:
           --set slackbotv2.image.repository=ghcr.io/paradigmxyz/centaur/centaur-slackbotv2
           --set linearbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-linearbot
           --set discordbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-discordbot
+          --set larkbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-larkbot
           --set githubbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-githubbot
           --set teamsbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-teamsbot
           --set sandbox.image.repository=ghcr.io/paradigmxyz/centaur/centaur-agent

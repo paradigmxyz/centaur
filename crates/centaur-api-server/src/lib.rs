@@ -1015,6 +1015,38 @@ mod tests {
         assert!(body.get("linear").is_none());
     }
 
+    // Validates `/api/session/<lark_key>` exposes platform `lark` with `chat_id` and `root_id` while omitting other platform blocks.
+    #[tokio::test]
+    async fn session_context_exposes_lark_chat_and_root() {
+        let pool =
+            PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test").unwrap();
+        let app = build_router_with_runtime(
+            PgSessionStore::new(pool),
+            SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+        );
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/session/lark%3Aoc_group_1%3Aom_root_1")
+                    .header(header::AUTHORIZATION, format!("Bearer {}", admin_token()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["thread_key"], "lark:oc_group_1:om_root_1");
+        assert_eq!(body["platform"], "lark");
+        assert_eq!(body["lark"]["chat_id"], "oc_group_1");
+        assert_eq!(body["lark"]["root_id"], "om_root_1");
+        assert!(body.get("slack").is_none());
+        assert!(body.get("discord").is_none());
+    }
+
     #[tokio::test]
     async fn session_context_exposes_linear_issue_comment_and_session() {
         let pool =
