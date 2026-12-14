@@ -4,7 +4,6 @@ import { isJsonObject, stringValue } from "./utils";
 export const DEFAULT_LARK_CARD_MAX_BYTES = 28 * 1024;
 
 const ALLOWED_CARD_TAGS = new Set([
-  "action",
   "button",
   "chart",
   "collapsible_panel",
@@ -15,7 +14,6 @@ const ALLOWED_CARD_TAGS = new Set([
   "img",
   "lark_md",
   "markdown",
-  "note",
   "plain_text",
   "table",
   "text",

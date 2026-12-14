@@ -72,6 +72,14 @@ describe("lark-card extraction and fallback", () => {
         ],
       },
     };
+    const deprecatedNote = {
+      schema: "2.0",
+      body: {
+        elements: [
+          { tag: "note", elements: [{ tag: "plain_text", content: "Legacy note" }] },
+        ],
+      },
+    };
     const oversized = {
       schema: "2.0",
       body: { elements: [{ tag: "markdown", content: "x".repeat(500) }] },
@@ -79,19 +87,23 @@ describe("lark-card extraction and fallback", () => {
     const input = [
       "```lark-card\n{not valid json}\n```",
       `\`\`\`lark-card\n${JSON.stringify(badTag)}\n\`\`\``,
+      `\`\`\`lark-card\n${JSON.stringify(deprecatedNote)}\n\`\`\``,
       `\`\`\`lark-card\n${JSON.stringify(oversized)}\n\`\`\``,
     ].join("\n");
 
     const extracted = extractLarkCards(input, 200);
-    expect(extracted.cards).toHaveLength(3);
+    expect(extracted.cards).toHaveLength(4);
     expect(extracted.cards[0]!.card).toBeNull();
     expect(extracted.cards[0]!.error).toContain("invalid JSON");
     expect(extracted.cards[1]!.card).toBeNull();
     expect(extracted.cards[1]!.error).toContain('disallowed card element tag "script"');
     expect(extracted.cards[1]!.fallbackMarkdown).toContain("Readable text");
     expect(extracted.cards[2]!.card).toBeNull();
-    expect(extracted.cards[2]!.error).toContain("card payload too large");
-    expect(extracted.cards[2]!.fallbackMarkdown).toContain("xxx");
+    expect(extracted.cards[2]!.error).toContain('disallowed card element tag "note"');
+    expect(extracted.cards[2]!.fallbackMarkdown).toBe("Legacy note");
+    expect(extracted.cards[3]!.card).toBeNull();
+    expect(extracted.cards[3]!.error).toContain("card payload too large");
+    expect(extracted.cards[3]!.fallbackMarkdown).toContain("xxx");
   });
 
   // Checks streaming fence probe helpers and standalone Markdown table/fallback formatting.

@@ -34,8 +34,8 @@ function makeMessage(id = "om_trigger_1"): LarkbotApiMessage {
 }
 
 describe("LarkNarrator", () => {
-  // Validates start/finish reaction transitions (Typing -> DONE), blockquote formatting of activity summaries, and deduplication of repeated statuses.
-  it("manages Typing -> DONE reactions and posts deduplicated blockquote progress", async () => {
+  // Validates start/finish reaction transitions (Typing -> DONE) and confirms no intermediate blockquote spam messages are posted when card transport is unavailable.
+  it("manages Typing -> DONE reactions without posting blockquote spam when card transport is unavailable", async () => {
     const reactions: Array<{ action: string; messageId: string; emoji: string }> =
       [];
     const posts: string[] = [];
@@ -60,11 +60,16 @@ describe("LarkNarrator", () => {
       minPostGapMs: 0,
     });
     narrator.status("Checking repository tests");
-    narrator.status("Checking repository tests"); // duplicate dropped
-    narrator.status("short"); // below min length dropped
+    narrator.thinking("r1", "Inspecting failing assertions across modules");
+    narrator.update({
+      id: "cmd-1",
+      status: "in_progress",
+      title: "Command #1",
+      type: "task_update",
+    });
     await narrator.finish("done");
 
-    expect(posts).toEqual(["> Checking repository tests"]);
+    expect(posts).toEqual([]);
     expect(reactions).toEqual([
       { action: "add", messageId: "om_trigger_1", emoji: LARK_REACTION_WORKING },
       { action: "add", messageId: "om_trigger_1", emoji: LARK_REACTION_DONE },
@@ -233,16 +238,36 @@ describe("LarkNarrator", () => {
     expect(body).toContain("**Plan:** Triage crash loop");
     expect(body).toContain("Inspecting pod restarts and container logs");
     expect(body).toContain("✅ **Command #1** — `kubectl get pods -n prod`");
-    // Live running card had Stop button; completed card removes it.
+    // Live running card had Card JSON 2.0 Stop button with callback behaviors; completed card removes it.
     const initialElements = (
-      createdCards[0] as { body: { elements: Array<{ tag: string }> } }
+      createdCards[0] as {
+        body: {
+          elements: Array<{
+            tag: string;
+            value?: unknown;
+            behaviors?: Array<{ type: string; value?: Record<string, unknown> }>;
+          }>;
+        };
+      }
     ).body.elements;
-    expect(initialElements.some((e) => e.tag === "button")).toBe(true);
+    const stopButton = initialElements.find((e) => e.tag === "button");
+    expect(stopButton).toBeDefined();
+    expect(stopButton?.value).toBeUndefined();
+    expect(stopButton?.behaviors).toEqual([
+      {
+        type: "callback",
+        value: {
+          action: "stop_execution",
+          sessionThreadKey: "lark:oc_group_1:om_trigger_1",
+          threadId: "lark:oc_group_1:om_trigger_1",
+        },
+      },
+    ]);
     expect(finalCard.body.elements.some((e) => e.tag === "button")).toBe(false);
   });
 
-  // Validates markAnswerStarted header transition, CJK short blurb support, stopped card state, and metadata footer rendering.
-  it("switches header to Writing answer, accepts short CJK blurbs, and renders stopped state with footer", async () => {
+  // Validates markAnswerStarted header transition, CJK short blurb support, stopped card state, and Card JSON 2.0 notation markdown footer (without deprecated note tags).
+  it("switches header to Writing answer, accepts short CJK blurbs, and renders stopped state with Card 2.0 footer", async () => {
     const created: Array<Record<string, unknown>> = [];
     const updated: Array<{ cardJson: Record<string, unknown> }> = [];
     const channel: LarkChannelLike = {
@@ -285,14 +310,22 @@ describe("LarkNarrator", () => {
     await new Promise((r) => setTimeout(r, 10));
     const writingCard = updated[updated.length - 1]!.cardJson as {
       header: { title: { content: string } };
-      body: { elements: Array<{ tag: string; elements?: Array<{ content: string }> }> };
+      body: {
+        elements: Array<{
+          tag: string;
+          content?: string;
+          text_size?: string;
+        }>;
+      };
     };
     expect(writingCard.header.title.content).toContain("Writing answer...");
+    expect(writingCard.body.elements.some((e) => e.tag === "note")).toBe(false);
     expect(
       writingCard.body.elements.some(
         (e) =>
-          e.tag === "note" &&
-          e.elements?.[0]?.content === "claudecode · claude-opus-5-5",
+          e.tag === "markdown" &&
+          e.text_size === "notation" &&
+          e.content === "<font color='grey'>claudecode · claude-opus-5-5</font>",
       ),
     ).toBe(true);
 
@@ -304,8 +337,8 @@ describe("LarkNarrator", () => {
     expect(stoppedCard.header.title.content).toContain("Stopped");
   });
 
-  // Verifies the waiting heartbeat fires when silent, cancels when final answers start early, and falls back to blockquote posts when CardKit createCard fails.
-  it("handles waiting heartbeat cancellation and degrades to blockquote on CardKit failure", async () => {
+  // Verifies waiting heartbeat cancellation, CardKit createCard fallback to a single in-place patched card, and zero text-message spam when all card APIs fail.
+  it("handles heartbeat cancellation, falls back from CardKit to single-card patch, and never spams text messages", async () => {
     const created: Array<Record<string, unknown>> = [];
     const updated: Array<Record<string, unknown>> = [];
     const posts: string[] = [];
@@ -361,25 +394,73 @@ describe("LarkNarrator", () => {
         .elements[0]!.content,
     ).toBe("_Completed._");
 
-    // Case 3: CardKit createCard failure degrades to blockquote post without throwing.
+    // Case 3: CardKit createCard failure degrades to a single in-place patched card (im.v1.message.patch) with zero extra posts.
+    const sentPatchCards: Array<{ to: string; card: Record<string, unknown>; opts?: unknown }> = [];
+    const patchedCards: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+    let cardkitFallbacks = 0;
+    const patchFallbackChannel: LarkChannelLike = {
+      async createCard() {
+        throw new Error("cardkit scope missing");
+      },
+      async send(to, input, opts) {
+        if ("card" in input) {
+          sentPatchCards.push({ to, card: input.card, opts });
+        }
+        return { messageId: "om_patch_card_1" };
+      },
+      async updateCard(messageId, cardJson) {
+        patchedCards.push({ messageId, card: cardJson });
+      },
+      async updateCardById() {},
+    };
+    const degradedToPatch = LarkNarrator.start(thread, makeMessage(), {
+      channel: patchFallbackChannel,
+      elapsedRefreshMs: 0,
+      initialHeartbeatMs: 0,
+      logger: noopLogger,
+      minPostGapMs: 0,
+      onCardkitFallback: () => {
+        cardkitFallbacks += 1;
+      },
+    });
+    degradedToPatch.status("Inspecting metrics across cluster nodes");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    degradedToPatch.thinking("r1", "Comparing WS-MM pod tail latencies");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await degradedToPatch.finish("done");
+    expect(cardkitFallbacks).toBe(1);
+    expect(sentPatchCards).toHaveLength(1);
+    expect(sentPatchCards[0]?.to).toBe("oc_group_1");
+    expect(sentPatchCards[0]?.opts).toEqual({ replyTo: "om_trigger_1" });
+    expect(patchedCards.length).toBeGreaterThanOrEqual(1);
+    expect(patchedCards.every((p) => p.messageId === "om_patch_card_1")).toBe(true);
+    const finalPatched = patchedCards[patchedCards.length - 1]!.card as {
+      header: { template: string };
+    };
+    expect(finalPatched.header.template).toBe("green");
+    expect(posts).toEqual([]);
+
+    // Case 4: When CardKit and patch card both fail, narrator stays reaction-only without spamming text messages.
     const brokenChannel: LarkChannelLike = {
       async createCard() {
         throw new Error("cardkit scope missing");
       },
       async send() {
-        return { messageId: "om_never" };
+        throw new Error("send card failed");
       },
+      async updateCard() {},
       async updateCardById() {},
     };
-    const degraded = LarkNarrator.start(thread, makeMessage(), {
+    const fullyDegraded = LarkNarrator.start(thread, makeMessage(), {
       channel: brokenChannel,
       initialHeartbeatMs: 0,
       logger: noopLogger,
       minPostGapMs: 0,
     });
-    degraded.status("Inspecting metrics across cluster nodes");
-    await degraded.finish("done");
-    expect(posts).toEqual(["> Inspecting metrics across cluster nodes"]);
+    fullyDegraded.status("Inspecting metrics across cluster nodes");
+    fullyDegraded.thinking("r2", "Checking pod restarts across prod");
+    await fullyDegraded.finish("done");
+    expect(posts).toEqual([]);
   });
 
   // Verifies observeLarkProgressSource taps progress updates, reasoning summaries, and commentary messages while ignoring final_answer and synthetic heartbeats and yielding all events untouched.

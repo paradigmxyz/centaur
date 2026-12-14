@@ -220,6 +220,10 @@ export type LarkChannelLike = {
       | { markdown: string },
     opts?: { replyTo?: string; replyInThread?: boolean },
   ): Promise<{ messageId: string }>;
+  updateCard?(
+    messageId: string,
+    cardJson: Record<string, unknown>,
+  ): Promise<void>;
   updateCardById?(
     cardId: string,
     cardJson: Record<string, unknown>,

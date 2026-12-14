@@ -36,11 +36,9 @@ const NARRATOR_BLURB_MAX_CHARS = 600;
 const NARRATOR_TASK_DETAIL_MAX_CHARS = 120;
 const NARRATOR_HEADER_MAX_CHARS = 64;
 const NARRATOR_SUMMARY_MAX_CHARS = 50;
-const NARRATOR_MIN_POST_GAP_MS = 1_500;
 const NARRATOR_MIN_CARD_UPDATE_GAP_MS = 1_200;
 const NARRATOR_DEFAULT_HEARTBEAT_MS = 4_000;
 const NARRATOR_DEFAULT_ELAPSED_REFRESH_MS = 5_000;
-const NARRATOR_MAX_POSTS = 12;
 const NARRATOR_MAX_CARD_UPDATES = 120;
 const NARRATOR_MAX_VISIBLE_TASKS = 8;
 const NARRATOR_MIN_BLURB_CHARS_ASCII = 12;
@@ -57,6 +55,7 @@ type ProgressTask = {
 };
 
 type ProgressCardState = "running" | "done" | "failed" | "retrying" | "stopped";
+type ProgressCardTransport = "cardkit" | "patch" | "none";
 
 export type LarkNarratorOptions = {
   channel?: LarkChannelLike | null;
@@ -67,9 +66,8 @@ export type LarkNarratorOptions = {
   /** Delay before posting an initial waiting card if no progress arrives yet; 0 disables. */
   initialHeartbeatMs?: number;
   logger: Logger;
-  maxPosts?: number;
   minPostGapMs?: number;
-  /** Optional callback invoked when CardKit progress card creation degrades to postMessage. */
+  /** Optional callback invoked when CardKit progress card creation degrades to patch/silent mode. */
   onCardkitFallback?: () => void;
   /** Reply inside a Lark topic thread when sending the progress card. */
   replyInThread?: boolean;
@@ -77,28 +75,25 @@ export type LarkNarratorOptions = {
   sessionThreadKey?: string;
   /** Show interactive Stop button on the live progress card. Defaults to true. */
   showStopButton?: boolean;
-  /** Enable in-place CardKit 2.0 progress card updates when channel supports CardKit. */
+  /** Enable in-place Card JSON 2.0 progress card updates when channel supports cards. */
   useProgressCard?: boolean;
 };
 
 /**
  * Live progress & thinking narrator for Lark threads:
  * - Immediately adds a `Typing` reaction on the triggering message.
- * - When CardKit 2.0 is available on the channel (`createCard` / `send` /
- *   `updateCardById`), renders a single in-place updating progress card showing
- *   server activity summaries, reasoning/commentary excerpts, plan title, and
- *   live tool/command steps — avoiding group chat spam.
- * - Falls back cleanly to throttled blockquote `postMessage` updates when
- *   CardKit is disabled or unavailable.
- * - Settles the reaction to `DONE` or `CrossMark` on completion while clearing
- *   `Typing`, or keeps `Typing` on retry.
+ * - Renders a single in-place updating Card JSON 2.0 progress card (preferring
+ *   CardKit `createCard` / `updateCardById`, degrading automatically to
+ *   `send({ card })` + `updateCard` / `im.v1.message.patch` when CardKit is
+ *   unavailable) so group chats never get spammed with per-step messages.
+ * - If card delivery is disabled or unavailable, stays reaction-only (`Typing`
+ *   -> `DONE` / `CrossMark` / `OK`) without posting intermediate text messages.
  */
 export class LarkNarrator {
   private readonly thread: Thread;
   private readonly logger: Logger;
   private readonly channel: LarkChannelLike | null;
   private readonly minPostGapMs: number;
-  private readonly maxPosts: number;
   private readonly reactionMessageId: string;
   private readonly startedAtMs: number;
   private readonly elapsedRefreshMs: number;
@@ -107,23 +102,19 @@ export class LarkNarrator {
   private readonly replyInThread: boolean;
   private readonly sessionThreadKey: string;
   private readonly showStopButton: boolean;
-  private cardMode: boolean;
+  private cardTransport: ProgressCardTransport;
 
-  private pendingParts = new Map<string, string>();
   private thinkingById = new Map<string, string>();
   private latestThinkingId: string | null = null;
   private tasksById = new Map<string, ProgressTask>();
-  private postedFallbackTaskIds = new Set<string>();
   private planTitle = "";
   private latestStatus = "";
-  private queuedBlurbs: string[] = [];
   private lastStatus = "";
-  private postedCount = 0;
-  private droppedBlurbs = 0;
   private lastFlushAtMs = 0;
   private answerStarted = false;
 
   private cardId: string | null = null;
+  private cardMessageId: string | null = null;
   private cardSequence = 0;
   private cardUpdateCount = 0;
   private lastCardSignature = "";
@@ -144,17 +135,16 @@ export class LarkNarrator {
     this.thread = thread;
     this.logger = options.logger;
     this.channel = options.channel ?? null;
-    this.cardMode =
-      options.useProgressCard !== false && canUseProgressCard(this.channel);
-    this.minPostGapMs =
-      options.minPostGapMs ??
-      (this.cardMode ? NARRATOR_MIN_CARD_UPDATE_GAP_MS : NARRATOR_MIN_POST_GAP_MS);
-    this.maxPosts = options.maxPosts ?? NARRATOR_MAX_POSTS;
+    this.cardTransport = resolveInitialCardTransport(
+      this.channel,
+      options.useProgressCard !== false,
+    );
+    this.minPostGapMs = options.minPostGapMs ?? NARRATOR_MIN_CARD_UPDATE_GAP_MS;
     this.reactionMessageId = message.id;
     this.startedAtMs = nowMs();
     this.elapsedRefreshMs =
       options.elapsedRefreshMs ??
-      (this.cardMode ? NARRATOR_DEFAULT_ELAPSED_REFRESH_MS : 0);
+      (this.hasCardTransport() ? NARRATOR_DEFAULT_ELAPSED_REFRESH_MS : 0);
     this.footerNote = options.footerNote;
     this.onCardkitFallback = options.onCardkitFallback;
     this.replyInThread = options.replyInThread === true;
@@ -163,11 +153,11 @@ export class LarkNarrator {
 
     const heartbeatMs =
       options.initialHeartbeatMs ??
-      (this.cardMode ? NARRATOR_DEFAULT_HEARTBEAT_MS : 0);
-    if (this.cardMode && heartbeatMs > 0) {
+      (this.hasCardTransport() ? NARRATOR_DEFAULT_HEARTBEAT_MS : 0);
+    if (this.hasCardTransport() && heartbeatMs > 0) {
       this.heartbeatTimer = setTimeout(() => {
         this.heartbeatTimer = null;
-        if (this.finished || this.answerStarted || this.cardId) return;
+        if (this.finished || this.answerStarted || this.hasActiveCard()) return;
         this.heartbeatTriggered = true;
         this.cardDirty = true;
         this.flushNow();
@@ -192,7 +182,7 @@ export class LarkNarrator {
     if (this.answerStarted) return;
     this.answerStarted = true;
     this.clearHeartbeat();
-    if (this.cardMode && this.cardId && !this.finished) {
+    if (this.hasCardTransport() && this.hasActiveCard() && !this.finished) {
       this.cardDirty = true;
       this.scheduleFlush();
     }
@@ -200,19 +190,14 @@ export class LarkNarrator {
 
   /** Record server-side activity summaries (`renderer.status`) or `session.progress_update`. */
   status(text: string): void {
-    if (this.finished) return;
+    if (this.finished || !this.hasCardTransport()) return;
     const trimmed = text.trim();
     if (!trimmed || trimmed === this.lastStatus) return;
     this.lastStatus = trimmed;
     if (!meetsMinBlurbLength(trimmed)) return;
     this.latestStatus = truncateBlurb(trimmed);
     this.clearHeartbeat();
-    if (this.cardMode) {
-      this.cardDirty = true;
-      this.scheduleFlush();
-      return;
-    }
-    this.queuedBlurbs.push(this.latestStatus);
+    this.cardDirty = true;
     this.scheduleFlush();
   }
 
@@ -222,7 +207,7 @@ export class LarkNarrator {
     text: string,
     mode: "delta" | "replace" = "delta",
   ): void {
-    if (this.finished || !text) return;
+    if (this.finished || !text || !this.hasCardTransport()) return;
     const prev = this.thinkingById.get(itemId) ?? "";
     const next = mode === "replace" ? text : prev + text;
     if (!next.trim() || next === prev) return;
@@ -235,35 +220,22 @@ export class LarkNarrator {
     this.latestThinkingId = itemId;
     this.clearHeartbeat();
 
-    if (this.cardMode) {
-      if (meetsMinBlurbLength(bounded.trim())) {
-        this.cardDirty = true;
-        this.scheduleFlush();
-      }
-      return;
-    }
-
-    this.pendingParts.set(itemId, bounded);
-    if (
-      mode === "replace" ||
-      this.pendingText().length >= NARRATOR_BLURB_MAX_CHARS
-    ) {
-      this.flushPending();
+    if (meetsMinBlurbLength(bounded.trim())) {
+      this.cardDirty = true;
+      this.scheduleFlush();
     }
   }
 
   /** Record non-answer Chat SDK stream chunks (`task_update`, `plan_update`). */
   update(chunk: LarkNarratorChunk): void {
-    if (this.finished) return;
+    if (this.finished || !this.hasCardTransport()) return;
     if (chunk.type === "plan_update") {
       const title = chunk.title.trim();
       if (!title || title === this.planTitle) return;
       this.planTitle = title;
       this.clearHeartbeat();
-      if (this.cardMode) {
-        this.cardDirty = true;
-        this.scheduleFlush();
-      }
+      this.cardDirty = true;
+      this.scheduleFlush();
       return;
     }
     if (chunk.type !== "task_update") return;
@@ -274,9 +246,6 @@ export class LarkNarrator {
           chunk.details,
           chunk.status === "complete" ? "replace" : "delta",
         );
-      }
-      if (!this.cardMode && chunk.status === "complete") {
-        this.flushPending();
       }
       return;
     }
@@ -297,30 +266,13 @@ export class LarkNarrator {
     this.tasksById.set(chunk.id, next);
     this.clearHeartbeat();
 
-    if (this.cardMode) {
-      if (changed) {
-        this.cardDirty = true;
-        this.scheduleFlush();
-      }
-      return;
-    }
-
-    this.flushPending();
-    if (
-      changed &&
-      (next.status === "in_progress" || next.status === "error") &&
-      !this.postedFallbackTaskIds.has(next.id)
-    ) {
-      this.postedFallbackTaskIds.add(next.id);
-      const line = formatFallbackTaskLine(next);
-      if (meetsMinBlurbLength(line)) {
-        this.queuedBlurbs.push(truncateBlurb(line));
-        this.scheduleFlush();
-      }
+    if (changed) {
+      this.cardDirty = true;
+      this.scheduleFlush();
     }
   }
 
-  /** Flushes remaining progress/card updates and settles the triggering message's reaction. Never throws. */
+  /** Flushes remaining progress card updates and settles the triggering message's reaction. Never throws. */
   async finish(outcome: LarkNarratorOutcome): Promise<void> {
     if (this.finished) return;
     this.finished = true;
@@ -332,7 +284,7 @@ export class LarkNarrator {
     }
     const failed = outcome === "failed";
     const stopped = outcome === "stopped";
-    if (this.cardMode) {
+    if (this.hasCardTransport()) {
       const terminalState: ProgressCardState =
         outcome === "retrying"
           ? "retrying"
@@ -341,7 +293,7 @@ export class LarkNarrator {
             : failed
               ? "failed"
               : "done";
-      if (this.cardId || this.hasProgressContent()) {
+      if (this.hasActiveCard() || this.hasProgressContent()) {
         if (terminalState === "done" || terminalState === "failed") {
           for (const task of this.tasksById.values()) {
             if (task.status === "in_progress" || task.status === "pending") {
@@ -351,9 +303,6 @@ export class LarkNarrator {
         }
         this.enqueueCardSync(terminalState);
       }
-    } else {
-      this.flushPendingText();
-      this.enqueueBlurbPost();
     }
     if (outcome !== "retrying") {
       this.enqueueReaction(
@@ -367,11 +316,14 @@ export class LarkNarrator {
       this.enqueueReaction("remove", LARK_REACTION_WORKING);
     }
     await this.chain;
-    if (this.droppedBlurbs) {
-      this.logger.debug("larkbot_narrator_blurbs_dropped", {
-        dropped: this.droppedBlurbs,
-      });
-    }
+  }
+
+  private hasCardTransport(): boolean {
+    return this.cardTransport !== "none";
+  }
+
+  private hasActiveCard(): boolean {
+    return Boolean(this.cardId || this.cardMessageId);
   }
 
   private clearHeartbeat(): void {
@@ -386,7 +338,7 @@ export class LarkNarrator {
       return;
     }
     this.elapsedTimer = setInterval(() => {
-      if (this.finished || !this.cardMode || !this.cardId) {
+      if (this.finished || !this.hasCardTransport() || !this.hasActiveCard()) {
         this.clearElapsedTimer();
         return;
       }
@@ -421,26 +373,8 @@ export class LarkNarrator {
     return `…${raw.slice(-(NARRATOR_BLURB_MAX_CHARS - 1)).trimStart()}`;
   }
 
-  private pendingText(): string {
-    return Array.from(this.pendingParts.values()).join("").trim();
-  }
-
-  private flushPending(): void {
-    this.flushPendingText();
-    this.scheduleFlush();
-  }
-
-  private flushPendingText(): void {
-    const text = this.pendingText();
-    this.pendingParts = new Map();
-    if (!meetsMinBlurbLength(text)) return;
-    this.queuedBlurbs.push(truncateBlurb(text));
-  }
-
   private scheduleFlush(): void {
-    if (this.timer) return;
-    if (this.cardMode && !this.cardDirty) return;
-    if (!this.cardMode && !this.queuedBlurbs.length) return;
+    if (this.timer || !this.hasCardTransport() || !this.cardDirty) return;
     const delayMs = Math.max(
       0,
       this.minPostGapMs - (nowMs() - this.lastFlushAtMs),
@@ -453,72 +387,117 @@ export class LarkNarrator {
   }
 
   private flushNow(): void {
-    if (this.cardMode) {
-      if (!this.cardDirty) return;
-      this.cardDirty = false;
-      this.lastFlushAtMs = nowMs();
-      this.enqueueCardSync("running");
-      return;
-    }
-    this.enqueueBlurbPost();
+    if (!this.hasCardTransport() || !this.cardDirty) return;
+    this.cardDirty = false;
+    this.lastFlushAtMs = nowMs();
+    this.enqueueCardSync("running");
   }
 
   private enqueueCardSync(state: ProgressCardState): void {
     const channel = this.channel;
-    if (!canUseProgressCard(channel)) return;
+    if (!channel || !this.hasCardTransport()) return;
     const { chatId, rootId } = parseLarkThreadKey(this.thread.id);
     if (!chatId) return;
     const cardJson = this.buildProgressCardJson(state);
     const signature = JSON.stringify(cardJson);
     const isTerminal = state !== "running";
+    const sendOpts = rootId
+      ? {
+          replyTo: rootId,
+          ...(this.replyInThread ? { replyInThread: true } : {}),
+        }
+      : undefined;
 
     this.chain = this.chain.then(async () => {
-      if (!this.cardMode) return;
-      if (this.cardId && signature === this.lastCardSignature) return;
-      if (!this.cardId) {
-        try {
-          const { cardId } = await channel.createCard!(cardJson);
-          const sendOpts = rootId
-            ? {
-                replyTo: rootId,
-                ...(this.replyInThread ? { replyInThread: true } : {}),
-              }
-            : undefined;
-          await channel.send!(chatId, { cardId }, sendOpts);
-          this.cardId = cardId;
-          this.lastCardSignature = signature;
-          if (!isTerminal) {
-            this.startElapsedTimer();
+      if (!this.hasCardTransport()) return;
+      if (this.hasActiveCard() && signature === this.lastCardSignature) return;
+
+      if (this.cardTransport === "cardkit") {
+        if (!this.cardId) {
+          try {
+            const { cardId } = await channel.createCard!(cardJson);
+            await channel.send!(chatId, { cardId }, sendOpts);
+            this.cardId = cardId;
+            this.lastCardSignature = signature;
+            if (!isTerminal) {
+              this.startElapsedTimer();
+            }
+            return;
+          } catch (error) {
+            this.onCardkitFallback?.();
+            this.logger.warn("larkbot_narrator_card_fallback", {
+              error: errorMessage(error),
+              thread_id: this.thread.id,
+            });
+            if (!canUsePatchProgressCard(channel)) {
+              this.cardTransport = "none";
+              this.clearElapsedTimer();
+              return;
+            }
+            this.cardTransport = "patch";
+            // Fall through immediately to send a single patchable Card 2.0 message.
           }
+        } else {
+          if (!isTerminal && this.cardUpdateCount >= NARRATOR_MAX_CARD_UPDATES) {
+            return;
+          }
+          try {
+            this.cardSequence += 1;
+            await channel.updateCardById!(
+              this.cardId,
+              cardJson,
+              this.cardSequence,
+            );
+            this.cardUpdateCount += 1;
+            this.lastCardSignature = signature;
+          } catch (error) {
+            this.logger.warn("larkbot_narrator_card_update_failed", {
+              error: errorMessage(error),
+              sequence: this.cardSequence,
+              thread_id: this.thread.id,
+            });
+          }
+          return;
+        }
+      }
+
+      if (this.cardTransport === "patch") {
+        if (!this.cardMessageId) {
+          try {
+            const { messageId } = await channel.send!(
+              chatId,
+              { card: cardJson },
+              sendOpts,
+            );
+            this.cardMessageId = messageId;
+            this.lastCardSignature = signature;
+            if (!isTerminal) {
+              this.startElapsedTimer();
+            }
+          } catch (error) {
+            this.cardTransport = "none";
+            this.clearElapsedTimer();
+            this.logger.warn("larkbot_narrator_patch_card_fallback", {
+              error: errorMessage(error),
+              thread_id: this.thread.id,
+            });
+          }
+          return;
+        }
+        if (!isTerminal && this.cardUpdateCount >= NARRATOR_MAX_CARD_UPDATES) {
+          return;
+        }
+        try {
+          await channel.updateCard!(this.cardMessageId, cardJson);
+          this.cardUpdateCount += 1;
+          this.lastCardSignature = signature;
         } catch (error) {
-          this.cardMode = false;
-          this.clearElapsedTimer();
-          this.onCardkitFallback?.();
-          this.logger.warn("larkbot_narrator_card_fallback", {
+          this.logger.warn("larkbot_narrator_card_update_failed", {
             error: errorMessage(error),
+            message_id: this.cardMessageId,
             thread_id: this.thread.id,
           });
-          const fallback = this.latestStatus || this.latestThinkingExcerpt();
-          if (fallback) {
-            await this.postFallbackMessage(quoteProgress(fallback));
-          }
         }
-        return;
-      }
-      if (!isTerminal && this.cardUpdateCount >= NARRATOR_MAX_CARD_UPDATES) {
-        return;
-      }
-      try {
-        this.cardSequence += 1;
-        await channel.updateCardById!(this.cardId, cardJson, this.cardSequence);
-        this.cardUpdateCount += 1;
-        this.lastCardSignature = signature;
-      } catch (error) {
-        this.logger.warn("larkbot_narrator_card_update_failed", {
-          error: errorMessage(error),
-          sequence: this.cardSequence,
-          thread_id: this.thread.id,
-        });
       }
     });
   }
@@ -638,18 +617,24 @@ export class LarkNarrator {
         text: { tag: "plain_text", content: "⏹ Stop" },
         type: "danger_filled",
         size: "small",
-        value: {
-          action: "stop_execution",
-          sessionThreadKey: this.sessionThreadKey,
-          threadId: this.thread.id,
-        },
+        behaviors: [
+          {
+            type: "callback",
+            value: {
+              action: "stop_execution",
+              sessionThreadKey: this.sessionThreadKey,
+              threadId: this.thread.id,
+            },
+          },
+        ],
       });
     }
 
     if (this.footerNote) {
       elements.push({
-        tag: "note",
-        elements: [{ tag: "plain_text", content: this.footerNote }],
+        tag: "markdown",
+        content: `<font color='grey'>${this.footerNote}</font>`,
+        text_size: "notation",
       });
     }
 
@@ -672,35 +657,6 @@ export class LarkNarrator {
         elements,
       },
     };
-  }
-
-  private enqueueBlurbPost(): void {
-    if (!this.queuedBlurbs.length) return;
-    if (this.postedCount >= this.maxPosts) {
-      this.droppedBlurbs += this.queuedBlurbs.length;
-      this.queuedBlurbs = [];
-      return;
-    }
-    const blurbs = this.queuedBlurbs;
-    this.queuedBlurbs = [];
-    this.postedCount += 1;
-    this.lastFlushAtMs = nowMs();
-    const content = clipMessage(
-      blurbs.map((blurb) => quoteProgress(blurb)).join("\n\n"),
-    );
-    this.chain = this.chain.then(() => this.postFallbackMessage(content));
-  }
-
-  private async postFallbackMessage(content: string): Promise<void> {
-    try {
-      await this.thread.adapter.postMessage(this.thread.id, {
-        raw: content,
-      });
-    } catch (error) {
-      this.logger.warn("larkbot_narrator_post_failed", {
-        error: errorMessage(error),
-      });
-    }
   }
 
   private enqueueReaction(action: "add" | "remove", emoji: string): void {
@@ -912,7 +868,7 @@ function extractStringListText(value: unknown): string {
   return parts.join("\n").trim();
 }
 
-function canUseProgressCard(
+function canUseCardkitProgressCard(
   channel: LarkChannelLike | null | undefined,
 ): channel is LarkChannelLike {
   return (
@@ -920,6 +876,25 @@ function canUseProgressCard(
     typeof channel?.send === "function" &&
     typeof channel?.updateCardById === "function"
   );
+}
+
+function canUsePatchProgressCard(
+  channel: LarkChannelLike | null | undefined,
+): channel is LarkChannelLike {
+  return (
+    typeof channel?.send === "function" &&
+    typeof channel?.updateCard === "function"
+  );
+}
+
+function resolveInitialCardTransport(
+  channel: LarkChannelLike | null | undefined,
+  useProgressCard: boolean,
+): ProgressCardTransport {
+  if (!useProgressCard) return "none";
+  if (canUseCardkitProgressCard(channel)) return "cardkit";
+  if (canUsePatchProgressCard(channel)) return "patch";
+  return "none";
 }
 
 /** Best-effort reaction helper through the Lark adapter; never throws. */
@@ -974,11 +949,6 @@ function formatTaskStepLine(task: ProgressTask): string {
   if (!task.detail) return `${icon} **${task.title}**`;
   const safeDetail = task.detail.replaceAll("`", "'");
   return `${icon} **${task.title}** — \`${safeDetail}\``;
-}
-
-function formatFallbackTaskLine(task: ProgressTask): string {
-  const prefix = task.status === "error" ? "Failed:" : "Running:";
-  return task.detail ? `${prefix} ${task.title} — ${task.detail}` : `${prefix} ${task.title}`;
 }
 
 function formatElapsed(ms: number): string {
