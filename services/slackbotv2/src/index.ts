@@ -1518,20 +1518,8 @@ const KNOWN_SLACK_WEBHOOK_EVENT_TYPES = new Set([
   'view_submission'
 ])
 
-const KNOWN_SLACK_RETRY_REASONS = new Set([
-  'connection_closed',
-  'connection_failed',
-  'connection_refused',
-  'dns_error',
-  'http_error',
-  'http_timeout',
-  'other',
-  'ssl_error',
-  'too_many_redirects',
-  'unknown_error'
-])
-
 const SLACK_RETRY_NUM_PATTERN = /^\d{1,3}$/
+const SLACK_RETRY_REASON_PATTERN = /^[a-z0-9_]{1,32}$/
 
 async function readBoundedWebhookBody(
   request: Request,
@@ -1586,7 +1574,7 @@ function slackRetryLogFields(headers: Headers): JsonObject {
   const rawReason = stringValue(headers.get('x-slack-retry-reason'))
   return {
     slack_retry_num: rawNum && SLACK_RETRY_NUM_PATTERN.test(rawNum) ? rawNum : undefined,
-    slack_retry_reason: rawReason && KNOWN_SLACK_RETRY_REASONS.has(rawReason) ? rawReason : undefined
+    slack_retry_reason: rawReason && SLACK_RETRY_REASON_PATTERN.test(rawReason) ? rawReason : undefined
   }
 }
 

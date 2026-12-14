@@ -190,7 +190,7 @@ describe('slackbotv2 metrics', () => {
         'content-type': 'application/json',
         'x-slack-request-timestamp': nowTs,
         'x-slack-retry-num': 'not-a-number',
-        'x-slack-retry-reason': 'custom_retry_reason',
+        'x-slack-retry-reason': 'invalid retry reason!',
         'x-slack-signature': signSlackBody('secret', nowTs, challengeBody)
       },
       method: 'POST'
@@ -206,7 +206,7 @@ describe('slackbotv2 metrics', () => {
       })
     )
     expect(JSON.stringify(logs)).not.toContain('not-a-number')
-    expect(JSON.stringify(logs)).not.toContain('custom_retry_reason')
+    expect(JSON.stringify(logs)).not.toContain('invalid retry reason!')
 
     logs.length = 0
     const validRetryResponse = await bot.app.request('/api/webhooks/slack', {
