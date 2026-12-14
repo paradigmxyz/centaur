@@ -190,6 +190,7 @@ type SlackAssistantAdapter = {
   setAssistantTitle?(channelId: string, threadTs: string, title: string): Promise<void>
 }
 
+export const MAX_SLACK_WEBHOOK_BODY_BYTES = 2 * 1024 * 1024
 const MAX_SLACK_MESSAGE_ATTACHMENTS = 20
 
 type SlackbotV2RequestContext = {
@@ -682,32 +683,43 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
   const handleSlackWebhook = async (c: Context) => {
     const webhookStartedAtMs = nowMs()
     const route = c.req.path
-    const rawBody = await c.req.raw.clone().text()
-    const eventType = slackWebhookEventType(rawBody)
-    const webhookFields = {
-      ...slackWebhookLogFields(rawBody),
-      slack_retry_num: c.req.header('x-slack-retry-num') || undefined,
-      slack_retry_reason: c.req.header('x-slack-retry-reason') || undefined
-    }
+    let eventType = 'unverified'
     let outcome = 'success'
     try {
-      traceLog(options, 'slackbotv2_webhook_received', undefined, {
-        body_bytes: Buffer.byteLength(rawBody, 'utf8'),
-        route,
-        ...webhookFields
-      })
-      // Verify before the policy gate: it can call api-rs and answer 503, which
-      // an unsigned request must not be able to trigger. The adapter verifies
-      // again before dispatch.
+      const rawBody = await readBoundedWebhookBody(c.req.raw, MAX_SLACK_WEBHOOK_BODY_BYTES)
+      if (rawBody === null) {
+        outcome = 'error'
+        logger.warn('slackbotv2_webhook_body_too_large', {
+          max_bytes: MAX_SLACK_WEBHOOK_BODY_BYTES,
+          route
+        })
+        return new globalThis.Response('Payload too large', { status: 413 })
+      }
+      // Verify the Slack signature and timestamp before parsing the body or
+      // recording webhook telemetry. The adapter verifies again before
+      // dispatch.
       try {
         await verifySlackSignature(rawBody, c.req.raw.headers, {
           signingSecret: options.signingSecret
         })
       } catch (error) {
         outcome = 'error'
-        logger.warn('slackbotv2_webhook_signature_rejected', { error: errorMessage(error) })
+        logger.warn('slackbotv2_webhook_signature_rejected', {
+          error: errorMessage(error),
+          route
+        })
         return new globalThis.Response('Invalid signature', { status: 401 })
       }
+      eventType = slackWebhookEventType(rawBody)
+      const webhookFields = {
+        ...slackWebhookLogFields(rawBody),
+        ...slackRetryLogFields(c.req.raw.headers)
+      }
+      traceLog(options, 'slackbotv2_webhook_received', undefined, {
+        body_bytes: Buffer.byteLength(rawBody, 'utf8'),
+        route,
+        ...webhookFields
+      })
       let allowed: boolean
       try {
         allowed = await isAllowedSlackWebhookBody(rawBody, options, logger)
@@ -733,8 +745,13 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         waitUntil(c, promise)
       }
       const context: SlackbotV2RequestContext = { waitUntil: keepAlive }
+      const verifiedRequest = new globalThis.Request(c.req.raw.url, {
+        body: rawBody,
+        headers: c.req.raw.headers,
+        method: c.req.raw.method
+      })
       const response = await requestContext.run(context, () => {
-        return chat.webhooks.slack(c.req.raw, {
+        return chat.webhooks.slack(verifiedRequest, {
           waitUntil: promise => {
             if (awaitHandoff) {
               background.track(promise)
@@ -1478,12 +1495,87 @@ function createHandoffTrace(
   }
 }
 
+const KNOWN_SLACK_WEBHOOK_EVENT_TYPES = new Set([
+  'app_home_opened',
+  'app_mention',
+  'app_rate_limited',
+  'assistant_thread_context_changed',
+  'assistant_thread_started',
+  'block_actions',
+  'block_suggestion',
+  'channel_created',
+  'event_callback',
+  'file_shared',
+  'member_joined_channel',
+  'member_left_channel',
+  'message',
+  'message_action',
+  'reaction_added',
+  'reaction_removed',
+  'shortcut',
+  'url_verification',
+  'view_closed',
+  'view_submission'
+])
+
+const SLACK_RETRY_NUM_PATTERN = /^\d{1,3}$/
+const SLACK_RETRY_REASON_PATTERN = /^[a-z0-9_]{1,32}$/
+
+async function readBoundedWebhookBody(
+  request: Request,
+  maxBytes: number
+): Promise<string | null> {
+  const contentLengthHeader = request.headers.get('content-length')
+  if (contentLengthHeader !== null) {
+    const contentLength = Number(contentLengthHeader)
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return null
+    }
+  }
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel()
+        return null
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const combined = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    combined.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return new TextDecoder().decode(combined)
+}
+
 function slackWebhookEventType(rawBody: string): string {
   const payload = parseSlackWebhookPayload(rawBody)
   if (!payload) return 'invalid_payload'
   const event = payload.event
-  if (isJsonObject(event)) return stringValue(event.type) ?? 'unknown'
-  return stringValue(payload.type) ?? 'unknown'
+  const rawType = isJsonObject(event) ? stringValue(event.type) : stringValue(payload.type)
+  if (!rawType) return 'unknown'
+  return KNOWN_SLACK_WEBHOOK_EVENT_TYPES.has(rawType) ? rawType : 'other'
+}
+
+function slackRetryLogFields(headers: Headers): JsonObject {
+  const rawNum = stringValue(headers.get('x-slack-retry-num'))
+  const rawReason = stringValue(headers.get('x-slack-retry-reason'))
+  return {
+    slack_retry_num: rawNum && SLACK_RETRY_NUM_PATTERN.test(rawNum) ? rawNum : undefined,
+    slack_retry_reason: rawReason && SLACK_RETRY_REASON_PATTERN.test(rawReason) ? rawReason : undefined
+  }
 }
 
 function slackChannelCreatedJoinInput(rawBody: string): {

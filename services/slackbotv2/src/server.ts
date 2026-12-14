@@ -1,5 +1,10 @@
 import pg from 'pg'
-import { createSlackbotV2, type ProactivityPolicy, type SlackbotV2Options } from './index'
+import {
+  createSlackbotV2,
+  MAX_SLACK_WEBHOOK_BODY_BYTES,
+  type ProactivityPolicy,
+  type SlackbotV2Options
+} from './index'
 import { createBotRegistry } from './bot-registry'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
@@ -141,7 +146,8 @@ app.post('/api/webhooks/slack/bots/:slug', c =>
 )
 const server = Bun.serve({
   port,
-  fetch: app.fetch
+  fetch: app.fetch,
+  maxRequestBodySize: MAX_SLACK_WEBHOOK_BODY_BYTES
 })
 
 console.log(
