@@ -1587,7 +1587,7 @@ Console stores and validates `name`, `description`, and Markdown `instructions` 
 
 ### Sandbox Operations
 
-These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals can see public skills only. Mutations require an active Console user linked to the sandbox principal. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, archive, or manage access. Readers can list, search, and read the skill only.
+These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals (including `slack_channel` principals) can see public skills only. Mutations require an active Console user linked to the sandbox principal, or—for `slack_channel` principals—the turn's attested home-workspace Slack requester linked to an active Console user (via `proxies.requester_principal_id` or the `requester` claim on a Code Mode tool-host token). Channel turns can only read and mutate `shared` skills so private skills cannot be exposed in a shared channel. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, archive, or manage access. Readers can list, search, and read the skill only.
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |

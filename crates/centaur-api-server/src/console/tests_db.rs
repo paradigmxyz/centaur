@@ -2663,3 +2663,305 @@ async fn console_session_db_console_skill_readers_round_trip_through_the_form() 
         S::NOT_FOUND
     );
 }
+
+#[tokio::test]
+async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_codemode() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let app = app(&fixture);
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+
+    let home_team = format!("T0{}", fixture.unique.to_ascii_uppercase());
+    let guest_team = format!("T9{}", fixture.unique.to_ascii_uppercase());
+    sqlx::query(
+        "INSERT INTO slack_bot_channels \
+            (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
+         VALUES ($1, $2, 'general', 'U-bot', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(fixture.name("bot-channel"))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // Channel principal has no console_user_id.
+    let channel_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals \
+            (foreign_id, name, kind, labels, slack_channel_id, slack_team_id, \
+             created_by_id, created_at, updated_at) \
+         VALUES ($1, 'General', 'slack_channel', '{}', 'C12345678', $2, $3, now(), now()) \
+         RETURNING id",
+    )
+    .bind(fixture.name("channel-prn"))
+    .bind(&home_team)
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    let (author_user, _) = fixture.user("channel-author", "active", false).await;
+    sqlx::query(
+        "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
+         VALUES ($1, 'slack', 'U12345678', $2, now(), now())",
+    )
+    .bind(author_user)
+    .bind(&home_team)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let author_dm = fixture
+        .principal("slack_dm", Some(&home_team), author_user)
+        .await;
+    let (guest_user, _) = fixture.user("channel-guest", "active", false).await;
+    let guest_dm = fixture
+        .principal("slack_dm", Some(&guest_team), guest_user)
+        .await;
+
+    // Seed a private skill owned by author_user to verify channel turns never
+    // read or mutate private skills.
+    let (dm_proxy, dm_proxy_name) = fixture.proxy(author_dm).await;
+    let dm_auth = format!(
+        "Bearer {}",
+        sandbox_token(
+            JWT_SECRET,
+            &sandbox_claims(
+                &oid("prx", dm_proxy),
+                &dm_proxy_name,
+                &oid("prn", author_dm),
+                now,
+            ),
+        )
+    );
+    let (status, private_created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &dm_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-private"),
+            "description": "Private runbook",
+            "instructions": "Secret instructions",
+            "visibility": "private",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let private_id = private_created["data"]["id"].as_str().unwrap().to_owned();
+    let private_path = format!("/api/v1/sandbox/skills/{private_id}");
+
+    // Proxy-bound channel request with no requester is forbidden to create,
+    // even if a spoofed `requester` claim is present in the JWT.
+    let (chan_proxy, chan_proxy_name) = fixture.proxy(channel_principal).await;
+    let mut spoofed_claims = sandbox_claims(
+        &oid("prx", chan_proxy),
+        &chan_proxy_name,
+        &oid("prn", channel_principal),
+        now,
+    );
+    spoofed_claims["requester"] = json!(oid("prn", author_dm));
+    let spoofed_proxy_auth = format!("Bearer {}", sandbox_token(JWT_SECRET, &spoofed_claims));
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &spoofed_proxy_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-spoofed"),
+            "description": "Should fail",
+            "instructions": "Should fail",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Assigning a Slack Connect guest as requester is still forbidden.
+    sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
+        .bind(guest_dm)
+        .bind(chan_proxy)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let proxy_auth = format!(
+        "Bearer {}",
+        sandbox_token(
+            JWT_SECRET,
+            &sandbox_claims(
+                &oid("prx", chan_proxy),
+                &chan_proxy_name,
+                &oid("prn", channel_principal),
+                now,
+            ),
+        )
+    );
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &proxy_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-guest"),
+            "description": "Should fail",
+            "instructions": "Should fail",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Assigning the home-workspace requester allows creating & updating a
+    // shared skill through the proxy-bound token.
+    sqlx::query("UPDATE proxies SET requester_principal_id = $1 WHERE id = $2")
+        .bind(author_dm)
+        .bind(chan_proxy)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let (status, created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &proxy_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-proxy"),
+            "description": "Created from channel",
+            "instructions": "Follow these steps",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let proxy_skill_id = created["data"]["id"].as_str().unwrap().to_owned();
+    let proxy_skill_path = format!("/api/v1/sandbox/skills/{proxy_skill_id}");
+    assert_eq!(created["data"]["visibility"], "shared");
+
+    let (status, updated) = call(
+        &app,
+        Method::PATCH,
+        &proxy_skill_path,
+        &proxy_auth,
+        Some(json!({ "data": { "instructions": "Updated from channel proxy" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        updated["data"]["document"]
+            .as_str()
+            .unwrap()
+            .contains("Updated from channel proxy")
+    );
+
+    // Channel turns cannot read or mutate the requester's private skill.
+    assert_eq!(
+        call(&app, Method::GET, &private_path, &proxy_auth, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::PATCH,
+            &private_path,
+            &proxy_auth,
+            Some(json!({ "data": { "instructions": "Leaked?" } })),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Code Mode tool-host token: works with home-workspace `requester`,
+    // rejects missing or guest `requester`, and still hides private skills.
+    let codemode_auth = |requester: Option<i64>| {
+        let mut claims = sandbox_claims("", "codemode", &oid("prn", channel_principal), now);
+        claims["binding"] = json!("codemode");
+        claims["exp"] = json!(now + 900);
+        if let Some(requester) = requester {
+            claims["requester"] = json!(oid("prn", requester));
+        }
+        format!("Bearer {}", sandbox_token(JWT_SECRET, &claims))
+    };
+
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/sandbox/skills",
+            &codemode_auth(None),
+            Some(json!({ "data": {
+                "name": fixture.name("chan-cm-none"),
+                "description": "No requester",
+                "instructions": "No requester",
+            }})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::POST,
+            "/api/v1/sandbox/skills",
+            &codemode_auth(Some(guest_dm)),
+            Some(json!({ "data": {
+                "name": fixture.name("chan-cm-guest"),
+                "description": "Guest requester",
+                "instructions": "Guest requester",
+            }})),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let cm_auth = codemode_auth(Some(author_dm));
+    let (status, cm_created) = call(
+        &app,
+        Method::POST,
+        "/api/v1/sandbox/skills",
+        &cm_auth,
+        Some(json!({ "data": {
+            "name": fixture.name("chan-codemode"),
+            "description": "Created from codemode in channel",
+            "instructions": "Codemode steps",
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let cm_skill_id = cm_created["data"]["id"].as_str().unwrap().to_owned();
+    let cm_skill_path = format!("/api/v1/sandbox/skills/{cm_skill_id}");
+
+    let (status, _) = call(
+        &app,
+        Method::PATCH,
+        &cm_skill_path,
+        &cm_auth,
+        Some(json!({ "data": { "instructions": "Updated from codemode" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        call(&app, Method::DELETE, &cm_skill_path, &cm_auth, None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&app, Method::GET, &private_path, &cm_auth, None)
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        call(
+            &app,
+            Method::PATCH,
+            &private_path,
+            &cm_auth,
+            Some(json!({ "data": { "instructions": "Leaked?" } })),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
