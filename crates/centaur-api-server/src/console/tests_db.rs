@@ -2701,11 +2701,13 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
     .unwrap();
 
     let (author_user, _) = fixture.user("channel-author", "active", false).await;
+    let author_slack_user = format!("U{}", fixture.unique[..10].to_ascii_uppercase());
     sqlx::query(
         "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
-         VALUES ($1, 'slack', 'U12345678', $2, now(), now())",
+         VALUES ($1, 'slack', $2, $3, now(), now())",
     )
     .bind(author_user)
+    .bind(&author_slack_user)
     .bind(&home_team)
     .execute(&fixture.pool)
     .await
@@ -2713,6 +2715,12 @@ async fn console_session_db_sandbox_channel_skills_use_requester_for_proxy_and_c
     let author_dm = fixture
         .principal("slack_dm", Some(&home_team), author_user)
         .await;
+    sqlx::query("UPDATE principals SET slack_user_id = $1 WHERE id = $2")
+        .bind(&author_slack_user)
+        .bind(author_dm)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     let (guest_user, _) = fixture.user("channel-guest", "active", false).await;
     let guest_dm = fixture
         .principal("slack_dm", Some(&guest_team), guest_user)
