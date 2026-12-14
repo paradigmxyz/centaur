@@ -1092,10 +1092,15 @@ async function resolveRequesterIdentity(
   message: SlackbotV2ApiMessage
 ): Promise<RequesterIdentity> {
   const slackUserId = messageRequesterUserId(message)
+  const isDm = slackConversationKind(slackConversationId(message)) === 'dm'
   const identity: RequesterIdentity = {
     slackDisplayName: stringValue(message.author.fullName),
     slackMention: slackUserId ? `<@${slackUserId}>` : undefined,
-    slackTeamId: homeGatedTeamId(messageSlackTeamId(message), options),
+    // In a shared channel, Slack Connect events can carry the host workspace's
+    // team id for an external guest, so never fall back to the event-derived
+    // team when users.info is unavailable. DMs keep the home-gated event
+    // fallback.
+    slackTeamId: isDm ? homeGatedTeamId(messageSlackTeamId(message), options) : undefined,
     slackUserId,
     slackUserName: stringValue(message.author.userName)
   }
@@ -1108,7 +1113,7 @@ async function resolveRequesterIdentity(
   const profile = await fetchSlackUserProfile(options, identity.slackUserId)
   if (!profile) {
     identity.githubUnavailableReason = 'Slack profile could not be fetched'
-    cacheRequesterIdentity(cacheKey, identity)
+    cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: undefined })
     return identity
   }
 
@@ -1120,10 +1125,11 @@ async function resolveRequesterIdentity(
   // users.info `team_id` is the user's home workspace — authoritative over
   // event-derived teams, which can name the delivery workspace for Slack
   // Connect senders. The DM principal foreign id is keyed on this value.
-  identity.slackTeamId = stringValue(profile.team_id) ?? identity.slackTeamId
+  const verifiedTeamId = stringValue(profile.team_id)
+  identity.slackTeamId = verifiedTeamId ?? identity.slackTeamId
   if (
     options.slackHomeTeamId
-    && stringValue(profile.team_id) === options.slackHomeTeamId
+    && verifiedTeamId === options.slackHomeTeamId
   ) {
     identity.slackEmail = stringValue(profile.email) ?? identity.slackEmail
   }
@@ -1136,7 +1142,7 @@ async function resolveRequesterIdentity(
   } else {
     identity.githubUnavailableReason = github.reason
   }
-  cacheRequesterIdentity(cacheKey, identity)
+  cacheRequesterIdentity(cacheKey, { ...identity, slackTeamId: verifiedTeamId })
   return identity
 }
 

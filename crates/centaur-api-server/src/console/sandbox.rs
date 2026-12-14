@@ -116,6 +116,11 @@ pub(crate) struct SandboxClaims {
     /// `codemode` for a tool-host token; empty for a proxy token.
     #[serde(default, deserialize_with = "string_claim")]
     pub(crate) binding: String,
+    /// Requesting user's principal (`prn_...`) on a Code Mode shared-channel
+    /// turn; empty for proxy tokens (which read the requester from the proxy
+    /// row) and turns without a requester.
+    #[serde(default, deserialize_with = "string_claim")]
+    pub(crate) requester: String,
     #[serde(default)]
     pub(crate) capabilities: Vec<String>,
     #[serde(default)]
@@ -530,11 +535,13 @@ mod tests {
             "sub": 7,
             "sandbox_id": false,
             "proxy_id": 9,
+            "requester": 42,
         }));
         let claims = verify_sandbox_token(&malformed_bindings, &config).unwrap();
         assert!(claims.sub.is_empty());
         assert!(claims.sandbox_id.is_empty());
         assert!(claims.proxy_id.is_empty());
+        assert!(claims.requester.is_empty());
         let expired = token(json!({
             "iss": SANDBOX_TOKEN_ISSUER,
             "aud": SANDBOX_TOKEN_AUDIENCE,
@@ -563,6 +570,7 @@ mod tests {
             sandbox_id: "sandbox-name".to_owned(),
             proxy_id: oid("prx", 9),
             binding: String::new(),
+            requester: String::new(),
             capabilities: Vec::new(),
             slack: Default::default(),
             console_delegate: false,
