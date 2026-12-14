@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::{
     brain::{ModelRoute, ModelRoutingConfig},
-    title_generator::openai_base_url,
+    title_generator::{is_session_context_text, openai_base_url},
 };
 
 pub const DEFAULT_MODEL_ROUTING_CLASSIFIER_MODEL: &str = "gpt-6-luna";
@@ -189,7 +189,9 @@ fn parse_decision_response(
 }
 
 /// Extracts bounded text (plus lightweight attachment markers) from a
-/// blocks-protocol user input line for the Decisions classifier.
+/// blocks-protocol user input line for the Decisions classifier, skipping
+/// ingress-injected session context preambles so the classifier sees the
+/// user's actual request.
 pub(crate) fn extract_routing_input(input_line: &Value) -> Option<String> {
     if input_line.get("type").and_then(Value::as_str) != Some("user") {
         return None;
@@ -199,7 +201,7 @@ pub(crate) fn extract_routing_input(input_line: &Value) -> Option<String> {
     match content {
         Value::String(text) => {
             let trimmed = text.trim();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !is_session_context_text(trimmed) {
                 parts.push(trimmed.to_owned());
             }
         }
@@ -211,7 +213,7 @@ pub(crate) fn extract_routing_input(input_line: &Value) -> Option<String> {
                             .get("text")
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && !is_session_context_text(s))
                         {
                             parts.push(text.to_owned());
                         }
@@ -291,6 +293,46 @@ mod tests {
             extract_routing_input(&line).as_deref(),
             Some("Summarize this screenshot\n[image attached]\n[file attached: report.pdf]")
         );
+    }
+
+    #[test]
+    fn extract_routing_input_skips_session_context_preambles() {
+        let generative_ui = format!(
+            "# Slack card (generative UI)\n\n{}",
+            "x".repeat(MODEL_ROUTING_MAX_INPUT_CHARS * 2)
+        );
+        let line = json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    { "type": "text", "text": "# Slack Session Context\n\nAPI-owned Slack upload destination for this turn:\n---" },
+                    { "type": "text", "text": "# Requester Context\n\nThe Slack user who prompted this turn is Alice.\n---" },
+                    { "type": "text", "text": "# Slack Thread Context\n\n1. Alice:\n   Earlier thread context\n\n# Current Request\n---" },
+                    { "type": "text", "text": "Earlier Slack thread attachment from Alice: spec.pdf" },
+                    { "type": "text", "text": "You were not mentioned. This message matched the operators' proactive reply rule \"triage\"." },
+                    { "type": "text", "text": generative_ui },
+                    { "type": "text", "text": "<@U123> what is the capital of France?" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_routing_input(&line).as_deref(),
+            Some("<@U123> what is the capital of France?")
+        );
+    }
+
+    #[test]
+    fn extract_routing_input_returns_none_when_only_context_preambles_present() {
+        let line = json!({
+            "type": "user",
+            "message": {
+                "content": [
+                    { "type": "text", "text": "# Slack Session Context\n\n---" },
+                    { "type": "text", "text": "# Requester Context\n\n---" }
+                ]
+            }
+        });
+        assert_eq!(extract_routing_input(&line), None);
     }
 
     #[test]

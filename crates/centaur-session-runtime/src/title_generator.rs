@@ -296,13 +296,19 @@ fn strip_slack_user_mentions(text: &str) -> String {
     output
 }
 
-fn is_session_context_text(text: &str) -> bool {
+pub(crate) fn is_session_context_text(text: &str) -> bool {
     let text = text.trim_start();
     [
         "# Requester Context",
         "# Slack Session Context",
         "# Slack Thread Context",
+        "# Slack card (generative UI)",
+        "# Teams Thread Context",
         "Earlier Slack thread attachment",
+        "You were not mentioned. This message matched the operators' proactive reply rule ",
+        "This Slack thread was just restarted on a different agent harness,",
+        "This GitHub issue thread was just restarted on a different agent harness,",
+        "This Linear issue thread was just restarted on a different agent harness,",
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))
@@ -392,7 +398,15 @@ mod tests {
         let parts = vec![
             json!({
                 "type": "text",
+                "text": "# Slack Session Context\n\nAPI-owned Slack upload destination for this turn:"
+            }),
+            json!({
+                "type": "text",
                 "text": "# Requester Context\n\nThe Slack user who prompted this turn is Alice."
+            }),
+            json!({
+                "type": "text",
+                "text": "# Slack card (generative UI)\n\nThis Slack surface can render one native card."
             }),
             json!({
                 "type": "text",
