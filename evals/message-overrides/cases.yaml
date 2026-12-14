@@ -33,11 +33,16 @@
     text: use gpt 5.4 mini to classify these tickets
     harness: codex
     model: gpt-5.4-mini
+- description: versioned astra alias keeps the older generation
+  vars:
+    text: try 6.2 astra on this bug
+    harness: codex
+    model: gpt-6.2-astra
 - description: bare astra request
   vars:
     text: use astra
     harness: codex
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
 - description: claude without a model means opus
   vars:
     text: 'using claude: what model are you?'
@@ -89,7 +94,7 @@
   vars:
     text: "@bot using astra code review the pr"
     harness: codex
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
 - description: versioned opus at the end of a request
   vars:
     text: "@bot can you perform that market sizing analysis for the developer tools space again but using Opus 5.5?"

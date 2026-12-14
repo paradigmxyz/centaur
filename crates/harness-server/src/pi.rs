@@ -80,6 +80,7 @@ const MODELS: &[(&str, &str)] = &[
     ("openai", "gpt-6.1-terra"),
     ("openai", "gpt-6.2-astra"),
     ("openai", "gpt-6.2-sol"),
+    ("openai", "gpt-6.3-astra"),
 ];
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -419,6 +420,7 @@ mod tests {
             "openai/gpt-6.1-sol",
             "openai/gpt-6.2-sol",
             "gpt-6.2-astra",
+            "openai/gpt-6.3-astra",
             "gpt-6.1-terra",
             "google/gemini-4-neon",
             "gemini-4-neon",

@@ -1373,6 +1373,7 @@ fn anthropic_pricing(model: &str) -> Option<TokenPricing> {
 
 fn openai_pricing(model: &str) -> Option<TokenPricing> {
     // Standard rates for <=272K input tokens, verified against the model pages:
+    // https://developers.openai.com/api/docs/models/gpt-6.3-astra
     // https://developers.openai.com/api/docs/models/gpt-6.2-astra
     // https://developers.openai.com/api/docs/models/gpt-6.2-sol
     // https://developers.openai.com/api/docs/models/gpt-6-astra
@@ -1380,6 +1381,15 @@ fn openai_pricing(model: &str) -> Option<TokenPricing> {
     // https://developers.openai.com/api/docs/models/gpt-6-sol
     // https://developers.openai.com/api/docs/models/gpt-6-luna
     // https://developers.openai.com/api/docs/models/gpt-6.1-terra
+    if model.contains("gpt-6-3-astra") {
+        return Some(TokenPricing {
+            input_per_mtok: 8.0,
+            cache_creation_per_mtok: 10.0,
+            cache_read_per_mtok: 0.4,
+            output_per_mtok: 40.0,
+            source: "centaur_estimate:openai:gpt-6.3-astra:standard-short-context",
+        });
+    }
     if model.contains("gpt-6-2-astra") {
         return Some(TokenPricing {
             input_per_mtok: 8.0,
@@ -1446,10 +1456,10 @@ fn openai_pricing(model: &str) -> Option<TokenPricing> {
     // https://developers.openai.com/api/docs/models/gpt-5.6-sol
     if model.contains("gpt-5-6-sol") {
         return Some(TokenPricing {
-            input_per_mtok: 4.0,
-            cache_creation_per_mtok: 5.0,
-            cache_read_per_mtok: 0.4,
-            output_per_mtok: 20.0,
+            input_per_mtok: 5.0,
+            cache_creation_per_mtok: 6.25,
+            cache_read_per_mtok: 0.5,
+            output_per_mtok: 30.0,
             source: "centaur_estimate:openai:gpt-5.6-sol:standard-short-context",
         });
     }
@@ -2126,6 +2136,7 @@ mod tests {
         };
 
         for (model, input, cache_write, cache_read, output) in [
+            ("gpt-6.3-astra", 8.0, 10.0, 0.4, 40.0),
             ("gpt-6.2-astra", 8.0, 10.0, 0.4, 40.0),
             ("gpt-6.2-sol", 2.0, 2.5, 0.1, 10.0),
             ("gpt-6-astra", 10.0, 12.5, 1.0, 50.0),
@@ -2133,7 +2144,7 @@ mod tests {
             ("gpt-6.1-terra", 1.0, 1.25, 0.05, 5.0),
             ("gpt-6-sol", 2.0, 2.5, 0.2, 10.0),
             ("gpt-6-luna", 0.1, 0.125, 0.01, 0.5),
-            ("gpt-5.6-sol", 4.0, 5.0, 0.4, 20.0),
+            ("gpt-5.6-sol", 5.0, 6.25, 0.5, 30.0),
             ("gpt-5.6-terra", 2.0, 2.5, 0.2, 12.0),
             ("gpt-5.6-luna", 0.2, 0.25, 0.02, 1.2),
             ("gpt-5.5-pro", 30.0, 30.0, 30.0, 180.0),
