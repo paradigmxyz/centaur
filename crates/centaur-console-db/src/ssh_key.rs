@@ -168,10 +168,8 @@ fn rsa_public_key(der: &[u8]) -> Result<String, String> {
     }
     let modulus = ssh_key::Mpint::try_from(fields[1].1).map_err(|_| unreadable())?;
     let exponent = ssh_key::Mpint::try_from(fields[2].1).map_err(|_| unreadable())?;
-    let data = ssh_key::public::KeyData::Rsa(ssh_key::public::RsaPublicKey {
-        e: exponent,
-        n: modulus,
-    });
+    let rsa = ssh_key::public::RsaPublicKey::new(exponent, modulus).map_err(|_| unreadable())?;
+    let data = ssh_key::public::KeyData::Rsa(rsa);
     key_string(&ssh_key::PublicKey::new(data, ""))
 }
 
