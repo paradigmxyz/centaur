@@ -196,6 +196,19 @@ export interface SettingsRole {
   assign_by_default: boolean;
 }
 
+export interface ModelRoute {
+  name: string;
+  description: string;
+  model: string;
+  thinking_level?: string | null;
+}
+
+export interface ModelRoutingConfig {
+  enabled: boolean;
+  classifier_model?: string | null;
+  routes: ModelRoute[];
+}
+
 export interface SystemSettings {
   default_sandbox_repo_cache: SandboxRepoCache;
   default_sandbox_observability_enabled: boolean;
@@ -205,11 +218,13 @@ export interface SystemSettings {
   default_role_ids: string[];
   /** Custom system prompt for nanocode turns; `null` when unset. */
   system_prompt: string | null;
+  /** Custom LLM-classified model routing for new nanocode threads; `null` when unset. */
+  model_routing: ModelRoutingConfig | null;
   roles: SettingsRole[];
   updated_at: string;
 }
 
-export type SystemSettingsInput = Omit<SystemSettings, "roles" | "updated_at" | "system_prompt">;
+export type SystemSettingsInput = Omit<SystemSettings, "roles" | "updated_at" | "system_prompt" | "model_routing">;
 
 /** The longest custom system prompt the API accepts, in bytes. */
 export const SYSTEM_PROMPT_MAX_BYTES = 32 * 1024;
@@ -235,6 +250,13 @@ export async function updateSystemSettings(queryClient: QueryClient, data: Syste
 /** Save only the custom system prompt; an empty prompt clears it. */
 export async function updateSystemPrompt(queryClient: QueryClient, systemPrompt: string) {
   const body = await api.patch<DataEnvelope<SystemSettings>>(settingsBase, { data: { system_prompt: systemPrompt } });
+  queryClient.setQueryData(settingsKey, body);
+  return body;
+}
+
+/** Save only the model routing configuration for new nanocode threads. */
+export async function updateModelRouting(queryClient: QueryClient, modelRouting: ModelRoutingConfig | null) {
+  const body = await api.patch<DataEnvelope<SystemSettings>>(settingsBase, { data: { model_routing: modelRouting } });
   queryClient.setQueryData(settingsKey, body);
   return body;
 }

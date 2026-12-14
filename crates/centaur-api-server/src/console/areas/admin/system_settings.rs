@@ -8,9 +8,10 @@
 use axum::{extract::State, http::StatusCode, response::Response, routing::get};
 use centaur_console_db::ConsoleUser;
 use centaur_console_db::areas::admin::{
-    RoleRow, SYSTEM_PROMPT_MAX_BYTES, SystemSettingValues, existing_role_ids, roles,
-    system_setting, write_system_settings,
+    MODEL_ROUTING_MAX_ROUTES, ModelRoute, ModelRoutingConfig, RoleRow, SYSTEM_PROMPT_MAX_BYTES,
+    SystemSettingValues, existing_role_ids, roles, system_setting, write_system_settings,
 };
+use centaur_console_db::areas::bots::BOT_THINKING_LEVELS;
 use centaur_console_db::model::{ConsoleModel, Role as RoleModel};
 use centaur_console_db::validation::{ValidateFields, rules};
 use centaur_session_sqlx::PgSessionStore;
@@ -60,6 +61,30 @@ struct UpdateSystemSettings {
     #[serde(default, deserialize_with = "nullable_field")]
     #[garde(custom(system_prompt_fits))]
     system_prompt: Option<Option<String>>,
+    /// Custom LLM-classified model routing for new `nanocode` threads.
+    #[serde(default, deserialize_with = "nullable_field")]
+    #[garde(custom(model_routing_valid))]
+    model_routing: Option<Option<ModelRoutingInput>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelRoutingInput {
+    enabled: bool,
+    #[serde(default)]
+    classifier_model: Option<String>,
+    #[serde(default)]
+    routes: Vec<ModelRouteInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelRouteInput {
+    name: String,
+    description: String,
+    model: String,
+    #[serde(default)]
+    thinking_level: Option<String>,
 }
 
 /// A custom system prompt is at most [`SYSTEM_PROMPT_MAX_BYTES`].
@@ -71,6 +96,129 @@ fn system_prompt_fits(value: &Option<Option<String>>, _: &()) -> garde::Result {
             )))
         }
         _ => Ok(()),
+    }
+}
+
+const ROUTE_NAME_MAX_CHARS: usize = 64;
+const ROUTE_DESCRIPTION_MAX_CHARS: usize = 2_000;
+const MODEL_ID_MAX_CHARS: usize = 128;
+
+fn valid_model_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= MODEL_ID_MAX_CHARS
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !value.starts_with('/')
+        && !value.ends_with('/')
+}
+
+fn model_routing_valid(value: &Option<Option<ModelRoutingInput>>, _: &()) -> garde::Result {
+    let Some(Some(config)) = value else {
+        return Ok(());
+    };
+    if let Some(classifier) = config
+        .classifier_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        && !valid_model_id(classifier)
+    {
+        return Err(garde::Error::new(
+            "classifier_model must be a valid model identifier",
+        ));
+    }
+    if config.routes.len() > MODEL_ROUTING_MAX_ROUTES {
+        return Err(garde::Error::new(format!(
+            "has too many routes (maximum is {MODEL_ROUTING_MAX_ROUTES})"
+        )));
+    }
+    if config.enabled && config.routes.is_empty() {
+        return Err(garde::Error::new(
+            "must include at least one route when enabled",
+        ));
+    }
+    let mut seen_names = std::collections::HashSet::new();
+    for (index, route) in config.routes.iter().enumerate() {
+        let row = index + 1;
+        let name = route.name.trim();
+        if name.is_empty() {
+            return Err(garde::Error::new(format!("route {row}: name is required")));
+        }
+        if name.chars().count() > ROUTE_NAME_MAX_CHARS {
+            return Err(garde::Error::new(format!(
+                "route {row}: name is too long (maximum is {ROUTE_NAME_MAX_CHARS} characters)"
+            )));
+        }
+        if name.chars().any(char::is_control) {
+            return Err(garde::Error::new(format!(
+                "route {row}: name must not contain control characters"
+            )));
+        }
+        if !seen_names.insert(name.to_ascii_lowercase()) {
+            return Err(garde::Error::new(format!(
+                "route {row}: duplicate route name `{name}`"
+            )));
+        }
+        let description = route.description.trim();
+        if description.is_empty() {
+            return Err(garde::Error::new(format!(
+                "route {row}: description is required"
+            )));
+        }
+        if description.chars().count() > ROUTE_DESCRIPTION_MAX_CHARS {
+            return Err(garde::Error::new(format!(
+                "route {row}: description is too long (maximum is {ROUTE_DESCRIPTION_MAX_CHARS} characters)"
+            )));
+        }
+        let model = route.model.trim();
+        if model.is_empty() {
+            return Err(garde::Error::new(format!("route {row}: model is required")));
+        }
+        if !valid_model_id(model) {
+            return Err(garde::Error::new(format!(
+                "route {row}: model must be a valid model identifier"
+            )));
+        }
+        if let Some(level) = route
+            .thinking_level
+            .as_deref()
+            .map(str::trim)
+            .filter(|level| !level.is_empty())
+        {
+            let normalized = level.to_ascii_lowercase();
+            if !BOT_THINKING_LEVELS.contains(&normalized.as_str()) {
+                return Err(garde::Error::new(format!(
+                    "route {row}: thinking_level `{level}` is not supported"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_model_routing(config: &ModelRoutingInput) -> ModelRoutingConfig {
+    ModelRoutingConfig {
+        enabled: config.enabled,
+        classifier_model: config
+            .classifier_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned),
+        routes: config
+            .routes
+            .iter()
+            .map(|route| ModelRoute {
+                name: route.name.trim().to_owned(),
+                description: route.description.trim().to_owned(),
+                model: route.model.trim().to_owned(),
+                thinking_level: route
+                    .thinking_level
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|level| !level.is_empty())
+                    .map(str::to_ascii_lowercase),
+            })
+            .collect(),
     }
 }
 
@@ -178,6 +326,9 @@ fn apply_settings(values: &mut SystemSettingValues, data: &UpdateSystemSettings)
             .map(str::trim)
             .filter(|prompt| !prompt.is_empty())
             .map(str::to_owned);
+    }
+    if let Some(routing) = &data.model_routing {
+        values.model_routing = routing.as_ref().map(normalize_model_routing);
     }
     for (stored, value) in [
         (
@@ -420,6 +571,7 @@ mod tests {
                 default_sandbox_workflows_read_enabled: false,
                 default_sandbox_workflows_write_enabled: false,
                 system_prompt: Some("old".to_owned()),
+                model_routing: None,
             };
             apply_settings(&mut values, &data);
             values.system_prompt
@@ -431,6 +583,99 @@ mod tests {
             stored(json!({ "system_prompt": "  new\n" })),
             Some("new".to_owned())
         );
+    }
+
+    #[test]
+    fn model_routing_validates_and_normalizes() {
+        assert_eq!(rejected(json!({ "model_routing": null })), None);
+        assert_eq!(
+            rejected(json!({
+                "model_routing": { "enabled": false, "routes": [] }
+            })),
+            None
+        );
+        // Enabled with no routes is rejected.
+        assert_eq!(
+            rejected(json!({
+                "model_routing": { "enabled": true, "routes": [] }
+            })),
+            Some(vec!["model_routing".to_owned()])
+        );
+        // Duplicate names (case-insensitive) and invalid thinking levels are rejected.
+        assert_eq!(
+            rejected(json!({
+                "model_routing": {
+                    "enabled": true,
+                    "routes": [
+                        { "name": "Fast", "description": "Quick", "model": "claude-haiku-5-5" },
+                        { "name": "fast", "description": "Also quick", "model": "gpt-6-luna" }
+                    ]
+                }
+            })),
+            Some(vec!["model_routing".to_owned()])
+        );
+        assert_eq!(
+            rejected(json!({
+                "model_routing": {
+                    "enabled": true,
+                    "routes": [
+                        { "name": "fast", "description": "Quick", "model": "claude-haiku-5-5", "thinking_level": "turbo" }
+                    ]
+                }
+            })),
+            Some(vec!["model_routing".to_owned()])
+        );
+        // Unknown keys are rejected by serde(deny_unknown_fields).
+        assert!(
+            serde_json::from_value::<UpdateSystemSettings>(json!({
+                "model_routing": {
+                    "enabled": true,
+                    "unknown_field": true,
+                    "routes": []
+                }
+            }))
+            .is_err()
+        );
+        // Invalid model identifiers (whitespace or leading/trailing slash) are rejected.
+        assert_eq!(
+            rejected(json!({
+                "model_routing": {
+                    "enabled": true,
+                    "routes": [
+                        { "name": "fast", "description": "Quick", "model": "bad model" }
+                    ]
+                }
+            })),
+            Some(vec!["model_routing".to_owned()])
+        );
+        // Valid payload passes and normalizes whitespace / casing.
+        let valid = json!({
+            "model_routing": {
+                "enabled": true,
+                "classifier_model": "  gpt-6-luna  ",
+                "routes": [
+                    { "name": " fast ", "description": " Quick lookups ", "model": " claude-haiku-5-5 ", "thinking_level": " LOW " }
+                ]
+            }
+        });
+        assert_eq!(rejected(valid.clone()), None);
+        let data: UpdateSystemSettings = serde_json::from_value(valid).unwrap();
+        let mut values = SystemSettingValues {
+            default_sandbox_repo_cache: "all".to_owned(),
+            default_sandbox_observability_enabled: true,
+            default_sandbox_sessions_read_enabled: false,
+            default_sandbox_workflows_read_enabled: false,
+            default_sandbox_workflows_write_enabled: false,
+            system_prompt: None,
+            model_routing: None,
+        };
+        apply_settings(&mut values, &data);
+        let routing = values.model_routing.unwrap();
+        assert_eq!(routing.classifier_model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(routing.routes[0].name, "fast");
+        assert_eq!(routing.routes[0].description, "Quick lookups");
+        assert_eq!(routing.routes[0].model, "claude-haiku-5-5");
+        assert_eq!(routing.routes[0].thinking_level.as_deref(), Some("low"));
     }
 
     #[test]
