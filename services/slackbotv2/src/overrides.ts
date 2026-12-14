@@ -122,6 +122,8 @@ const STRATEGY_MODEL_HARNESSES: Record<string, string> = {
   'claude-sonnet-5-5': 'claudecode',
   deep: 'amp',
   fast: 'amp',
+  'gemini-4-hydrogen': 'nanocode',
+  'gemini-4-neon': 'nanocode',
   'gpt-5.4': 'codex',
   'gpt-5.4-mini': 'codex',
   'gpt-5.4-nano': 'codex',
@@ -282,7 +284,7 @@ export function validateStrategyOverrides(
     const modelHarness = findConfiguredModel(modelRaw, provider) ? 'codex' : STRATEGY_MODEL_HARNESSES[modelRaw.toLowerCase()]
     if (!modelHarness) return {}
     if (harnessType && MULTI_PROVIDER_HARNESSES.has(harnessType)) {
-      if (modelHarness !== 'codex' && modelHarness !== 'claudecode') return {}
+      if (modelHarness !== 'codex' && modelHarness !== 'claudecode' && modelHarness !== 'nanocode') return {}
       model = modelRaw.toLowerCase()
     } else {
       if (harnessType && harnessType !== modelHarness) return {}
@@ -462,6 +464,16 @@ export function modelSelectionNames(model: string): string[] {
     names.push(...Object.entries(CLAUDE_MODEL_ALIASES)
       .filter(([, id]) => id === model).map(([alias]) => alias))
     if (model === CLAUDE_MODEL_ALIASES.opus) names.push('claude')
+  }
+  const gemini = /^gemini-([0-9.]+)-([a-z]+)$/.exec(model)
+  if (gemini) {
+    const versionedName = `${gemini[1]} ${gemini[2]}`
+    names.push(versionedName, `gemini ${versionedName}`, `gemini${versionedName}`, `gemini ${gemini[2]}`)
+    const defaults: Record<string, string> = {
+      'gemini-4-hydrogen': 'hydrogen',
+      'gemini-4-neon': 'neon'
+    }
+    if (defaults[model]) names.push(defaults[model])
   }
   return [...new Set(names)]
 }

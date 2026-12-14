@@ -98,6 +98,18 @@ describe('reasoningForModel', () => {
     expect(reasoningForModel('codex', 'gpt-5.3', 'high')).toBeUndefined()
   })
 
+  test('validates Gemini 4 efforts on Nanocode', () => {
+    for (const model of ['gemini-4-hydrogen', 'hydrogen', 'google/gemini-4-hydrogen', 'gemini-4-neon', 'neon', 'antigravity/gemini-4-neon']) {
+      for (const effort of ['low', 'medium', 'high', 'xhigh']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBe(effort)
+      }
+      for (const effort of ['none', 'minimal', 'max', 'ultra']) {
+        expect(reasoningForModel('nanocode', model, effort)).toBeUndefined()
+      }
+      expect(reasoningForModel('codex', model, 'high')).toBeUndefined()
+    }
+  })
+
   test('forwards Claude Code effort levels and rejects Codex-only efforts', () => {
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
       for (const model of ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
@@ -235,6 +247,8 @@ describe('modelDisplayName', () => {
     expect(modelDisplayName('gpt-5.6-sol-2026-07-01')).toBe('Sol 5.6')
     expect(modelDisplayName('gemini-4-neon')).toBe('Gemini 4 Neon')
     expect(modelDisplayName('neon')).toBe('Gemini 4 Neon')
+    expect(modelDisplayName('gemini-4-hydrogen')).toBe('Gemini 4 Hydrogen')
+    expect(modelDisplayName('hydrogen')).toBe('Gemini 4 Hydrogen')
     expect(modelDisplayName('gemini-2.5-pro')).toBe('Gemini 2.5 Pro')
   })
 

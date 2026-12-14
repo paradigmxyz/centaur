@@ -69,6 +69,10 @@ describe('configured model selection', () => {
       ['use 6.1 sol', 'gpt-6.1-sol'],
       ['use astra', 'gpt-6.3-astra'],
       ['use 6.2 astra', 'gpt-6.2-astra'],
+      ['use hydrogen', 'gemini-4-hydrogen'],
+      ['use gemini hydrogen', 'gemini-4-hydrogen'],
+      ['use gemini 4 hydrogen', 'gemini-4-hydrogen'],
+      ['use neon', 'gemini-4-neon'],
       ['use opus 4.7', 'claude-opus-4-7']
     ] as const
     for (const [text, model] of cases) {

@@ -1361,9 +1361,10 @@ fn google(base_url: Option<&str>) -> AntigravityHarness {
 
 /// Parse a model name into a nanocode [`ModelSelection`].
 ///
-/// Routes `neon` (alias for `gemini-4-neon`), `gemini*`, `antigravity/<model>`,
-/// and `google/<model>` to nanocode's Antigravity backend; delegates all other
-/// names to nanocode's built-in OpenAI/Claude parser.
+/// Routes `neon` (alias for `gemini-4-neon`), `hydrogen` (alias for
+/// `gemini-4-hydrogen`), `gemini*`, `antigravity/<model>`, and `google/<model>`
+/// to nanocode's Antigravity backend; delegates all other names to nanocode's
+/// built-in OpenAI/Claude parser.
 pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1381,6 +1382,9 @@ pub(crate) fn parse_model(value: &str) -> Result<ModelSelection, &'static str> {
     }
     if trimmed.eq_ignore_ascii_case("neon") {
         return Ok(AntigravityHarness::selection(antigravity::DEFAULT_MODEL));
+    }
+    if trimmed.eq_ignore_ascii_case("hydrogen") {
+        return Ok(AntigravityHarness::selection("gemini-4-hydrogen"));
     }
     if trimmed.to_ascii_lowercase().starts_with("gemini") {
         return Ok(AntigravityHarness::selection(trimmed));
@@ -1553,6 +1557,22 @@ mod tests {
         let google_prefixed = parse_model("google/gemini-4-neon").unwrap();
         assert_eq!(google_prefixed.backend.as_str(), antigravity::FAMILY);
         assert_eq!(google_prefixed.as_str(), "gemini-4-neon");
+
+        let hydrogen = parse_model("hydrogen").unwrap();
+        assert_eq!(hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(hydrogen.as_str(), "gemini-4-hydrogen");
+
+        let explicit_hydrogen = parse_model("gemini-4-hydrogen").unwrap();
+        assert_eq!(explicit_hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(explicit_hydrogen.as_str(), "gemini-4-hydrogen");
+
+        let prefixed_hydrogen = parse_model("antigravity/gemini-4-hydrogen").unwrap();
+        assert_eq!(prefixed_hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(prefixed_hydrogen.as_str(), "gemini-4-hydrogen");
+
+        let google_hydrogen = parse_model("google/gemini-4-hydrogen").unwrap();
+        assert_eq!(google_hydrogen.backend.as_str(), antigravity::FAMILY);
+        assert_eq!(google_hydrogen.as_str(), "gemini-4-hydrogen");
 
         let luna = parse_model("luna").unwrap();
         assert_eq!(luna.backend.as_str(), "codex");

@@ -53,6 +53,7 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
   'max',
   'ultra'
 ])
+const GEMINI_4_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
 // Claude Code `effortLevel` values; applied per turn by the harness server.
 const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 // Pi thinking levels (`none` runs with thinking off); applied per turn by the
@@ -236,6 +237,17 @@ export function reasoningForModel(
   }
   if (!selectedModel || !effort) return undefined
   if (harness !== 'codex' && harness !== 'nanocode') return undefined
+  if (harness === 'nanocode') {
+    const bareModel = selectedModel.replace(/^(?:google|antigravity)\//, '')
+    if (
+      bareModel === 'neon' ||
+      bareModel === 'hydrogen' ||
+      bareModel === 'gemini-4-neon' ||
+      bareModel === 'gemini-4-hydrogen'
+    ) {
+      return GEMINI_4_REASONING_EFFORTS.has(effort) ? effort : undefined
+    }
+  }
   if (selectedModel === 'gpt-5.6') {
     return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
   }
@@ -260,7 +272,8 @@ const GEMINI_MODEL_ID = /^gemini-(\d+(?:\.\d+)?)((?:-[a-z]+)*)$/
 /**
  * Formats a model ID for the footer as its product name: claude-opus-5-5 ->
  * "Opus 5.5", gpt-5.6-sol -> "Sol 5.6", gpt-5.2 -> "GPT 5.2",
- * gemini-4-neon / neon -> "Gemini 4 Neon". Unrecognized
+ * gemini-4-neon / neon -> "Gemini 4 Neon",
+ * gemini-4-hydrogen / hydrogen -> "Gemini 4 Hydrogen". Unrecognized
  * models (provider-prefixed IDs, o-series) are uppercased.
  */
 export function modelDisplayName(model: string, provider?: string | null): string {
@@ -268,6 +281,7 @@ export function modelDisplayName(model: string, provider?: string | null): strin
   if (configured) return configured.displayName
   const id = model.toLowerCase()
   if (id === 'neon') return 'Gemini 4 Neon'
+  if (id === 'hydrogen') return 'Gemini 4 Hydrogen'
   const gemini = GEMINI_MODEL_ID.exec(id)
   if (gemini) {
     const [, version = '', variant = ''] = gemini

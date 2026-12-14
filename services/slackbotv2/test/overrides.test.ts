@@ -553,7 +553,27 @@ describe('validateStrategyOverrides', () => {
         provider: undefined,
         reasoning: undefined
       })
+      expect(validateStrategyOverrides({ harness, model: 'gemini-4-hydrogen' })).toEqual({
+        harnessType: harness,
+        model: 'gemini-4-hydrogen',
+        provider: undefined,
+        reasoning: undefined
+      })
+      expect(validateStrategyOverrides({ harness, model: 'gemini-4-neon' })).toEqual({
+        harnessType: harness,
+        model: 'gemini-4-neon',
+        provider: undefined,
+        reasoning: undefined
+      })
       expect(validateStrategyOverrides({ harness, model: 'fast' })).toEqual({})
+    }
+    for (const model of ['gemini-4-hydrogen', 'gemini-4-neon']) {
+      expect(validateStrategyOverrides({ model, reasoning: 'high' })).toEqual({
+        harnessType: 'nanocode',
+        model,
+        provider: undefined,
+        reasoning: 'high'
+      })
     }
     for (const harness of ['pi', 'omp']) {
       expect(validateStrategyOverrides({ harness, reasoning: 'none' })).toEqual({
