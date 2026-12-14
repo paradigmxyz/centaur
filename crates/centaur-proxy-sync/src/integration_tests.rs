@@ -1130,18 +1130,25 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
     assert_eq!(claims["proxy_id"], "");
     assert_eq!(claims["sandbox_id"], "codemode");
     assert_eq!(claims["sub"], centaur_console_db::oid("prn", principal));
+    assert!(claims.get("requester").is_none());
     assert_eq!(
         claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(),
         900
     );
 
-    // The requester comes from the token and contributes only
-    // always-available OAuth wrappers, exactly as on a proxy sync.
+    // The requester comes from the token, is carried on the minted Code Mode
+    // sandbox token, and contributes only always-available OAuth wrappers,
+    // exactly as on a proxy sync.
     let requester_token = f.turn_token(principal, Some(requester), now());
     let (status, with_requester) = f
         .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&requester_token), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{with_requester}");
+    let with_requester_claims = decode_sandbox_token(codemode_sandbox_secret(&with_requester));
+    assert_eq!(
+        with_requester_claims["requester"],
+        centaur_console_db::oid("prn", requester)
+    );
     let mut hosts = secret_hosts(&with_requester);
     hosts.sort();
     assert_eq!(

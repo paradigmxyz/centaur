@@ -775,14 +775,18 @@ async fn channel_requester(
     pool: &sqlx::PgPool,
     context: &SandboxContext,
 ) -> Result<Option<Principal>, ApiError> {
-    // A Code Mode tool-host token has no proxy, so it has no requester.
-    let Some(proxy) = &context.proxy else {
-        return Ok(None);
+    let requester = match &context.proxy {
+        Some(proxy) => db::proxy_requester(pool, proxy.id)
+            .await
+            .map_err(internal)?,
+        None => match centaur_console_db::decode_oid("prn", &context.claims.requester) {
+            Some(requester_id) => centaur_console_db::find_principal(pool, requester_id)
+                .await
+                .map_err(internal)?,
+            None => None,
+        },
     };
-    let Some(requester) = db::proxy_requester(pool, proxy.id)
-        .await
-        .map_err(internal)?
-    else {
+    let Some(requester) = requester else {
         return Ok(None);
     };
     if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)

@@ -64,6 +64,8 @@ struct SandboxTokenClaims {
     proxy_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     binding: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester: Option<String>,
     capabilities: Vec<&'static str>,
     slack: SlackChannels,
     console_delegate: bool,
@@ -81,6 +83,7 @@ struct SandboxToken<'a> {
     sandbox_id: &'a str,
     proxy_id: String,
     binding: Option<&'static str>,
+    requester: Option<String>,
     iat: i64,
     exp: i64,
 }
@@ -113,6 +116,7 @@ pub(crate) async fn append_sandbox_token(
         sandbox_id: &proxy.name,
         proxy_id: oid("prx", proxy.id),
         binding: None,
+        requester: None,
         iat,
         exp: iat + PROXY_TOKEN_LIFETIME,
     };
@@ -139,6 +143,7 @@ pub(crate) async fn append_codemode_sandbox_token(
         sandbox_id: CODEMODE_SANDBOX_ID,
         proxy_id: String::new(),
         binding: Some(CODEMODE_SYNC_BINDING),
+        requester: proxy.requester_principal_id.map(|id| oid("prn", id)),
         iat,
         exp: iat + CODEMODE_TOKEN_LIFETIME,
     };
@@ -200,6 +205,7 @@ async fn sandbox_secret(
         sandbox_id: token.sandbox_id.to_owned(),
         proxy_id: token.proxy_id,
         binding: token.binding,
+        requester: token.requester,
         capabilities,
         slack: SlackChannels {
             upload_channels: channels.upload,
