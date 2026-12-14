@@ -387,7 +387,7 @@ function ModelRoutingSection() {
                   route.model.trim() !== "" && !BOT_MODELS.some((option) => option.value === route.model);
                 return (
                   <div key={index} className="space-y-3 rounded-lg border bg-muted/30 p-4">
-                    <div className="grid gap-3 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-end">
+                    <div className="grid gap-3 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-start">
                       <div className="space-y-1.5">
                         <Label htmlFor={`route-${index}-name`}>Name</Label>
                         <Input
@@ -448,6 +448,7 @@ function ModelRoutingSection() {
                         type="button"
                         variant="ghost"
                         size="sm"
+                        className="sm:mt-6"
                         onClick={() => removeRoute(index)}
                         disabled={config.enabled && config.routes.length <= 1}
                       >
