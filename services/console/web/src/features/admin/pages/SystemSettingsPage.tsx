@@ -12,17 +12,24 @@ import { PageHeader } from "@/components/page-header";
 import { RequireAccess } from "@/components/require-access";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { BOT_MODELS, BOT_THINKING_LEVELS } from "@/features/bots/api";
 import { errorMessage } from "@/lib/api";
 import { useSubmit } from "@/lib/use-submit";
 
 import {
   replaceSlackExternalTeams,
   SYSTEM_PROMPT_MAX_BYTES,
+  updateModelRouting,
   updateSystemPrompt,
   updateSystemSettings,
   useSlackExternalTeams,
   useSystemSettings,
+  type ModelRoute,
+  type ModelRoutingConfig,
   type SystemSettings,
   type SystemSettingsInput,
 } from "../api";
@@ -86,6 +93,7 @@ function SystemSettingsPage() {
       <PageHeader title="Settings" subtitle="Deployment-wide defaults and agent configuration." />
       <DefaultsForm />
       <SystemPromptSection />
+      <ModelRoutingSection />
       <SlackConnectSection />
     </>
   );
@@ -251,6 +259,221 @@ function SystemPromptSection() {
         </FieldShell>
         <Button type="submit" disabled={save.pending || tooLong}>
           Save system prompt
+        </Button>
+      </form>
+    </section>
+  );
+}
+
+const DEFAULT_THINKING_OPTION = "__default__";
+
+function emptyRoute(): ModelRoute {
+  return {
+    name: "",
+    description: "",
+    model: BOT_MODELS[0].value,
+    thinking_level: null,
+  };
+}
+
+function initialModelRouting(stored: ModelRoutingConfig | null): ModelRoutingConfig {
+  if (!stored) {
+    return { enabled: false, routes: [] };
+  }
+  return {
+    enabled: stored.enabled,
+    classifier_model: stored.classifier_model ?? null,
+    routes: stored.routes.map((route) => ({
+      name: route.name,
+      description: route.description,
+      model: route.model,
+      thinking_level: route.thinking_level ?? null,
+    })),
+  };
+}
+
+function ModelRoutingSection() {
+  const { data: settings } = useSystemSettings();
+  const queryClient = useQueryClient();
+  const save = useSubmit((config: ModelRoutingConfig) => updateModelRouting(queryClient, config));
+  const [draft, setDraft] = useState<ModelRoutingConfig | null>(null);
+  const config = draft ?? initialModelRouting(settings.model_routing);
+
+  const updateConfig = (updater: (current: ModelRoutingConfig) => ModelRoutingConfig) => {
+    setDraft((prev) => updater(prev ?? initialModelRouting(settings.model_routing)));
+  };
+
+  const updateRoute = (index: number, patch: Partial<ModelRoute>) => {
+    updateConfig((current) => ({
+      ...current,
+      routes: current.routes.map((route, i) => (i === index ? { ...route, ...patch } : route)),
+    }));
+  };
+
+  const addRoute = () => {
+    updateConfig((current) => ({
+      ...current,
+      routes: [...current.routes, emptyRoute()],
+    }));
+  };
+
+  const removeRoute = (index: number) => {
+    updateConfig((current) => ({
+      ...current,
+      routes: current.routes.filter((_, i) => i !== index),
+    }));
+  };
+
+  const onSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    try {
+      const body = await save.run(config);
+      setDraft(initialModelRouting(body.data.model_routing));
+      toast.success("Model routing updated.");
+    } catch {
+      // Shown inline below.
+    }
+  };
+
+  return (
+    <section
+      id="model-routing"
+      aria-labelledby="model-routing-heading"
+      className="mt-6 max-w-4xl rounded-xl border bg-card p-5 shadow-xs"
+    >
+      <h2 id="model-routing-heading" className="mb-1 text-sm font-medium">
+        Model Routing
+      </h2>
+      <p className="mb-4 text-sm text-muted-foreground">
+        Automatically pick a nanocode model and thinking level for new threads based on the first message. Skipped when
+        a bot pins a model or the user specifies one explicitly.
+      </p>
+      {save.error ? <ErrorAlert className="mb-4">{errorMessage(save.error)}</ErrorAlert> : null}
+      <form onSubmit={onSubmit} className="space-y-4">
+        <div className="flex items-start gap-3">
+          <Checkbox
+            id="model_routing_enabled"
+            className="mt-0.5"
+            checked={config.enabled}
+            onCheckedChange={(checked) =>
+              updateConfig((current) => ({
+                ...current,
+                enabled: checked === true,
+                routes: checked === true && current.routes.length === 0 ? [emptyRoute()] : current.routes,
+              }))
+            }
+          />
+          <label htmlFor="model_routing_enabled" className="cursor-pointer text-sm font-medium text-foreground">
+            Enable model routing
+          </label>
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm font-medium text-foreground">Routes</span>
+            <Button type="button" variant="secondary" size="sm" onClick={addRoute}>
+              Add route
+            </Button>
+          </div>
+
+          {config.routes.length === 0 ? (
+            <p className="text-sm text-muted-foreground">
+              No routes configured. Add a route to classify new nanocode threads.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {config.routes.map((route, index) => {
+                const hasCustomModel =
+                  route.model.trim() !== "" && !BOT_MODELS.some((option) => option.value === route.model);
+                return (
+                  <div key={index} className="space-y-3 rounded-lg border bg-muted/30 p-4">
+                    <div className="grid gap-3 sm:grid-cols-[1fr_1fr_1fr_auto] sm:items-start">
+                      <div className="space-y-1.5">
+                        <Label htmlFor={`route-${index}-name`}>Name</Label>
+                        <Input
+                          id={`route-${index}-name`}
+                          placeholder="fast"
+                          value={route.name}
+                          onChange={(event) => updateRoute(index, { name: event.target.value })}
+                        />
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor={`route-${index}-model`}>Model</Label>
+                        <Select
+                          value={route.model}
+                          onValueChange={(value) => updateRoute(index, { model: value })}
+                        >
+                          <SelectTrigger id={`route-${index}-model`} className="w-full">
+                            <SelectValue placeholder="Select model" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {hasCustomModel && (
+                              <SelectItem value={route.model}>
+                                <span className="font-mono">{route.model}</span>
+                              </SelectItem>
+                            )}
+                            {BOT_MODELS.map((option) => (
+                              <SelectItem key={option.value} value={option.value}>
+                                <span>{option.label}</span>
+                                <span className="font-mono text-xs text-muted-foreground">{option.value}</span>
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="space-y-1.5">
+                        <Label htmlFor={`route-${index}-thinking`}>Thinking</Label>
+                        <Select
+                          value={route.thinking_level ?? DEFAULT_THINKING_OPTION}
+                          onValueChange={(value) =>
+                            updateRoute(index, {
+                              thinking_level: value === DEFAULT_THINKING_OPTION ? null : value,
+                            })
+                          }
+                        >
+                          <SelectTrigger id={`route-${index}-thinking`} className="w-full">
+                            <SelectValue placeholder="Default (brain default)" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value={DEFAULT_THINKING_OPTION}>Default (brain default)</SelectItem>
+                            {BOT_THINKING_LEVELS.map((level) => (
+                              <SelectItem key={level.value} value={level.value}>
+                                {level.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="sm:mt-6"
+                        onClick={() => removeRoute(index)}
+                        disabled={config.enabled && config.routes.length <= 1}
+                      >
+                        Remove
+                      </Button>
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor={`route-${index}-description`}>When to use</Label>
+                      <Textarea
+                        id={`route-${index}-description`}
+                        rows={2}
+                        placeholder="Simple lookups, greetings, quick factual questions, or short summaries."
+                        value={route.description}
+                        onChange={(event) => updateRoute(index, { description: event.target.value })}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <Button type="submit" disabled={save.pending}>
+          Save model routing
         </Button>
       </form>
     </section>

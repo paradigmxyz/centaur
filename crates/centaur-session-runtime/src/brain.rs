@@ -349,6 +349,28 @@ pub trait SystemPromptSource: Send + Sync {
     async fn prompt_skills(&self, _principal_id: &str) -> Result<Vec<PromptSkill>, String> {
         Ok(Vec::new())
     }
+
+    /// Optional LLM-classified model routing rules for new `nanocode` threads.
+    async fn model_routing(&self) -> Result<Option<ModelRoutingConfig>, String> {
+        Ok(None)
+    }
+}
+
+/// Custom LLM-classified model routing rules for new `nanocode` threads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelRoutingConfig {
+    pub enabled: bool,
+    pub classifier_model: Option<String>,
+    pub routes: Vec<ModelRoute>,
+}
+
+/// One target route evaluated by the OpenAI Decisions classifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelRoute {
+    pub name: String,
+    pub description: String,
+    pub model: String,
+    pub thinking_level: Option<String>,
 }
 
 /// Runtime overrides configured for a named Slack bot in Console.

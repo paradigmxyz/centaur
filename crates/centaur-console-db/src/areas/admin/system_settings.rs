@@ -13,21 +13,45 @@ use crate::write;
 const SETTING_COLUMNS: &str = "\
     id, default_sandbox_repo_cache, default_sandbox_observability_enabled, \
     default_sandbox_sessions_read_enabled, default_sandbox_workflows_read_enabled, \
-    default_sandbox_workflows_write_enabled, system_prompt, updated_at";
+    default_sandbox_workflows_write_enabled, system_prompt, model_routing, updated_at";
 
 /// The columns a settings write assigns, in bind order.
-const SETTING_VALUE_COLUMNS: [&str; 6] = [
+const SETTING_VALUE_COLUMNS: [&str; 7] = [
     "default_sandbox_repo_cache",
     "default_sandbox_observability_enabled",
     "default_sandbox_sessions_read_enabled",
     "default_sandbox_workflows_read_enabled",
     "default_sandbox_workflows_write_enabled",
     "system_prompt",
+    "model_routing",
 ];
 
 /// The longest custom system prompt, in bytes. It reaches every agent turn,
 /// so it stays well inside a model's context.
 pub const SYSTEM_PROMPT_MAX_BYTES: usize = 32 * 1024;
+
+/// Maximum number of custom model routes allowed in System Settings.
+pub const MODEL_ROUTING_MAX_ROUTES: usize = 16;
+
+/// Custom LLM-classified model routing rules for new `nanocode` threads.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelRoutingConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_model: Option<String>,
+    #[serde(default)]
+    pub routes: Vec<ModelRoute>,
+}
+
+/// One target route evaluated by the OpenAI Decisions classifier.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelRoute {
+    pub name: String,
+    pub description: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+}
 
 /// The values the System Settings page may change. This is also the row
 /// projection for those columns and the `data` of the settings payload, so the
@@ -41,6 +65,9 @@ pub struct SystemSettingValues {
     pub default_sandbox_workflows_write_enabled: bool,
     /// The custom system prompt for agent turns; `None` when unset.
     pub system_prompt: Option<String>,
+    /// Custom LLM-classified model routing for new `nanocode` threads; `None` when unset.
+    #[sqlx(json(nullable))]
+    pub model_routing: Option<ModelRoutingConfig>,
 }
 
 /// The stored singleton: its id, its values, and when they last changed.
@@ -113,6 +140,19 @@ pub async fn system_prompt(pool: &PgPool) -> Result<Option<String>> {
     Ok(prompt.flatten().filter(|prompt| !prompt.trim().is_empty()))
 }
 
+/// The custom model routing configuration for new `nanocode` threads, or `None`
+/// when unset. Like [`system_prompt`], it never creates the settings row.
+pub async fn model_routing(pool: &PgPool) -> Result<Option<ModelRoutingConfig>> {
+    let routing: Option<Option<sqlx::types::Json<ModelRoutingConfig>>> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT model_routing FROM {} WHERE singleton ORDER BY id LIMIT 1",
+            SystemSettingModel::TABLE
+        )))
+        .fetch_optional(pool)
+        .await?;
+    Ok(routing.flatten().map(|json| json.0))
+}
+
 /// Saves the settings, then replaces the default roles, in one transaction. An
 /// unchanged settings write is skipped so `updated_at` keeps its value, and the
 /// default roles are only replaced when the request sent `default_role_ids`.
@@ -146,6 +186,7 @@ async fn update_in(
         .bind(values.default_sandbox_workflows_read_enabled)
         .bind(values.default_sandbox_workflows_write_enabled)
         .bind(&values.system_prompt)
+        .bind(values.model_routing.as_ref().map(sqlx::types::Json))
         .bind(id)
         .execute(&mut *connection)
         .await?;
