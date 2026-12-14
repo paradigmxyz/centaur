@@ -67,7 +67,8 @@ describe('configured model selection', () => {
       ['use 5.6 sol', 'gpt-5.6-sol'],
       ['use sol', 'gpt-6.2-sol'],
       ['use 6.1 sol', 'gpt-6.1-sol'],
-      ['use astra', 'gpt-6.2-astra'],
+      ['use astra', 'gpt-6.3-astra'],
+      ['use 6.2 astra', 'gpt-6.2-astra'],
       ['use opus 4.7', 'claude-opus-4-7']
     ] as const
     for (const [text, model] of cases) {
@@ -82,6 +83,7 @@ describe('configured model selection', () => {
     expect(modelSelectionNames('gpt-5.6-sol')).not.toContain('sol')
     expect(modelSelectionNames('gpt-6.1-sol')).not.toContain('sol')
     expect(modelSelectionNames('gpt-6-astra')).not.toContain('astra')
+    expect(modelSelectionNames('gpt-6.2-astra')).not.toContain('astra')
   })
 
   test('exposes configured aliases to the classifier without hardcoded trigger words', async () => {

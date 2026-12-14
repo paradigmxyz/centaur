@@ -24,7 +24,7 @@ export const BOT_MODELS = [
   { value: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
   { value: "gpt-6.1-terra", label: "GPT-6.1 Terra" },
   { value: "gpt-6-luna", label: "GPT-6 Luna" },
-  { value: "gpt-6.2-astra", label: "GPT-6.2 Astra" },
+  { value: "gpt-6.3-astra", label: "GPT-6.3 Astra" },
   { value: "gemini-4-neon", label: "Gemini 4 Neon" },
 ] as const;
 
