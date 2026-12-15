@@ -1043,7 +1043,7 @@ mod tests {
 
     #[test]
     fn the_kind_table_is_canonical_and_complete() {
-        assert_eq!(SecretKind::ALL.len(), 8);
+        assert_eq!(SecretKind::ALL.len(), 9);
         for kind in SecretKind::ALL {
             assert_eq!(SecretKind::parse(kind.slug()), Some(kind));
             assert_eq!(
@@ -1061,6 +1061,7 @@ mod tests {
                 "static",
                 "gcp_auth",
                 "gcp_id_token",
+                "actor_jwt",
                 "aws_auth",
                 "oauth_token",
                 "pg_dsn",
