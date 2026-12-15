@@ -88,6 +88,7 @@ jobs:
             '^\.github/workflows/ci\.yml$'
           set_output harness_server_checks \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
             '^crates/harness-server/' \
             '^crates/harness-server-conformance/' \
             '^\.github/workflows/ci\.yml$'
@@ -100,6 +101,7 @@ jobs:
             '^\.github/workflows/ci\.yml$'
           set_output proxy_sync_checks \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-proxy-sync/' \
             '^crates/centaur-console-db/' \
@@ -107,6 +109,7 @@ jobs:
             '^\.github/workflows/ci\.yml$'
           set_output token_broker_checks \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-token-broker/' \
             '^crates/centaur-console-db/' \
@@ -114,6 +117,7 @@ jobs:
             '^\.github/workflows/ci\.yml$'
           set_output rust_api \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
             '^crates/absurd-sdk/' \
             '^crates/active-record-encryption/' \
             '^crates/centaur-' \
@@ -169,6 +173,7 @@ jobs:
             '^connectors/' \
             '^crates/centaur-codemode/' \
             '^Cargo\.(toml|lock)$' \
+            '^\.config/nextest\.toml$' \
             '^package\.json$' \
             '^pnpm-lock\.yaml$' \
             '^pnpm-workspace\.yaml$' \
@@ -225,6 +230,8 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -234,12 +241,16 @@ jobs:
         with:
           toolchain: stable
 
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: nextest
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Test
-        run: cargo test --locked -p harness-server
+        run: cargo nextest run --locked -p harness-server
 
   harness-server-conformance:
     name: Harness server Codex protocol conformance
@@ -248,6 +259,7 @@ jobs:
     if: needs.ci_changes.outputs.harness_server_checks == 'true'
     env:
       CARGO_BUILD_WARNINGS: deny
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -280,123 +292,149 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.company_context_checks == 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Start Test Postgres containers
+        run: |
+          .github/scripts/start-test-postgres.sh --no-wait company-context-test-postgres 5432 postgres
+          .github/scripts/start-test-postgres.sh --no-wait company-context-plain-postgres 5433 postgres pgvector
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Start Test Postgres
-        run: .github/scripts/start-test-postgres.sh company-context-test-postgres 5432 postgres
 
       # On ParadeDB, tests use the paradedb text-search backend; migration
       # tests also cover postgres there.
       - name: Test
         env:
           COMPANY_CONTEXT_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
-        run: cargo test --locked -p centaur-company-context
+        run: |
+          .github/scripts/start-test-postgres.sh --wait company-context-test-postgres postgres
+          cargo test --locked -p centaur-company-context
 
       # Stock PostgreSQL plus pgvector, as on RDS and Cloud SQL: every test runs
       # on the postgres text-search backend without pg_search.
-      - name: Start Plain Test Postgres
-        run: .github/scripts/start-test-postgres.sh company-context-plain-postgres 5433 postgres pgvector
-
       - name: Test on plain Postgres
         env:
           COMPANY_CONTEXT_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5433/postgres
-        run: cargo test --locked -p centaur-company-context
+        run: |
+          .github/scripts/start-test-postgres.sh --wait company-context-plain-postgres postgres
+          cargo test --locked -p centaur-company-context
 
   proxy-sync-checks:
     name: Proxy sync tests
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.proxy_sync_checks == 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Start test database
+        run: .github/scripts/start-test-postgres.sh --no-wait proxy-sync-test-postgres 5432 proxy_sync_test pgvector
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: nextest
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Test Active Record encryption crate
-        run: cargo test --locked -p active-record-encryption
-
-      - name: Start test database
-        run: .github/scripts/start-test-postgres.sh proxy-sync-test-postgres 5432 proxy_sync_test pgvector
-
       # proxy-sync reads Console's tables directly, so its integration tests
-      # run against the schema api-rs migrates.
+      # run against the schema api-rs migrates. Clone the migrated database so
+      # centaur-console-db and centaur-proxy-sync can run in parallel.
       - name: Migrate Console schema
-        run: cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/proxy_sync_test
-
-      - name: Test Console database crate
-        env:
-          CONSOLE_DB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/proxy_sync_test
-        run: cargo test --locked -p centaur-console-db
+        run: |
+          .github/scripts/start-test-postgres.sh --wait proxy-sync-test-postgres proxy_sync_test
+          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/proxy_sync_test
+          docker exec proxy-sync-test-postgres createdb -U postgres --template proxy_sync_test console_db_test
 
       - name: Test
         env:
+          CONSOLE_DB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/console_db_test
           PROXY_SYNC_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/proxy_sync_test
-        run: cargo test --locked -p centaur-proxy-sync
+        run: |
+          cargo nextest run --locked \
+            -p active-record-encryption \
+            -p centaur-console-db \
+            -p centaur-proxy-sync
 
   token-broker-checks:
     name: Token broker tests
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.token_broker_checks == 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Start test database
+        run: .github/scripts/start-test-postgres.sh --no-wait token-broker-test-postgres 5432 token_broker_test pgvector
+
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: nextest
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Start test database
-        run: .github/scripts/start-test-postgres.sh token-broker-test-postgres 5432 token_broker_test pgvector
-
       # token-broker reads and writes Console's tables directly, so its
       # integration tests run against the schema api-rs migrates.
       - name: Migrate Console schema
-        run: cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/token_broker_test
+        run: |
+          .github/scripts/start-test-postgres.sh --wait token-broker-test-postgres token_broker_test
+          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/token_broker_test
 
       - name: Test
         env:
           TOKEN_BROKER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/token_broker_test
-        run: cargo test --locked -p centaur-token-broker
+        run: cargo nextest run --locked -p centaur-token-broker
 
   rust-api:
     name: Rust API tests
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_api == 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Start Test Postgres
-        run: .github/scripts/start-test-postgres.sh centaur-api-test-postgres 5432 centaur
+        run: .github/scripts/start-test-postgres.sh --no-wait centaur-api-test-postgres 5432 centaur
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: nextest
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -405,39 +443,34 @@ jobs:
       # api-rs serves the Console from Console's tables, so its Console tests
       # run against the schema api-rs migrates. template0 keeps the ParadeDB
       # image's demo extensions out of it.
-      - name: Migrate Console schema
+      - name: Prepare test databases
         run: |
+          .github/scripts/start-test-postgres.sh --wait centaur-api-test-postgres centaur
           docker exec centaur-api-test-postgres createdb -U postgres --template template0 console_test
-          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/console_test
-
-      - name: Test Absurd SDK
-        env:
-          ABSURD_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/absurd_sdk
-        run: |
           docker exec centaur-api-test-postgres createdb -U postgres absurd_sdk
           docker exec -i centaur-api-test-postgres \
             psql -v ON_ERROR_STOP=1 -U postgres -d absurd_sdk \
             < crates/centaur-session-sqlx/migrations/0007_absurd_workflows.sql
-          cargo test --locked -p absurd-sdk -- --test-threads=1
+          docker exec centaur-api-test-postgres createdb -U postgres session_runtime
+          docker exec centaur-api-test-postgres createdb -U postgres hands_test
+          cargo run --locked -p centaur-console-db --example migrate -- postgresql://postgres:postgres@localhost:5432/console_test
 
       # Every workspace crate not covered by its own service job above.
       - name: Test
         env:
+          ABSURD_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/absurd_sdk
           SESSION_SQLX_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
           CONSOLE_DB_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/console_test
+          SESSION_RUNTIME_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/session_runtime
+          HANDS_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/hands_test
         run: |
-          cargo test --locked --workspace \
-            --exclude absurd-sdk \
+          cargo nextest run --locked --workspace \
             --exclude active-record-encryption \
             --exclude harness-server \
             --exclude centaur-company-context \
             --exclude centaur-proxy-sync \
             --exclude centaur-token-broker \
             --exclude centaur-console-db
-
-          PGPASSWORD=postgres createdb --host localhost --username postgres session_runtime
-          SESSION_RUNTIME_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/session_runtime \
-            cargo test --locked -p centaur-session-runtime -- --test-threads=1
 
       - name: Cleanup Test Postgres
         if: ${{ always() }}
@@ -448,17 +481,23 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.rust_api == 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Start Test Postgres
-        run: .github/scripts/start-test-postgres.sh centaur-api-plain-postgres 5432 postgres pgvector
+        run: .github/scripts/start-test-postgres.sh --no-wait centaur-api-plain-postgres 5432 postgres pgvector
 
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
+
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: nextest
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -469,7 +508,9 @@ jobs:
       - name: Test SQLx migrations
         env:
           SESSION_SQLX_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
-        run: cargo test --locked -p centaur-session-sqlx
+        run: |
+          .github/scripts/start-test-postgres.sh --wait centaur-api-plain-postgres postgres
+          cargo nextest run --locked -p centaur-session-sqlx
 
       - name: Cleanup Test Postgres
         if: ${{ always() }}
@@ -724,6 +765,8 @@ jobs:
     runs-on: depot-ubuntu-24.04-16
     needs: ci_changes
     if: needs.ci_changes.outputs.connector_checks == 'true'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -755,13 +798,17 @@ jobs:
         with:
           toolchain: stable
 
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: nextest
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Includes loading every repository connector the way the runtime does.
       - name: Test centaur-codemode
-        run: cargo test --locked -p centaur-codemode
+        run: cargo nextest run --locked -p centaur-codemode
 
   ci-success:
     name: CI success
