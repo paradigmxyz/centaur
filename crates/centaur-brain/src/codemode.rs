@@ -324,17 +324,22 @@ impl CodeMode {
                 struct Args {
                     code: String,
                     #[serde(default)]
-                    #[allow(dead_code)]
                     credentials: ExecuteCredentials,
                 }
-                let Args { code, .. } = match serde_json::from_value(args) {
+                let Args { code, credentials } = match serde_json::from_value(args) {
                     Ok(args) => args,
                     Err(error) => return invalid(error),
+                };
+                // A checked-out hand is bound to the session's primary (user)
+                // principal, so bot-credential cells must not attach it.
+                let hand = match credentials {
+                    ExecuteCredentials::User => turn.hand.clone(),
+                    ExecuteCredentials::Bot => None,
                 };
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
-                    hand: turn.hand.clone(),
+                    hand,
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
                 match http::post_json(
@@ -1165,6 +1170,10 @@ pub(crate) mod tests {
             expires_at: now_secs() + 60,
             as_of: None,
         });
+        both.hand = Some(HandTarget {
+            url: "http://hand.test:7070".into(),
+            token: "hand-secret".into(),
+        });
 
         let default_res = cm
             .call(Kind::Execute, &both, "c1", json!({"code": "return 1"}))
@@ -1234,8 +1243,11 @@ pub(crate) mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].1, "Bearer user-tok");
+        assert!(seen[0].2.get("hand").is_some());
         assert_eq!(seen[1].1, "Bearer user-tok");
+        assert!(seen[1].2.get("hand").is_some());
         assert_eq!(seen[2].1, "Bearer bot-tok");
+        assert!(seen[2].2.get("hand").is_none());
     }
 
     #[tokio::test]
