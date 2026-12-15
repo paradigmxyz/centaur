@@ -565,6 +565,27 @@ fn actor_jwt_uses_default_hosts_and_rejects_missing_audience() {
     )
     .unwrap_err();
     assert!(format!("{bad_header:#}").contains("X-Centaur-Actor"));
+
+    for bad_aud in [
+        "http://service.example.com",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "centaur-codemode",
+        "centaur-sandbox",
+        "centaur-brain",
+    ] {
+        let err = tools::parse_secret(
+            &entry(&format!(
+                r#"{{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "{bad_aud}", hosts = ["service.example.com"] }}"#,
+            )),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "expected {bad_aud} to be rejected"
+        );
+    }
 }
 
 #[test]

@@ -33,10 +33,16 @@ use crate::{
 
 pub(crate) const SANDBOX_TOKEN_AUDIENCE: &str = "centaur-sandbox";
 pub(crate) const SANDBOX_TOKEN_ISSUER: &str = "centaur-console";
+pub(crate) const ACTOR_JWT_SIGNING_KEY_ENV: &str = "CENTAUR_ACTOR_JWT_SIGNING_KEY";
 pub(crate) const ACTOR_JWT_ISSUER: &str = "centaur-actor";
 const ACTOR_JWT_HEADER: &str = "X-Centaur-Actor";
 const ACTOR_JWT_WINDOW: i64 = 600;
 const ACTOR_JWT_LIFETIME: i64 = 900;
+const RESERVED_ACTOR_JWT_AUDIENCES: [&str; 3] = [
+    SANDBOX_TOKEN_AUDIENCE,
+    centaur_codemode_protocol::token::AUDIENCE,
+    centaur_codemode_protocol::token::BRAIN_AUDIENCE,
+];
 /// The `sandbox_id` and `binding` claim a Code Mode tenant token carries in
 /// place of a proxy.
 pub(crate) const CODEMODE_SANDBOX_ID: &str = "codemode";
@@ -137,6 +143,8 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
 
 /// Signs and appends an Ed25519 actor JWT for each granted `actor_jwt` target
 /// when both the signing key and a verified actor email are available.
+/// Always prepends a wildcard clearing entry for `X-Centaur-Actor` so no
+/// sandbox-supplied actor header can ever survive.
 pub(crate) fn append_actor_jwts(
     state: &AppState,
     proxy: &ProxyRecord,
@@ -145,6 +153,7 @@ pub(crate) fn append_actor_jwts(
 ) -> Result<(), ApiError> {
     append_actor_jwts_with_key(
         state.actor_jwt_key.as_deref(),
+        &state.api_hosts,
         proxy.principal_id,
         proxy.requester_principal_id,
         proxy.actor_email.as_deref(),
@@ -153,31 +162,60 @@ pub(crate) fn append_actor_jwts(
     )
 }
 
+fn is_banned_actor_jwt_audience(audience: &str, api_hosts: &[String]) -> bool {
+    let trimmed = audience.trim();
+    if RESERVED_ACTOR_JWT_AUDIENCES
+        .iter()
+        .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+    {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return true;
+    };
+    if parsed.scheme() != "https" {
+        return true;
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return true;
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains('*') {
+        return true;
+    }
+    api_hosts.iter().any(|api_host| {
+        api_host
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&host)
+    })
+}
+
 fn append_actor_jwts_with_key(
     key: Option<&EncodingKey>,
+    api_hosts: &[String],
     principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
     actor_email: Option<&str>,
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
-    let Some(key) = key else {
-        return Ok(());
-    };
     // Always overwrite any sandbox-supplied actor header across all hosts
-    // before injecting freshly signed actor JWTs for granted targets. On
-    // requester-less turns or ungranted hosts this neutralizes spoofed or
-    // replayed actor headers.
-    config.secrets.push(json!({
-        "source": { "type": "control_plane", "value": "clear" },
-        "inject": { "header": ACTOR_JWT_HEADER, "formatter": "{{ \"\" }}" },
-        "rules": [{ "host": "*" }],
-    }));
+    // before any other secret injections, even when no signing key or actor
+    // email is present.
+    config.secrets.insert(
+        0,
+        json!({
+            "source": { "type": "control_plane", "value": "clear" },
+            "inject": { "header": ACTOR_JWT_HEADER, "formatter": "{{ \"\" }}" },
+            "rules": [{ "host": "*" }],
+        }),
+    );
 
     if config.actor_jwts.is_empty() {
         return Ok(());
     }
-    let (Some(principal_id), Some(email)) = (principal_id, actor_email) else {
+    let (Some(key), Some(principal_id), Some(email)) = (key, principal_id, actor_email) else {
         return Ok(());
     };
     let principal = oid("prn", principal_id);
@@ -188,6 +226,9 @@ fn append_actor_jwts_with_key(
     header.typ = Some("JWT".to_owned());
 
     for target in &config.actor_jwts {
+        if is_banned_actor_jwt_audience(&target.audience, api_hosts) {
+            continue;
+        }
         let claims = ActorJwtClaims {
             iss: ACTOR_JWT_ISSUER,
             aud: &target.audience,
@@ -452,8 +493,10 @@ mod tests {
         };
 
         let now = 2_000_000_000;
+        let api_hosts = vec!["api.internal".to_owned()];
         append_actor_jwts_with_key(
             Some(&key),
+            &api_hosts,
             Some(11),
             Some(22),
             Some("alice@example.com"),
@@ -508,12 +551,15 @@ mod tests {
             rules: json!([{ "host": "service.example.com" }]),
         };
 
+        let api_hosts = vec!["api.internal".to_owned()];
+
         let mut no_email = Config {
             actor_jwts: vec![target.clone()],
             ..Config::default()
         };
         append_actor_jwts_with_key(
             Some(&key),
+            &api_hosts,
             Some(11),
             None,
             None,
@@ -534,6 +580,7 @@ mod tests {
         };
         append_actor_jwts_with_key(
             None,
+            &api_hosts,
             Some(11),
             None,
             Some("alice@example.com"),
@@ -541,6 +588,52 @@ mod tests {
             2_000_000_000,
         )
         .unwrap();
-        assert!(no_key.secrets.is_empty());
+        // Even without a signing key, the wildcard clearing entry is still emitted.
+        assert_eq!(no_key.secrets.len(), 1);
+        assert_eq!(no_key.secrets[0]["inject"]["header"], "X-Centaur-Actor");
+        assert_eq!(no_key.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
+
+        // Banned/internal/IP/plain-HTTP audiences are never signed.
+        let mut banned = Config {
+            actor_jwts: vec![
+                ActorJwtTarget {
+                    audience: "centaur-codemode".to_owned(),
+                    header: "X-Centaur-Actor".to_owned(),
+                    rules: json!([{ "host": "api.internal" }]),
+                },
+                ActorJwtTarget {
+                    audience: "https://api.internal".to_owned(),
+                    header: "X-Centaur-Actor".to_owned(),
+                    rules: json!([{ "host": "api.internal" }]),
+                },
+                ActorJwtTarget {
+                    audience: "https://127.0.0.1".to_owned(),
+                    header: "X-Centaur-Actor".to_owned(),
+                    rules: json!([{ "host": "127.0.0.1" }]),
+                },
+                ActorJwtTarget {
+                    audience: "https://[::1]".to_owned(),
+                    header: "X-Centaur-Actor".to_owned(),
+                    rules: json!([{ "host": "::1" }]),
+                },
+                ActorJwtTarget {
+                    audience: "http://service.example.com".to_owned(),
+                    header: "X-Centaur-Actor".to_owned(),
+                    rules: json!([{ "host": "service.example.com" }]),
+                },
+            ],
+            ..Config::default()
+        };
+        append_actor_jwts_with_key(
+            Some(&key),
+            &api_hosts,
+            Some(11),
+            None,
+            Some("alice@example.com"),
+            &mut banned,
+            2_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(banned.secrets.len(), 1, "only the clearing rule is emitted");
     }
 }

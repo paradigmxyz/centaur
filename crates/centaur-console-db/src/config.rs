@@ -142,7 +142,7 @@ pub async fn build_config(
         config.actor_jwts.push(ActorJwtTarget {
             audience: data.audience.clone(),
             header,
-            rules: proxy_rules(&credential.rules),
+            rules: proxy_rules_require_tls(&credential.rules),
         });
     }
     append_postgres(subject, &credentials, values, &mut config)?;
@@ -195,6 +195,23 @@ fn proxy_rules(rules: &[RequestRule]) -> Value {
                 insert_nonempty_string(&mut output, "cidr", rule.cidr.as_deref());
                 insert_nonempty_vec(&mut output, "methods", &rule.http_methods);
                 insert_nonempty_vec(&mut output, "paths", &rule.paths);
+                Value::Object(output)
+            })
+            .collect(),
+    )
+}
+
+fn proxy_rules_require_tls(rules: &[RequestRule]) -> Value {
+    Value::Array(
+        rules
+            .iter()
+            .map(|rule| {
+                let mut output = Map::new();
+                insert_nonempty_string(&mut output, "host", rule.host.as_deref());
+                insert_nonempty_string(&mut output, "cidr", rule.cidr.as_deref());
+                insert_nonempty_vec(&mut output, "methods", &rule.http_methods);
+                insert_nonempty_vec(&mut output, "paths", &rule.paths);
+                output.insert("require_tls".to_owned(), Value::Bool(true));
                 Value::Object(output)
             })
             .collect(),

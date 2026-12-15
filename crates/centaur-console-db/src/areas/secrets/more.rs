@@ -740,12 +740,22 @@ fn actor_jwt_audience(value: &Option<String>, _: &MoreValidation) -> garde::Resu
     let Some(raw) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return Err(garde::Error::new("can't be blank"));
     };
+    if is_reserved_actor_jwt_audience(raw) {
+        return Err(garde::Error::new("uses a reserved internal audience"));
+    }
     if actor_jwt_audience_host(raw).is_none() {
         return Err(garde::Error::new(
-            "must be an http(s) URL with a concrete hostname",
+            "must be an https URL with a DNS hostname (not an IP address)",
         ));
     }
     Ok(())
+}
+
+fn is_reserved_actor_jwt_audience(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "centaur-sandbox" | "centaur-codemode" | "centaur-brain"
+    )
 }
 
 fn actor_jwt_header(value: &Option<String>, _: &MoreValidation) -> garde::Result {
@@ -760,13 +770,13 @@ fn actor_jwt_header(value: &Option<String>, _: &MoreValidation) -> garde::Result
 
 fn actor_jwt_audience_host(audience: &str) -> Option<String> {
     let parsed = url::Url::parse(audience.trim()).ok()?;
-    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+    if parsed.scheme() != "https" {
         return None;
     }
-    let host = parsed
-        .host_str()?
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let url::Host::Domain(domain) = parsed.host()? else {
+        return None;
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
     if host.is_empty() || host.contains('*') {
         return None;
     }

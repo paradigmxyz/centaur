@@ -746,19 +746,31 @@ fn parse_actor_jwt(
 }
 
 fn validate_actor_jwt_audience(value: &str) -> Result<String> {
-    let parsed = reqwest::Url::parse(value.trim())
-        .wrap_err_with(|| format!("actor_jwt 'audience' must be an http(s) URL, got {value:?}"))?;
-    if parsed.scheme() != "https" && parsed.scheme() != "http" {
-        bail!("actor_jwt 'audience' must use http or https, got {value:?}");
+    let trimmed = value.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "centaur-sandbox" | "centaur-codemode" | "centaur-brain"
+    ) {
+        bail!("actor_jwt 'audience' uses a reserved internal audience: {value:?}");
     }
-    let host = parsed
+    let parsed = reqwest::Url::parse(trimmed)
+        .wrap_err_with(|| format!("actor_jwt 'audience' must be an https URL, got {value:?}"))?;
+    if parsed.scheme() != "https" {
+        bail!("actor_jwt 'audience' must use https, got {value:?}");
+    }
+    let raw_host = parsed
         .host_str()
         .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
         .filter(|h| !h.is_empty() && !h.contains('*'))
-        .ok_or_else(|| {
-            eyre!("actor_jwt 'audience' must have a concrete hostname, got {value:?}")
-        })?;
-    Ok(host)
+        .ok_or_else(|| eyre!("actor_jwt 'audience' must have a DNS hostname, got {value:?}"))?;
+    let unbracketed = raw_host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&raw_host);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        bail!("actor_jwt 'audience' must not be an IP address, got {value:?}");
+    }
+    Ok(raw_host)
 }
 
 fn validate_actor_jwt_header(value: String) -> Result<String> {
