@@ -90,6 +90,12 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sCENTAUR_JWT_SIGNING_SECRET" $prefix }}
+            - name: CENTAUR_ID_TOKEN_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretEnv }}
+                  key: {{ printf "%sCENTAUR_ID_TOKEN_SIGNING_KEY" $prefix }}
+                  optional: true
             - name: CENTAUR_CONSOLE_URL
               value: {{ include "centaur.consoleUrl" . | quote }}
             # Proxies inject the sandbox token into requests to these hosts in
@@ -111,6 +117,10 @@ spec:
               value: info
             - name: CENTAUR_SSH_TARGETS
               value: {{ .Values.proxySync.sshTargets | toJson | quote }}
+{{- if .Values.proxySync.idTokenAudiences }}
+            - name: CENTAUR_ID_TOKEN_AUDIENCES
+              value: {{ join "," .Values.proxySync.idTokenAudiences | quote }}
+{{- end }}
 {{- if .Values.brain.enabled }}
             # Code Mode principal config for the tenancy iron-proxy: the sync
             # token authenticates the proxy, the public key verifies the turn

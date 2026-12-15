@@ -527,6 +527,8 @@ proxySync:
   # Example: [{host: "*.dev.example.com", path: /events/events, username: dev}]
   # Empty denies dynamic targets. Exact paths and TLS verification are mandatory.
   sshTargets: []
+  # Bare https://<hostname> origins that receive signed X-Centaur-Id-Token assertions.
+  idTokenAudiences: []
   # Two replicas keep sync available during pod restarts and rolling updates.
   replicaCount: 2
   nodeSelector: {}

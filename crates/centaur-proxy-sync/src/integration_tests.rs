@@ -81,6 +81,8 @@ impl Fixture {
             pool: pool.clone(),
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
+            centaur_id_token_key: None,
+            centaur_id_token_targets: vec![],
             codemode_sync_token: Some(CODEMODE_SYNC_TOKEN.to_owned()),
             codemode_token_verifier: enabled
                 .then(|| TurnTokenVerifier::from_pem(public.as_bytes()).unwrap()),
@@ -522,6 +524,10 @@ fn secret_hosts(body: &Value) -> Vec<String> {
         .as_array()
         .unwrap()
         .iter()
+        .filter(|secret| {
+            !(secret["inject"]["header"] == "X-Centaur-Id-Token"
+                && secret["rules"][0]["host"] == "*")
+        })
         .map(|secret| secret["rules"][0]["host"].as_str().unwrap_or("").to_owned())
         .collect()
 }
@@ -723,8 +729,14 @@ async fn undeliverable_brokered_secrets_are_dropped_before_deconfliction() {
     .await;
     f.bump(principal).await;
     let body = f.sync(&token).await;
+    let minted = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
+        .unwrap();
     assert_eq!(
-        body["secrets"][0]["source"],
+        minted["source"],
         json!({ "type": "control_plane", "value": "known secret" })
     );
     assert!(transform_names(&body).is_empty());
@@ -903,9 +915,14 @@ async fn sandbox_token_carries_direct_and_role_slack_permissions() {
     let token = f.proxy(Some(principal), None, json!({})).await;
 
     let body = f.sync(&token).await;
-    let secrets = body["secrets"].as_array().unwrap();
+    let secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
+        .collect();
     assert_eq!(secrets.len(), 1, "one sandbox token per proxy");
-    let secret = &secrets[0];
+    let secret = secrets[0];
     assert_eq!(secret["rules"], json!([{ "host": "api.internal" }]));
     let claims = decode_sandbox_token(secret);
     assert_eq!(
@@ -931,13 +948,18 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
     let token = f.proxy(Some(principal), None, json!({})).await;
 
     let body = f.sync(&token).await;
-    let secrets = body["secrets"].as_array().unwrap();
+    let secrets: Vec<&Value> = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
+        .collect();
     assert_eq!(secrets.len(), 1);
     assert_eq!(
         secrets[0]["rules"],
         json!([{ "host": "api.internal" }, { "host": "console.internal" }])
     );
-    let claims = decode_sandbox_token(&secrets[0]);
+    let claims = decode_sandbox_token(secrets[0]);
     assert_eq!(claims["sandbox_id"], f.name("proxy"));
     assert_eq!(
         claims["capabilities"],
@@ -1001,7 +1023,13 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     let token = f.proxy(Some(principal), None, json!({})).await;
 
     let body = f.sync(&token).await;
-    let claims = decode_sandbox_token(&body["secrets"][0]);
+    let sandbox_secret = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["inject"]["header"] == "Authorization")
+        .unwrap();
+    let claims = decode_sandbox_token(sandbox_secret);
     assert_eq!(claims["console_delegate"], true);
     assert!(
         claims["capabilities"]
@@ -2135,7 +2163,13 @@ async fn disabled_apps_keep_existing_credentials_available() {
         let proxy = f.proxy(owner, requester, json!({})).await;
         let config = f.sync(&proxy).await;
         assert_eq!(secret_hosts(&config), vec!["api.github.test"]);
-        assert_eq!(config["secrets"][0]["source"]["value"], "known secret");
+        let gh_secret = config["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["rules"][0]["host"] == "api.github.test")
+            .unwrap();
+        assert_eq!(gh_secret["source"]["value"], "known secret");
     }
     let redacted = centaur_console_db::effective_config(&f.pool, principal)
         .await
@@ -2154,10 +2188,14 @@ async fn disabled_apps_keep_existing_credentials_available() {
     .await
     .unwrap();
     let proxy = f.proxy(Some(principal), None, json!({})).await;
-    assert_eq!(
-        f.sync(&proxy).await["secrets"][0]["source"]["value"],
-        "known secret"
-    );
+    let body = f.sync(&proxy).await;
+    let gh_secret = body["secrets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["rules"][0]["host"] == "api.github.test")
+        .unwrap();
+    assert_eq!(gh_secret["source"]["value"], "known secret");
 }
 
 #[tokio::test]

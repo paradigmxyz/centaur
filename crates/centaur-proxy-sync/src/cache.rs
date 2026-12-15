@@ -21,12 +21,14 @@ fn generation_fingerprint(proxy: &ProxyRecord, token_windows: TokenWindows) -> O
         proxy.principal_cache_version,
         &proxy.principal,
         &proxy.console_user_email,
+        &proxy.actor_email,
         proxy.console_user_id,
         proxy.console_user_admin,
         &proxy.console_user_status,
         proxy.slack_bot_home_team,
         &proxy.slack_history_channel_ids,
         token_windows.sandbox,
+        token_windows.centaur_id_token,
     ))
     .ok()?;
     Some(Sha256::digest(bytes).into())
@@ -120,6 +122,7 @@ mod tests {
             principal_cache_version: Some(3),
             principal: Some(json!({"id": 11, "labels": {}})),
             console_user_email: Some("user@example.com".to_owned()),
+            actor_email: Some("user@example.com".to_owned()),
             console_user_id: Some(13),
             console_user_admin: true,
             console_user_status: Some("active".to_owned()),
@@ -132,6 +135,7 @@ mod tests {
     fn windows() -> TokenWindows {
         TokenWindows {
             sandbox: Some(1_699_920_000),
+            centaur_id_token: None,
         }
     }
 
@@ -221,6 +225,7 @@ mod tests {
 
         let next_window = TokenWindows {
             sandbox: windows.sandbox.map(|window| window + 86_400),
+            centaur_id_token: windows.centaur_id_token,
         };
         assert_eq!(
             cache.matching_hash(&proxy, next_window, "sha256:current"),

@@ -146,7 +146,7 @@ pub struct OauthTokenRequest {
     #[garde(custom(oauth_audience))]
     pub audience: Option<String>,
     #[serde(default)]
-    #[garde(skip)]
+    #[garde(custom(not_reserved_centaur_id_token_header))]
     pub header: Option<String>,
     #[serde(default)]
     #[garde(skip)]
@@ -715,6 +715,23 @@ fn hmac_inclusion(value: Option<&str>, allowed: &[&str]) -> garde::Result {
     Ok(())
 }
 
+const RESERVED_CENTAUR_ID_TOKEN_HEADER: &str = "X-Centaur-Id-Token";
+
+fn not_reserved_centaur_id_token_header(
+    value: &Option<String>,
+    _: &MoreValidation,
+) -> garde::Result {
+    if value.as_deref().is_some_and(|h| {
+        h.trim()
+            .eq_ignore_ascii_case(RESERVED_CENTAUR_ID_TOKEN_HEADER)
+    }) {
+        return Err(garde::Error::new(
+            "X-Centaur-Id-Token is reserved for Centaur ID tokens",
+        ));
+    }
+    Ok(())
+}
+
 fn hmac_headers(value: &Option<Vec<HeaderInput>>, _: &MoreValidation) -> garde::Result {
     let Some(headers) = value.as_ref().filter(|headers| !headers.is_empty()) else {
         return Err(garde::Error::new("must include at least one header"));
@@ -725,6 +742,16 @@ fn hmac_headers(value: &Option<Vec<HeaderInput>>, _: &MoreValidation) -> garde::
     {
         return Err(garde::Error::new(
             "each header must have a non-blank name and value",
+        ));
+    }
+    if headers.iter().any(|header| {
+        header.name.as_deref().is_some_and(|h| {
+            h.trim()
+                .eq_ignore_ascii_case(RESERVED_CENTAUR_ID_TOKEN_HEADER)
+        })
+    }) {
+        return Err(garde::Error::new(
+            "header X-Centaur-Id-Token is reserved for Centaur ID tokens",
         ));
     }
     Ok(())
