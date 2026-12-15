@@ -850,6 +850,8 @@ fn static_kind(value: &Option<String>, _: &DocumentValidation) -> garde::Result 
     }
 }
 
+const RESERVED_CENTAUR_ID_TOKEN_HEADER: &str = "X-Centaur-Id-Token";
+
 fn inject_config_rule(value: &Value, _: &DocumentValidation) -> garde::Result {
     if ruby_blank(value) {
         return Ok(());
@@ -859,8 +861,17 @@ fn inject_config_rule(value: &Value, _: &DocumentValidation) -> garde::Result {
     };
     if let Some(header) = map.get("header") {
         match header {
-            Value::String(text) if text.is_empty() => {
+            Value::String(text) if text.trim().is_empty() => {
                 return Err(garde::Error::new("header can't be blank"));
+            }
+            Value::String(text)
+                if text
+                    .trim()
+                    .eq_ignore_ascii_case(RESERVED_CENTAUR_ID_TOKEN_HEADER) =>
+            {
+                return Err(garde::Error::new(
+                    "header X-Centaur-Id-Token is reserved for Centaur ID tokens",
+                ));
             }
             Value::String(_) => {}
             _ => return Err(garde::Error::new("header must be a string")),
@@ -921,6 +932,18 @@ fn replace_config_rule(value: &Value, _: &DocumentValidation) -> garde::Result {
             None => return Err(garde::Error::new("match_headers must be an array")),
             Some(values) if values.iter().any(|value| !value.is_string()) => {
                 return Err(garde::Error::new("match_headers must all be strings"));
+            }
+            Some(values)
+                if values.iter().any(|value| {
+                    value.as_str().is_some_and(|h| {
+                        h.trim()
+                            .eq_ignore_ascii_case(RESERVED_CENTAUR_ID_TOKEN_HEADER)
+                    })
+                }) =>
+            {
+                return Err(garde::Error::new(
+                    "match_headers cannot include reserved header X-Centaur-Id-Token",
+                ));
             }
             Some(_) => {}
         }
@@ -1670,5 +1693,29 @@ mod tests {
         assert_eq!(database("host=db.example.com"), Some(None));
         // Malformed DSNs are not an error: the proxy stays authoritative.
         assert_eq!(database("dbname"), None);
+    }
+
+    #[test]
+    fn static_secrets_reject_reserved_centaur_id_token_header() {
+        let ctx = super::DocumentValidation {
+            kind: super::SecretKind::Static,
+            foreign_id_taken: false,
+            source: None,
+            has_provider: false,
+        };
+        let inject_err =
+            super::inject_config_rule(&serde_json::json!({ "header": "x-centaur-id-token" }), &ctx)
+                .unwrap_err();
+        assert!(inject_err.to_string().contains("X-Centaur-Id-Token"));
+
+        let replace_err = super::replace_config_rule(
+            &serde_json::json!({
+                "proxy_value": "TOKEN",
+                "match_headers": ["Authorization", "X-Centaur-Id-Token"],
+            }),
+            &ctx,
+        )
+        .unwrap_err();
+        assert!(replace_err.to_string().contains("X-Centaur-Id-Token"));
     }
 }
