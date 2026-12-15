@@ -111,6 +111,21 @@ fn slack_channel(thread_key: Option<&str>) -> Option<&str> {
     parts.find(|segment| matches!(segment.as_bytes().first(), Some(b'C' | b'G' | b'D')))
 }
 
+/// Whether `thread_key` addresses a 1:1 Slack DM with a named bot
+/// (`slack:bot:<slug>:[<team>:]D<id>...`).
+pub(crate) fn is_named_bot_slack_dm(thread_key: &str) -> bool {
+    let Some(rest) = thread_key.strip_prefix("slack:bot:") else {
+        return false;
+    };
+    let Some((slug, _)) = rest.split_once(':') else {
+        return false;
+    };
+    if slug.trim().is_empty() {
+        return false;
+    }
+    slack_channel(Some(thread_key)).is_some_and(|channel| channel.starts_with('D'))
+}
+
 fn prompt(value: &Value, thread_key: Option<&str>) -> (Prompt, String) {
     let parts = value
         .pointer("/message/content")
@@ -438,6 +453,17 @@ mod tests {
         assert_eq!(slack_channel(Some("slack:G555:1.2")), Some("G555"));
         assert_eq!(slack_channel(Some("slack:bot:Cbot:C123:1.2")), Some("C123"));
         assert_eq!(slack_channel(Some("discord:123:456")), None);
+    }
+
+    #[test]
+    fn identifies_named_bot_slack_dms() {
+        assert!(is_named_bot_slack_dm("slack:bot:ea:T1:D123:1700.1"));
+        assert!(is_named_bot_slack_dm("slack:bot:ea:D123:1700.1"));
+        assert!(!is_named_bot_slack_dm("slack:bot:ea:T1:C123:1700.1"));
+        assert!(!is_named_bot_slack_dm("slack:bot:ea:T1:G123:1700.1"));
+        assert!(!is_named_bot_slack_dm("slack:T1:D123:1700.1"));
+        assert!(!is_named_bot_slack_dm("slack:bot::T1:D123:1700.1"));
+        assert!(!is_named_bot_slack_dm("discord:123:D456"));
     }
 
     #[test]

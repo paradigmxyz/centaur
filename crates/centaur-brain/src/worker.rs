@@ -266,7 +266,6 @@ enum Open {
         model: Option<ModelSelection>,
         thinking: Option<Thinking>,
         as_of: Option<String>,
-        bot_credentials: bool,
     },
 }
 
@@ -406,7 +405,6 @@ impl Brain {
             .filter(|s| !s.is_empty())
             .and_then(|s| s.parse::<Thinking>().ok());
         let as_of = tool_token.as_ref().and_then(|token| token.as_of.clone());
-        let bot_credentials = bot_tool_token.is_some();
         let thread = self
             .thread(
                 thread_ref,
@@ -414,7 +412,6 @@ impl Brain {
                     model,
                     thinking,
                     as_of,
-                    bot_credentials,
                 },
             )
             .await
@@ -501,13 +498,9 @@ impl Brain {
         open: Open,
         custom: Option<String>,
     ) -> Result<Option<Thread>, Error> {
-        let (initial_as_of, initial_bot_credentials) = match &open {
-            Open::Create {
-                as_of,
-                bot_credentials,
-                ..
-            } => (as_of.clone(), *bot_credentials),
-            Open::Existing => (None, false),
+        let initial_as_of = match &open {
+            Open::Create { as_of, .. } => as_of.clone(),
+            Open::Existing => None,
         };
         let hands_on = self.hands.is_some() && initial_as_of.is_none();
         let policy = Policy {
@@ -547,7 +540,7 @@ impl Brain {
         {
             parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
         }
-        let bot_credentials = initial_bot_credentials;
+        let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
         let hands_on = self.hands.is_some() && as_of.is_none();
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct

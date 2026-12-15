@@ -44,7 +44,9 @@ pub const CREDENTIALS_INSTRUCTIONS: &str = concat!(
     "or `\"bot\"` (the bot's own shared credentials only). Use `credentials: \"bot\"` when ",
     "you need the bot's shared account rather than the user's personal credentials—for ",
     "example when both accounts target the same service (such as Google Calendar) and the ",
-    "user's personal credential shadows or lacks access compared to the bot's shared one."
+    "user's personal credential shadows or lacks access compared to the bot's shared one. ",
+    "Cells run with `credentials: \"bot\"` do not attach a checked-out hand (`tools.hand`); ",
+    "use default `\"user\"` credentials for hand work."
 );
 
 /// One tool: its name, description and JSON Schema for its arguments.
