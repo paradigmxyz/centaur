@@ -37,6 +37,8 @@ pub struct Projector {
     thread_key: String,
     thread_announced: bool,
     turns: HashMap<String, Running>,
+    active_turn: Option<String>,
+    subagent_turns: HashMap<u64, String>,
 }
 
 struct Running {
@@ -52,11 +54,16 @@ impl Projector {
             thread_key: thread_key.to_owned(),
             thread_announced: false,
             turns: HashMap::new(),
+            active_turn: None,
+            subagent_turns: HashMap::new(),
         }
     }
 
     /// The stream events one log entry yields, in order.
     pub fn project(&mut self, entry: &Entry<'_>) -> Vec<StreamEvent> {
+        if entry.body["source"] == "subagent" {
+            return self.subagent(entry);
+        }
         let Some(request_id) = entry
             .request_id
             .or_else(|| entry.body["request_id"].as_str())
@@ -102,6 +109,7 @@ impl Projector {
         let (turn, opening) = Turn::start(&self.session_id, request_id, !self.thread_announced);
         self.thread_announced = true;
         out.lines(opening);
+        self.active_turn = Some(request_id.to_owned());
         self.turns.insert(
             request_id.to_owned(),
             Running {
@@ -110,6 +118,45 @@ impl Projector {
                 first_token: false,
             },
         );
+    }
+
+    fn subagent(&mut self, entry: &Entry<'_>) -> Vec<StreamEvent> {
+        let update = &entry.body["update"];
+        match update["type"].as_str() {
+            Some("added") => {
+                if let (Some(id), Some(active)) = (
+                    update.pointer("/agent/id").and_then(Value::as_u64),
+                    self.active_turn.as_ref(),
+                ) {
+                    self.subagent_turns.insert(id, active.clone());
+                }
+                Vec::new()
+            }
+            Some("event") => {
+                let Some(id) = update["id"].as_u64() else {
+                    return Vec::new();
+                };
+                let Some(parent_request_id) = self.subagent_turns.get(&id).cloned() else {
+                    return Vec::new();
+                };
+                let event = &update["event"];
+                let kind = event["type"].as_str().unwrap_or_default();
+                if !matches!(kind, "tool.call" | "tool.result") {
+                    return Vec::new();
+                }
+                let Some(running) = self.turns.get_mut(&parent_request_id) else {
+                    return Vec::new();
+                };
+                let mut out = Out::new(entry.seq, &parent_request_id);
+                out.lines(
+                    running
+                        .turn
+                        .event(kind, &event["payload"], entry.created_at_ms),
+                );
+                out.events
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn agent(&mut self, out: &mut Out, request_id: &str, entry: &Entry<'_>) {
@@ -150,6 +197,10 @@ impl Projector {
             return;
         }
         let mut running = self.turns.remove(request_id);
+        if self.active_turn.as_deref() == Some(request_id) {
+            self.active_turn = None;
+        }
+        self.subagent_turns.retain(|_, owner| owner != request_id);
         let base = json!({"execution_id": request_id, "thread_key": self.thread_key});
         match status {
             "completed" => {
@@ -417,6 +468,86 @@ mod tests {
         assert!(
             projector
                 .project(&entry(7, "exe_1", 3_200, &progress_entry))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn projects_subagent_tool_calls_under_spawning_turn_without_mixing_text() {
+        let mut projector = Projector::new("session-1", "slack:T:C:1");
+        let _ = projector.project(&entry(1, "exe_1", 1_000, &json!({"type": "running"})));
+
+        let added = json!({
+            "source": "subagent",
+            "update": {"type": "added", "agent": {"id": 1}}
+        });
+        assert!(
+            projector
+                .project(&Entry {
+                    seq: 2,
+                    request_id: None,
+                    created_at_ms: 1_100,
+                    body: &added,
+                })
+                .is_empty()
+        );
+
+        let sub_delta = json!({
+            "source": "subagent",
+            "update": {
+                "type": "event",
+                "id": 1,
+                "event": {"type": "assistant.delta", "payload": {"item_id": "m1", "text": "internal"}}
+            }
+        });
+        assert!(
+            projector
+                .project(&entry(3, "sub_turn_1", 1_200, &sub_delta))
+                .is_empty()
+        );
+
+        let sub_call = json!({
+            "source": "subagent",
+            "update": {
+                "type": "event",
+                "id": 1,
+                "event": {
+                    "type": "tool.call",
+                    "payload": {"call_id": "sub_c1", "tool": "centaur_execute", "arguments": {"code": "return 1"}}
+                }
+            }
+        });
+        let started = projector.project(&entry(4, "sub_turn_1", 1_300, &sub_call));
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].execution_id, "exe_1");
+        assert_eq!(kinds(&started), ["item/started"]);
+
+        let sub_result = json!({
+            "source": "subagent",
+            "update": {
+                "type": "event",
+                "id": 1,
+                "event": {
+                    "type": "tool.result",
+                    "payload": {"call_id": "sub_c1", "tool": "centaur_execute", "status": "completed", "result": {"content": [{"type": "text", "text": "1"}]}}
+                }
+            }
+        });
+        let completed = projector.project(&entry(5, "sub_turn_1", 1_400, &sub_result));
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].execution_id, "exe_1");
+        assert_eq!(kinds(&completed), ["item/completed"]);
+
+        let _ = projector.project(&entry(
+            6,
+            "exe_1",
+            1_500,
+            &json!({"type": "result", "status": "completed", "ok": {"message": "done"}}),
+        ));
+        let _ = projector.project(&entry(7, "exe_2", 2_000, &json!({"type": "running"})));
+        assert!(
+            projector
+                .project(&entry(8, "sub_turn_1", 2_100, &sub_call))
                 .is_empty()
         );
     }

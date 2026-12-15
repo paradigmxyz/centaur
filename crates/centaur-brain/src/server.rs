@@ -1541,24 +1541,40 @@ mod tests {
             .await
             .expect("the Claude as_of turn finishes");
 
-        let bodies = bodies.lock().unwrap();
-        let request = bodies.first().expect("the turn reaches the model");
-        let tools: Vec<&str> = request["tools"]
-            .as_array()
-            .map(|tools| {
-                tools
-                    .iter()
-                    .filter_map(|tool| tool["name"].as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        assert!(tools.contains(&"centaur_execute"), "{tools:?}");
-        assert!(!tools.contains(&"WebSearch"), "{tools:?}");
-        assert!(!tools.contains(&"WebFetch"), "{tools:?}");
-        assert!(
-            request.to_string().contains("2025-06-15"),
-            "expected as_of date in Claude request: {request}"
-        );
+        {
+            let bodies = bodies.lock().unwrap();
+            let request = bodies.first().expect("the turn reaches the model");
+            let tools: Vec<&str> = request["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|tool| tool["name"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+            assert!(!tools.contains(&"WebSearch"), "{tools:?}");
+            assert!(!tools.contains(&"WebFetch"), "{tools:?}");
+            assert!(
+                request.to_string().contains("2025-06-15"),
+                "expected as_of date in Claude request: {request}"
+            );
+        }
+
+        // A later turn without the pinned cutoff is rejected.
+        let (no_cutoff_token, _) = brain.token(thread, now());
+        let (status, body) = brain
+            .submit_body(
+                thread,
+                json!({
+                    "request_id": "exe_2",
+                    "input_line": {"type": "user", "model": "claude-opus-5-5", "message": {"content": [{"type": "text", "text": "hi again"}]}},
+                    "tool_token": no_cutoff_token,
+                }),
+            )
+            .await;
+        assert_eq!(status, 400, "{body}");
     }
 
     /// A `neon` / `gemini-4-neon` turn runs on nanocode's Antigravity harness

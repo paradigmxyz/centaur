@@ -61,6 +61,7 @@ pub const PAGE_LIMIT: usize = 500;
 const TURN_RESTARTS: u64 = 3;
 /// The host record that commits the log up to a published event.
 const DURABLE_KEY: &str = "centaur.durable";
+const AS_OF_KEY: &str = "centaur.as_of";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -270,6 +271,7 @@ struct Thread {
     session_id: String,
     model: ModelSelection,
     thinking: Thinking,
+    as_of: Option<String>,
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
@@ -524,10 +526,13 @@ impl Brain {
             ),
             (Open::Existing, None) => return Ok(None),
         };
-        let as_of = match initial_as_of {
-            Some(as_of) => Some(as_of),
-            None => persisted_as_of(&parts.log).await,
-        };
+        let persisted = persisted_as_of(&parts.log).await;
+        let as_of = persisted.clone().or(initial_as_of);
+        if persisted.is_none()
+            && let Some(as_of) = &as_of
+        {
+            parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
+        }
         let hands_on = self.hands.is_some() && as_of.is_none();
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
@@ -623,6 +628,7 @@ impl Brain {
             session_id: session_id.to_owned(),
             model: session_model,
             thinking: session_thinking,
+            as_of,
             inbox,
             wake,
             driving: AtomicBool::new(false),
@@ -647,6 +653,13 @@ impl Thread {
         traceparent: Option<&str>,
         goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
+        if let Some(pinned) = &self.as_of
+            && tool_token.as_ref().and_then(|t| t.as_of.as_deref()) != Some(pinned.as_str())
+        {
+            return Err(SubmitError::BadRequest(format!(
+                "turn as_of does not match the session's pinned cutoff ({pinned})"
+            )));
+        }
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
         // The turn's Code Mode token lives in its own record, and only there:
@@ -957,25 +970,24 @@ impl InboxHost for Host {
                 if let Some(telemetry) = &model_telemetry {
                     log_model_telemetry(&self.session_id, request_id, telemetry);
                 }
-                if needs_otel
-                    && let Some(tracer) = &self.tracer
-                    && let Some(request_id) = request_id
-                {
+                if needs_otel && let Some(tracer) = &self.tracer {
                     if body["type"] == "running" {
-                        let trace_meta = turn_trace_metadata(
-                            &self.log,
-                            request_id,
-                            tracer.capture_transcripts(),
-                        )
-                        .await;
-                        tracer.start_turn(
-                            request_id,
-                            expanded.created_at,
-                            trace_meta.traceparent.as_deref(),
-                            trace_meta.input.as_deref(),
-                            trace_meta.model.as_deref(),
-                            trace_meta.turn_metadata.as_ref(),
-                        );
+                        if let Some(request_id) = request_id {
+                            let trace_meta = turn_trace_metadata(
+                                &self.log,
+                                request_id,
+                                tracer.capture_transcripts(),
+                            )
+                            .await;
+                            tracer.start_turn(
+                                request_id,
+                                expanded.created_at,
+                                trace_meta.traceparent.as_deref(),
+                                trace_meta.input.as_deref(),
+                                trace_meta.model.as_deref(),
+                                trace_meta.turn_metadata.as_ref(),
+                            );
+                        }
                     } else {
                         tracer.observe_event(
                             request_id,
@@ -1277,9 +1289,18 @@ fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 }
 
-/// Read `as_of` from any pending turn's persisted metadata so crash-resumed
-/// sessions keep their point-in-time cutoff.
+/// Read `as_of` from the session's durable host field, falling back to any
+/// pending turn's persisted metadata for sessions created before `AS_OF_KEY`.
 async fn persisted_as_of(log: &OneLog) -> Option<String> {
+    if let Some(as_of) = log
+        .read(|fold| {
+            fold.host(AS_OF_KEY)
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        })
+        .await
+    {
+        return Some(as_of);
+    }
     #[derive(Default, serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
