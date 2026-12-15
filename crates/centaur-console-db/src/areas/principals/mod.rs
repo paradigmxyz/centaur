@@ -106,7 +106,7 @@ pub(crate) const PERMISSION_COLUMNS: &str = "id, principal_id, role_id, channel_
      upload_enabled, download_enabled, history_enabled, created_at, updated_at";
 
 pub const GRANT_COLUMNS: &str = "id, principal_id, role_id, static_secret_id, \
-     gcp_auth_secret_id, gcp_id_token_secret_id, actor_jwt_secret_id, aws_auth_secret_id, oauth_token_secret_id, \
+     gcp_auth_secret_id, gcp_id_token_secret_id, centaur_id_token_secret_id, aws_auth_secret_id, oauth_token_secret_id, \
      pg_dsn_secret_id, hmac_secret_id, ssh_key_secret_id, priority, created_by_id, created_at, \
      updated_at";
 
@@ -191,7 +191,7 @@ pub struct GrantRow {
     pub static_secret_id: Option<i64>,
     pub gcp_auth_secret_id: Option<i64>,
     pub gcp_id_token_secret_id: Option<i64>,
-    pub actor_jwt_secret_id: Option<i64>,
+    pub centaur_id_token_secret_id: Option<i64>,
     pub aws_auth_secret_id: Option<i64>,
     pub oauth_token_secret_id: Option<i64>,
     pub pg_dsn_secret_id: Option<i64>,

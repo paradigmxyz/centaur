@@ -33,12 +33,12 @@ use crate::{
 
 pub(crate) const SANDBOX_TOKEN_AUDIENCE: &str = "centaur-sandbox";
 pub(crate) const SANDBOX_TOKEN_ISSUER: &str = "centaur-console";
-pub(crate) const ACTOR_JWT_SIGNING_KEY_ENV: &str = "CENTAUR_ACTOR_JWT_SIGNING_KEY";
-pub(crate) const ACTOR_JWT_ISSUER: &str = "centaur-actor";
-const ACTOR_JWT_HEADER: &str = "X-Centaur-Actor";
-const ACTOR_JWT_WINDOW: i64 = 600;
-const ACTOR_JWT_LIFETIME: i64 = 900;
-const RESERVED_ACTOR_JWT_AUDIENCES: [&str; 3] = [
+pub(crate) const CENTAUR_ID_TOKEN_SIGNING_KEY_ENV: &str = "CENTAUR_ID_TOKEN_SIGNING_KEY";
+pub(crate) const CENTAUR_ID_TOKEN_ISSUER: &str = "centaur-id-token";
+const CENTAUR_ID_TOKEN_HEADER: &str = "X-Centaur-Id-Token";
+const CENTAUR_ID_TOKEN_WINDOW: i64 = 600;
+const CENTAUR_ID_TOKEN_LIFETIME: i64 = 900;
+const RESERVED_CENTAUR_ID_TOKEN_AUDIENCES: [&str; 3] = [
     SANDBOX_TOKEN_AUDIENCE,
     centaur_codemode_protocol::token::AUDIENCE,
     centaur_codemode_protocol::token::BRAIN_AUDIENCE,
@@ -101,7 +101,7 @@ struct SandboxToken<'a> {
 }
 
 #[derive(Serialize)]
-struct ActorJwtClaims<'a> {
+struct CentaurIdTokenClaims<'a> {
     iss: &'static str,
     aud: &'a str,
     sub: &'a str,
@@ -113,7 +113,7 @@ struct ActorJwtClaims<'a> {
     exp: i64,
 }
 
-pub(crate) fn actor_jwt_signing_key(
+pub(crate) fn centaur_id_token_signing_key(
     pem: Option<&str>,
 ) -> Result<Option<Arc<EncodingKey>>, jsonwebtoken::errors::Error> {
     let Some(pem) = pem.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -126,7 +126,7 @@ pub(crate) fn actor_jwt_signing_key(
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TokenWindows {
     pub(crate) sandbox: Option<i64>,
-    pub(crate) actor_jwt: Option<i64>,
+    pub(crate) centaur_id_token: Option<i64>,
 }
 
 pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> TokenWindows {
@@ -134,25 +134,28 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
         .principal_id
         .filter(|_| state.jwt_secret.is_some() && !state.api_hosts.is_empty())
         .map(|principal_id| window_start(&oid("prn", principal_id), now, PROXY_TOKEN_WINDOW));
-    let actor_jwt = proxy
+    let centaur_id_token = proxy
         .principal_id
-        .filter(|_| state.actor_jwt_key.is_some() && proxy.actor_email.is_some())
-        .map(|principal_id| window_start(&oid("prn", principal_id), now, ACTOR_JWT_WINDOW));
-    TokenWindows { sandbox, actor_jwt }
+        .filter(|_| state.centaur_id_token_key.is_some() && proxy.actor_email.is_some())
+        .map(|principal_id| window_start(&oid("prn", principal_id), now, CENTAUR_ID_TOKEN_WINDOW));
+    TokenWindows {
+        sandbox,
+        centaur_id_token,
+    }
 }
 
-/// Signs and appends an Ed25519 actor JWT for each granted `actor_jwt` target
+/// Signs and appends an Ed25519 Centaur ID token for each granted `centaur_id_token` target
 /// when both the signing key and a verified actor email are available.
-/// Always prepends a wildcard clearing entry for `X-Centaur-Actor` so no
+/// Always prepends a wildcard clearing entry for `X-Centaur-Id-Token` so no
 /// sandbox-supplied actor header can ever survive.
-pub(crate) fn append_actor_jwts(
+pub(crate) fn append_centaur_id_tokens(
     state: &AppState,
     proxy: &ProxyRecord,
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
-    append_actor_jwts_with_key(
-        state.actor_jwt_key.as_deref(),
+    append_centaur_id_tokens_with_key(
+        state.centaur_id_token_key.as_deref(),
         &state.api_hosts,
         proxy.principal_id,
         proxy.requester_principal_id,
@@ -162,9 +165,9 @@ pub(crate) fn append_actor_jwts(
     )
 }
 
-fn is_banned_actor_jwt_audience(audience: &str, api_hosts: &[String]) -> bool {
+fn is_banned_centaur_id_token_audience(audience: &str, api_hosts: &[String]) -> bool {
     let trimmed = audience.trim();
-    if RESERVED_ACTOR_JWT_AUDIENCES
+    if RESERVED_CENTAUR_ID_TOKEN_AUDIENCES
         .iter()
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
     {
@@ -191,7 +194,7 @@ fn is_banned_actor_jwt_audience(audience: &str, api_hosts: &[String]) -> bool {
     })
 }
 
-fn append_actor_jwts_with_key(
+fn append_centaur_id_tokens_with_key(
     key: Option<&EncodingKey>,
     api_hosts: &[String],
     principal_id: Option<i64>,
@@ -207,12 +210,12 @@ fn append_actor_jwts_with_key(
         0,
         json!({
             "source": { "type": "control_plane", "value": "clear" },
-            "inject": { "header": ACTOR_JWT_HEADER, "formatter": "{{ \"\" }}" },
+            "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ \"\" }}" },
             "rules": [{ "host": "*" }],
         }),
     );
 
-    if config.actor_jwts.is_empty() {
+    if config.centaur_id_tokens.is_empty() {
         return Ok(());
     }
     let (Some(key), Some(principal_id), Some(email)) = (key, principal_id, actor_email) else {
@@ -220,17 +223,17 @@ fn append_actor_jwts_with_key(
     };
     let principal = oid("prn", principal_id);
     let requester = requester_principal_id.map(|id| oid("prn", id));
-    let iat = window_start(&principal, now, ACTOR_JWT_WINDOW);
-    let exp = iat + ACTOR_JWT_LIFETIME;
+    let iat = window_start(&principal, now, CENTAUR_ID_TOKEN_WINDOW);
+    let exp = iat + CENTAUR_ID_TOKEN_LIFETIME;
     let mut header = Header::new(Algorithm::EdDSA);
     header.typ = Some("JWT".to_owned());
 
-    for target in &config.actor_jwts {
-        if is_banned_actor_jwt_audience(&target.audience, api_hosts) {
+    for target in &config.centaur_id_tokens {
+        if is_banned_centaur_id_token_audience(&target.audience, api_hosts) {
             continue;
         }
-        let claims = ActorJwtClaims {
-            iss: ACTOR_JWT_ISSUER,
+        let claims = CentaurIdTokenClaims {
+            iss: CENTAUR_ID_TOKEN_ISSUER,
             aud: &target.audience,
             sub: email,
             email,
@@ -240,10 +243,10 @@ fn append_actor_jwts_with_key(
             exp,
         };
         let value = encode(&header, &claims, key)
-            .map_err(|_| ApiError::internal("actor JWT encoding failed"))?;
+            .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
-            "inject": { "header": ACTOR_JWT_HEADER, "formatter": "{{ .Value }}" },
+            "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ .Value }}" },
             "rules": target.rules,
         }));
     }
@@ -392,14 +395,15 @@ fn window_start(subject: &str, timestamp: i64, window: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use centaur_codemode_protocol::token::testing;
-    use centaur_console_db::models::{ActorJwtTarget, Config};
+    use centaur_console_db::models::{CentaurIdTokenTarget, Config};
     use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
     use serde::Deserialize;
     use serde_json::json;
 
     use super::{
-        ACTOR_JWT_ISSUER, CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES,
-        actor_jwt_signing_key, append_actor_jwts_with_key, host_rules, window_start,
+        CENTAUR_ID_TOKEN_ISSUER, CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW,
+        SANDBOX_API_CAPABILITIES, append_centaur_id_tokens_with_key, centaur_id_token_signing_key,
+        host_rules, window_start,
     };
 
     #[test]
@@ -478,23 +482,22 @@ mod tests {
     }
 
     #[test]
-    fn actor_jwt_signs_and_injects_verified_claims() {
+    fn centaur_id_token_signs_and_injects_verified_claims() {
         let (private_pem, public_pem) = testing::pair();
-        let key = actor_jwt_signing_key(Some(&private_pem))
+        let key = centaur_id_token_signing_key(Some(&private_pem))
             .unwrap()
             .expect("key");
         let mut config = Config {
-            actor_jwts: vec![ActorJwtTarget {
+            centaur_id_tokens: vec![CentaurIdTokenTarget {
                 audience: "https://service.example.com".to_owned(),
-                header: "X-Centaur-Actor".to_owned(),
-                rules: json!([{ "host": "service.example.com" }]),
+                rules: json!([{ "host": "service.example.com", "require_tls": true }]),
             }],
             ..Config::default()
         };
 
         let now = 2_000_000_000;
         let api_hosts = vec!["api.internal".to_owned()];
-        append_actor_jwts_with_key(
+        append_centaur_id_tokens_with_key(
             Some(&key),
             &api_hosts,
             Some(11),
@@ -506,24 +509,27 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.secrets.len(), 2);
-        // First entry clears X-Centaur-Actor on all hosts before injection.
-        assert_eq!(config.secrets[0]["inject"]["header"], "X-Centaur-Actor");
+        // First entry clears X-Centaur-Id-Token on all hosts before injection.
+        assert_eq!(config.secrets[0]["inject"]["header"], "X-Centaur-Id-Token");
         assert_eq!(config.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
         assert_eq!(config.secrets[0]["rules"], json!([{ "host": "*" }]));
 
         let secret = &config.secrets[1];
-        assert_eq!(secret["inject"]["header"], "X-Centaur-Actor");
+        assert_eq!(secret["inject"]["header"], "X-Centaur-Id-Token");
         assert_eq!(secret["inject"]["formatter"], "{{ .Value }}");
-        assert_eq!(secret["rules"], json!([{ "host": "service.example.com" }]));
+        assert_eq!(
+            secret["rules"],
+            json!([{ "host": "service.example.com", "require_tls": true }])
+        );
 
         let token = secret["source"]["value"].as_str().expect("jwt string");
         let decoding_key = DecodingKey::from_ed_pem(public_pem.as_bytes()).unwrap();
         let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[ACTOR_JWT_ISSUER]);
+        validation.set_issuer(&[CENTAUR_ID_TOKEN_ISSUER]);
         validation.set_audience(&["https://service.example.com"]);
         validation.validate_exp = false;
         let decoded = decode::<DecodedActorClaims>(token, &decoding_key, &validation).unwrap();
-        assert_eq!(decoded.claims.iss, ACTOR_JWT_ISSUER);
+        assert_eq!(decoded.claims.iss, CENTAUR_ID_TOKEN_ISSUER);
         assert_eq!(decoded.claims.aud, "https://service.example.com");
         assert_eq!(decoded.claims.sub, "alice@example.com");
         assert_eq!(decoded.claims.email, "alice@example.com");
@@ -540,24 +546,23 @@ mod tests {
     }
 
     #[test]
-    fn actor_jwt_fails_closed_without_actor_email_or_key() {
+    fn centaur_id_token_fails_closed_without_actor_email_or_key() {
         let (private_pem, _) = testing::pair();
-        let key = actor_jwt_signing_key(Some(&private_pem))
+        let key = centaur_id_token_signing_key(Some(&private_pem))
             .unwrap()
             .expect("key");
-        let target = ActorJwtTarget {
+        let target = CentaurIdTokenTarget {
             audience: "https://service.example.com".to_owned(),
-            header: "X-Centaur-Actor".to_owned(),
-            rules: json!([{ "host": "service.example.com" }]),
+            rules: json!([{ "host": "service.example.com", "require_tls": true }]),
         };
 
         let api_hosts = vec!["api.internal".to_owned()];
 
         let mut no_email = Config {
-            actor_jwts: vec![target.clone()],
+            centaur_id_tokens: vec![target.clone()],
             ..Config::default()
         };
-        append_actor_jwts_with_key(
+        append_centaur_id_tokens_with_key(
             Some(&key),
             &api_hosts,
             Some(11),
@@ -568,17 +573,20 @@ mod tests {
         )
         .unwrap();
         // Without a verified actor email, only the wildcard clearing entry is
-        // emitted so any sandbox-supplied X-Centaur-Actor header is wiped.
+        // emitted so any sandbox-supplied X-Centaur-Id-Token header is wiped.
         assert_eq!(no_email.secrets.len(), 1);
-        assert_eq!(no_email.secrets[0]["inject"]["header"], "X-Centaur-Actor");
+        assert_eq!(
+            no_email.secrets[0]["inject"]["header"],
+            "X-Centaur-Id-Token"
+        );
         assert_eq!(no_email.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
         assert_eq!(no_email.secrets[0]["rules"], json!([{ "host": "*" }]));
 
         let mut no_key = Config {
-            actor_jwts: vec![target],
+            centaur_id_tokens: vec![target],
             ..Config::default()
         };
-        append_actor_jwts_with_key(
+        append_centaur_id_tokens_with_key(
             None,
             &api_hosts,
             Some(11),
@@ -590,41 +598,36 @@ mod tests {
         .unwrap();
         // Even without a signing key, the wildcard clearing entry is still emitted.
         assert_eq!(no_key.secrets.len(), 1);
-        assert_eq!(no_key.secrets[0]["inject"]["header"], "X-Centaur-Actor");
+        assert_eq!(no_key.secrets[0]["inject"]["header"], "X-Centaur-Id-Token");
         assert_eq!(no_key.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
 
         // Banned/internal/IP/plain-HTTP audiences are never signed.
         let mut banned = Config {
-            actor_jwts: vec![
-                ActorJwtTarget {
+            centaur_id_tokens: vec![
+                CentaurIdTokenTarget {
                     audience: "centaur-codemode".to_owned(),
-                    header: "X-Centaur-Actor".to_owned(),
-                    rules: json!([{ "host": "api.internal" }]),
+                    rules: json!([{ "host": "api.internal", "require_tls": true }]),
                 },
-                ActorJwtTarget {
+                CentaurIdTokenTarget {
                     audience: "https://api.internal".to_owned(),
-                    header: "X-Centaur-Actor".to_owned(),
-                    rules: json!([{ "host": "api.internal" }]),
+                    rules: json!([{ "host": "api.internal", "require_tls": true }]),
                 },
-                ActorJwtTarget {
+                CentaurIdTokenTarget {
                     audience: "https://127.0.0.1".to_owned(),
-                    header: "X-Centaur-Actor".to_owned(),
-                    rules: json!([{ "host": "127.0.0.1" }]),
+                    rules: json!([{ "host": "127.0.0.1", "require_tls": true }]),
                 },
-                ActorJwtTarget {
+                CentaurIdTokenTarget {
                     audience: "https://[::1]".to_owned(),
-                    header: "X-Centaur-Actor".to_owned(),
-                    rules: json!([{ "host": "::1" }]),
+                    rules: json!([{ "host": "::1", "require_tls": true }]),
                 },
-                ActorJwtTarget {
+                CentaurIdTokenTarget {
                     audience: "http://service.example.com".to_owned(),
-                    header: "X-Centaur-Actor".to_owned(),
-                    rules: json!([{ "host": "service.example.com" }]),
+                    rules: json!([{ "host": "service.example.com", "require_tls": true }]),
                 },
             ],
             ..Config::default()
         };
-        append_actor_jwts_with_key(
+        append_centaur_id_tokens_with_key(
             Some(&key),
             &api_hosts,
             Some(11),

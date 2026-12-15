@@ -9,7 +9,7 @@ use crate::{
     conflicts::suppress,
     credentials::load_credentials,
     models::{
-        ActorJwtTarget, Config, Credential, CredentialData, CredentialKind, PostgresSetting,
+        CentaurIdTokenTarget, Config, Credential, CredentialData, CredentialKind, PostgresSetting,
         RequestRule, SecretSource,
     },
     oid::oid,
@@ -127,21 +127,13 @@ pub async fn build_config(
     }
     for credential in credentials
         .iter()
-        .filter(|credential| credential.kind == CredentialKind::ActorJwt)
+        .filter(|credential| credential.kind == CredentialKind::CentaurIdToken)
     {
-        let CredentialData::ActorJwt(data) = &credential.data else {
+        let CredentialData::CentaurIdToken(data) = &credential.data else {
             return Err(mismatched_data(credential));
         };
-        let header = data
-            .header
-            .as_deref()
-            .map(str::trim)
-            .filter(|header| !header.is_empty())
-            .unwrap_or("X-Centaur-Actor")
-            .to_owned();
-        config.actor_jwts.push(ActorJwtTarget {
+        config.centaur_id_tokens.push(CentaurIdTokenTarget {
             audience: data.audience.clone(),
-            header,
             rules: proxy_rules_require_tls(&credential.rules),
         });
     }

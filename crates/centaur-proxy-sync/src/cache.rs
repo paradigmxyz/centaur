@@ -28,7 +28,7 @@ fn generation_fingerprint(proxy: &ProxyRecord, token_windows: TokenWindows) -> O
         proxy.slack_bot_home_team,
         &proxy.slack_history_channel_ids,
         token_windows.sandbox,
-        token_windows.actor_jwt,
+        token_windows.centaur_id_token,
     ))
     .ok()?;
     Some(Sha256::digest(bytes).into())
@@ -135,7 +135,7 @@ mod tests {
     fn windows() -> TokenWindows {
         TokenWindows {
             sandbox: Some(1_699_920_000),
-            actor_jwt: None,
+            centaur_id_token: None,
         }
     }
 
@@ -225,7 +225,7 @@ mod tests {
 
         let next_window = TokenWindows {
             sandbox: windows.sandbox.map(|window| window + 86_400),
-            actor_jwt: windows.actor_jwt,
+            centaur_id_token: windows.centaur_id_token,
         };
         assert_eq!(
             cache.matching_hash(&proxy, next_window, "sha256:current"),

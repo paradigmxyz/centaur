@@ -33,7 +33,7 @@ pub use document::{
 };
 pub(crate) use document::{blank, encrypt, value_to_string};
 pub use more::{
-    ActorJwtRequest, AwsAuthRequest, HeaderInput, HmacRequest, OauthTokenRequest, RuleInput,
+    AwsAuthRequest, CentaurIdTokenRequest, HeaderInput, HmacRequest, OauthTokenRequest, RuleInput,
     SourceInput, SshKeyRequest,
 };
 pub use write::{WriteResult, create_role_grant, delete_role_grant, delete_secret, write_secret};
@@ -48,7 +48,7 @@ macro_rules! secret_kinds {
             (Static, StaticSecret, "static", "Static"),
             (GcpAuth, GcpAuthSecret, "gcp_auth", "GCP Auth"),
             (GcpIdToken, GcpIdTokenSecret, "gcp_id_token", "GCP ID Token"),
-            (ActorJwt, ActorJwtSecret, "actor_jwt", "Actor JWT"),
+            (CentaurIdToken, CentaurIdTokenSecret, "centaur_id_token", "Centaur ID Token"),
             (AwsAuth, AwsAuthSecret, "aws_auth", "AWS Auth"),
             (OauthToken, OauthTokenSecret, "oauth_token", "OAuth Token"),
             (PgDsn, PgDsnSecret, "pg_dsn", "Postgres DSN"),
@@ -155,7 +155,7 @@ impl SecretKind {
             Self::Static => "static_secret_id",
             Self::GcpAuth => "gcp_auth_secret_id",
             Self::GcpIdToken => "gcp_id_token_secret_id",
-            Self::ActorJwt => "actor_jwt_secret_id",
+            Self::CentaurIdToken => "centaur_id_token_secret_id",
             Self::AwsAuth => "aws_auth_secret_id",
             Self::OauthToken => "oauth_token_secret_id",
             Self::PgDsn => "pg_dsn_secret_id",
@@ -170,7 +170,7 @@ impl SecretKind {
             Self::Static => Some("static_secret_id"),
             Self::GcpAuth => Some("gcp_auth_secret_id"),
             Self::GcpIdToken => Some("gcp_id_token_secret_id"),
-            Self::ActorJwt => None,
+            Self::CentaurIdToken => None,
             Self::AwsAuth => Some("aws_auth_secret_id"),
             Self::OauthToken => Some("oauth_token_secret_id"),
             Self::PgDsn => Some("pg_dsn_secret_id"),
@@ -185,7 +185,7 @@ impl SecretKind {
             Self::Static => Some("static_secret_id"),
             Self::GcpAuth => Some("gcp_auth_secret_id"),
             Self::GcpIdToken => Some("gcp_id_token_secret_id"),
-            Self::ActorJwt => Some("actor_jwt_secret_id"),
+            Self::CentaurIdToken => Some("centaur_id_token_secret_id"),
             Self::AwsAuth => Some("aws_auth_secret_id"),
             Self::OauthToken => Some("oauth_token_secret_id"),
             Self::Hmac => Some("hmac_secret_id"),
@@ -218,7 +218,7 @@ pub enum WriteDocument {
 /// The typed request of one bearer-only secret kind.
 #[derive(Clone, Debug)]
 pub enum BearerRequest {
-    ActorJwt(ActorJwtRequest),
+    CentaurIdToken(CentaurIdTokenRequest),
     AwsAuth(AwsAuthRequest),
     OauthToken(OauthTokenRequest),
     Hmac(HmacRequest),
@@ -228,7 +228,7 @@ pub enum BearerRequest {
 impl BearerRequest {
     pub fn kind(&self) -> SecretKind {
         match self {
-            Self::ActorJwt(_) => SecretKind::ActorJwt,
+            Self::CentaurIdToken(_) => SecretKind::CentaurIdToken,
             Self::AwsAuth(_) => SecretKind::AwsAuth,
             Self::OauthToken(_) => SecretKind::OauthToken,
             Self::Hmac(_) => SecretKind::Hmac,
@@ -243,9 +243,9 @@ impl From<SecretDocumentPayload> for WriteDocument {
     }
 }
 
-impl From<ActorJwtRequest> for WriteDocument {
-    fn from(request: ActorJwtRequest) -> Self {
-        Self::Bearer(BearerRequest::ActorJwt(request))
+impl From<CentaurIdTokenRequest> for WriteDocument {
+    fn from(request: CentaurIdTokenRequest) -> Self {
+        Self::Bearer(BearerRequest::CentaurIdToken(request))
     }
 }
 
@@ -368,9 +368,8 @@ pub enum SecretFields {
         audience: String,
         header: Option<String>,
     },
-    ActorJwt {
+    CentaurIdToken {
         audience: String,
-        header: Option<String>,
     },
     AwsAuth {
         allowed_regions: Value,
@@ -434,7 +433,7 @@ impl SecretRow {
             SecretKind::AwsAuth
             | SecretKind::OauthToken
             | SecretKind::Hmac
-            | SecretKind::ActorJwt => None,
+            | SecretKind::CentaurIdToken => None,
         }
     }
 }
@@ -536,9 +535,8 @@ impl SecretTableRow {
                 audience: self.audience.clone().unwrap_or_default(),
                 header: self.header.clone(),
             },
-            SecretKind::ActorJwt => SecretFields::ActorJwt {
+            SecretKind::CentaurIdToken => SecretFields::CentaurIdToken {
                 audience: self.audience.clone().unwrap_or_default(),
-                header: self.header.clone(),
             },
             SecretKind::AwsAuth => SecretFields::AwsAuth {
                 allowed_regions: self.allowed_regions.clone(),
@@ -1061,7 +1059,7 @@ mod tests {
                 "static",
                 "gcp_auth",
                 "gcp_id_token",
-                "actor_jwt",
+                "centaur_id_token",
                 "aws_auth",
                 "oauth_token",
                 "pg_dsn",

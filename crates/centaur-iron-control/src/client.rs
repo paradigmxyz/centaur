@@ -22,7 +22,7 @@ use centaur_console_db::areas::principals::{
     upsert_slack_channel_permission as db_upsert_slack_channel_permission,
 };
 use centaur_console_db::areas::secrets::{
-    ActorJwtRequest, AwsAuthRequest, HmacRequest, OauthTokenRequest, SecretDocumentPayload,
+    AwsAuthRequest, CentaurIdTokenRequest, HmacRequest, OauthTokenRequest, SecretDocumentPayload,
     SecretKind, SecretRow, WriteDocument, WriteOptions, WriteTarget,
     write_secret as db_write_secret,
 };
@@ -35,7 +35,7 @@ use sqlx::PgPool;
 
 use crate::error::{IronControlError, Result};
 use crate::models::{
-    ActorJwtSecretInput, AwsAuthSecretInput, EffectiveConfig, GcpAuthSecretInput,
+    AwsAuthSecretInput, CentaurIdTokenSecretInput, EffectiveConfig, GcpAuthSecretInput,
     GcpIdTokenSecretInput, Grant, GrantSecret, Grantee, HmacSecretInput, IdentityInput,
     OAuthTokenSecretInput, PgDsnSecretInput, Principal, PrincipalInput, Proxy, Role, SecretRecord,
     SlackChannelPermissionInput, StaticSecretInput,
@@ -236,16 +236,16 @@ impl IronControlClient {
         .await
     }
 
-    /// Upsert an actor JWT secret by ``foreign_id``.
-    pub async fn upsert_actor_jwt_secret(
+    /// Upsert an Centaur ID token secret by ``foreign_id``.
+    pub async fn upsert_centaur_id_token_secret(
         &self,
-        input: &ActorJwtSecretInput,
+        input: &CentaurIdTokenSecretInput,
     ) -> Result<SecretRecord> {
         self.write_secret(
-            SecretKind::ActorJwt,
+            SecretKind::CentaurIdToken,
             WriteTarget::ForeignId(input.foreign_id.clone()),
-            deserialize_request::<ActorJwtRequest>(input, "actor JWT secret")?.into(),
-            "actor JWT secret",
+            deserialize_request::<CentaurIdTokenRequest>(input, "Centaur ID token secret")?.into(),
+            "Centaur ID token secret",
         )
         .await
     }
@@ -440,8 +440,11 @@ impl RoleSecretWriter for IronControlClient {
     ) -> Result<SecretRecord> {
         IronControlClient::upsert_gcp_id_token_secret(self, input).await
     }
-    async fn upsert_actor_jwt_secret(&self, input: &ActorJwtSecretInput) -> Result<SecretRecord> {
-        IronControlClient::upsert_actor_jwt_secret(self, input).await
+    async fn upsert_centaur_id_token_secret(
+        &self,
+        input: &CentaurIdTokenSecretInput,
+    ) -> Result<SecretRecord> {
+        IronControlClient::upsert_centaur_id_token_secret(self, input).await
     }
     async fn upsert_pg_dsn_secret(&self, input: &PgDsnSecretInput) -> Result<SecretRecord> {
         IronControlClient::upsert_pg_dsn_secret(self, input).await
@@ -550,7 +553,7 @@ fn grant_write(grantee: &Grantee, secret: &GrantSecret) -> GrantWrite {
         GrantSecret::Static(_) => write.static_secret_id = Some(id),
         GrantSecret::GcpAuth(_) => write.gcp_auth_secret_id = Some(id),
         GrantSecret::GcpIdToken(_) => write.gcp_id_token_secret_id = Some(id),
-        GrantSecret::ActorJwt(_) => write.actor_jwt_secret_id = Some(id),
+        GrantSecret::CentaurIdToken(_) => write.centaur_id_token_secret_id = Some(id),
         GrantSecret::OAuthToken(_) => write.oauth_token_secret_id = Some(id),
         GrantSecret::PgDsn(_) => write.pg_dsn_secret_id = Some(id),
         GrantSecret::Hmac(_) => write.hmac_secret_id = Some(id),
@@ -569,7 +572,7 @@ fn grant_from_payload(payload: centaur_console_db::areas::principals::GrantPaylo
         oauth_token_secret_id: payload.oauth_token_secret_id,
         gcp_auth_secret_id: payload.gcp_auth_secret_id,
         gcp_id_token_secret_id: payload.gcp_id_token_secret_id,
-        actor_jwt_secret_id: payload.actor_jwt_secret_id,
+        centaur_id_token_secret_id: payload.centaur_id_token_secret_id,
         pg_dsn_secret_id: payload.pg_dsn_secret_id,
         hmac_secret_id: payload.hmac_secret_id,
         aws_auth_secret_id: payload.aws_auth_secret_id,

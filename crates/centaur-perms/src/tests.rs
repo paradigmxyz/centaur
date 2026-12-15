@@ -499,49 +499,53 @@ fn translates_gcp_auth_defaults_scopes_when_unset() {
 }
 
 #[test]
-fn translates_actor_jwt_to_input() {
+fn translates_centaur_id_token_to_input() {
     let secrets = vec![
         tools::parse_secret(
             &entry(
-                r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://service.example.com", header = "X-Centaur-Actor", hosts = ["service.example.com"] }"#,
+                r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com", hosts = ["service.example.com"] }"#,
             ),
             &[],
         )
         .unwrap(),
     ];
     let out = translate::translate("tool-service", &secrets, &SourcePolicy::env());
-    let SecretInput::ActorJwt(input) = &out.inputs[0] else {
-        panic!("expected actor_jwt")
+    let SecretInput::CentaurIdToken(input) = &out.inputs[0] else {
+        panic!("expected centaur_id_token")
     };
     assert_eq!(
         input.foreign_id,
-        "tool-service-actor-jwt-service-actor-jwt-https-service-example-com-x-centaur-actor"
+        "tool-service-centaur-id-token-service-centaur-id-token-https-service-example-com"
     );
-    assert_eq!(input.name.as_deref(), Some("Actor JWT (tool-service)"));
+    assert_eq!(
+        input.name.as_deref(),
+        Some("Centaur ID Token (tool-service)")
+    );
     assert_eq!(input.audience, "https://service.example.com");
-    assert_eq!(input.header.as_deref(), Some("X-Centaur-Actor"));
     assert_eq!(input.rules.len(), 1);
     assert_eq!(input.rules[0].host.as_deref(), Some("service.example.com"));
 }
 
 #[test]
-fn actor_jwt_uses_default_hosts_and_rejects_missing_audience() {
+fn centaur_id_token_uses_default_hosts_and_rejects_missing_audience() {
     let parsed = tools::parse_secret(
         &entry(
-            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://service.example.com" }"#,
+            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com" }"#,
         ),
         &["service.example.com".to_owned()],
     )
     .unwrap();
-    let ParsedSecret::ActorJwt(actor_jwt) = parsed else {
-        panic!("expected actor_jwt")
+    let ParsedSecret::CentaurIdToken(centaur_id_token) = parsed else {
+        panic!("expected centaur_id_token")
     };
-    assert_eq!(actor_jwt.hosts, vec!["service.example.com".to_owned()]);
-    assert_eq!(actor_jwt.header, None);
+    assert_eq!(
+        centaur_id_token.hosts,
+        vec!["service.example.com".to_owned()]
+    );
 
     let err = tools::parse_secret(
         &entry(
-            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", hosts = ["service.example.com"] }"#,
+            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", hosts = ["service.example.com"] }"#,
         ),
         &[],
     )
@@ -550,7 +554,7 @@ fn actor_jwt_uses_default_hosts_and_rejects_missing_audience() {
 
     let mismatch = tools::parse_secret(
         &entry(
-            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://victim.example.com", hosts = ["attacker.example.com"] }"#,
+            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://victim.example.com", hosts = ["attacker.example.com"] }"#,
         ),
         &[],
     )
@@ -559,12 +563,12 @@ fn actor_jwt_uses_default_hosts_and_rejects_missing_audience() {
 
     let bad_header = tools::parse_secret(
         &entry(
-            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://service.example.com", header = "Authorization", hosts = ["service.example.com"] }"#,
+            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com", header = "Authorization", hosts = ["service.example.com"] }"#,
         ),
         &[],
     )
     .unwrap_err();
-    assert!(format!("{bad_header:#}").contains("X-Centaur-Actor"));
+    assert!(format!("{bad_header:#}").contains("X-Centaur-Id-Token"));
 
     for bad_aud in [
         "http://service.example.com",
@@ -576,7 +580,7 @@ fn actor_jwt_uses_default_hosts_and_rejects_missing_audience() {
     ] {
         let err = tools::parse_secret(
             &entry(&format!(
-                r#"{{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "{bad_aud}", hosts = ["service.example.com"] }}"#,
+                r#"{{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "{bad_aud}", hosts = ["service.example.com"] }}"#,
             )),
             &[],
         )

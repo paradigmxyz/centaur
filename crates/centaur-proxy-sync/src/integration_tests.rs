@@ -81,7 +81,7 @@ impl Fixture {
             pool: pool.clone(),
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
-            actor_jwt_key: None,
+            centaur_id_token_key: None,
             codemode_sync_token: Some(CODEMODE_SYNC_TOKEN.to_owned()),
             codemode_token_verifier: enabled
                 .then(|| TurnTokenVerifier::from_pem(public.as_bytes()).unwrap()),
@@ -524,7 +524,8 @@ fn secret_hosts(body: &Value) -> Vec<String> {
         .unwrap()
         .iter()
         .filter(|secret| {
-            !(secret["inject"]["header"] == "X-Centaur-Actor" && secret["rules"][0]["host"] == "*")
+            !(secret["inject"]["header"] == "X-Centaur-Id-Token"
+                && secret["rules"][0]["host"] == "*")
         })
         .map(|secret| secret["rules"][0]["host"].as_str().unwrap_or("").to_owned())
         .collect()
@@ -731,7 +732,7 @@ async fn undeliverable_brokered_secrets_are_dropped_before_deconfliction() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|s| s["inject"]["header"] != "X-Centaur-Actor")
+        .find(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
         .unwrap();
     assert_eq!(
         minted["source"],
@@ -917,7 +918,7 @@ async fn sandbox_token_carries_direct_and_role_slack_permissions() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|s| s["inject"]["header"] != "X-Centaur-Actor")
+        .filter(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
         .collect();
     assert_eq!(secrets.len(), 1, "one sandbox token per proxy");
     let secret = secrets[0];
@@ -950,7 +951,7 @@ async fn one_sandbox_token_is_injected_for_api_and_console_hosts() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|s| s["inject"]["header"] != "X-Centaur-Actor")
+        .filter(|s| s["inject"]["header"] != "X-Centaur-Id-Token")
         .collect();
     assert_eq!(secrets.len(), 1);
     assert_eq!(

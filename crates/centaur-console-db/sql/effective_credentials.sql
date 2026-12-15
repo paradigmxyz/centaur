@@ -89,7 +89,7 @@ credential_refs AS (
             ('static',       g.static_secret_id),
             ('gcp_auth',     g.gcp_auth_secret_id),
             ('gcp_id_token', g.gcp_id_token_secret_id),
-            ('actor_jwt',    g.actor_jwt_secret_id),
+            ('centaur_id_token',    g.centaur_id_token_secret_id),
             ('aws_auth',     g.aws_auth_secret_id),
             ('oauth_token',  g.oauth_token_secret_id),
             ('pg_dsn',       g.pg_dsn_secret_id),
@@ -111,7 +111,7 @@ credentials AS (
     JOIN gcp_id_token_secrets AS s ON s.id = r.credential_id WHERE r.kind = 'gcp_id_token'
     UNION ALL
     SELECT r.*, to_jsonb(s) FROM credential_refs AS r
-    JOIN actor_jwt_secrets AS s ON s.id = r.credential_id WHERE r.kind = 'actor_jwt'
+    JOIN centaur_id_token_secrets AS s ON s.id = r.credential_id WHERE r.kind = 'centaur_id_token'
     UNION ALL
     SELECT r.*, to_jsonb(s) FROM credential_refs AS r
     JOIN aws_auth_secrets AS s ON s.id = r.credential_id WHERE r.kind = 'aws_auth'
@@ -182,7 +182,7 @@ rule_rows AS (
     FROM credentials AS c JOIN request_rules AS r ON r.gcp_id_token_secret_id = c.credential_id WHERE c.kind = 'gcp_id_token'
     UNION ALL
     SELECT c.kind, c.credential_id, r.id, r.position, to_jsonb(r)
-    FROM credentials AS c JOIN request_rules AS r ON r.actor_jwt_secret_id = c.credential_id WHERE c.kind = 'actor_jwt'
+    FROM credentials AS c JOIN request_rules AS r ON r.centaur_id_token_secret_id = c.credential_id WHERE c.kind = 'centaur_id_token'
     UNION ALL
     SELECT c.kind, c.credential_id, r.id, r.position, to_jsonb(r)
     FROM credentials AS c JOIN request_rules AS r ON r.aws_auth_secret_id = c.credential_id WHERE c.kind = 'aws_auth'

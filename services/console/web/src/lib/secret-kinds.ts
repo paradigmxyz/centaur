@@ -2,7 +2,7 @@ export const SECRET_KINDS = {
   static: { label: "Static", form: true },
   gcp_auth: { label: "GCP Auth", form: true },
   gcp_id_token: { label: "GCP ID Token", form: true },
-  actor_jwt: { label: "Actor JWT", form: false },
+  centaur_id_token: { label: "Centaur ID Token", form: false },
   aws_auth: { label: "AWS Auth", form: false },
   oauth_token: { label: "OAuth Token", form: false },
   pg_dsn: { label: "Postgres DSN", form: true },

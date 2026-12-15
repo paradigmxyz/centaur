@@ -136,15 +136,14 @@ pub struct GcpIdTokenSecret {
     pub header: Option<String>,
 }
 
-/// A `type = "actor_jwt"` secret: `centaur-proxy-sync` signs a short-lived
-/// Ed25519 actor JWT for `audience` identifying the turn's verified actor and
-/// injects it into `header` (default `X-Centaur-Actor`).
+/// A `type = "centaur_id_token"` secret: `centaur-proxy-sync` signs a
+/// short-lived Ed25519 Centaur ID token for `audience` identifying the turn's
+/// verified actor and injects it into `X-Centaur-Id-Token`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ActorJwtSecret {
+pub struct CentaurIdTokenSecret {
     pub name: String,
     pub hosts: Vec<String>,
     pub audience: String,
-    pub header: Option<String>,
 }
 
 /// A `type = "pg_dsn"` secret: a Postgres upstream the proxy fronts. `name` is
@@ -231,7 +230,7 @@ pub enum ParsedSecret {
     OAuthToken(OAuthTokenSecret),
     GcpAuth(GcpAuthSecret),
     GcpIdToken(GcpIdTokenSecret),
-    ActorJwt(ActorJwtSecret),
+    CentaurIdToken(CentaurIdTokenSecret),
     PgDsn(PgDsnSecret),
     Hmac(HmacSignSecret),
     BrokerToken(BrokerTokenSecret),
@@ -246,7 +245,7 @@ impl ParsedSecret {
             ParsedSecret::OAuthToken(s) => &s.name,
             ParsedSecret::GcpAuth(s) => &s.name,
             ParsedSecret::GcpIdToken(s) => &s.name,
-            ParsedSecret::ActorJwt(s) => &s.name,
+            ParsedSecret::CentaurIdToken(s) => &s.name,
             ParsedSecret::PgDsn(s) => &s.name,
             ParsedSecret::Hmac(s) => &s.name,
             ParsedSecret::BrokerToken(s) => &s.name,
@@ -481,7 +480,7 @@ pub fn parse_secret(entry: &Value, default_hosts: &[String]) -> Result<ParsedSec
             &name,
             &secret_ref,
         )?)),
-        "actor_jwt" => Ok(ParsedSecret::ActorJwt(parse_actor_jwt(
+        "centaur_id_token" => Ok(ParsedSecret::CentaurIdToken(parse_centaur_id_token(
             table,
             &name,
             default_hosts,
@@ -707,78 +706,74 @@ fn parse_gcp_id_token(
     })
 }
 
-fn parse_actor_jwt(
+fn parse_centaur_id_token(
     table: &toml::Table,
     name: &str,
     default_hosts: &[String],
-) -> Result<ActorJwtSecret> {
+) -> Result<CentaurIdTokenSecret> {
     let hosts = match table.get("hosts") {
         Some(value) => non_empty_str_array(Some(value)).ok_or_else(|| {
-            eyre!("actor_jwt entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
+            eyre!("centaur_id_token entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
         })?,
         None if !default_hosts.is_empty() => default_hosts.to_vec(),
         None => {
-            bail!("actor_jwt entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
+            bail!("centaur_id_token entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
         }
     };
-    let audience = req_str(table, "audience")
-        .wrap_err_with(|| format!("actor_jwt entry {name:?} requires a non-empty 'audience'"))?;
-    let audience_host = validate_actor_jwt_audience(&audience)
-        .wrap_err_with(|| format!("actor_jwt entry {name:?}"))?;
+    let audience = req_str(table, "audience").wrap_err_with(|| {
+        format!("centaur_id_token entry {name:?} requires a non-empty 'audience'")
+    })?;
+    let audience_host = validate_centaur_id_token_audience(&audience)
+        .wrap_err_with(|| format!("centaur_id_token entry {name:?}"))?;
     for host in &hosts {
         let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
         if normalized.contains('*') || normalized != audience_host {
             bail!(
-                "actor_jwt entry {name:?} host {host:?} must match audience host {audience_host:?}"
+                "centaur_id_token entry {name:?} host {host:?} must match audience host {audience_host:?}"
             );
         }
     }
-    let header = opt_str(table, "header")
-        .map(validate_actor_jwt_header)
-        .transpose()
-        .wrap_err_with(|| format!("actor_jwt entry {name:?}"))?;
-    Ok(ActorJwtSecret {
+    if table.contains_key("header") {
+        bail!(
+            "centaur_id_token entry {name:?} does not support custom 'header' (always X-Centaur-Id-Token)"
+        );
+    }
+    Ok(CentaurIdTokenSecret {
         name: name.to_owned(),
         hosts,
         audience,
-        header,
     })
 }
 
-fn validate_actor_jwt_audience(value: &str) -> Result<String> {
+fn validate_centaur_id_token_audience(value: &str) -> Result<String> {
     let trimmed = value.trim();
     if matches!(
         trimmed.to_ascii_lowercase().as_str(),
         "centaur-sandbox" | "centaur-codemode" | "centaur-brain"
     ) {
-        bail!("actor_jwt 'audience' uses a reserved internal audience: {value:?}");
+        bail!("centaur_id_token 'audience' uses a reserved internal audience: {value:?}");
     }
-    let parsed = reqwest::Url::parse(trimmed)
-        .wrap_err_with(|| format!("actor_jwt 'audience' must be an https URL, got {value:?}"))?;
+    let parsed = reqwest::Url::parse(trimmed).wrap_err_with(|| {
+        format!("centaur_id_token 'audience' must be an https URL, got {value:?}")
+    })?;
     if parsed.scheme() != "https" {
-        bail!("actor_jwt 'audience' must use https, got {value:?}");
+        bail!("centaur_id_token 'audience' must use https, got {value:?}");
     }
     let raw_host = parsed
         .host_str()
         .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
         .filter(|h| !h.is_empty() && !h.contains('*'))
-        .ok_or_else(|| eyre!("actor_jwt 'audience' must have a DNS hostname, got {value:?}"))?;
+        .ok_or_else(|| {
+            eyre!("centaur_id_token 'audience' must have a DNS hostname, got {value:?}")
+        })?;
     let unbracketed = raw_host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(&raw_host);
     if unbracketed.parse::<std::net::IpAddr>().is_ok() {
-        bail!("actor_jwt 'audience' must not be an IP address, got {value:?}");
+        bail!("centaur_id_token 'audience' must not be an IP address, got {value:?}");
     }
     Ok(raw_host)
-}
-
-fn validate_actor_jwt_header(value: String) -> Result<String> {
-    let trimmed = value.trim();
-    if !trimmed.eq_ignore_ascii_case("X-Centaur-Actor") {
-        bail!("actor_jwt 'header' must be \"X-Centaur-Actor\", got {value:?}");
-    }
-    Ok("X-Centaur-Actor".to_owned())
 }
 
 fn parse_pg_dsn(table: &toml::Table, name: &str, secret_ref: &str) -> Result<PgDsnSecret> {

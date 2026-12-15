@@ -601,11 +601,10 @@ parent_rows! {
         header: Option<String>,
         labels: Value,
     },
-    ActorJwt => ActorJwtParent {
+    CentaurIdToken => CentaurIdTokenParent {
         name: Option<String>,
         description: Option<String>,
         audience: Option<String>,
-        header: Option<String>,
         labels: Value,
     },
     AwsAuth => AwsAuthParent {
@@ -697,13 +696,14 @@ impl ParentRow {
                 header: header.clone(),
                 labels,
             }),
-            SecretFields::ActorJwt { audience, header } => Self::ActorJwt(ActorJwtParent {
-                name,
-                description,
-                audience: Some(audience.clone()),
-                header: header.clone(),
-                labels,
-            }),
+            SecretFields::CentaurIdToken { audience } => {
+                Self::CentaurIdToken(CentaurIdTokenParent {
+                    name,
+                    description,
+                    audience: Some(audience.clone()),
+                    labels,
+                })
+            }
             SecretFields::AwsAuth {
                 allowed_regions,
                 allowed_services,

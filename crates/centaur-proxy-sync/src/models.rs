@@ -17,8 +17,8 @@ pub(crate) struct AppState {
     pub(crate) encryption: Arc<ActiveRecordEncryption>,
     pub(crate) jwt_secret: Option<String>,
     /// Ed25519 signing key (`CENTAUR_CODEMODE_TOKEN_SIGNING_KEY`) used to sign
-    /// `actor_jwt` credentials. `None` leaves `actor_jwt` injection disabled.
-    pub(crate) actor_jwt_key: Option<Arc<EncodingKey>>,
+    /// `centaur_id_token` credentials. `None` leaves `centaur_id_token` injection disabled.
+    pub(crate) centaur_id_token_key: Option<Arc<EncodingKey>>,
     /// Bearer token the tenancy iron-proxy presents to the principal config
     /// route. `None` leaves that route disabled.
     pub(crate) codemode_sync_token: Option<String>,
@@ -47,7 +47,7 @@ pub(crate) struct ProxyRecord {
     pub(crate) principal: Option<Value>,
     pub(crate) console_user_email: Option<String>,
     /// Verified active user email of `COALESCE(requester_principal_id, principal_id)`
-    /// for `actor_jwt` credentials. `None` when the turn has no verified human actor.
+    /// for `centaur_id_token` credentials. `None` when the turn has no verified human actor.
     pub(crate) actor_email: Option<String>,
     pub(crate) console_user_id: Option<i64>,
     pub(crate) console_user_admin: bool,

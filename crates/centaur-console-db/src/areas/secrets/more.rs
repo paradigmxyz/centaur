@@ -27,9 +27,9 @@ use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
 use super::write::{
-    ActorJwtParent, AwsAuthParent, Document, HmacParent, OauthTokenParent, ParentRow, Pending,
-    SourceDraft, SshKeyParent, foreign_id_taken, resolve_brokers, resolve_target, run_write,
-    stored_plaintexts,
+    AwsAuthParent, CentaurIdTokenParent, Document, HmacParent, OauthTokenParent, ParentRow,
+    Pending, SourceDraft, SshKeyParent, foreign_id_taken, resolve_brokers, resolve_target,
+    run_write, stored_plaintexts,
 };
 use super::{
     BearerRequest, Errors, ForeignIdValue, RuleDocument, SecretKind, SecretRow, WriteError,
@@ -85,10 +85,10 @@ pub struct HeaderInput {
     pub value: Option<String>,
 }
 
-/// `POST /api/v1/actor_jwt_secrets` and its PUT/PATCH upsert body.
+/// `POST /api/v1/centaur_id_token_secrets` and its PUT/PATCH upsert body.
 #[derive(Clone, Debug, Default, Deserialize, garde::Validate)]
 #[garde(context(MoreValidation))]
-pub struct ActorJwtRequest {
+pub struct CentaurIdTokenRequest {
     #[serde(default)]
     #[garde(skip)]
     pub foreign_id: Option<String>,
@@ -102,11 +102,8 @@ pub struct ActorJwtRequest {
     #[garde(skip)]
     pub labels: Option<BTreeMap<String, Value>>,
     #[serde(default)]
-    #[garde(custom(actor_jwt_audience))]
+    #[garde(custom(centaur_id_token_audience))]
     pub audience: Option<String>,
-    #[serde(default)]
-    #[garde(custom(actor_jwt_header))]
-    pub header: Option<String>,
     #[serde(default)]
     #[garde(skip)]
     pub rules: Option<Vec<RuleInput>>,
@@ -371,7 +368,7 @@ fn apply_target_foreign_id(
 impl Document {
     fn from_request(request: BearerRequest, existing: Option<&SecretRow>) -> Self {
         match request {
-            BearerRequest::ActorJwt(request) => actor_jwt_document(request, existing),
+            BearerRequest::CentaurIdToken(request) => centaur_id_token_document(request, existing),
             BearerRequest::AwsAuth(request) => aws_auth_document(request, existing),
             BearerRequest::OauthToken(request) => oauth_token_document(request, existing),
             BearerRequest::Hmac(request) => hmac_document(request, existing),
@@ -509,23 +506,19 @@ fn ssh_key_document(request: SshKeyRequest, existing: Option<&SecretRow>) -> Doc
     }
 }
 
-fn actor_jwt_document(request: ActorJwtRequest, existing: Option<&SecretRow>) -> Document {
-    let header = request
-        .header
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let parent = ActorJwtParent {
+fn centaur_id_token_document(
+    request: CentaurIdTokenRequest,
+    existing: Option<&SecretRow>,
+) -> Document {
+    let parent = CentaurIdTokenParent {
         name: request.name,
         description: request.description,
         audience: request.audience.map(|value| value.trim().to_owned()),
-        header,
         labels: json!(request.labels.unwrap_or_default()),
     };
     Document {
         foreign_id: parse_foreign_id(request.foreign_id, existing),
-        parent: ParentRow::ActorJwt(parent),
+        parent: ParentRow::CentaurIdToken(parent),
         sources: Vec::new(),
         rules: parse_rules(request.rules.unwrap_or_default()),
         private_key_error: None,
@@ -625,7 +618,7 @@ impl Document {
             private_key_error: self.private_key_error.clone(),
         };
         let mut errors = match request {
-            BearerRequest::ActorJwt(request) => request
+            BearerRequest::CentaurIdToken(request) => request
                 .validate_fields_with(&context)
                 .err()
                 .unwrap_or_default(),
@@ -654,7 +647,7 @@ impl Document {
         };
         self.foreign_id_errors(kind, foreign_id_taken, &mut errors);
         match kind {
-            SecretKind::ActorJwt => self.actor_jwt_errors(&mut errors),
+            SecretKind::CentaurIdToken => self.centaur_id_token_errors(&mut errors),
             SecretKind::AwsAuth => self.aws_errors(&mut errors),
             SecretKind::OauthToken => self.oauth_token_errors(&mut errors),
             SecretKind::Hmac => self.hmac_errors(&mut errors),
@@ -736,14 +729,14 @@ fn oauth_grant(value: &Option<String>, _: &MoreValidation) -> garde::Result {
     Ok(())
 }
 
-fn actor_jwt_audience(value: &Option<String>, _: &MoreValidation) -> garde::Result {
+fn centaur_id_token_audience(value: &Option<String>, _: &MoreValidation) -> garde::Result {
     let Some(raw) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return Err(garde::Error::new("can't be blank"));
     };
-    if is_reserved_actor_jwt_audience(raw) {
+    if is_reserved_centaur_id_token_audience(raw) {
         return Err(garde::Error::new("uses a reserved internal audience"));
     }
-    if actor_jwt_audience_host(raw).is_none() {
+    if centaur_id_token_audience_host(raw).is_none() {
         return Err(garde::Error::new(
             "must be an https URL with a DNS hostname (not an IP address)",
         ));
@@ -751,24 +744,14 @@ fn actor_jwt_audience(value: &Option<String>, _: &MoreValidation) -> garde::Resu
     Ok(())
 }
 
-fn is_reserved_actor_jwt_audience(raw: &str) -> bool {
+fn is_reserved_centaur_id_token_audience(raw: &str) -> bool {
     matches!(
         raw.trim().to_ascii_lowercase().as_str(),
         "centaur-sandbox" | "centaur-codemode" | "centaur-brain"
     )
 }
 
-fn actor_jwt_header(value: &Option<String>, _: &MoreValidation) -> garde::Result {
-    let Some(header) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(());
-    };
-    if !header.eq_ignore_ascii_case("X-Centaur-Actor") {
-        return Err(garde::Error::new("must be X-Centaur-Actor"));
-    }
-    Ok(())
-}
-
-fn actor_jwt_audience_host(audience: &str) -> Option<String> {
+fn centaur_id_token_audience_host(audience: &str) -> Option<String> {
     let parsed = url::Url::parse(audience.trim()).ok()?;
     if parsed.scheme() != "https" {
         return None;
@@ -846,11 +829,14 @@ fn ssh_public_key(value: &Option<String>, context: &MoreValidation) -> garde::Re
 }
 
 impl Document {
-    fn actor_jwt_errors(&self, errors: &mut Errors) {
-        let ParentRow::ActorJwt(parent) = &self.parent else {
+    fn centaur_id_token_errors(&self, errors: &mut Errors) {
+        let ParentRow::CentaurIdToken(parent) = &self.parent else {
             return;
         };
-        let Some(expected_host) = parent.audience.as_deref().and_then(actor_jwt_audience_host)
+        let Some(expected_host) = parent
+            .audience
+            .as_deref()
+            .and_then(centaur_id_token_audience_host)
         else {
             return;
         };
@@ -1021,11 +1007,11 @@ mod db_tests {
     use sqlx::{PgPool, postgres::PgPoolOptions};
 
     use super::{
-        ActorJwtRequest, AwsAuthRequest, BearerRequest, HmacRequest, OauthTokenRequest,
+        AwsAuthRequest, BearerRequest, CentaurIdTokenRequest, HmacRequest, OauthTokenRequest,
         SshKeyRequest, write_secret,
     };
     use crate::areas::secrets::write::{
-        ActorJwtParent, AwsAuthParent, GcpAuthParent, GcpIdTokenParent, HmacParent,
+        AwsAuthParent, CentaurIdTokenParent, GcpAuthParent, GcpIdTokenParent, HmacParent,
         OauthTokenParent, ParentRow, PgDsnParent, SshKeyParent, StaticParent,
     };
     use crate::areas::secrets::{
@@ -1246,10 +1232,9 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
                 "credentials": { "secret": source("hmac-secret", phase) },
                 "rules": [{ "host": value("host", phase) }],
             }),
-            SecretKind::ActorJwt => json!({
+            SecretKind::CentaurIdToken => json!({
                 "foreign_id": foreign_id, "name": name, "description": description, "labels": labels,
                 "audience": format!("https://{}", value("host", phase)),
-                "header": "X-Centaur-Actor",
                 "rules": [{ "host": value("host", phase) }],
             }),
             SecretKind::SshKey => json!({
@@ -1280,8 +1265,9 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
             SecretKind::Hmac => WriteDocument::from(
                 serde_json::from_value::<HmacRequest>(body).expect("hmac request"),
             ),
-            SecretKind::ActorJwt => WriteDocument::from(
-                serde_json::from_value::<ActorJwtRequest>(body).expect("actor_jwt request"),
+            SecretKind::CentaurIdToken => WriteDocument::from(
+                serde_json::from_value::<CentaurIdTokenRequest>(body)
+                    .expect("centaur_id_token request"),
             ),
             SecretKind::SshKey => WriteDocument::from(
                 serde_json::from_value::<SshKeyRequest>(body).expect("ssh request"),
@@ -1418,12 +1404,11 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
                     "value": value("signed-value", phase),
                 }]),
             }),
-            SecretKind::ActorJwt => ParentRow::ActorJwt(ActorJwtParent {
+            SecretKind::CentaurIdToken => ParentRow::CentaurIdToken(CentaurIdTokenParent {
                 name,
                 description,
                 labels,
                 audience: Some(format!("https://{}", value("host", phase))),
-                header: Some("X-Centaur-Actor".to_owned()),
             }),
             SecretKind::SshKey => ParentRow::SshKey(SshKeyParent {
                 name,

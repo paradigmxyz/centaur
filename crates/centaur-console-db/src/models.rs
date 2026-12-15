@@ -8,7 +8,7 @@ pub enum CredentialKind {
     Static,
     GcpAuth,
     GcpIdToken,
-    ActorJwt,
+    CentaurIdToken,
     AwsAuth,
     OauthToken,
     PgDsn,
@@ -21,7 +21,7 @@ impl CredentialKind {
             "static" => Some(Self::Static),
             "gcp_auth" => Some(Self::GcpAuth),
             "gcp_id_token" => Some(Self::GcpIdToken),
-            "actor_jwt" => Some(Self::ActorJwt),
+            "centaur_id_token" => Some(Self::CentaurIdToken),
             "aws_auth" => Some(Self::AwsAuth),
             "oauth_token" => Some(Self::OauthToken),
             "pg_dsn" => Some(Self::PgDsn),
@@ -47,7 +47,7 @@ pub enum CredentialData {
     Static(StaticData),
     GcpAuth(GcpAuthData),
     GcpIdToken(GcpIdTokenData),
-    ActorJwt(ActorJwtData),
+    CentaurIdToken(CentaurIdTokenData),
     AwsAuth(AwsAuthData),
     OauthToken(OauthTokenData),
     PgDsn(PgDsnData),
@@ -74,18 +74,16 @@ pub struct GcpIdTokenData {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ActorJwtData {
+pub struct CentaurIdTokenData {
     pub audience: String,
-    pub header: Option<String>,
 }
 
-/// An actor JWT injection target resolved from a principal's grants.
+/// A Centaur ID token injection target resolved from a principal's grants.
 /// `centaur-proxy-sync` signs a short-lived Ed25519 JWT for each target when
 /// the turn has a verified actor email and appends it to `Config::secrets`.
 #[derive(Clone, Debug)]
-pub struct ActorJwtTarget {
+pub struct CentaurIdTokenTarget {
     pub audience: String,
-    pub header: String,
     pub rules: Value,
 }
 
@@ -168,5 +166,5 @@ pub struct Config {
     pub secrets: Vec<Value>,
     pub transforms: Vec<Value>,
     pub postgres: Vec<Value>,
-    pub actor_jwts: Vec<ActorJwtTarget>,
+    pub centaur_id_tokens: Vec<CentaurIdTokenTarget>,
 }

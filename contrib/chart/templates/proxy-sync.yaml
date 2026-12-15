@@ -90,11 +90,11 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sCENTAUR_JWT_SIGNING_SECRET" $prefix }}
-            - name: CENTAUR_ACTOR_JWT_SIGNING_KEY
+            - name: CENTAUR_ID_TOKEN_SIGNING_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ $secretEnv }}
-                  key: {{ printf "%sCENTAUR_ACTOR_JWT_SIGNING_KEY" $prefix }}
+                  key: {{ printf "%sCENTAUR_ID_TOKEN_SIGNING_KEY" $prefix }}
                   optional: true
             - name: CENTAUR_CONSOLE_URL
               value: {{ include "centaur.consoleUrl" . | quote }}
