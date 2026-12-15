@@ -32,9 +32,9 @@ use axum::{
 use centaur_console_db::{
     ConsoleUser,
     areas::secrets::{
-        AwsAuthRequest, CentaurIdTokenRequest, Grantee, HmacRequest, OauthTokenRequest,
-        SecretDocumentPayload, SecretFilter, SecretKind, SecretRow, SshKeyRequest, WriteDocument,
-        WriteOptions, WriteTarget, create_role_grant, delete_role_grant, delete_secret, find_role,
+        AwsAuthRequest, Grantee, HmacRequest, OauthTokenRequest, SecretDocumentPayload,
+        SecretFilter, SecretKind, SecretRow, SshKeyRequest, WriteDocument, WriteOptions,
+        WriteTarget, create_role_grant, delete_role_grant, delete_secret, find_role,
         find_role_grant, find_secret, find_secret_by_foreign_id, list_kind_secrets, list_secrets,
         role_grants, write_secret,
     },
@@ -106,10 +106,6 @@ secret_kind! {
 secret_kind! {
     /// `gcp_id_token_secrets`
     GcpIdToken => GcpIdToken, write: SecretDocumentPayload, record: GcpIdTokenRecord
-}
-secret_kind! {
-    /// `centaur_id_token_secrets`
-    CentaurIdToken => CentaurIdToken, write: CentaurIdTokenRequest, record: CentaurIdTokenRecord
 }
 secret_kind! {
     /// `aws_auth_secrets`
@@ -187,15 +183,7 @@ pub(crate) fn bearer(routes: GuardedRoutes) -> GuardedRoutes {
         routes,
         bearer_kind,
         [
-            Static,
-            GcpAuth,
-            GcpIdToken,
-            CentaurIdToken,
-            AwsAuth,
-            OauthToken,
-            PgDsn,
-            Hmac,
-            SshKey
+            Static, GcpAuth, GcpIdToken, AwsAuth, OauthToken, PgDsn, Hmac, SshKey
         ]
     )
 }

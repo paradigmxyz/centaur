@@ -24,10 +24,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use centaur_console_db::{
-    models::{Config, centaur_id_token_audience_host},
-    oid, slack_channels,
-};
+use centaur_console_db::{models::Config, oid, slack_channels};
 
 use crate::{
     ApiError,
@@ -37,6 +34,7 @@ use crate::{
 pub(crate) const SANDBOX_TOKEN_AUDIENCE: &str = "centaur-sandbox";
 pub(crate) const SANDBOX_TOKEN_ISSUER: &str = "centaur-console";
 pub(crate) const CENTAUR_ID_TOKEN_SIGNING_KEY_ENV: &str = "CENTAUR_ID_TOKEN_SIGNING_KEY";
+pub(crate) const CENTAUR_ID_TOKEN_AUDIENCES_ENV: &str = "CENTAUR_ID_TOKEN_AUDIENCES";
 pub(crate) const CENTAUR_ID_TOKEN_ISSUER: &str = "centaur-id-token";
 const CENTAUR_ID_TOKEN_HEADER: &str = "X-Centaur-Id-Token";
 const CENTAUR_ID_TOKEN_WINDOW: i64 = 600;
@@ -46,6 +44,12 @@ const RESERVED_CENTAUR_ID_TOKEN_AUDIENCES: [&str; 3] = [
     centaur_codemode_protocol::token::AUDIENCE,
     centaur_codemode_protocol::token::BRAIN_AUDIENCE,
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CentaurIdTokenTarget {
+    pub(crate) audience: String,
+    pub(crate) host: String,
+}
 /// The `sandbox_id` and `binding` claim a Code Mode tenant token carries in
 /// place of a proxy.
 pub(crate) const CODEMODE_SANDBOX_ID: &str = "codemode";
@@ -125,6 +129,78 @@ pub(crate) fn centaur_id_token_signing_key(
     EncodingKey::from_ed_pem(pem.as_bytes()).map(|key| Some(Arc::new(key)))
 }
 
+pub(crate) fn parse_centaur_id_token_audiences(
+    raw: Option<&str>,
+    api_hosts: &[String],
+) -> Result<Vec<CentaurIdTokenTarget>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut targets = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let host = validate_centaur_id_token_audience(entry, api_hosts)?;
+        if targets
+            .iter()
+            .any(|existing: &CentaurIdTokenTarget| existing.host == host)
+        {
+            continue;
+        }
+        targets.push(CentaurIdTokenTarget {
+            audience: format!("https://{host}"),
+            host,
+        });
+    }
+    Ok(targets)
+}
+
+fn validate_centaur_id_token_audience(
+    audience: &str,
+    api_hosts: &[String],
+) -> Result<String, String> {
+    let trimmed = audience.trim();
+    if RESERVED_CENTAUR_ID_TOKEN_AUDIENCES
+        .iter()
+        .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+    {
+        return Err(format!("uses reserved internal audience {trimmed:?}"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| format!("must be a bare https://<hostname> origin, got {trimmed:?}"))?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+        || trimmed.ends_with('/')
+    {
+        return Err(format!(
+            "must be a bare https://<hostname> origin (no path, port, query, or userinfo), got {trimmed:?}"
+        ));
+    }
+    let Some(url::Host::Domain(domain)) = parsed.host() else {
+        return Err(format!(
+            "must be a DNS hostname (not an IP), got {trimmed:?}"
+        ));
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains('*') {
+        return Err(format!("invalid hostname in audience {trimmed:?}"));
+    }
+    if api_hosts.iter().any(|api_host| {
+        api_host
+            .trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&host)
+    }) {
+        return Err(format!(
+            "audience host {host:?} matches a reserved Centaur API host"
+        ));
+    }
+    Ok(host)
+}
+
 /// The rotation windows a synced config hash depends on.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TokenWindows {
@@ -139,7 +215,11 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
         .map(|principal_id| window_start(&oid("prn", principal_id), now, PROXY_TOKEN_WINDOW));
     let centaur_id_token = proxy
         .principal_id
-        .filter(|_| state.centaur_id_token_key.is_some() && proxy.actor_email.is_some())
+        .filter(|_| {
+            state.centaur_id_token_key.is_some()
+                && !state.centaur_id_token_targets.is_empty()
+                && proxy.actor_email.is_some()
+        })
         .map(|principal_id| window_start(&oid("prn", principal_id), now, CENTAUR_ID_TOKEN_WINDOW));
     TokenWindows {
         sandbox,
@@ -147,10 +227,10 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
     }
 }
 
-/// Signs and appends an Ed25519 Centaur ID token for each granted `centaur_id_token` target
-/// when both the signing key and a verified actor email are available.
-/// Always prepends a wildcard clearing entry for `X-Centaur-Id-Token` so no
-/// sandbox-supplied actor header can ever survive.
+/// Signs and appends an Ed25519 Centaur ID token for each configured
+/// `CENTAUR_ID_TOKEN_AUDIENCES` target when both the signing key and a
+/// verified actor email are available. Always prepends a wildcard clearing
+/// entry for `X-Centaur-Id-Token` so no sandbox-supplied header can survive.
 pub(crate) fn append_centaur_id_tokens(
     state: &AppState,
     proxy: &ProxyRecord,
@@ -159,7 +239,7 @@ pub(crate) fn append_centaur_id_tokens(
 ) -> Result<(), ApiError> {
     append_centaur_id_tokens_with_key(
         state.centaur_id_token_key.as_deref(),
-        &state.api_hosts,
+        &state.centaur_id_token_targets,
         proxy.principal_id,
         proxy.requester_principal_id,
         proxy.actor_email.as_deref(),
@@ -168,35 +248,16 @@ pub(crate) fn append_centaur_id_tokens(
     )
 }
 
-fn is_banned_centaur_id_token_audience(audience: &str, api_hosts: &[String]) -> bool {
-    let trimmed = audience.trim();
-    if RESERVED_CENTAUR_ID_TOKEN_AUDIENCES
-        .iter()
-        .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
-    {
-        return true;
-    }
-    let Some(host) = centaur_id_token_audience_host(trimmed) else {
-        return true;
-    };
-    api_hosts.iter().any(|api_host| {
-        api_host
-            .trim()
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(&host)
-    })
-}
-
 fn append_centaur_id_tokens_with_key(
     key: Option<&EncodingKey>,
-    api_hosts: &[String],
+    targets: &[CentaurIdTokenTarget],
     principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
     actor_email: Option<&str>,
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
-    // Always overwrite any sandbox-supplied actor header across all hosts
+    // Always overwrite any sandbox-supplied ID token header across all hosts
     // before any other secret injections, even when no signing key or actor
     // email is present.
     config.secrets.insert(
@@ -208,7 +269,7 @@ fn append_centaur_id_tokens_with_key(
         }),
     );
 
-    if config.centaur_id_tokens.is_empty() {
+    if targets.is_empty() {
         return Ok(());
     }
     let (Some(key), Some(principal_id), Some(email)) = (key, principal_id, actor_email) else {
@@ -221,10 +282,7 @@ fn append_centaur_id_tokens_with_key(
     let mut header = Header::new(Algorithm::EdDSA);
     header.typ = Some("JWT".to_owned());
 
-    for target in &config.centaur_id_tokens {
-        if is_banned_centaur_id_token_audience(&target.audience, api_hosts) {
-            continue;
-        }
+    for target in targets {
         let claims = CentaurIdTokenClaims {
             iss: CENTAUR_ID_TOKEN_ISSUER,
             aud: &target.audience,
@@ -240,7 +298,7 @@ fn append_centaur_id_tokens_with_key(
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
             "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ .Value }}" },
-            "rules": target.rules,
+            "rules": [{ "host": target.host, "require_tls": true }],
         }));
     }
     Ok(())
@@ -388,7 +446,7 @@ fn window_start(subject: &str, timestamp: i64, window: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use centaur_codemode_protocol::token::testing;
-    use centaur_console_db::models::{CentaurIdTokenTarget, Config};
+    use centaur_console_db::models::Config;
     use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
     use serde::Deserialize;
     use serde_json::json;
@@ -396,7 +454,7 @@ mod tests {
     use super::{
         CENTAUR_ID_TOKEN_ISSUER, CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW,
         SANDBOX_API_CAPABILITIES, append_centaur_id_tokens_with_key, centaur_id_token_signing_key,
-        host_rules, window_start,
+        host_rules, parse_centaur_id_token_audiences, window_start,
     };
 
     #[test]
@@ -480,19 +538,17 @@ mod tests {
         let key = centaur_id_token_signing_key(Some(&private_pem))
             .unwrap()
             .expect("key");
-        let mut config = Config {
-            centaur_id_tokens: vec![CentaurIdTokenTarget {
-                audience: "https://service.example.com".to_owned(),
-                rules: json!([{ "host": "service.example.com", "require_tls": true }]),
-            }],
-            ..Config::default()
-        };
+        let targets = parse_centaur_id_token_audiences(
+            Some("https://service.example.com"),
+            &["api.internal".to_owned()],
+        )
+        .unwrap();
+        let mut config = Config::default();
 
         let now = 2_000_000_000;
-        let api_hosts = vec!["api.internal".to_owned()];
         append_centaur_id_tokens_with_key(
             Some(&key),
-            &api_hosts,
+            &targets,
             Some(11),
             Some(22),
             Some("alice@example.com"),
@@ -502,7 +558,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(config.secrets.len(), 2);
-        // First entry clears X-Centaur-Id-Token on all hosts before injection.
         assert_eq!(config.secrets[0]["inject"]["header"], "X-Centaur-Id-Token");
         assert_eq!(config.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
         assert_eq!(config.secrets[0]["rules"], json!([{ "host": "*" }]));
@@ -539,25 +594,20 @@ mod tests {
     }
 
     #[test]
-    fn centaur_id_token_fails_closed_without_actor_email_or_key() {
+    fn centaur_id_token_fails_closed_and_rejects_invalid_audiences() {
         let (private_pem, _) = testing::pair();
         let key = centaur_id_token_signing_key(Some(&private_pem))
             .unwrap()
             .expect("key");
-        let target = CentaurIdTokenTarget {
-            audience: "https://service.example.com".to_owned(),
-            rules: json!([{ "host": "service.example.com", "require_tls": true }]),
-        };
-
         let api_hosts = vec!["api.internal".to_owned()];
+        let targets =
+            parse_centaur_id_token_audiences(Some("https://service.example.com"), &api_hosts)
+                .unwrap();
 
-        let mut no_email = Config {
-            centaur_id_tokens: vec![target.clone()],
-            ..Config::default()
-        };
+        let mut no_email = Config::default();
         append_centaur_id_tokens_with_key(
             Some(&key),
-            &api_hosts,
+            &targets,
             Some(11),
             None,
             None,
@@ -565,23 +615,17 @@ mod tests {
             2_000_000_000,
         )
         .unwrap();
-        // Without a verified actor email, only the wildcard clearing entry is
-        // emitted so any sandbox-supplied X-Centaur-Id-Token header is wiped.
         assert_eq!(no_email.secrets.len(), 1);
         assert_eq!(
             no_email.secrets[0]["inject"]["header"],
             "X-Centaur-Id-Token"
         );
         assert_eq!(no_email.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
-        assert_eq!(no_email.secrets[0]["rules"], json!([{ "host": "*" }]));
 
-        let mut no_key = Config {
-            centaur_id_tokens: vec![target],
-            ..Config::default()
-        };
+        let mut no_key = Config::default();
         append_centaur_id_tokens_with_key(
             None,
-            &api_hosts,
+            &targets,
             Some(11),
             None,
             Some("alice@example.com"),
@@ -589,47 +633,26 @@ mod tests {
             2_000_000_000,
         )
         .unwrap();
-        // Even without a signing key, the wildcard clearing entry is still emitted.
         assert_eq!(no_key.secrets.len(), 1);
         assert_eq!(no_key.secrets[0]["inject"]["header"], "X-Centaur-Id-Token");
-        assert_eq!(no_key.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
 
-        // Banned/internal/IP/plain-HTTP audiences are never signed.
-        let mut banned = Config {
-            centaur_id_tokens: vec![
-                CentaurIdTokenTarget {
-                    audience: "centaur-codemode".to_owned(),
-                    rules: json!([{ "host": "api.internal", "require_tls": true }]),
-                },
-                CentaurIdTokenTarget {
-                    audience: "https://api.internal".to_owned(),
-                    rules: json!([{ "host": "api.internal", "require_tls": true }]),
-                },
-                CentaurIdTokenTarget {
-                    audience: "https://127.0.0.1".to_owned(),
-                    rules: json!([{ "host": "127.0.0.1", "require_tls": true }]),
-                },
-                CentaurIdTokenTarget {
-                    audience: "https://[::1]".to_owned(),
-                    rules: json!([{ "host": "::1", "require_tls": true }]),
-                },
-                CentaurIdTokenTarget {
-                    audience: "http://service.example.com".to_owned(),
-                    rules: json!([{ "host": "service.example.com", "require_tls": true }]),
-                },
-            ],
-            ..Config::default()
-        };
-        append_centaur_id_tokens_with_key(
-            Some(&key),
-            &api_hosts,
-            Some(11),
-            None,
-            Some("alice@example.com"),
-            &mut banned,
-            2_000_000_000,
-        )
-        .unwrap();
-        assert_eq!(banned.secrets.len(), 1, "only the clearing rule is emitted");
+        for bad in [
+            "centaur-codemode",
+            "centaur-sandbox",
+            "centaur-brain",
+            "https://api.internal",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "http://service.example.com",
+            "https://service.example.com/path",
+            "https://service.example.com:8443",
+            "https://user@service.example.com",
+            "https://*.example.com",
+        ] {
+            assert!(
+                parse_centaur_id_token_audiences(Some(bad), &api_hosts).is_err(),
+                "expected {bad} to be rejected"
+            );
+        }
     }
 }

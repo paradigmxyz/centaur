@@ -89,7 +89,6 @@ credential_refs AS (
             ('static',       g.static_secret_id),
             ('gcp_auth',     g.gcp_auth_secret_id),
             ('gcp_id_token', g.gcp_id_token_secret_id),
-            ('centaur_id_token',    g.centaur_id_token_secret_id),
             ('aws_auth',     g.aws_auth_secret_id),
             ('oauth_token',  g.oauth_token_secret_id),
             ('pg_dsn',       g.pg_dsn_secret_id),
@@ -109,9 +108,6 @@ credentials AS (
     UNION ALL
     SELECT r.*, to_jsonb(s) FROM credential_refs AS r
     JOIN gcp_id_token_secrets AS s ON s.id = r.credential_id WHERE r.kind = 'gcp_id_token'
-    UNION ALL
-    SELECT r.*, to_jsonb(s) FROM credential_refs AS r
-    JOIN centaur_id_token_secrets AS s ON s.id = r.credential_id WHERE r.kind = 'centaur_id_token'
     UNION ALL
     SELECT r.*, to_jsonb(s) FROM credential_refs AS r
     JOIN aws_auth_secrets AS s ON s.id = r.credential_id WHERE r.kind = 'aws_auth'

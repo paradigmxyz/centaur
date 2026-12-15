@@ -82,6 +82,7 @@ impl Fixture {
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
             centaur_id_token_key: None,
+            centaur_id_token_targets: vec![],
             codemode_sync_token: Some(CODEMODE_SYNC_TOKEN.to_owned()),
             codemode_token_verifier: enabled
                 .then(|| TurnTokenVerifier::from_pem(public.as_bytes()).unwrap()),

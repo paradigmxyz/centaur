@@ -197,8 +197,6 @@ console_models! {
     GcpAuthSecret: "gcp_auth_secrets", "gas", "GcpAuthSecret", true, None;
     /// `GcpIdTokenSecret`
     GcpIdTokenSecret: "gcp_id_token_secrets", "gid", "GcpIdTokenSecret", true, None;
-    /// `CentaurIdTokenSecret`
-    CentaurIdTokenSecret: "centaur_id_token_secrets", "cid", "CentaurIdTokenSecret", true, None;
     /// `AwsAuthSecret`
     AwsAuthSecret: "aws_auth_secrets", "aas", "AwsAuthSecret", true, None;
     /// `OauthTokenSecret`

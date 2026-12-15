@@ -9,6 +9,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::cache::SyncCache;
+use crate::tokens::CentaurIdTokenTarget;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -16,9 +17,13 @@ pub(crate) struct AppState {
     pub(crate) pool: PgPool,
     pub(crate) encryption: Arc<ActiveRecordEncryption>,
     pub(crate) jwt_secret: Option<String>,
-    /// Ed25519 signing key (`CENTAUR_CODEMODE_TOKEN_SIGNING_KEY`) used to sign
-    /// `centaur_id_token` credentials. `None` leaves `centaur_id_token` injection disabled.
+    /// Ed25519 signing key (`CENTAUR_ID_TOKEN_SIGNING_KEY`) used to sign
+    /// `X-Centaur-Id-Token` assertions. `None` leaves signing disabled while
+    /// still clearing any sandbox-supplied `X-Centaur-Id-Token` header.
     pub(crate) centaur_id_token_key: Option<Arc<EncodingKey>>,
+    /// Configured `https://<hostname>` origins (`CENTAUR_ID_TOKEN_AUDIENCES`)
+    /// that receive signed `X-Centaur-Id-Token` assertions.
+    pub(crate) centaur_id_token_targets: Vec<CentaurIdTokenTarget>,
     /// Bearer token the tenancy iron-proxy presents to the principal config
     /// route. `None` leaves that route disabled.
     pub(crate) codemode_sync_token: Option<String>,

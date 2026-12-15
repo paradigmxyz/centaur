@@ -9,8 +9,8 @@ use crate::{
     conflicts::suppress,
     credentials::load_credentials,
     models::{
-        CentaurIdTokenTarget, Config, Credential, CredentialData, CredentialKind, PostgresSetting,
-        RequestRule, SecretSource, centaur_id_token_audience_host,
+        Config, Credential, CredentialData, CredentialKind, PostgresSetting, RequestRule,
+        SecretSource,
     },
     oid::oid,
 };
@@ -124,21 +124,6 @@ pub async fn build_config(
         config
             .transforms
             .push(json!({ "name": "oauth_token", "config": { "tokens": oauth } }));
-    }
-    for credential in credentials
-        .iter()
-        .filter(|credential| credential.kind == CredentialKind::CentaurIdToken)
-    {
-        let CredentialData::CentaurIdToken(data) = &credential.data else {
-            return Err(mismatched_data(credential));
-        };
-        let Some(host) = centaur_id_token_audience_host(&data.audience) else {
-            continue;
-        };
-        config.centaur_id_tokens.push(CentaurIdTokenTarget {
-            audience: data.audience.clone(),
-            rules: json!([{ "host": host, "require_tls": true }]),
-        });
     }
     append_postgres(subject, &credentials, values, &mut config)?;
     Ok(config)

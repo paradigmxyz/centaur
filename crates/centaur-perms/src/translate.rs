@@ -10,19 +10,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use centaur_iron_control::{
-    AwsAuthSecretInput, CentaurIdTokenSecretInput, GcpAuthSecretInput, GcpIdTokenSecretInput,
-    HmacSecretHeader, HmacSecretInput, InjectConfig, OAuthTokenSecretInput, PgDsnSecretInput,
-    PgDsnSettingInput, PgDsnSettingValueFromInput, ReplaceConfig, RequestRule, SecretInput,
-    SecretSource, StaticSecretInput, gcp_auth_scopes_or_default, managed_labels, slugify,
+    AwsAuthSecretInput, GcpAuthSecretInput, GcpIdTokenSecretInput, HmacSecretHeader,
+    HmacSecretInput, InjectConfig, OAuthTokenSecretInput, PgDsnSecretInput, PgDsnSettingInput,
+    PgDsnSettingValueFromInput, ReplaceConfig, RequestRule, SecretInput, SecretSource,
+    StaticSecretInput, gcp_auth_scopes_or_default, managed_labels, slugify,
     source_from_placeholder, unique_foreign_id,
 };
 use centaur_iron_proxy::SourcePolicy;
 use centaur_iron_proxy::{PgDsnSetting, PgDsnSettingValueFrom};
 
 use crate::tools::{
-    AwsAuthSecret, BrokerTokenSecret, CentaurIdTokenSecret, FieldSource, GcpAuthSecret,
-    GcpIdTokenSecret, HmacSignSecret, HttpSecret, OAuthTokenSecret, ParsedSecret, PgDsnSecret,
-    SecretMode,
+    AwsAuthSecret, BrokerTokenSecret, FieldSource, GcpAuthSecret, GcpIdTokenSecret, HmacSignSecret,
+    HttpSecret, OAuthTokenSecret, ParsedSecret, PgDsnSecret, SecretMode,
 };
 
 /// The result of translating a tool's secrets: the iron-control inputs to upsert.
@@ -106,15 +105,6 @@ fn translate_with_labels(
                     labels,
                     &mut used,
                 )));
-            }
-            ParsedSecret::CentaurIdToken(centaur_id_token) => {
-                out.inputs
-                    .push(SecretInput::CentaurIdToken(centaur_id_token_input(
-                        role_foreign_id,
-                        centaur_id_token,
-                        labels,
-                        &mut used,
-                    )));
             }
             ParsedSecret::PgDsn(pg) => {
                 out.inputs
@@ -263,25 +253,6 @@ fn gcp_id_token_input(
         header: gcp.header.clone(),
         keyfile: source_from_placeholder(policy, &gcp.secret_ref, None),
         rules: rules_from_hosts(&gcp.hosts),
-    }
-}
-
-fn centaur_id_token_input(
-    role: &str,
-    centaur_id_token: &CentaurIdTokenSecret,
-    labels: &BTreeMap<String, String>,
-    used: &mut BTreeSet<String>,
-) -> CentaurIdTokenSecretInput {
-    let identity = format!("{}-{}", centaur_id_token.name, centaur_id_token.audience);
-    CentaurIdTokenSecretInput {
-        foreign_id: unique_foreign_id(
-            format!("{role}-centaur-id-token-{}", slugify(&identity)),
-            used,
-        ),
-        name: Some(format!("Centaur ID Token ({role})")),
-        description: None,
-        labels: labels.clone(),
-        audience: centaur_id_token.audience.clone(),
     }
 }
 

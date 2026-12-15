@@ -737,12 +737,10 @@ fn parse_secret(
         "gcp_id_token" => parse_gcp_id_token_secret(table, name, secret_ref, labels),
         "pg_dsn" => parse_pg_dsn_secret(table, name, secret_ref, labels),
         "aws_auth" => parse_aws_auth_secret(table, name, labels),
-        "centaur_id_token" | "brokered_token" | "hmac_sign" => {
-            Err(ToolDiscoveryError::Invalid(format!(
-                "api-rs iron-control tool discovery does not yet support secret type {:?}",
-                optional_str(table, "type").unwrap_or("unknown")
-            )))
-        }
+        "brokered_token" | "hmac_sign" => Err(ToolDiscoveryError::Invalid(format!(
+            "api-rs iron-control tool discovery does not yet support secret type {:?}",
+            optional_str(table, "type").unwrap_or("unknown")
+        ))),
         other => Err(ToolDiscoveryError::Invalid(format!(
             "unknown secret type {other:?}"
         ))),

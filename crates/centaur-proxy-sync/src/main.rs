@@ -153,6 +153,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         api_hosts.push(console_host);
     }
+    let centaur_id_token_targets = tokens::parse_centaur_id_token_audiences(
+        env::var(tokens::CENTAUR_ID_TOKEN_AUDIENCES_ENV)
+            .ok()
+            .as_deref(),
+        &api_hosts,
+    )
+    .map_err(|error| {
+        format!(
+            "invalid {}: {error}",
+            tokens::CENTAUR_ID_TOKEN_AUDIENCES_ENV
+        )
+    })?;
     let state = AppState {
         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
         pool,
@@ -165,7 +177,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .ok()
                 .as_deref(),
         )
-        .map_err(|error| format!("invalid actor jwt signing key: {error}"))?,
+        .map_err(|error| format!("invalid centaur id token signing key: {error}"))?,
+        centaur_id_token_targets,
         codemode_sync_token: env::var("CENTAUR_CODEMODE_SYNC_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty()),

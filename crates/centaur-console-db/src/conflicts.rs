@@ -1,4 +1,4 @@
-use crate::models::{Credential, CredentialData, centaur_id_token_audience_host};
+use crate::models::{Credential, CredentialData};
 
 /// Withholds every credential that a strictly higher-priority credential
 /// would overwrite: same header or query param on an overlapping host or CIDR.
@@ -103,11 +103,6 @@ fn claims(credential: &Credential) -> Vec<(Scope, String)> {
         }
         CredentialData::OauthToken(data) => vec![header_target(data.header.as_deref())],
         CredentialData::GcpIdToken(data) => vec![header_target(data.header.as_deref())],
-        CredentialData::CentaurIdToken(data) => {
-            return centaur_id_token_audience_host(&data.audience)
-                .map(|host| vec![(Scope::Host(host), "header:x-centaur-id-token".to_owned())])
-                .unwrap_or_default();
-        }
         CredentialData::Hmac(data) => data
             .headers
             .iter()

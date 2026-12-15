@@ -101,9 +101,6 @@ fn credential_data(kind: CredentialKind, id: i64, value: Value) -> Result<Creden
         CredentialKind::GcpIdToken => {
             CredentialData::GcpIdToken(deserialize_json(id, "data", value)?)
         }
-        CredentialKind::CentaurIdToken => {
-            CredentialData::CentaurIdToken(deserialize_json(id, "data", value)?)
-        }
         CredentialKind::AwsAuth => CredentialData::AwsAuth(deserialize_json(id, "data", value)?),
         CredentialKind::OauthToken => {
             CredentialData::OauthToken(deserialize_json(id, "data", value)?)

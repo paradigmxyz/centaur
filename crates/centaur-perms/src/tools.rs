@@ -136,15 +136,6 @@ pub struct GcpIdTokenSecret {
     pub header: Option<String>,
 }
 
-/// A `type = "centaur_id_token"` secret: `centaur-proxy-sync` signs a
-/// short-lived Ed25519 Centaur ID token for `audience` identifying the turn's
-/// verified actor and injects it into `X-Centaur-Id-Token` on `audience`'s host.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CentaurIdTokenSecret {
-    pub name: String,
-    pub audience: String,
-}
-
 /// A `type = "pg_dsn"` secret: a Postgres upstream the proxy fronts. `name` is
 /// the DSN env var the sandbox reads, `secret_ref` resolves the upstream
 /// connection string, and `database` is the database to connect to. pg_dsn
@@ -229,7 +220,6 @@ pub enum ParsedSecret {
     OAuthToken(OAuthTokenSecret),
     GcpAuth(GcpAuthSecret),
     GcpIdToken(GcpIdTokenSecret),
-    CentaurIdToken(CentaurIdTokenSecret),
     PgDsn(PgDsnSecret),
     Hmac(HmacSignSecret),
     BrokerToken(BrokerTokenSecret),
@@ -244,7 +234,6 @@ impl ParsedSecret {
             ParsedSecret::OAuthToken(s) => &s.name,
             ParsedSecret::GcpAuth(s) => &s.name,
             ParsedSecret::GcpIdToken(s) => &s.name,
-            ParsedSecret::CentaurIdToken(s) => &s.name,
             ParsedSecret::PgDsn(s) => &s.name,
             ParsedSecret::Hmac(s) => &s.name,
             ParsedSecret::BrokerToken(s) => &s.name,
@@ -479,9 +468,6 @@ pub fn parse_secret(entry: &Value, default_hosts: &[String]) -> Result<ParsedSec
             &name,
             &secret_ref,
         )?)),
-        "centaur_id_token" => Ok(ParsedSecret::CentaurIdToken(parse_centaur_id_token(
-            table, &name,
-        )?)),
         "pg_dsn" => Ok(ParsedSecret::PgDsn(parse_pg_dsn(
             table,
             &name,
@@ -701,71 +687,6 @@ fn parse_gcp_id_token(
         audience,
         header,
     })
-}
-
-fn parse_centaur_id_token(table: &toml::Table, name: &str) -> Result<CentaurIdTokenSecret> {
-    if table.contains_key("header") {
-        bail!(
-            "centaur_id_token entry {name:?} does not support custom 'header' (always X-Centaur-Id-Token)"
-        );
-    }
-    if table.contains_key("hosts") {
-        bail!(
-            "centaur_id_token entry {name:?} does not accept 'hosts' (derived automatically from 'audience')"
-        );
-    }
-    let audience = req_str(table, "audience").wrap_err_with(|| {
-        format!("centaur_id_token entry {name:?} requires a non-empty 'audience'")
-    })?;
-    validate_centaur_id_token_audience(&audience)
-        .wrap_err_with(|| format!("centaur_id_token entry {name:?}"))?;
-    Ok(CentaurIdTokenSecret {
-        name: name.to_owned(),
-        audience,
-    })
-}
-
-fn validate_centaur_id_token_audience(value: &str) -> Result<String> {
-    let trimmed = value.trim();
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "centaur-sandbox" | "centaur-codemode" | "centaur-brain"
-    ) {
-        bail!("centaur_id_token 'audience' uses a reserved internal audience: {value:?}");
-    }
-    let parsed = reqwest::Url::parse(trimmed).wrap_err_with(|| {
-        format!(
-            "centaur_id_token 'audience' must be a bare https://<hostname> origin, got {value:?}"
-        )
-    })?;
-    if parsed.scheme() != "https"
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.port().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || (parsed.path() != "" && parsed.path() != "/")
-        || trimmed.ends_with('/')
-    {
-        bail!(
-            "centaur_id_token 'audience' must be a bare https://<hostname> origin (no path, port, query, or userinfo), got {value:?}"
-        );
-    }
-    let raw_host = parsed
-        .host_str()
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-        .filter(|h| !h.is_empty() && !h.contains('*'))
-        .ok_or_else(|| {
-            eyre!("centaur_id_token 'audience' must have a DNS hostname, got {value:?}")
-        })?;
-    let unbracketed = raw_host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(&raw_host);
-    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
-        bail!("centaur_id_token 'audience' must not be an IP address, got {value:?}");
-    }
-    Ok(raw_host)
 }
 
 fn parse_pg_dsn(table: &toml::Table, name: &str, secret_ref: &str) -> Result<PgDsnSecret> {

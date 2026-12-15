@@ -153,13 +153,6 @@ record! {
 }
 
 record! {
-    /// `.../centaur_id_token_secrets`
-    CentaurIdTokenRecord {
-        audience: String,
-    }
-}
-
-record! {
     /// `.../aws_auth_secrets`
     AwsAuthRecord {
         allowed_regions: Value,
@@ -303,20 +296,6 @@ impl From<&SecretRow> for GcpIdTokenRecord {
             header: header.clone(),
             keyfile: source(row.source()),
             rules: rules(&row.rules),
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        }
-    }
-}
-
-impl From<&SecretRow> for CentaurIdTokenRecord {
-    fn from(row: &SecretRow) -> Self {
-        let SecretFields::CentaurIdToken { audience } = &row.fields else {
-            unreachable!("kind selects the fields");
-        };
-        CentaurIdTokenRecord {
-            base: RecordBase::from(row),
-            audience: audience.clone(),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -658,7 +637,6 @@ fn raw_segments(row: &SecretRow) -> Vec<SourceSegment> {
             .first()
             .map(|source| vec![source_segment(source, None)])
             .unwrap_or_default(),
-        SecretKind::CentaurIdToken => Vec::new(),
         SecretKind::AwsAuth | SecretKind::OauthToken | SecretKind::Hmac => {
             let mut sources: Vec<&SourceRow> = row.sources.iter().collect();
             sources.sort_by(|left, right| left.role.cmp(&right.role));
@@ -752,9 +730,6 @@ fn injection(row: &SecretRow) -> Option<String> {
                 .filter(|value| !value.is_empty())
                 .unwrap_or("authorization")
         )),
-        (SecretFields::CentaurIdToken { .. }, SecretKind::CentaurIdToken) => {
-            Some("X-Centaur-Id-Token: EdDSA JWT".to_owned())
-        }
         (SecretFields::AwsAuth { .. }, SecretKind::AwsAuth) => {
             Some("Authorization: AWS4-HMAC-SHA256".to_owned())
         }
@@ -858,16 +833,6 @@ fn configuration(row: &SecretRow) -> Vec<ConfigurationRow> {
                     .filter(|value| !value.is_empty())
                     .unwrap_or("authorization")
                     .to_owned(),
-            });
-        }
-        (SecretFields::CentaurIdToken { audience }, SecretKind::CentaurIdToken) => {
-            rows.push(ConfigurationRow {
-                label: "Audience",
-                value: audience.clone(),
-            });
-            rows.push(ConfigurationRow {
-                label: "Header",
-                value: "X-Centaur-Id-Token".to_owned(),
             });
         }
         (
