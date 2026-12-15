@@ -447,6 +447,8 @@ pub struct WorkflowRun {
     pub initial_run_id: String,
     pub task_id: String,
     pub workflow_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
     pub status: String,
     pub input: Value,
     pub result: Option<Value>,
@@ -550,6 +552,8 @@ struct WorkflowTaskInput {
     harness_type: HarnessType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slack_button_feedback: Option<slack_button_feedback::ButtonFeedback>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_by: Option<String>,
 }
 
 /// Decodes a durable task's harness. Tasks queued before the nanocodex harness
@@ -798,13 +802,30 @@ impl WorkflowRuntime {
         &self,
         request: CreateWorkflowRunRequest,
     ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
-        self.create_button_run(request, None).await
+        self.create_run_inner(request, None, None).await
+    }
+
+    pub async fn create_run_as(
+        &self,
+        request: CreateWorkflowRunRequest,
+        started_by: Option<String>,
+    ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
+        self.create_run_inner(request, None, started_by).await
     }
 
     pub async fn create_button_run(
         &self,
         request: CreateWorkflowRunRequest,
         feedback: Option<slack_button_feedback::ButtonFeedback>,
+    ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
+        self.create_run_inner(request, feedback, None).await
+    }
+
+    async fn create_run_inner(
+        &self,
+        request: CreateWorkflowRunRequest,
+        feedback: Option<slack_button_feedback::ButtonFeedback>,
+        started_by: Option<String>,
     ) -> Result<CreateWorkflowRunResponse, WorkflowRuntimeError> {
         let workflow_name = request.workflow_name.trim();
         if workflow_name.is_empty() {
@@ -825,6 +846,7 @@ impl WorkflowRuntime {
                         .harness_type
                         .unwrap_or_else(|| self.inner.default_harness.clone()),
                     slack_button_feedback: feedback,
+                    started_by,
                 },
                 SpawnOptions {
                     max_attempts: request.max_attempts,
@@ -2233,6 +2255,7 @@ async fn run_schedule_tick(
                 input: schedule.input.clone(),
                 harness_type: default_harness,
                 slack_button_feedback: None,
+                started_by: None,
             },
             SpawnOptions {
                 idempotency_key: Some(fire_key.clone()),
@@ -3209,6 +3232,7 @@ async fn start_python_child_workflow(
                 input: child_input,
                 harness_type: parent.harness_type.clone(),
                 slack_button_feedback: None,
+                started_by: None,
             },
             SpawnOptions {
                 idempotency_key,
@@ -4285,11 +4309,16 @@ fn workflow_run_from_row(row: sqlx::postgres::PgRow) -> Result<WorkflowRun, Work
         .and_then(Value::as_str)
         .unwrap_or(WORKFLOW_TASK)
         .to_owned();
+    let started_by = params
+        .get("started_by")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
     Ok(WorkflowRun {
         run_id: row.try_get("run_id")?,
         initial_run_id: row.try_get("initial_run_id")?,
         task_id: row.try_get("task_id")?,
         workflow_name,
+        started_by,
         status: row.try_get("state")?,
         input,
         result: row.try_get("completed_payload")?,
@@ -5144,6 +5173,7 @@ mod tests {
             initial_run_id: "initial-run".to_owned(),
             task_id: "task".to_owned(),
             workflow_name: "workflow".to_owned(),
+            started_by: None,
             status: "completed".to_owned(),
             input: json!({}),
             result: None,
@@ -5156,6 +5186,30 @@ mod tests {
         assert_eq!(value["initial_run_id"], json!("initial-run"));
         assert_eq!(value["created_at"], json!("2026-06-09T13:35:05.044019Z"));
         assert_eq!(value["updated_at"], json!("2026-06-09T13:35:05.044019Z"));
+        assert!(value.get("started_by").is_none());
+    }
+
+    #[test]
+    fn workflow_run_serializes_started_by_when_present() {
+        let at = OffsetDateTime::from_unix_timestamp(1_781_012_105).unwrap();
+        let run = WorkflowRun {
+            run_id: "run".to_owned(),
+            initial_run_id: "initial-run".to_owned(),
+            task_id: "task".to_owned(),
+            workflow_name: "workflow".to_owned(),
+            started_by: Some("prn_owner".to_owned()),
+            status: "queued".to_owned(),
+            input: json!({}),
+            result: None,
+            failure: None,
+            attempts: 0,
+            created_at: at,
+            updated_at: at,
+        };
+        let value = serde_json::to_value(&run).unwrap();
+        assert_eq!(value["started_by"], json!("prn_owner"));
+        let round_trip: WorkflowRun = serde_json::from_value(value).unwrap();
+        assert_eq!(round_trip.started_by.as_deref(), Some("prn_owner"));
     }
 
     #[test]
