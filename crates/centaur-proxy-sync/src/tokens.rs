@@ -248,6 +248,25 @@ pub(crate) fn append_centaur_id_tokens(
     )
 }
 
+fn targets_centaur_id_token_header(entry: &Value) -> bool {
+    let inject_matches = entry
+        .get("inject")
+        .and_then(|v| v.get("header"))
+        .and_then(Value::as_str)
+        .is_some_and(|h| h.trim().eq_ignore_ascii_case(CENTAUR_ID_TOKEN_HEADER));
+    let replace_matches = entry
+        .get("replace")
+        .and_then(|v| v.get("match_headers"))
+        .and_then(Value::as_array)
+        .is_some_and(|headers| {
+            headers.iter().any(|h| {
+                h.as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(CENTAUR_ID_TOKEN_HEADER))
+            })
+        });
+    inject_matches || replace_matches
+}
+
 fn append_centaur_id_tokens_with_key(
     key: Option<&EncodingKey>,
     targets: &[CentaurIdTokenTarget],
@@ -257,9 +276,12 @@ fn append_centaur_id_tokens_with_key(
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
-    // Always overwrite any sandbox-supplied (or granted static) ID token header
-    // across all hosts immediately before injecting freshly signed tokens, even
-    // when no signing key or actor email is present.
+    // Drop any granted static secret that attempts to write the reserved
+    // X-Centaur-Id-Token header, then clear any sandbox-supplied header across
+    // all hosts before injecting freshly signed tokens.
+    config
+        .secrets
+        .retain(|entry| !targets_centaur_id_token_header(entry));
     config.secrets.push(json!({
         "source": { "type": "control_plane", "value": "clear" },
         "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ \"\" }}" },
@@ -601,7 +623,21 @@ mod tests {
             parse_centaur_id_token_audiences(Some("https://service.example.com"), &api_hosts)
                 .unwrap();
 
-        let mut no_email = Config::default();
+        let mut no_email = Config {
+            secrets: vec![
+                json!({
+                    "source": { "type": "control_plane", "value": "spoofed" },
+                    "inject": { "header": "x-centaur-id-token" },
+                    "rules": [{ "host": "service.example.com" }],
+                }),
+                json!({
+                    "source": { "type": "control_plane", "value": "unrelated" },
+                    "inject": { "header": "X-Other-Header" },
+                    "rules": [{ "host": "service.example.com" }],
+                }),
+            ],
+            ..Config::default()
+        };
         append_centaur_id_tokens_with_key(
             Some(&key),
             &targets,
@@ -612,12 +648,13 @@ mod tests {
             2_000_000_000,
         )
         .unwrap();
-        assert_eq!(no_email.secrets.len(), 1);
+        assert_eq!(no_email.secrets.len(), 2);
+        assert_eq!(no_email.secrets[0]["inject"]["header"], "X-Other-Header");
         assert_eq!(
-            no_email.secrets[0]["inject"]["header"],
+            no_email.secrets[1]["inject"]["header"],
             "X-Centaur-Id-Token"
         );
-        assert_eq!(no_email.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
+        assert_eq!(no_email.secrets[1]["inject"]["formatter"], "{{ \"\" }}");
 
         let mut no_key = Config::default();
         append_centaur_id_tokens_with_key(
