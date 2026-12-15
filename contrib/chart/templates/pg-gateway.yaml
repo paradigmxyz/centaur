@@ -1,0 +1,145 @@
+{{- if .Values.pgGateway.enabled }}
+{{- $name := include "centaur.componentName" (dict "root" . "component" "pg-gateway") }}
+{{- $secretName := required "pgGateway.existingSecretName is required when pgGateway.enabled=true" .Values.pgGateway.existingSecretName }}
+{{- $secretKey := .Values.pgGateway.existingSecretKey | default "auth-token" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "pg-gateway") | nindent 4 }}
+spec:
+  selector:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "pg-gateway") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.pgGateway.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "pg-gateway") | nindent 4 }}
+spec:
+  replicas: {{ .Values.pgGateway.replicaCount }}
+  selector:
+    matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "pg-gateway") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "pg-gateway") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+{{ toYaml . | nindent 8 }}
+      {{- end }}
+{{- include "centaur.podScheduling" (dict "values" .Values.pgGateway "indent" 6) }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+      containers:
+        - name: pg-gateway
+          image: {{ printf "%s:%s" .Values.pgGateway.image.repository .Values.pgGateway.image.tag | quote }}
+          imagePullPolicy: {{ .Values.pgGateway.image.pullPolicy }}
+          env:
+            - name: BIND_ADDR
+              value: {{ printf "0.0.0.0:%v" .Values.pgGateway.port | quote }}
+            - name: PG_GATEWAY_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName | quote }}
+                  key: {{ $secretKey | quote }}
+            - name: PG_GATEWAY_DEFAULT_TIMEOUT_SECS
+              value: {{ .Values.pgGateway.defaultTimeoutSeconds | quote }}
+            - name: PG_GATEWAY_MAX_ROWS
+              value: {{ .Values.pgGateway.maxRows | quote }}
+            - name: PG_GATEWAY_MAX_RESPONSE_BYTES
+              value: {{ .Values.pgGateway.maxResponseBytes | quote }}
+            - name: PG_GATEWAY_MAX_CONCURRENCY
+              value: {{ .Values.pgGateway.maxConcurrency | quote }}
+            - name: RUST_LOG
+              value: info
+          ports:
+            - name: http
+              containerPort: {{ .Values.pgGateway.port }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+{{ toYaml .Values.pgGateway.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+---
+# Stateless HTTP-to-Postgres gateway: accepts HTTP from iron-proxy only and
+# connects directly to upstream PostgreSQL servers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "pg-gateway") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "pg-gateway") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              centaur.ai/iron-proxy: "true"
+{{- if .Values.brain.enabled }}
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
+{{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.pgGateway.port }}
+  egress:
+    # Public Postgres targets only by default; private, loopback, link-local,
+    # and reserved ranges are excluded. Use pgGateway.extraEgress for private
+    # VPC or in-cluster Postgres instances.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.0.0.0/24
+              - 192.0.2.0/24
+              - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 6432
+{{- with .Values.pgGateway.extraEgress }}
+{{ toYaml . | nindent 4 }}
+{{- end }}
+{{- end }}

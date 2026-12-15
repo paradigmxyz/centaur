@@ -89,6 +89,7 @@ impl Fixture {
             } else {
                 vec![]
             },
+            pg_gateway: None,
             sync_cache: Arc::new(SyncCache::default()),
             metrics: PrometheusBuilder::new().build_recorder().handle(),
         };

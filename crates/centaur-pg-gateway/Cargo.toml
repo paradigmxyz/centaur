@@ -1,0 +1,27 @@
+[package]
+name = "centaur-pg-gateway"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+# Enables rustls `prefer-post-quantum` so sqlx TLS leads with X25519MLKEM768.
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.8.6", default-features = false, features = ["chrono", "json", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
+subtle.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tower.workspace = true

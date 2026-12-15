@@ -69,6 +69,7 @@ build-one service:
       api-rs) just _build-api-rs ;;
       company-context) just _build-company-context ;;
       proxy-sync) just _build-proxy-sync ;;
+      pg-gateway) just _build-pg-gateway ;;
       codemode) just _build-codemode ;;
       hand) just _build-hand ;;
       chart-renderer) just _build-chart-renderer ;;
@@ -93,6 +94,9 @@ _build-company-context:
 
 _build-proxy-sync:
     {{docker_build}} --target proxy-sync -t centaur-proxy-sync:latest -f Dockerfile.rust .
+
+_build-pg-gateway:
+    {{docker_build}} --target pg-gateway -t centaur-pg-gateway:latest -f Dockerfile.rust .
 
 _build-codemode:
     {{docker_build}} --target codemode -t centaur-codemode:latest -f Dockerfile.rust .
