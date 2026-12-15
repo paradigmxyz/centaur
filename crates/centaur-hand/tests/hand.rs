@@ -1,8 +1,4 @@
-use std::{
-    net::SocketAddr,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use centaur_hand::{Config, RunningHand};
 use serde_json::{Value, json};
@@ -204,20 +200,38 @@ async fn exec_command_write_stdin_and_apply_patch_work() {
 #[tokio::test]
 async fn concurrent_calls_run_concurrently() {
     let fixture = Fixture::start().await;
-    let started = Instant::now();
-    let (a, b) = tokio::join!(
-        fixture.call_tool("exec_command", json!({"cmd": "sleep 0.4; echo one"})),
-        fixture.call_tool("exec_command", json!({"cmd": "sleep 0.4; echo two"})),
+    // Rendezvous via two files in the workspace: each command signals its own
+    // arrival and waits for the other before exiting. Serial execution would
+    // deadlock until timeout, whereas concurrent execution unblocks immediately
+    // regardless of runner scheduling jitter.
+    let a_ready = fixture.workspace.join("a_ready");
+    let b_ready = fixture.workspace.join("b_ready");
+    let cmd_a = format!(
+        "touch '{}' && i=0; while [ ! -f '{}' ]; do i=$((i+1)); [ $i -ge 200 ] && exit 1; sleep 0.05; done; echo one",
+        a_ready.display(),
+        b_ready.display()
     );
-    let elapsed = started.elapsed();
+    let cmd_b = format!(
+        "touch '{}' && i=0; while [ ! -f '{}' ]; do i=$((i+1)); [ $i -ge 200 ] && exit 1; sleep 0.05; done; echo two",
+        b_ready.display(),
+        a_ready.display()
+    );
+    let (a, b) = tokio::join!(
+        fixture.call_tool(
+            "exec_command",
+            json!({"cmd": cmd_a, "yield_time_ms": 15000})
+        ),
+        fixture.call_tool(
+            "exec_command",
+            json!({"cmd": cmd_b, "yield_time_ms": 15000})
+        ),
+    );
     assert_eq!(a.0, 200);
     assert_eq!(b.0, 200);
+    assert_eq!(a.1["exit_code"], 0, "call A did not rendezvous: {}", a.1);
+    assert_eq!(b.1["exit_code"], 0, "call B did not rendezvous: {}", b.1);
     assert!(a.1["output"].as_str().unwrap().contains("one"));
     assert!(b.1["output"].as_str().unwrap().contains("two"));
-    assert!(
-        elapsed < Duration::from_millis(750),
-        "expected concurrent execution, took {elapsed:?}"
-    );
 }
 
 #[tokio::test]
