@@ -185,7 +185,7 @@ impl SecretKind {
             Self::Static => Some("static_secret_id"),
             Self::GcpAuth => Some("gcp_auth_secret_id"),
             Self::GcpIdToken => Some("gcp_id_token_secret_id"),
-            Self::CentaurIdToken => Some("centaur_id_token_secret_id"),
+            Self::CentaurIdToken => None,
             Self::AwsAuth => Some("aws_auth_secret_id"),
             Self::OauthToken => Some("oauth_token_secret_id"),
             Self::Hmac => Some("hmac_secret_id"),

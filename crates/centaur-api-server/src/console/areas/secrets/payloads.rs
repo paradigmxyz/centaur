@@ -156,7 +156,6 @@ record! {
     /// `.../centaur_id_token_secrets`
     CentaurIdTokenRecord {
         audience: String,
-        rules: Vec<RulePayload>,
     }
 }
 
@@ -318,7 +317,6 @@ impl From<&SecretRow> for CentaurIdTokenRecord {
         CentaurIdTokenRecord {
             base: RecordBase::from(row),
             audience: audience.clone(),
-            rules: rules(&row.rules),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }

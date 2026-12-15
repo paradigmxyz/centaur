@@ -503,7 +503,7 @@ fn translates_centaur_id_token_to_input() {
     let secrets = vec![
         tools::parse_secret(
             &entry(
-                r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com", hosts = ["service.example.com"] }"#,
+                r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com" }"#,
             ),
             &[],
         )
@@ -522,48 +522,41 @@ fn translates_centaur_id_token_to_input() {
         Some("Centaur ID Token (tool-service)")
     );
     assert_eq!(input.audience, "https://service.example.com");
-    assert_eq!(input.rules.len(), 1);
-    assert_eq!(input.rules[0].host.as_deref(), Some("service.example.com"));
 }
 
 #[test]
-fn centaur_id_token_uses_default_hosts_and_rejects_missing_audience() {
+fn centaur_id_token_validates_bare_https_origin_and_rejects_custom_fields() {
     let parsed = tools::parse_secret(
         &entry(
             r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com" }"#,
         ),
-        &["service.example.com".to_owned()],
+        &[],
     )
     .unwrap();
     let ParsedSecret::CentaurIdToken(centaur_id_token) = parsed else {
         panic!("expected centaur_id_token")
     };
-    assert_eq!(
-        centaur_id_token.hosts,
-        vec!["service.example.com".to_owned()]
-    );
+    assert_eq!(centaur_id_token.audience, "https://service.example.com");
 
     let err = tools::parse_secret(
-        &entry(
-            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", hosts = ["service.example.com"] }"#,
-        ),
+        &entry(r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN" }"#),
         &[],
     )
     .unwrap_err();
     assert!(err.to_string().contains("audience"));
 
-    let mismatch = tools::parse_secret(
+    let with_hosts = tools::parse_secret(
         &entry(
-            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://victim.example.com", hosts = ["attacker.example.com"] }"#,
+            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com", hosts = ["service.example.com"] }"#,
         ),
         &[],
     )
     .unwrap_err();
-    assert!(mismatch.to_string().contains("must match audience host"));
+    assert!(format!("{with_hosts:#}").contains("hosts"));
 
     let bad_header = tools::parse_secret(
         &entry(
-            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com", header = "Authorization", hosts = ["service.example.com"] }"#,
+            r#"{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "https://service.example.com", header = "Authorization" }"#,
         ),
         &[],
     )
@@ -572,6 +565,10 @@ fn centaur_id_token_uses_default_hosts_and_rejects_missing_audience() {
 
     for bad_aud in [
         "http://service.example.com",
+        "https://service.example.com/path",
+        "https://service.example.com:8443",
+        "https://service.example.com?a=1",
+        "https://user@service.example.com",
         "https://127.0.0.1",
         "https://[::1]",
         "centaur-codemode",
@@ -580,7 +577,7 @@ fn centaur_id_token_uses_default_hosts_and_rejects_missing_audience() {
     ] {
         let err = tools::parse_secret(
             &entry(&format!(
-                r#"{{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "{bad_aud}", hosts = ["service.example.com"] }}"#,
+                r#"{{ type = "centaur_id_token", name = "SERVICE_CENTAUR_ID_TOKEN", audience = "{bad_aud}" }}"#,
             )),
             &[],
         )

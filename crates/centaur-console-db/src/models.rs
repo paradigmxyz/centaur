@@ -78,6 +78,39 @@ pub struct CentaurIdTokenData {
     pub audience: String,
 }
 
+/// Parses a `centaur_id_token` audience and returns its normalized lowercase
+/// DNS hostname when valid. Requires a bare `https://<hostname>` origin: no
+/// userinfo, explicit port, path, query, fragment, IP literal, or wildcard.
+pub fn centaur_id_token_audience_host(audience: &str) -> Option<String> {
+    let trimmed = audience.trim();
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "centaur-sandbox" | "centaur-codemode" | "centaur-brain"
+    ) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+        || trimmed.ends_with('/')
+    {
+        return None;
+    }
+    let url::Host::Domain(domain) = parsed.host()? else {
+        return None;
+    };
+    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.contains('*') {
+        return None;
+    }
+    Some(host)
+}
+
 /// A Centaur ID token injection target resolved from a principal's grants.
 /// `centaur-proxy-sync` signs a short-lived Ed25519 JWT for each target when
 /// the turn has a verified actor email and appends it to `Config::secrets`.

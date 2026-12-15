@@ -35,6 +35,7 @@ use super::{
     BearerRequest, Errors, ForeignIdValue, RuleDocument, SecretKind, SecretRow, WriteError,
     WriteResult, WriteTarget, blank,
 };
+use crate::models::centaur_id_token_audience_host;
 use crate::ssh_key::{derive_public_key, normalize_private_key, supported_public_key};
 use crate::validation::ValidateFields;
 
@@ -104,9 +105,6 @@ pub struct CentaurIdTokenRequest {
     #[serde(default)]
     #[garde(custom(centaur_id_token_audience))]
     pub audience: Option<String>,
-    #[serde(default)]
-    #[garde(skip)]
-    pub rules: Option<Vec<RuleInput>>,
 }
 
 /// `POST /api/v1/aws_auth_secrets` and its PUT/PATCH upsert body.
@@ -520,7 +518,7 @@ fn centaur_id_token_document(
         foreign_id: parse_foreign_id(request.foreign_id, existing),
         parent: ParentRow::CentaurIdToken(parent),
         sources: Vec::new(),
-        rules: parse_rules(request.rules.unwrap_or_default()),
+        rules: Vec::new(),
         private_key_error: None,
     }
 }
@@ -647,7 +645,6 @@ impl Document {
         };
         self.foreign_id_errors(kind, foreign_id_taken, &mut errors);
         match kind {
-            SecretKind::CentaurIdToken => self.centaur_id_token_errors(&mut errors),
             SecretKind::AwsAuth => self.aws_errors(&mut errors),
             SecretKind::OauthToken => self.oauth_token_errors(&mut errors),
             SecretKind::Hmac => self.hmac_errors(&mut errors),
@@ -733,37 +730,12 @@ fn centaur_id_token_audience(value: &Option<String>, _: &MoreValidation) -> gard
     let Some(raw) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return Err(garde::Error::new("can't be blank"));
     };
-    if is_reserved_centaur_id_token_audience(raw) {
-        return Err(garde::Error::new("uses a reserved internal audience"));
-    }
     if centaur_id_token_audience_host(raw).is_none() {
         return Err(garde::Error::new(
-            "must be an https URL with a DNS hostname (not an IP address)",
+            "must be a bare https://<hostname> origin (no path, port, query, IP, or reserved audience)",
         ));
     }
     Ok(())
-}
-
-fn is_reserved_centaur_id_token_audience(raw: &str) -> bool {
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "centaur-sandbox" | "centaur-codemode" | "centaur-brain"
-    )
-}
-
-fn centaur_id_token_audience_host(audience: &str) -> Option<String> {
-    let parsed = url::Url::parse(audience.trim()).ok()?;
-    if parsed.scheme() != "https" {
-        return None;
-    }
-    let url::Host::Domain(domain) = parsed.host()? else {
-        return None;
-    };
-    let host = domain.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.contains('*') {
-        return None;
-    }
-    Some(host)
 }
 
 fn oauth_audience(value: &Option<String>, context: &MoreValidation) -> garde::Result {
@@ -829,37 +801,6 @@ fn ssh_public_key(value: &Option<String>, context: &MoreValidation) -> garde::Re
 }
 
 impl Document {
-    fn centaur_id_token_errors(&self, errors: &mut Errors) {
-        let ParentRow::CentaurIdToken(parent) = &self.parent else {
-            return;
-        };
-        let Some(expected_host) = parent
-            .audience
-            .as_deref()
-            .and_then(centaur_id_token_audience_host)
-        else {
-            return;
-        };
-        if self.rules.is_empty() {
-            errors.add("rules", "must include at least one matching host rule");
-            return;
-        }
-        let all_match = self.rules.iter().all(|rule| {
-            let cidr_blank = rule.cidr.as_deref().is_none_or(|c| c.trim().is_empty());
-            let host_matches = rule.host.as_deref().is_some_and(|h| {
-                let normalized = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                !normalized.contains('*') && normalized == expected_host
-            });
-            cidr_blank && host_matches
-        });
-        if !all_match {
-            errors.add(
-                "rules",
-                format!("every rule must target the audience host ({expected_host})"),
-            );
-        }
-    }
-
     fn aws_errors(&self, errors: &mut Errors) {
         let roles: Vec<&str> = self
             .sources
@@ -1235,7 +1176,6 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
             SecretKind::CentaurIdToken => json!({
                 "foreign_id": foreign_id, "name": name, "description": description, "labels": labels,
                 "audience": format!("https://{}", value("host", phase)),
-                "rules": [{ "host": value("host", phase) }],
             }),
             SecretKind::SshKey => json!({
                 "foreign_id": foreign_id, "name": name, "description": description, "labels": labels,

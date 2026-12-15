@@ -24,7 +24,10 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use centaur_console_db::{models::Config, oid, slack_channels};
+use centaur_console_db::{
+    models::{Config, centaur_id_token_audience_host},
+    oid, slack_channels,
+};
 
 use crate::{
     ApiError,
@@ -173,19 +176,9 @@ fn is_banned_centaur_id_token_audience(audience: &str, api_hosts: &[String]) -> 
     {
         return true;
     }
-    let Ok(parsed) = url::Url::parse(trimmed) else {
+    let Some(host) = centaur_id_token_audience_host(trimmed) else {
         return true;
     };
-    if parsed.scheme() != "https" {
-        return true;
-    }
-    let Some(url::Host::Domain(domain)) = parsed.host() else {
-        return true;
-    };
-    let host = domain.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() || host.contains('*') {
-        return true;
-    }
     api_hosts.iter().any(|api_host| {
         api_host
             .trim()

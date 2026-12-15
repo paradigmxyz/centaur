@@ -267,7 +267,6 @@ pub struct CentaurIdTokenSecretInput {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
     pub audience: String,
-    pub rules: Vec<RequestRule>,
 }
 
 // ---------------------------------------------------------------------------

@@ -282,7 +282,6 @@ fn centaur_id_token_input(
         description: None,
         labels: labels.clone(),
         audience: centaur_id_token.audience.clone(),
-        rules: rules_from_hosts(&centaur_id_token.hosts),
     }
 }
 

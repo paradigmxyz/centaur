@@ -10,7 +10,7 @@ use crate::{
     credentials::load_credentials,
     models::{
         CentaurIdTokenTarget, Config, Credential, CredentialData, CredentialKind, PostgresSetting,
-        RequestRule, SecretSource,
+        RequestRule, SecretSource, centaur_id_token_audience_host,
     },
     oid::oid,
 };
@@ -132,9 +132,12 @@ pub async fn build_config(
         let CredentialData::CentaurIdToken(data) = &credential.data else {
             return Err(mismatched_data(credential));
         };
+        let Some(host) = centaur_id_token_audience_host(&data.audience) else {
+            continue;
+        };
         config.centaur_id_tokens.push(CentaurIdTokenTarget {
             audience: data.audience.clone(),
-            rules: proxy_rules_require_tls(&credential.rules),
+            rules: json!([{ "host": host, "require_tls": true }]),
         });
     }
     append_postgres(subject, &credentials, values, &mut config)?;
@@ -187,23 +190,6 @@ fn proxy_rules(rules: &[RequestRule]) -> Value {
                 insert_nonempty_string(&mut output, "cidr", rule.cidr.as_deref());
                 insert_nonempty_vec(&mut output, "methods", &rule.http_methods);
                 insert_nonempty_vec(&mut output, "paths", &rule.paths);
-                Value::Object(output)
-            })
-            .collect(),
-    )
-}
-
-fn proxy_rules_require_tls(rules: &[RequestRule]) -> Value {
-    Value::Array(
-        rules
-            .iter()
-            .map(|rule| {
-                let mut output = Map::new();
-                insert_nonempty_string(&mut output, "host", rule.host.as_deref());
-                insert_nonempty_string(&mut output, "cidr", rule.cidr.as_deref());
-                insert_nonempty_vec(&mut output, "methods", &rule.http_methods);
-                insert_nonempty_vec(&mut output, "paths", &rule.paths);
-                output.insert("require_tls".to_owned(), Value::Bool(true));
                 Value::Object(output)
             })
             .collect(),

@@ -138,11 +138,10 @@ pub struct GcpIdTokenSecret {
 
 /// A `type = "centaur_id_token"` secret: `centaur-proxy-sync` signs a
 /// short-lived Ed25519 Centaur ID token for `audience` identifying the turn's
-/// verified actor and injects it into `X-Centaur-Id-Token`.
+/// verified actor and injects it into `X-Centaur-Id-Token` on `audience`'s host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CentaurIdTokenSecret {
     pub name: String,
-    pub hosts: Vec<String>,
     pub audience: String,
 }
 
@@ -481,9 +480,7 @@ pub fn parse_secret(entry: &Value, default_hosts: &[String]) -> Result<ParsedSec
             &secret_ref,
         )?)),
         "centaur_id_token" => Ok(ParsedSecret::CentaurIdToken(parse_centaur_id_token(
-            table,
-            &name,
-            default_hosts,
+            table, &name,
         )?)),
         "pg_dsn" => Ok(ParsedSecret::PgDsn(parse_pg_dsn(
             table,
@@ -706,41 +703,24 @@ fn parse_gcp_id_token(
     })
 }
 
-fn parse_centaur_id_token(
-    table: &toml::Table,
-    name: &str,
-    default_hosts: &[String],
-) -> Result<CentaurIdTokenSecret> {
-    let hosts = match table.get("hosts") {
-        Some(value) => non_empty_str_array(Some(value)).ok_or_else(|| {
-            eyre!("centaur_id_token entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
-        })?,
-        None if !default_hosts.is_empty() => default_hosts.to_vec(),
-        None => {
-            bail!("centaur_id_token entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
-        }
-    };
-    let audience = req_str(table, "audience").wrap_err_with(|| {
-        format!("centaur_id_token entry {name:?} requires a non-empty 'audience'")
-    })?;
-    let audience_host = validate_centaur_id_token_audience(&audience)
-        .wrap_err_with(|| format!("centaur_id_token entry {name:?}"))?;
-    for host in &hosts {
-        let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        if normalized.contains('*') || normalized != audience_host {
-            bail!(
-                "centaur_id_token entry {name:?} host {host:?} must match audience host {audience_host:?}"
-            );
-        }
-    }
+fn parse_centaur_id_token(table: &toml::Table, name: &str) -> Result<CentaurIdTokenSecret> {
     if table.contains_key("header") {
         bail!(
             "centaur_id_token entry {name:?} does not support custom 'header' (always X-Centaur-Id-Token)"
         );
     }
+    if table.contains_key("hosts") {
+        bail!(
+            "centaur_id_token entry {name:?} does not accept 'hosts' (derived automatically from 'audience')"
+        );
+    }
+    let audience = req_str(table, "audience").wrap_err_with(|| {
+        format!("centaur_id_token entry {name:?} requires a non-empty 'audience'")
+    })?;
+    validate_centaur_id_token_audience(&audience)
+        .wrap_err_with(|| format!("centaur_id_token entry {name:?}"))?;
     Ok(CentaurIdTokenSecret {
         name: name.to_owned(),
-        hosts,
         audience,
     })
 }
@@ -754,10 +734,22 @@ fn validate_centaur_id_token_audience(value: &str) -> Result<String> {
         bail!("centaur_id_token 'audience' uses a reserved internal audience: {value:?}");
     }
     let parsed = reqwest::Url::parse(trimmed).wrap_err_with(|| {
-        format!("centaur_id_token 'audience' must be an https URL, got {value:?}")
+        format!(
+            "centaur_id_token 'audience' must be a bare https://<hostname> origin, got {value:?}"
+        )
     })?;
-    if parsed.scheme() != "https" {
-        bail!("centaur_id_token 'audience' must use https, got {value:?}");
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || (parsed.path() != "" && parsed.path() != "/")
+        || trimmed.ends_with('/')
+    {
+        bail!(
+            "centaur_id_token 'audience' must be a bare https://<hostname> origin (no path, port, query, or userinfo), got {value:?}"
+        );
     }
     let raw_host = parsed
         .host_str()

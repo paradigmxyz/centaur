@@ -182,9 +182,6 @@ rule_rows AS (
     FROM credentials AS c JOIN request_rules AS r ON r.gcp_id_token_secret_id = c.credential_id WHERE c.kind = 'gcp_id_token'
     UNION ALL
     SELECT c.kind, c.credential_id, r.id, r.position, to_jsonb(r)
-    FROM credentials AS c JOIN request_rules AS r ON r.centaur_id_token_secret_id = c.credential_id WHERE c.kind = 'centaur_id_token'
-    UNION ALL
-    SELECT c.kind, c.credential_id, r.id, r.position, to_jsonb(r)
     FROM credentials AS c JOIN request_rules AS r ON r.aws_auth_secret_id = c.credential_id WHERE c.kind = 'aws_auth'
     UNION ALL
     SELECT c.kind, c.credential_id, r.id, r.position, to_jsonb(r)
