@@ -834,6 +834,14 @@ impl WorkflowRuntime {
             ));
         }
         WorkflowEnablement::from_env()?.ensure_enabled(workflow_name)?;
+        let idempotency_key = match (started_by.as_deref(), request.idempotency_key) {
+            (Some(principal), Some(key)) => Some(scope_principal_idempotency_key(
+                principal,
+                workflow_name,
+                &key,
+            )),
+            (_, key) => key,
+        };
         let spawn = self
             .inner
             .client
@@ -850,7 +858,7 @@ impl WorkflowRuntime {
                 },
                 SpawnOptions {
                     max_attempts: request.max_attempts,
-                    idempotency_key: request.idempotency_key,
+                    idempotency_key,
                     ..SpawnOptions::default()
                 },
             )
@@ -4301,6 +4309,21 @@ fn non_empty_text(value: Option<&Value>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn scope_principal_idempotency_key(
+    principal: &str,
+    workflow_name: &str,
+    idempotency_key: &str,
+) -> String {
+    format!(
+        "principal:{}:{}:{}:{}:{}",
+        principal.len(),
+        principal,
+        workflow_name.len(),
+        workflow_name,
+        idempotency_key
+    )
+}
+
 fn workflow_run_from_row(row: sqlx::postgres::PgRow) -> Result<WorkflowRun, WorkflowRuntimeError> {
     let params: Value = row.try_get("params")?;
     let input = params.get("input").cloned().unwrap_or(Value::Null);
@@ -5210,6 +5233,22 @@ mod tests {
         assert_eq!(value["started_by"], json!("prn_owner"));
         let round_trip: WorkflowRun = serde_json::from_value(value).unwrap();
         assert_eq!(round_trip.started_by.as_deref(), Some("prn_owner"));
+    }
+
+    #[test]
+    fn principal_idempotency_keys_are_scoped_to_principal_and_workflow() {
+        let a = scope_principal_idempotency_key("prn_a", "wf_one", "req-1");
+        let b = scope_principal_idempotency_key("prn_b", "wf_one", "req-1");
+        let c = scope_principal_idempotency_key("prn_a", "wf_two", "req-1");
+        let delimiter_collision = scope_principal_idempotency_key("prn_a", "wf", "one:req-1");
+        assert_eq!(
+            a,
+            scope_principal_idempotency_key("prn_a", "wf_one", "req-1")
+        );
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(a, delimiter_collision);
+        assert!(a.starts_with("principal:"));
     }
 
     #[test]

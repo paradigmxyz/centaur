@@ -1615,8 +1615,8 @@ async fn get_workflow_run(
     let workflows = workflow_runtime(&state)?;
     let run = workflows.get_run(&run_id).await?;
     if !caller_may_read_workflow_run(&caller, run.started_by.as_deref()) {
-        return Err(ApiError::Forbidden(
-            "caller is not authorized for this workflow run".to_owned(),
+        return Err(ApiError::Workflow(
+            centaur_workflows::WorkflowRuntimeError::NotFound(run_id),
         ));
     }
     Ok(Json(json!({ "ok": true, "run": run })))
