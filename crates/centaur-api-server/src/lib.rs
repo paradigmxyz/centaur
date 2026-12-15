@@ -640,6 +640,7 @@ mod tests {
             (Method::GET, "/api/slack/users"),
             (Method::GET, "/api/slack/users?limit=10&cursor=next"),
             (Method::GET, "/api/slack/users/U123456789"),
+            (Method::GET, "/api/slack/users/U123456789/profile"),
             (
                 Method::GET,
                 "/api/slack/channels/C123456789/messages/1700000000.000001/permalink",
