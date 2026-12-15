@@ -103,20 +103,45 @@ impl FromRequestParts<AppState> for BearerApiKey {
     }
 }
 
+/// What a route method requires before entering its handler.
+#[derive(Clone, Copy)]
+pub(crate) enum RouteRequirement {
+    /// Require this capability in the guard layer.
+    Capability(Capability),
+    /// Authenticate any caller on `Surface::ApiRs` and let the handler enforce
+    /// capability or resource-scoped authorization.
+    AuthenticatedApiRs,
+}
+
+impl From<Capability> for RouteRequirement {
+    fn from(capability: Capability) -> Self {
+        Self::Capability(capability)
+    }
+}
+
+impl RouteRequirement {
+    const fn surface(self) -> Surface {
+        match self {
+            Self::Capability(capability) => capability.surface(),
+            Self::AuthenticatedApiRs => Surface::ApiRs,
+        }
+    }
+}
+
 /// What a route requires. Console routes use one capability for every method; a
 /// path whose methods differ (api-rs's session and workflow routes) declares
 /// them method by method.
 #[derive(Clone)]
 enum RoutePolicy {
-    Any(Capability),
-    Methods(Arc<BTreeMap<Method, Capability>>),
+    Any(RouteRequirement),
+    Methods(Arc<BTreeMap<Method, RouteRequirement>>),
 }
 
 impl RoutePolicy {
-    fn capability(&self, method: &Method) -> Option<Capability> {
+    fn requirement(&self, method: &Method) -> Option<RouteRequirement> {
         match self {
-            Self::Any(capability) => Some(*capability),
-            Self::Methods(capabilities) => capabilities.get(method).copied(),
+            Self::Any(requirement) => Some(*requirement),
+            Self::Methods(requirements) => requirements.get(method).copied(),
         }
     }
 }
@@ -149,19 +174,24 @@ impl GuardedRoutes {
         route: MethodRouter<AppState>,
         capability: Capability,
     ) -> Self {
-        self.with_policy(path, route, RoutePolicy::Any(capability))
+        self.with_policy(path, route, RoutePolicy::Any(capability.into()))
     }
 
-    /// Adds a route whose methods require different capabilities. Every method
-    /// in the method router must appear in `capabilities`; an undeclared method
-    /// is denied.
-    pub(crate) fn methods(
+    /// Adds a route whose methods require different capabilities or policies.
+    /// Every method in the method router must appear in `requirements`; an
+    /// undeclared method is denied.
+    pub(crate) fn methods<R: Into<RouteRequirement>>(
         self,
         path: &str,
         route: MethodRouter<AppState>,
-        capabilities: impl IntoIterator<Item = (Method, Capability)>,
+        requirements: impl IntoIterator<Item = (Method, R)>,
     ) -> Self {
-        let policy = RoutePolicy::Methods(Arc::new(capabilities.into_iter().collect()));
+        let policy = RoutePolicy::Methods(Arc::new(
+            requirements
+                .into_iter()
+                .map(|(method, requirement)| (method, requirement.into()))
+                .collect(),
+        ));
         self.with_policy(path, route, policy)
     }
 
@@ -202,7 +232,7 @@ impl GuardedRoutes {
     pub(crate) fn merge_guarded(mut self, other: Router<AppState>, capability: Capability) -> Self {
         let guard = RouteGuard {
             state: self.state.clone(),
-            policy: RoutePolicy::Any(capability),
+            policy: RoutePolicy::Any(capability.into()),
         };
         self.router = self
             .router
@@ -231,7 +261,7 @@ impl GuardedRoutes {
 }
 
 async fn authorize(State(guard): State<RouteGuard>, request: Request, next: Next) -> Response {
-    let Some(required) = guard.policy.capability(request.method()) else {
+    let Some(required) = guard.policy.requirement(request.method()) else {
         tracing::warn!(
             http_method = request.method().as_str(),
             http_route = matched_route(&request).as_str(),
@@ -247,11 +277,13 @@ async fn authorize(State(guard): State<RouteGuard>, request: Request, next: Next
         return authorize_bearer(guard, request, next, required, surface).await;
     }
 
-    if surface == Surface::Console
+    if let RouteRequirement::Capability(required_cap) = required
+        && surface == Surface::Console
         && let Some(config) = guard.state.console_session().cloned()
         && let Some(session) = config.session_from_headers(request.headers())
     {
-        return authorize_console_cookie(guard, request, next, required, &config, session).await;
+        return authorize_console_cookie(guard, request, next, required_cap, &config, session)
+            .await;
     }
 
     record_outcome("unknown", "unauthorized");
@@ -265,7 +297,7 @@ async fn authorize_bearer(
     guard: RouteGuard,
     mut request: Request,
     next: Next,
-    required: Capability,
+    required: RouteRequirement,
     surface: Surface,
 ) -> Response {
     let sandbox_config = guard
@@ -438,10 +470,12 @@ pub(crate) fn console_capabilities(user: &ConsoleUser) -> Vec<Capability> {
 async fn finish(
     mut request: Request,
     next: Next,
-    required: Capability,
+    required: RouteRequirement,
     caller: AuthenticatedCaller,
 ) -> Response {
-    if !caller.has_capability(required) {
+    if let RouteRequirement::Capability(required) = required
+        && !caller.has_capability(required)
+    {
         record_outcome(caller.class().as_str(), "forbidden");
         return capability_failure(&caller, required);
     }
