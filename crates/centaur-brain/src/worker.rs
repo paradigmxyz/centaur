@@ -1386,9 +1386,10 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -
 /// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
 /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
 fn google(base_url: Option<&str>) -> AntigravityHarness {
-    let mut harness = AntigravityHarness::new()
-        .direct_tools_for(|_| true)
-        .direct_subagents(true);
+    // Do not enable `direct_subagents(true)`: nanocode's `spawn_agent` schema
+    // has a required-field `$ref` cycle (`$defs.array.properties.items.anyOf.1`)
+    // that the Gemini API rejects with HTTP 400.
+    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
     if let Some(base_url) = base_url {
         let key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("GOOGLE_API_KEY"))

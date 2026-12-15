@@ -1683,20 +1683,13 @@ mod tests {
             centaur_codemode_protocol::tools::EXECUTE,
             centaur_codemode_protocol::tools::LOAD,
             centaur_codemode_protocol::tools::SEARCH,
-            "close_agent",
-            "interrupt_agent",
-            "list_agents",
-            "send_agent_message",
-            "spawn_agent",
-            "submit_result",
-            "wait_agent",
         ];
         expected.sort();
         let mut actual = tool_names;
         actual.sort();
         assert_eq!(
             actual, expected,
-            "Antigravity turn must expose Code Mode and subagent tools"
+            "Antigravity turn must expose only Code Mode tools"
         );
     }
 
