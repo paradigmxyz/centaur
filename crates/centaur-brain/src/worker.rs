@@ -106,6 +106,9 @@ pub enum Command {
         steer: bool,
         /// The turn's verified Code Mode token, kept in its own metadata.
         tool_token: Option<codemode::TurnToken>,
+        /// Optional verified Code Mode token for a named bot's own principal
+        /// on 1:1 Slack DMs, kept next to `tool_token`.
+        bot_tool_token: Option<codemode::TurnToken>,
         /// The turn's verified hands token, kept next to the Code Mode token.
         /// It carries the immutable identity a hand is bound to.
         hands_token: Option<codemode::HandsToken>,
@@ -289,6 +292,7 @@ impl Brain {
                 input_line,
                 steer,
                 tool_token,
+                bot_tool_token,
                 hands_token,
                 metadata,
                 traceparent,
@@ -301,6 +305,7 @@ impl Brain {
                         &input_line,
                         steer,
                         tool_token,
+                        bot_tool_token,
                         hands_token,
                         metadata.as_ref(),
                         traceparent.as_deref(),
@@ -374,6 +379,7 @@ impl Brain {
         input_line: &Value,
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
+        bot_tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         caller_metadata: Option<&Value>,
         traceparent: Option<&str>,
@@ -420,6 +426,7 @@ impl Brain {
                 &thread_ref.key,
                 steer,
                 tool_token,
+                bot_tool_token,
                 hands_token,
                 caller_metadata,
                 turn.model.as_deref(),
@@ -533,6 +540,7 @@ impl Brain {
         {
             parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
         }
+        let bot_credentials = blocks::is_named_bot_slack_dm(thread_key);
         let hands_on = self.hands.is_some() && as_of.is_none();
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
@@ -560,18 +568,26 @@ impl Brain {
             .then_some(self.hands.as_ref())
             .flatten()
             .map(|hands| hands.thread(thread_key, Arc::clone(&log)));
-        for tool in self
-            .code_mode
-            .tools(thread_key, &log, hands.clone(), tracer.clone())
-        {
+        for tool in self.code_mode.tools(
+            thread_key,
+            &log,
+            hands.clone(),
+            tracer.clone(),
+            bot_credentials,
+        ) {
             tools = tools.tool(tool);
         }
         if let Some(hands) = &hands {
             tools = tools.tool(hands.tool());
         }
         let tools = tools.build()?;
-        let instructions: Arc<str> =
-            prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
+        let instructions: Arc<str> = prompt::compose(
+            custom.as_deref(),
+            hands_on,
+            as_of.as_deref(),
+            bot_credentials,
+        )
+        .into();
         let mut builder = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
@@ -647,6 +663,7 @@ impl Thread {
         thread_key: &str,
         steer: bool,
         tool_token: Option<codemode::TurnToken>,
+        bot_tool_token: Option<codemode::TurnToken>,
         hands_token: Option<codemode::HandsToken>,
         caller_metadata: Option<&Value>,
         requested_model: Option<&str>,
@@ -668,6 +685,9 @@ impl Thread {
         let mut metadata = json!({"thread_key": thread_key});
         if let Some(token) = tool_token {
             metadata["tool_token"] = json!(token);
+        }
+        if let Some(token) = bot_tool_token {
+            metadata["bot_tool_token"] = json!(token);
         }
         if let Some(token) = hands_token {
             metadata["hands_token"] = json!(token);

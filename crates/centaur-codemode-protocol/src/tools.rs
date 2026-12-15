@@ -35,6 +35,20 @@ pub const INSTRUCTIONS: &str = concat!(
     "1000 calls and 8 concurrent calls."
 );
 
+/// Extra guidance included on named-bot DM threads where `centaur_execute`
+/// can run with either the user's or the bot's credentials.
+pub const CREDENTIALS_INSTRUCTIONS: &str = concat!(
+    "[Credentials]\n",
+    "In this direct message, `centaur_execute` accepts an optional `credentials` argument: ",
+    "`\"user\"` (default: the DM user's credentials with the bot's credentials as fallback) ",
+    "or `\"bot\"` (the bot's own shared credentials only). Use `credentials: \"bot\"` when ",
+    "you need the bot's shared account rather than the user's personal credentials—for ",
+    "example when both accounts target the same service (such as Google Calendar) and the ",
+    "user's personal credential shadows or lacks access compared to the bot's shared one. ",
+    "Cells run with `credentials: \"bot\"` do not attach a checked-out hand (`tools.hand`); ",
+    "use default `\"user\"` credentials for hand work."
+);
+
 /// One tool: its name, description and JSON Schema for its arguments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSpec {
@@ -58,6 +72,32 @@ impl ToolSpec {
 /// The search, load and execute tools, in that order.
 #[must_use]
 pub fn specs() -> Vec<ToolSpec> {
+    specs_for(false)
+}
+
+/// The search, load and execute tools, optionally exposing the `credentials`
+/// selector (`"user"` | `"bot"`) on `centaur_execute`.
+#[must_use]
+pub fn specs_for(credential_selector: bool) -> Vec<ToolSpec> {
+    let mut execute_properties = serde_json::Map::new();
+    execute_properties.insert(
+        "code".to_owned(),
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "description": "Async function body; `return` value is the cell result.",
+        }),
+    );
+    if credential_selector {
+        execute_properties.insert(
+            "credentials".to_owned(),
+            json!({
+                "type": "string",
+                "enum": ["user", "bot"],
+                "description": "Which credential set to use for this cell: \"user\" (default, user's credentials with bot fallback) or \"bot\" (the bot's own shared credentials).",
+            }),
+        );
+    }
     vec![
         ToolSpec {
             name: SEARCH,
@@ -115,13 +155,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "required": ["code"],
                 "additionalProperties": false,
-                "properties": {
-                    "code": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Async function body; `return` value is the cell result.",
-                    },
-                },
+                "properties": execute_properties,
             }),
         },
     ]

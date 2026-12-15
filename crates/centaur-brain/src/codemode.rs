@@ -49,6 +49,8 @@ const SERVICE: http::Service = http::Service {
 };
 
 pub const UNAVAILABLE: &str = "Code Mode is not available for this conversation.";
+pub const BOT_CREDENTIALS_UNAVAILABLE: &str =
+    "Bot credentials are not available for this conversation.";
 pub const EXPIRED: &str = "This turn's Code Mode access expired, so the tool was not run. \
      Access is renewed with the next message in this conversation.";
 pub const BUSY: &str = "Code Mode is busy; retry in a few seconds.";
@@ -124,8 +126,8 @@ impl Kind {
         }
     }
 
-    fn spec(self) -> ToolSpec {
-        tools::specs()
+    fn spec(self, credential_selector: bool) -> ToolSpec {
+        tools::specs_for(credential_selector)
             .into_iter()
             .find(|spec| spec.name == self.name())
             .expect("the protocol defines every Code Mode tool")
@@ -183,13 +185,14 @@ impl CodeMode {
         log: &Arc<dyn Turns>,
         hands: Option<Arc<crate::hands::ThreadHands>>,
         tracer: Option<Arc<crate::otel::ThreadTracer>>,
+        credential_selector: bool,
     ) -> Vec<CentaurTool> {
         Kind::ALL
             .into_iter()
             .map(|kind| CentaurTool {
                 code_mode: Arc::clone(self),
                 kind,
-                spec: kind.spec(),
+                spec: kind.spec(credential_selector),
                 thread_key: thread_key.to_owned(),
                 log: Arc::clone(log),
                 hands: hands.clone(),
@@ -215,8 +218,28 @@ impl CodeMode {
     async fn call(&self, kind: Kind, turn: &Turn, call_id: &str, args: Value) -> Rendered {
         let thread_key = turn.thread_key.as_str();
         let request_id = turn.request_id.as_str();
-        let Some(token) = &turn.token else {
-            return Rendered::error(UNAVAILABLE);
+        let credentials = if kind == Kind::Execute {
+            match parse_execute_credentials(&args) {
+                Ok(credentials) => credentials,
+                Err(error) => {
+                    return Rendered::error(format!(
+                        "Invalid arguments for {}: {error}",
+                        kind.name()
+                    ));
+                }
+            }
+        } else {
+            ExecuteCredentials::User
+        };
+        let token = match credentials {
+            ExecuteCredentials::User => match &turn.token {
+                Some(token) => token,
+                None => return Rendered::error(UNAVAILABLE),
+            },
+            ExecuteCredentials::Bot => match &turn.bot_token {
+                Some(token) => token,
+                None => return Rendered::error(BOT_CREDENTIALS_UNAVAILABLE),
+            },
         };
         if token.expires_at <= now_secs() {
             return Rendered::error(EXPIRED);
@@ -227,6 +250,7 @@ impl CodeMode {
             thread_key,
             request_id,
             tool = kind.name(),
+            credentials = credentials.as_str(),
             call_id,
             ok = !rendered.is_error,
             ms = started.elapsed().as_millis() as u64,
@@ -299,15 +323,23 @@ impl CodeMode {
                 #[derive(Deserialize)]
                 struct Args {
                     code: String,
+                    #[serde(default)]
+                    credentials: ExecuteCredentials,
                 }
-                let Args { code } = match serde_json::from_value(args) {
+                let Args { code, credentials } = match serde_json::from_value(args) {
                     Ok(args) => args,
                     Err(error) => return invalid(error),
+                };
+                // A checked-out hand is bound to the session's primary (user)
+                // principal, so bot-credential cells must not attach it.
+                let hand = match credentials {
+                    ExecuteCredentials::User => turn.hand.clone(),
+                    ExecuteCredentials::Bot => None,
                 };
                 let body = ExecRequest {
                     code,
                     cell_id: call_id.to_owned(),
-                    hand: turn.hand.clone(),
+                    hand,
                 };
                 let url = format!("{}{EXEC_PATH}", self.endpoints.executor_url);
                 match http::post_json(
@@ -415,6 +447,33 @@ impl HandsToken {
     }
 }
 
+/// Which credential token `centaur_execute` uses for a cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ExecuteCredentials {
+    #[default]
+    User,
+    Bot,
+}
+
+impl ExecuteCredentials {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Bot => "bot",
+        }
+    }
+}
+
+fn parse_execute_credentials(args: &Value) -> Result<ExecuteCredentials, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Selector {
+        #[serde(default)]
+        credentials: ExecuteCredentials,
+    }
+    serde_json::from_value::<Selector>(args.clone()).map(|selector| selector.credentials)
+}
+
 /// The turn a Code Mode tool call belongs to, with its token if it was given
 /// one.
 #[derive(Clone, Debug)]
@@ -422,6 +481,7 @@ pub struct Turn {
     pub thread_key: String,
     pub request_id: String,
     pub token: Option<TurnToken>,
+    pub bot_token: Option<TurnToken>,
     pub hand: Option<HandTarget>,
     pub traceparent: Option<String>,
 }
@@ -432,6 +492,9 @@ pub struct Running {
     pub request_id: String,
     /// The turn's Code Mode token, for the executor and proxy.
     pub token: Option<TurnToken>,
+    /// Optional alternate Code Mode token bound strictly to a named bot's
+    /// principal, for 1:1 DMs where the agent may choose `"bot"` credentials.
+    pub bot_token: Option<TurnToken>,
     /// The turn's verified hands token, for the lease API. It is a different
     /// token from `token`, so a token forwarded to the executor cannot lease a
     /// hand.
@@ -455,6 +518,8 @@ impl Turns for OneLog {
                 #[serde(default)]
                 tool_token: Option<TurnToken>,
                 #[serde(default)]
+                bot_tool_token: Option<TurnToken>,
+                #[serde(default)]
                 hands_token: Option<HandsToken>,
             }
             let pending = self.pending().await.map_err(|error| error.to_string())?;
@@ -470,6 +535,7 @@ impl Turns for OneLog {
             Ok(Some(Running {
                 request_id: record.request_id,
                 token: metadata.tool_token,
+                bot_token: metadata.bot_tool_token,
                 hands_token: metadata.hands_token,
             }))
         })
@@ -535,6 +601,7 @@ impl Tool for CentaurTool {
                 thread_key: self.thread_key.clone(),
                 request_id: running.request_id,
                 token: running.token,
+                bot_token: running.bot_token,
                 hand,
                 traceparent,
             };
@@ -630,6 +697,7 @@ pub(crate) mod tests {
                 expires_at,
                 as_of: None,
             }),
+            bot_token: None,
             hand: None,
             traceparent: None,
         }
@@ -910,6 +978,7 @@ pub(crate) mod tests {
                 expires_at: now_secs() + 60,
                 as_of: None,
             }),
+            bot_token: None,
             hands_token: None,
         })));
         let output = execute_on_nanocode(&code_mode, running, None, "return 7").await;
@@ -925,7 +994,7 @@ pub(crate) mod tests {
         hands: Option<Arc<crate::hands::ThreadHands>>,
         code: &str,
     ) -> ToolOutput {
-        let tools = code_mode.tools("thread-1", &turns, hands, None);
+        let tools = code_mode.tools("thread-1", &turns, hands, None, false);
         let input =
             ToolInput::Function(serde_json::value::to_raw_value(&json!({ "code": code })).unwrap());
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -959,6 +1028,7 @@ pub(crate) mod tests {
             Fixed(Some(Running {
                 request_id: "exe_2".into(),
                 token: None,
+                bot_token: None,
                 hands_token: None,
             })),
         ] {
@@ -1056,6 +1126,7 @@ pub(crate) mod tests {
                 expires_at: now_secs() + 600,
                 as_of: None,
             }),
+            bot_token: None,
             hands_token: Some(tests::hands_token("prn_ok", now_secs() + 600)),
         })));
         let thread = hands.thread("thread-1", Arc::clone(&turns));
@@ -1077,6 +1148,132 @@ pub(crate) mod tests {
         assert_eq!(
             seen[1].2["hand"],
             json!({"url": "http://hand.test:7070", "token": "hand-secret"})
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_selects_bot_or_user_token() {
+        let seen = Seen::default();
+        let server = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": 1, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+        let cm = code_mode(&server);
+        let mut both = turn(Some(("user-tok", now_secs() + 60)));
+        both.bot_token = Some(TurnToken {
+            token: "bot-tok".into(),
+            expires_at: now_secs() + 60,
+            as_of: None,
+        });
+        both.hand = Some(HandTarget {
+            url: "http://hand.test:7070".into(),
+            token: "hand-secret".into(),
+        });
+
+        let default_res = cm
+            .call(Kind::Execute, &both, "c1", json!({"code": "return 1"}))
+            .await;
+        assert!(!default_res.is_error);
+
+        let user_res = cm
+            .call(
+                Kind::Execute,
+                &both,
+                "c2",
+                json!({"code": "return 1", "credentials": "user"}),
+            )
+            .await;
+        assert!(!user_res.is_error);
+
+        let bot_res = cm
+            .call(
+                Kind::Execute,
+                &both,
+                "c3",
+                json!({"code": "return 1", "credentials": "bot"}),
+            )
+            .await;
+        assert!(!bot_res.is_error);
+
+        let invalid = cm
+            .call(
+                Kind::Execute,
+                &both,
+                "c4",
+                json!({"code": "return 1", "credentials": "admin"}),
+            )
+            .await;
+        assert!(invalid.is_error);
+        assert!(invalid.text.contains("Invalid arguments"));
+
+        let no_bot = turn(Some(("user-tok", now_secs() + 60)));
+        let missing_bot = cm
+            .call(
+                Kind::Execute,
+                &no_bot,
+                "c5",
+                json!({"code": "return 1", "credentials": "bot"}),
+            )
+            .await;
+        assert!(missing_bot.is_error);
+        assert_eq!(missing_bot.text, BOT_CREDENTIALS_UNAVAILABLE);
+
+        let mut expired_bot = turn(Some(("user-tok", now_secs() + 60)));
+        expired_bot.bot_token = Some(TurnToken {
+            token: "expired-bot-tok".into(),
+            expires_at: now_secs() - 10,
+            as_of: None,
+        });
+        let expired_res = cm
+            .call(
+                Kind::Execute,
+                &expired_bot,
+                "c6",
+                json!({"code": "return 1", "credentials": "bot"}),
+            )
+            .await;
+        assert!(expired_res.is_error);
+        assert_eq!(expired_res.text, EXPIRED);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].1, "Bearer user-tok");
+        assert!(seen[0].2.get("hand").is_some());
+        assert_eq!(seen[1].1, "Bearer user-tok");
+        assert!(seen[1].2.get("hand").is_some());
+        assert_eq!(seen[2].1, "Bearer bot-tok");
+        assert!(seen[2].2.get("hand").is_none());
+    }
+
+    #[tokio::test]
+    async fn execute_schema_exposes_credentials_only_when_enabled() {
+        let cm = code_mode("http://127.0.0.1:1");
+        let turns: Arc<dyn Turns> = Arc::new(Fixed(None));
+
+        let without = cm.tools("thread-1", &turns, None, None, false);
+        let exec_without = without
+            .into_iter()
+            .find(|tool| tool.kind() == Kind::Execute)
+            .unwrap();
+        assert!(
+            exec_without.spec.input_schema["properties"]
+                .get("credentials")
+                .is_none()
+        );
+
+        let with = cm.tools("thread-1", &turns, None, None, true);
+        let exec_with = with
+            .into_iter()
+            .find(|tool| tool.kind() == Kind::Execute)
+            .unwrap();
+        assert_eq!(
+            exec_with.spec.input_schema["properties"]["credentials"]["enum"],
+            json!(["user", "bot"])
         );
     }
 
