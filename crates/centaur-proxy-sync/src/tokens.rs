@@ -248,23 +248,60 @@ pub(crate) fn append_centaur_id_tokens(
     )
 }
 
+fn is_reserved_id_token_header(name: &str) -> bool {
+    name.trim().eq_ignore_ascii_case(CENTAUR_ID_TOKEN_HEADER)
+}
+
 fn targets_centaur_id_token_header(entry: &Value) -> bool {
     let inject_matches = entry
         .get("inject")
         .and_then(|v| v.get("header"))
         .and_then(Value::as_str)
-        .is_some_and(|h| h.trim().eq_ignore_ascii_case(CENTAUR_ID_TOKEN_HEADER));
+        .is_some_and(is_reserved_id_token_header);
     let replace_matches = entry
         .get("replace")
         .and_then(|v| v.get("match_headers"))
         .and_then(Value::as_array)
         .is_some_and(|headers| {
-            headers.iter().any(|h| {
-                h.as_str()
-                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(CENTAUR_ID_TOKEN_HEADER))
-            })
+            headers
+                .iter()
+                .any(|h| h.as_str().is_some_and(is_reserved_id_token_header))
         });
     inject_matches || replace_matches
+}
+
+fn strip_reserved_header_transforms(transforms: &mut Vec<Value>) {
+    transforms.retain_mut(|transform| {
+        let name = transform.get("name").and_then(Value::as_str);
+        match name {
+            Some("hmac_sign") => !transform
+                .pointer("/config/headers")
+                .and_then(Value::as_array)
+                .is_some_and(|headers| {
+                    headers.iter().any(|h| {
+                        h.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_reserved_id_token_header)
+                    })
+                }),
+            Some("oauth_token") => {
+                if let Some(tokens) = transform
+                    .pointer_mut("/config/tokens")
+                    .and_then(Value::as_array_mut)
+                {
+                    tokens.retain(|tok| {
+                        !tok.get("header")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_reserved_id_token_header)
+                    });
+                    !tokens.is_empty()
+                } else {
+                    true
+                }
+            }
+            _ => true,
+        }
+    });
 }
 
 fn append_centaur_id_tokens_with_key(
@@ -276,12 +313,13 @@ fn append_centaur_id_tokens_with_key(
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
-    // Drop any granted static secret that attempts to write the reserved
-    // X-Centaur-Id-Token header, then clear any sandbox-supplied header across
-    // all hosts before injecting freshly signed tokens.
+    // Drop any granted static secret or transform that attempts to write the
+    // reserved X-Centaur-Id-Token header, then clear any sandbox-supplied
+    // header across all hosts before injecting freshly signed tokens.
     config
         .secrets
         .retain(|entry| !targets_centaur_id_token_header(entry));
+    strip_reserved_header_transforms(&mut config.transforms);
     config.secrets.push(json!({
         "source": { "type": "control_plane", "value": "clear" },
         "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ \"\" }}" },

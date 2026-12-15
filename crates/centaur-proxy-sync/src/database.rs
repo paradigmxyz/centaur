@@ -45,13 +45,23 @@ fn actor_email_expr(actor_id: &str) -> String {
              SELECT NULLIF(lower(trim(au.email)), '') \
              FROM principals ap \
              JOIN users au ON au.status = 'active' AND ( \
-                 (ap.kind = 'console_user' AND au.id = ap.console_user_id) \
+                 ( \
+                     ap.kind = 'console_user' \
+                     AND au.id = ap.console_user_id \
+                     AND EXISTS ( \
+                         SELECT 1 FROM user_identities cui \
+                         WHERE cui.user_id = au.id \
+                           AND cui.email_verified \
+                           AND NULLIF(lower(trim(cui.email)), '') = NULLIF(lower(trim(au.email)), '') \
+                     ) \
+                 ) \
                  OR ( \
                      ap.kind IS DISTINCT FROM 'console_user' \
                      AND EXISTS ( \
                          SELECT 1 FROM user_identities ui \
                          WHERE ui.user_id = au.id AND ui.provider = 'slack' \
                            AND ui.email_verified \
+                           AND NULLIF(lower(trim(ui.email)), '') = NULLIF(lower(trim(au.email)), '') \
                            AND ui.subject ~ '^([UW][A-Z0-9]{{8,}}|USLACK)$' \
                            AND ui.team_id ~ '^[TE][A-Z0-9]{{8,}}$' \
                            AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
