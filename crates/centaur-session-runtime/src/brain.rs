@@ -146,6 +146,9 @@ impl BrainClient {
     ///
     /// `tool_token` is the turn's Code Mode token: the brain forwards it with
     /// every Code Mode call, and without one the turn has no Code Mode tools.
+    /// `bot_tool_token` is an optional alternate Code Mode token minted for the
+    /// named bot's own principal on 1:1 Slack DMs, so the agent can explicitly
+    /// run a cell with bot credentials instead of the user's.
     /// `hands_token` is the separate credential for hand leases; it is never
     /// accepted by the Code Mode executor or tenancy proxy. `system_prompt` is
     /// the deployment's custom system prompt, if any. The thread's first turn
@@ -158,6 +161,7 @@ impl BrainClient {
         input_line: Value,
         steer: bool,
         tool_token: Option<&str>,
+        bot_tool_token: Option<&str>,
         hands_token: Option<&str>,
         system_prompt: Option<&str>,
         metadata: Option<&Value>,
@@ -175,6 +179,7 @@ impl BrainClient {
                 input_line,
                 steer,
                 tool_token,
+                bot_tool_token,
                 hands_token,
                 system_prompt,
                 metadata,
@@ -307,6 +312,10 @@ struct SubmitTurn<'a> {
     /// principal; absent when the turn gets no Code Mode tools.
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_token: Option<&'a str>,
+    /// Optional alternate Code Mode token minted for a named bot's own
+    /// principal on 1:1 Slack DMs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot_tool_token: Option<&'a str>,
     /// The turn's hands token, with the same grant as `tool_token` but the
     /// `centaur-hands` audience. Absent when hands are disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -652,6 +661,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -675,6 +685,7 @@ mod tests {
                 line,
                 false,
                 Some("token"),
+                Some("bot-token"),
                 None,
                 Some("Answer in French."),
                 None,
@@ -691,7 +702,9 @@ mod tests {
         assert_eq!(turns[0].body["steer"], false);
         // No token is sent as no field, not as null.
         assert!(turns[0].body.get("tool_token").is_none());
+        assert!(turns[0].body.get("bot_tool_token").is_none());
         assert_eq!(turns[1].body["tool_token"], "token");
+        assert_eq!(turns[1].body["bot_tool_token"], "bot-token");
         // No system prompt is no field.
         assert!(turns[0].body.get("system_prompt").is_none());
         assert_eq!(turns[1].body["system_prompt"], "Answer in French.");
@@ -714,6 +727,7 @@ mod tests {
                 "exe_abc",
                 json!({"type": "user"}),
                 false,
+                None,
                 None,
                 None,
                 None,
