@@ -601,6 +601,13 @@ parent_rows! {
         header: Option<String>,
         labels: Value,
     },
+    ActorJwt => ActorJwtParent {
+        name: Option<String>,
+        description: Option<String>,
+        audience: Option<String>,
+        header: Option<String>,
+        labels: Value,
+    },
     AwsAuth => AwsAuthParent {
         name: Option<String>,
         description: Option<String>,
@@ -684,6 +691,13 @@ impl ParentRow {
                 scopes: scopes.clone(),
             }),
             SecretFields::GcpIdToken { audience, header } => Self::GcpIdToken(GcpIdTokenParent {
+                name,
+                description,
+                audience: Some(audience.clone()),
+                header: header.clone(),
+                labels,
+            }),
+            SecretFields::ActorJwt { audience, header } => Self::ActorJwt(ActorJwtParent {
                 name,
                 description,
                 audience: Some(audience.clone()),

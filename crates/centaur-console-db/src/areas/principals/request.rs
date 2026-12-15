@@ -163,6 +163,7 @@ pub struct GrantWrite {
     pub gcp_auth_secret_id: Option<String>,
     #[serde(default)]
     pub gcp_id_token_secret_id: Option<String>,
+    pub actor_jwt_secret_id: Option<String>,
     #[serde(default)]
     pub aws_auth_secret_id: Option<String>,
     #[serde(default)]
@@ -199,6 +200,7 @@ impl GrantWrite {
             SecretKind::Static => &self.static_secret_id,
             SecretKind::GcpAuth => &self.gcp_auth_secret_id,
             SecretKind::GcpIdToken => &self.gcp_id_token_secret_id,
+            SecretKind::ActorJwt => &self.actor_jwt_secret_id,
             SecretKind::AwsAuth => &self.aws_auth_secret_id,
             SecretKind::OauthToken => &self.oauth_token_secret_id,
             SecretKind::PgDsn => &self.pg_dsn_secret_id,

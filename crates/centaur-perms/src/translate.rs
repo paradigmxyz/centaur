@@ -10,18 +10,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use centaur_iron_control::{
-    AwsAuthSecretInput, GcpAuthSecretInput, GcpIdTokenSecretInput, HmacSecretHeader,
-    HmacSecretInput, InjectConfig, OAuthTokenSecretInput, PgDsnSecretInput, PgDsnSettingInput,
-    PgDsnSettingValueFromInput, ReplaceConfig, RequestRule, SecretInput, SecretSource,
-    StaticSecretInput, gcp_auth_scopes_or_default, managed_labels, slugify,
+    ActorJwtSecretInput, AwsAuthSecretInput, GcpAuthSecretInput, GcpIdTokenSecretInput,
+    HmacSecretHeader, HmacSecretInput, InjectConfig, OAuthTokenSecretInput, PgDsnSecretInput,
+    PgDsnSettingInput, PgDsnSettingValueFromInput, ReplaceConfig, RequestRule, SecretInput,
+    SecretSource, StaticSecretInput, gcp_auth_scopes_or_default, managed_labels, slugify,
     source_from_placeholder, unique_foreign_id,
 };
 use centaur_iron_proxy::SourcePolicy;
 use centaur_iron_proxy::{PgDsnSetting, PgDsnSettingValueFrom};
 
 use crate::tools::{
-    AwsAuthSecret, BrokerTokenSecret, FieldSource, GcpAuthSecret, GcpIdTokenSecret, HmacSignSecret,
-    HttpSecret, OAuthTokenSecret, ParsedSecret, PgDsnSecret, SecretMode,
+    ActorJwtSecret, AwsAuthSecret, BrokerTokenSecret, FieldSource, GcpAuthSecret, GcpIdTokenSecret,
+    HmacSignSecret, HttpSecret, OAuthTokenSecret, ParsedSecret, PgDsnSecret, SecretMode,
 };
 
 /// The result of translating a tool's secrets: the iron-control inputs to upsert.
@@ -102,6 +102,14 @@ fn translate_with_labels(
                     role_foreign_id,
                     gcp,
                     policy,
+                    labels,
+                    &mut used,
+                )));
+            }
+            ParsedSecret::ActorJwt(actor_jwt) => {
+                out.inputs.push(SecretInput::ActorJwt(actor_jwt_input(
+                    role_foreign_id,
+                    actor_jwt,
                     labels,
                     &mut used,
                 )));
@@ -253,6 +261,28 @@ fn gcp_id_token_input(
         header: gcp.header.clone(),
         keyfile: source_from_placeholder(policy, &gcp.secret_ref, None),
         rules: rules_from_hosts(&gcp.hosts),
+    }
+}
+
+fn actor_jwt_input(
+    role: &str,
+    actor_jwt: &ActorJwtSecret,
+    labels: &BTreeMap<String, String>,
+    used: &mut BTreeSet<String>,
+) -> ActorJwtSecretInput {
+    let mut identity = format!("{}-{}", actor_jwt.name, actor_jwt.audience);
+    if let Some(header) = &actor_jwt.header {
+        identity.push('-');
+        identity.push_str(header);
+    }
+    ActorJwtSecretInput {
+        foreign_id: unique_foreign_id(format!("{role}-actor-jwt-{}", slugify(&identity)), used),
+        name: Some(format!("Actor JWT ({role})")),
+        description: None,
+        labels: labels.clone(),
+        audience: actor_jwt.audience.clone(),
+        header: actor_jwt.header.clone(),
+        rules: rules_from_hosts(&actor_jwt.hosts),
     }
 }
 

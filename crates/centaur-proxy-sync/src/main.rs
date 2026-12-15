@@ -160,6 +160,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         jwt_secret: env::var("CENTAUR_JWT_SIGNING_SECRET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
+        actor_jwt_key: tokens::actor_jwt_signing_key(
+            env::var(centaur_codemode_protocol::TOKEN_SIGNING_KEY_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(|error| format!("invalid actor jwt signing key: {error}"))?,
         codemode_sync_token: env::var("CENTAUR_CODEMODE_SYNC_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty()),

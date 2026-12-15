@@ -103,6 +103,7 @@ fn claims(credential: &Credential) -> Vec<(Scope, String)> {
         }
         CredentialData::OauthToken(data) => vec![header_target(data.header.as_deref())],
         CredentialData::GcpIdToken(data) => vec![header_target(data.header.as_deref())],
+        CredentialData::ActorJwt(data) => vec![actor_jwt_header_target(data.header.as_deref())],
         CredentialData::Hmac(data) => data
             .headers
             .iter()
@@ -138,6 +139,14 @@ fn header_target(header: Option<&str>) -> String {
         .map(str::trim)
         .filter(|header| !header.is_empty())
         .unwrap_or("authorization");
+    format!("header:{}", header.to_lowercase())
+}
+
+fn actor_jwt_header_target(header: Option<&str>) -> String {
+    let header = header
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+        .unwrap_or("x-centaur-actor");
     format!("header:{}", header.to_lowercase())
 }
 

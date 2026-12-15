@@ -23,6 +23,7 @@ impl SecretKind {
             Self::Static => grant.static_secret_id,
             Self::GcpAuth => grant.gcp_auth_secret_id,
             Self::GcpIdToken => grant.gcp_id_token_secret_id,
+            Self::ActorJwt => grant.actor_jwt_secret_id,
             Self::AwsAuth => grant.aws_auth_secret_id,
             Self::OauthToken => grant.oauth_token_secret_id,
             Self::PgDsn => grant.pg_dsn_secret_id,
@@ -104,6 +105,8 @@ pub struct GrantPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gcp_id_token_secret_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_jwt_secret_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub aws_auth_secret_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oauth_token_secret_id: Option<String>,
@@ -133,6 +136,7 @@ pub fn grant_payload(row: &GrantRow) -> Result<GrantPayload> {
         static_secret_id: None,
         gcp_auth_secret_id: None,
         gcp_id_token_secret_id: None,
+        actor_jwt_secret_id: None,
         aws_auth_secret_id: None,
         oauth_token_secret_id: None,
         pg_dsn_secret_id: None,
@@ -146,6 +150,7 @@ pub fn grant_payload(row: &GrantRow) -> Result<GrantPayload> {
         SecretKind::Static => payload.static_secret_id = secret,
         SecretKind::GcpAuth => payload.gcp_auth_secret_id = secret,
         SecretKind::GcpIdToken => payload.gcp_id_token_secret_id = secret,
+        SecretKind::ActorJwt => payload.actor_jwt_secret_id = secret,
         SecretKind::AwsAuth => payload.aws_auth_secret_id = secret,
         SecretKind::OauthToken => payload.oauth_token_secret_id = secret,
         SecretKind::PgDsn => payload.pg_dsn_secret_id = secret,

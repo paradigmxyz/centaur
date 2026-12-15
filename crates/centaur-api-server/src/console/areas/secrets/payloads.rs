@@ -153,6 +153,15 @@ record! {
 }
 
 record! {
+    /// `.../actor_jwt_secrets`
+    ActorJwtRecord {
+        audience: String,
+        header: Option<String>,
+        rules: Vec<RulePayload>,
+    }
+}
+
+record! {
     /// `.../aws_auth_secrets`
     AwsAuthRecord {
         allowed_regions: Value,
@@ -295,6 +304,22 @@ impl From<&SecretRow> for GcpIdTokenRecord {
             audience: audience.clone(),
             header: header.clone(),
             keyfile: source(row.source()),
+            rules: rules(&row.rules),
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+impl From<&SecretRow> for ActorJwtRecord {
+    fn from(row: &SecretRow) -> Self {
+        let SecretFields::ActorJwt { audience, header } = &row.fields else {
+            unreachable!("kind selects the fields");
+        };
+        ActorJwtRecord {
+            base: RecordBase::from(row),
+            audience: audience.clone(),
+            header: header.clone(),
             rules: rules(&row.rules),
             created_at: row.created_at,
             updated_at: row.updated_at,
@@ -637,6 +662,7 @@ fn raw_segments(row: &SecretRow) -> Vec<SourceSegment> {
             .first()
             .map(|source| vec![source_segment(source, None)])
             .unwrap_or_default(),
+        SecretKind::ActorJwt => Vec::new(),
         SecretKind::AwsAuth | SecretKind::OauthToken | SecretKind::Hmac => {
             let mut sources: Vec<&SourceRow> = row.sources.iter().collect();
             sources.sort_by(|left, right| left.role.cmp(&right.role));
@@ -729,6 +755,13 @@ fn injection(row: &SecretRow) -> Option<String> {
                 .as_deref()
                 .filter(|value| !value.is_empty())
                 .unwrap_or("authorization")
+        )),
+        (SecretFields::ActorJwt { header, .. }, SecretKind::ActorJwt) => Some(format!(
+            "{}: EdDSA JWT",
+            header
+                .as_deref()
+                .filter(|value| !value.is_empty())
+                .unwrap_or("X-Centaur-Actor")
         )),
         (SecretFields::AwsAuth { .. }, SecretKind::AwsAuth) => {
             Some("Authorization: AWS4-HMAC-SHA256".to_owned())
@@ -832,6 +865,20 @@ fn configuration(row: &SecretRow) -> Vec<ConfigurationRow> {
                     .as_deref()
                     .filter(|value| !value.is_empty())
                     .unwrap_or("authorization")
+                    .to_owned(),
+            });
+        }
+        (SecretFields::ActorJwt { audience, header }, SecretKind::ActorJwt) => {
+            rows.push(ConfigurationRow {
+                label: "Audience",
+                value: audience.clone(),
+            });
+            rows.push(ConfigurationRow {
+                label: "Header",
+                value: header
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or("X-Centaur-Actor")
                     .to_owned(),
             });
         }

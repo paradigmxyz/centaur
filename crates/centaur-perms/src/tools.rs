@@ -136,6 +136,17 @@ pub struct GcpIdTokenSecret {
     pub header: Option<String>,
 }
 
+/// A `type = "actor_jwt"` secret: `centaur-proxy-sync` signs a short-lived
+/// Ed25519 actor JWT for `audience` identifying the turn's verified actor and
+/// injects it into `header` (default `X-Centaur-Actor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorJwtSecret {
+    pub name: String,
+    pub hosts: Vec<String>,
+    pub audience: String,
+    pub header: Option<String>,
+}
+
 /// A `type = "pg_dsn"` secret: a Postgres upstream the proxy fronts. `name` is
 /// the DSN env var the sandbox reads, `secret_ref` resolves the upstream
 /// connection string, and `database` is the database to connect to. pg_dsn
@@ -220,6 +231,7 @@ pub enum ParsedSecret {
     OAuthToken(OAuthTokenSecret),
     GcpAuth(GcpAuthSecret),
     GcpIdToken(GcpIdTokenSecret),
+    ActorJwt(ActorJwtSecret),
     PgDsn(PgDsnSecret),
     Hmac(HmacSignSecret),
     BrokerToken(BrokerTokenSecret),
@@ -234,6 +246,7 @@ impl ParsedSecret {
             ParsedSecret::OAuthToken(s) => &s.name,
             ParsedSecret::GcpAuth(s) => &s.name,
             ParsedSecret::GcpIdToken(s) => &s.name,
+            ParsedSecret::ActorJwt(s) => &s.name,
             ParsedSecret::PgDsn(s) => &s.name,
             ParsedSecret::Hmac(s) => &s.name,
             ParsedSecret::BrokerToken(s) => &s.name,
@@ -468,6 +481,11 @@ pub fn parse_secret(entry: &Value, default_hosts: &[String]) -> Result<ParsedSec
             &name,
             &secret_ref,
         )?)),
+        "actor_jwt" => Ok(ParsedSecret::ActorJwt(parse_actor_jwt(
+            table,
+            &name,
+            default_hosts,
+        )?)),
         "pg_dsn" => Ok(ParsedSecret::PgDsn(parse_pg_dsn(
             table,
             &name,
@@ -687,6 +705,46 @@ fn parse_gcp_id_token(
         audience,
         header,
     })
+}
+
+fn parse_actor_jwt(
+    table: &toml::Table,
+    name: &str,
+    default_hosts: &[String],
+) -> Result<ActorJwtSecret> {
+    let hosts = match table.get("hosts") {
+        Some(value) => non_empty_str_array(Some(value)).ok_or_else(|| {
+            eyre!("actor_jwt entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
+        })?,
+        None if !default_hosts.is_empty() => default_hosts.to_vec(),
+        None => {
+            bail!("actor_jwt entry {name:?} 'hosts' must be a non-empty array of non-empty strings")
+        }
+    };
+    let audience = req_str(table, "audience")
+        .wrap_err_with(|| format!("actor_jwt entry {name:?} requires a non-empty 'audience'"))?;
+    let header = opt_str(table, "header")
+        .map(validate_actor_jwt_header)
+        .transpose()
+        .wrap_err_with(|| format!("actor_jwt entry {name:?}"))?;
+    Ok(ActorJwtSecret {
+        name: name.to_owned(),
+        hosts,
+        audience,
+        header,
+    })
+}
+
+fn validate_actor_jwt_header(value: String) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("actor_jwt 'header' must be a valid HTTP header name, got {value:?}");
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_pg_dsn(table: &toml::Table, name: &str, secret_ref: &str) -> Result<PgDsnSecret> {

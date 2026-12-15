@@ -18,6 +18,8 @@
 //! iron-proxy sees stays stable inside the window instead of changing on every
 //! refresh.
 
+use std::sync::Arc;
+
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -31,6 +33,9 @@ use crate::{
 
 pub(crate) const SANDBOX_TOKEN_AUDIENCE: &str = "centaur-sandbox";
 pub(crate) const SANDBOX_TOKEN_ISSUER: &str = "centaur-console";
+pub(crate) const ACTOR_JWT_ISSUER: &str = "centaur-actor";
+const ACTOR_JWT_WINDOW: i64 = 600;
+const ACTOR_JWT_LIFETIME: i64 = 900;
 /// The `sandbox_id` and `binding` claim a Code Mode tenant token carries in
 /// place of a proxy.
 pub(crate) const CODEMODE_SANDBOX_ID: &str = "codemode";
@@ -88,10 +93,33 @@ struct SandboxToken<'a> {
     exp: i64,
 }
 
+#[derive(Serialize)]
+struct ActorJwtClaims<'a> {
+    iss: &'static str,
+    aud: &'a str,
+    sub: &'a str,
+    email: &'a str,
+    principal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester: Option<String>,
+    iat: i64,
+    exp: i64,
+}
+
+pub(crate) fn actor_jwt_signing_key(
+    pem: Option<&str>,
+) -> Result<Option<Arc<EncodingKey>>, jsonwebtoken::errors::Error> {
+    let Some(pem) = pem.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    EncodingKey::from_ed_pem(pem.as_bytes()).map(|key| Some(Arc::new(key)))
+}
+
 /// The rotation windows a synced config hash depends on.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct TokenWindows {
     pub(crate) sandbox: Option<i64>,
+    pub(crate) actor_jwt: Option<i64>,
 }
 
 pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> TokenWindows {
@@ -99,7 +127,72 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
         .principal_id
         .filter(|_| state.jwt_secret.is_some() && !state.api_hosts.is_empty())
         .map(|principal_id| window_start(&oid("prn", principal_id), now, PROXY_TOKEN_WINDOW));
-    TokenWindows { sandbox }
+    let actor_jwt = proxy
+        .principal_id
+        .filter(|_| state.actor_jwt_key.is_some() && proxy.actor_email.is_some())
+        .map(|principal_id| window_start(&oid("prn", principal_id), now, ACTOR_JWT_WINDOW));
+    TokenWindows { sandbox, actor_jwt }
+}
+
+/// Signs and appends an Ed25519 actor JWT for each granted `actor_jwt` target
+/// when both the signing key and a verified actor email are available.
+pub(crate) fn append_actor_jwts(
+    state: &AppState,
+    proxy: &ProxyRecord,
+    config: &mut Config,
+    now: i64,
+) -> Result<(), ApiError> {
+    append_actor_jwts_with_key(
+        state.actor_jwt_key.as_deref(),
+        proxy.principal_id,
+        proxy.requester_principal_id,
+        proxy.actor_email.as_deref(),
+        config,
+        now,
+    )
+}
+
+fn append_actor_jwts_with_key(
+    key: Option<&EncodingKey>,
+    principal_id: Option<i64>,
+    requester_principal_id: Option<i64>,
+    actor_email: Option<&str>,
+    config: &mut Config,
+    now: i64,
+) -> Result<(), ApiError> {
+    if config.actor_jwts.is_empty() {
+        return Ok(());
+    }
+    let (Some(key), Some(principal_id), Some(email)) = (key, principal_id, actor_email) else {
+        return Ok(());
+    };
+    let principal = oid("prn", principal_id);
+    let requester = requester_principal_id.map(|id| oid("prn", id));
+    let iat = window_start(&principal, now, ACTOR_JWT_WINDOW);
+    let exp = iat + ACTOR_JWT_LIFETIME;
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.typ = Some("JWT".to_owned());
+
+    for target in &config.actor_jwts {
+        let claims = ActorJwtClaims {
+            iss: ACTOR_JWT_ISSUER,
+            aud: &target.audience,
+            sub: email,
+            email,
+            principal: principal.clone(),
+            requester: requester.clone(),
+            iat,
+            exp,
+        };
+        let value = encode(&header, &claims, key)
+            .map_err(|_| ApiError::internal("actor JWT encoding failed"))?;
+        config.secrets.push(json!({
+            "source": { "type": "control_plane", "value": value },
+            "inject": { "header": target.header, "formatter": "{{ .Value }}" },
+            "rules": target.rules,
+        }));
+    }
+    Ok(())
 }
 
 pub(crate) async fn append_sandbox_token(
@@ -243,11 +336,15 @@ fn window_start(subject: &str, timestamp: i64, window: i64) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use centaur_codemode_protocol::token::testing;
+    use centaur_console_db::models::{ActorJwtTarget, Config};
+    use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+    use serde::Deserialize;
     use serde_json::json;
 
     use super::{
-        CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES, host_rules,
-        window_start,
+        ACTOR_JWT_ISSUER, CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES,
+        actor_jwt_signing_key, append_actor_jwts_with_key, host_rules, window_start,
     };
 
     #[test]
@@ -311,5 +408,115 @@ mod tests {
                 "{capability}"
             );
         }
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct DecodedActorClaims {
+        iss: String,
+        aud: String,
+        sub: String,
+        email: String,
+        principal: String,
+        requester: Option<String>,
+        iat: i64,
+        exp: i64,
+    }
+
+    #[test]
+    fn actor_jwt_signs_and_injects_verified_claims() {
+        let (private_pem, public_pem) = testing::pair();
+        let key = actor_jwt_signing_key(Some(&private_pem))
+            .unwrap()
+            .expect("key");
+        let mut config = Config {
+            actor_jwts: vec![ActorJwtTarget {
+                audience: "https://service.example.com".to_owned(),
+                header: "X-Centaur-Actor".to_owned(),
+                rules: json!([{ "host": "service.example.com" }]),
+            }],
+            ..Config::default()
+        };
+
+        let now = 2_000_000_000;
+        append_actor_jwts_with_key(
+            Some(&key),
+            Some(11),
+            Some(22),
+            Some("alice@example.com"),
+            &mut config,
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(config.secrets.len(), 1);
+        let secret = &config.secrets[0];
+        assert_eq!(secret["inject"]["header"], "X-Centaur-Actor");
+        assert_eq!(secret["inject"]["formatter"], "{{ .Value }}");
+        assert_eq!(secret["rules"], json!([{ "host": "service.example.com" }]));
+
+        let token = secret["source"]["value"].as_str().expect("jwt string");
+        let decoding_key = DecodingKey::from_ed_pem(public_pem.as_bytes()).unwrap();
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_issuer(&[ACTOR_JWT_ISSUER]);
+        validation.set_audience(&["https://service.example.com"]);
+        validation.validate_exp = false;
+        let decoded = decode::<DecodedActorClaims>(token, &decoding_key, &validation).unwrap();
+        assert_eq!(decoded.claims.iss, ACTOR_JWT_ISSUER);
+        assert_eq!(decoded.claims.aud, "https://service.example.com");
+        assert_eq!(decoded.claims.sub, "alice@example.com");
+        assert_eq!(decoded.claims.email, "alice@example.com");
+        assert!(decoded.claims.principal.starts_with("prn_"));
+        assert!(
+            decoded
+                .claims
+                .requester
+                .as_deref()
+                .unwrap()
+                .starts_with("prn_")
+        );
+        assert_eq!(decoded.claims.exp - decoded.claims.iat, 900);
+    }
+
+    #[test]
+    fn actor_jwt_fails_closed_without_actor_email_or_key() {
+        let (private_pem, _) = testing::pair();
+        let key = actor_jwt_signing_key(Some(&private_pem))
+            .unwrap()
+            .expect("key");
+        let target = ActorJwtTarget {
+            audience: "https://service.example.com".to_owned(),
+            header: "X-Centaur-Actor".to_owned(),
+            rules: json!([{ "host": "service.example.com" }]),
+        };
+
+        let mut no_email = Config {
+            actor_jwts: vec![target.clone()],
+            ..Config::default()
+        };
+        append_actor_jwts_with_key(
+            Some(&key),
+            Some(11),
+            None,
+            None,
+            &mut no_email,
+            2_000_000_000,
+        )
+        .unwrap();
+        assert!(no_email.secrets.is_empty());
+
+        let mut no_key = Config {
+            actor_jwts: vec![target],
+            ..Config::default()
+        };
+        append_actor_jwts_with_key(
+            None,
+            Some(11),
+            None,
+            Some("alice@example.com"),
+            &mut no_key,
+            2_000_000_000,
+        )
+        .unwrap();
+        assert!(no_key.secrets.is_empty());
     }
 }

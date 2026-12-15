@@ -9,8 +9,8 @@ use crate::{
     conflicts::suppress,
     credentials::load_credentials,
     models::{
-        Config, Credential, CredentialData, CredentialKind, PostgresSetting, RequestRule,
-        SecretSource,
+        ActorJwtTarget, Config, Credential, CredentialData, CredentialKind, PostgresSetting,
+        RequestRule, SecretSource,
     },
     oid::oid,
 };
@@ -124,6 +124,26 @@ pub async fn build_config(
         config
             .transforms
             .push(json!({ "name": "oauth_token", "config": { "tokens": oauth } }));
+    }
+    for credential in credentials
+        .iter()
+        .filter(|credential| credential.kind == CredentialKind::ActorJwt)
+    {
+        let CredentialData::ActorJwt(data) = &credential.data else {
+            return Err(mismatched_data(credential));
+        };
+        let header = data
+            .header
+            .as_deref()
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+            .unwrap_or("X-Centaur-Actor")
+            .to_owned();
+        config.actor_jwts.push(ActorJwtTarget {
+            audience: data.audience.clone(),
+            header,
+            rules: proxy_rules(&credential.rules),
+        });
     }
     append_postgres(subject, &credentials, values, &mut config)?;
     Ok(config)

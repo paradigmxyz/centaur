@@ -499,6 +499,57 @@ fn translates_gcp_auth_defaults_scopes_when_unset() {
 }
 
 #[test]
+fn translates_actor_jwt_to_input() {
+    let secrets = vec![
+        tools::parse_secret(
+            &entry(
+                r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://service.example.com", header = "X-Centaur-Actor", hosts = ["service.example.com"] }"#,
+            ),
+            &[],
+        )
+        .unwrap(),
+    ];
+    let out = translate::translate("tool-service", &secrets, &SourcePolicy::env());
+    let SecretInput::ActorJwt(input) = &out.inputs[0] else {
+        panic!("expected actor_jwt")
+    };
+    assert_eq!(
+        input.foreign_id,
+        "tool-service-actor-jwt-service-actor-jwt-https-service-example-com-x-centaur-actor"
+    );
+    assert_eq!(input.name.as_deref(), Some("Actor JWT (tool-service)"));
+    assert_eq!(input.audience, "https://service.example.com");
+    assert_eq!(input.header.as_deref(), Some("X-Centaur-Actor"));
+    assert_eq!(input.rules.len(), 1);
+    assert_eq!(input.rules[0].host.as_deref(), Some("service.example.com"));
+}
+
+#[test]
+fn actor_jwt_uses_default_hosts_and_rejects_missing_audience() {
+    let parsed = tools::parse_secret(
+        &entry(
+            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://service.example.com" }"#,
+        ),
+        &["service.example.com".to_owned()],
+    )
+    .unwrap();
+    let ParsedSecret::ActorJwt(actor_jwt) = parsed else {
+        panic!("expected actor_jwt")
+    };
+    assert_eq!(actor_jwt.hosts, vec!["service.example.com".to_owned()]);
+    assert_eq!(actor_jwt.header, None);
+
+    let err = tools::parse_secret(
+        &entry(
+            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", hosts = ["service.example.com"] }"#,
+        ),
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("audience"));
+}
+
+#[test]
 fn translates_gcp_id_token_to_input() {
     let secrets = vec![
         tools::parse_secret(

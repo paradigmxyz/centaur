@@ -3,6 +3,7 @@ use std::sync::Arc;
 use active_record_encryption::ActiveRecordEncryption;
 use centaur_codemode_protocol::token::TurnTokenVerifier;
 use chrono::{DateTime, Utc};
+use jsonwebtoken::EncodingKey;
 use metrics_exporter_prometheus::PrometheusHandle;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -15,6 +16,9 @@ pub(crate) struct AppState {
     pub(crate) pool: PgPool,
     pub(crate) encryption: Arc<ActiveRecordEncryption>,
     pub(crate) jwt_secret: Option<String>,
+    /// Ed25519 signing key (`CENTAUR_CODEMODE_TOKEN_SIGNING_KEY`) used to sign
+    /// `actor_jwt` credentials. `None` leaves `actor_jwt` injection disabled.
+    pub(crate) actor_jwt_key: Option<Arc<EncodingKey>>,
     /// Bearer token the tenancy iron-proxy presents to the principal config
     /// route. `None` leaves that route disabled.
     pub(crate) codemode_sync_token: Option<String>,
@@ -42,6 +46,9 @@ pub(crate) struct ProxyRecord {
     pub(crate) principal_cache_version: Option<i64>,
     pub(crate) principal: Option<Value>,
     pub(crate) console_user_email: Option<String>,
+    /// Verified active user email of `COALESCE(requester_principal_id, principal_id)`
+    /// for `actor_jwt` credentials. `None` when the turn has no verified human actor.
+    pub(crate) actor_email: Option<String>,
     pub(crate) console_user_id: Option<i64>,
     pub(crate) console_user_admin: bool,
     pub(crate) console_user_status: Option<String>,
@@ -94,6 +101,7 @@ mod tests {
             principal_cache_version: None,
             principal: Some(json!({ "id": 11, "kind": "slack_dm" })),
             console_user_email: Some("admin@example.com".to_owned()),
+            actor_email: Some("admin@example.com".to_owned()),
             console_user_id: Some(1),
             console_user_admin: true,
             console_user_status: Some("active".to_owned()),

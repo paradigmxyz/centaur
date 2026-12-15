@@ -6,9 +6,9 @@
 //! envelope, and list endpoints are paged to exhaustion.
 
 use centaur_iron_control::{
-    AwsAuthSecretInput, BrokerCredentialInput, BrokerCredentialRecord, DataEnvelope,
-    EffectiveConfig, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant, GrantSecret, Grantee,
-    HmacSecretInput, IdentityInput, OAuthTokenSecretInput, PgDsnSecretInput, Principal,
+    ActorJwtSecretInput, AwsAuthSecretInput, BrokerCredentialInput, BrokerCredentialRecord,
+    DataEnvelope, EffectiveConfig, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant, GrantSecret,
+    Grantee, HmacSecretInput, IdentityInput, OAuthTokenSecretInput, PgDsnSecretInput, Principal,
     PrincipalInput, Role, RoleSecretWriter, SecretRecord, StaticSecretInput,
 };
 use reqwest::{Client, Method, Response};
@@ -350,6 +350,14 @@ impl RoleSecretWriter for ConsoleApi {
         )
         .await
     }
+    async fn upsert_actor_jwt_secret(&self, input: &ActorJwtSecretInput) -> Result<SecretRecord> {
+        self.write(
+            Method::PUT,
+            &upsert_path("actor_jwt_secrets", &input.foreign_id),
+            input,
+        )
+        .await
+    }
     async fn upsert_pg_dsn_secret(&self, input: &PgDsnSecretInput) -> Result<SecretRecord> {
         self.write(
             Method::PUT,
@@ -394,6 +402,7 @@ fn grant_body(grantee: &Grantee, secret: &GrantSecret) -> Value {
         GrantSecret::Static(id) => ("static_secret_id", id),
         GrantSecret::GcpAuth(id) => ("gcp_auth_secret_id", id),
         GrantSecret::GcpIdToken(id) => ("gcp_id_token_secret_id", id),
+        GrantSecret::ActorJwt(id) => ("actor_jwt_secret_id", id),
         GrantSecret::OAuthToken(id) => ("oauth_token_secret_id", id),
         GrantSecret::PgDsn(id) => ("pg_dsn_secret_id", id),
         GrantSecret::Hmac(id) => ("hmac_secret_id", id),

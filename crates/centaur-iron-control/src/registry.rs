@@ -23,10 +23,10 @@ use serde_yaml::Value as YamlValue;
 use crate::client::IronControlClient;
 use crate::error::IronControlError;
 use crate::models::{
-    AwsAuthSecretInput, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant, GrantSecret, Grantee,
-    HmacSecretInput, IdentityInput, InjectConfig, OAuthTokenSecretInput, PgDsnSecretInput,
-    PgDsnSettingInput, PgDsnSettingValueFromInput, ReplaceConfig, RequestRule, SecretRecord,
-    SecretSource, StaticSecretInput,
+    ActorJwtSecretInput, AwsAuthSecretInput, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant,
+    GrantSecret, Grantee, HmacSecretInput, IdentityInput, InjectConfig, OAuthTokenSecretInput,
+    PgDsnSecretInput, PgDsnSettingInput, PgDsnSettingValueFromInput, ReplaceConfig, RequestRule,
+    SecretRecord, SecretSource, StaticSecretInput,
 };
 use crate::util::{managed_labels, slugify};
 
@@ -64,6 +64,7 @@ pub enum SecretInput {
     OAuthToken(OAuthTokenSecretInput),
     GcpAuth(GcpAuthSecretInput),
     GcpIdToken(GcpIdTokenSecretInput),
+    ActorJwt(ActorJwtSecretInput),
     PgDsn(PgDsnSecretInput),
     Hmac(HmacSecretInput),
     AwsAuth(AwsAuthSecretInput),
@@ -148,6 +149,10 @@ pub trait RoleSecretWriter {
         &self,
         input: &GcpIdTokenSecretInput,
     ) -> Result<SecretRecord, Self::Error>;
+    async fn upsert_actor_jwt_secret(
+        &self,
+        input: &ActorJwtSecretInput,
+    ) -> Result<SecretRecord, Self::Error>;
     async fn upsert_pg_dsn_secret(
         &self,
         input: &PgDsnSecretInput,
@@ -194,6 +199,9 @@ pub async fn grant_inputs_to_role<C: RoleSecretWriter>(
             }
             SecretInput::GcpIdToken(input) => {
                 GrantSecret::GcpIdToken(client.upsert_gcp_id_token_secret(&input).await?.id)
+            }
+            SecretInput::ActorJwt(input) => {
+                GrantSecret::ActorJwt(client.upsert_actor_jwt_secret(&input).await?.id)
             }
             SecretInput::PgDsn(input) => {
                 GrantSecret::PgDsn(client.upsert_pg_dsn_secret(&input).await?.id)

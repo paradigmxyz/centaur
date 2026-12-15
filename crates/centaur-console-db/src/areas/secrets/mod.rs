@@ -33,8 +33,8 @@ pub use document::{
 };
 pub(crate) use document::{blank, encrypt, value_to_string};
 pub use more::{
-    AwsAuthRequest, HeaderInput, HmacRequest, OauthTokenRequest, RuleInput, SourceInput,
-    SshKeyRequest,
+    ActorJwtRequest, AwsAuthRequest, HeaderInput, HmacRequest, OauthTokenRequest, RuleInput,
+    SourceInput, SshKeyRequest,
 };
 pub use write::{WriteResult, create_role_grant, delete_role_grant, delete_secret, write_secret};
 
@@ -48,6 +48,7 @@ macro_rules! secret_kinds {
             (Static, StaticSecret, "static", "Static"),
             (GcpAuth, GcpAuthSecret, "gcp_auth", "GCP Auth"),
             (GcpIdToken, GcpIdTokenSecret, "gcp_id_token", "GCP ID Token"),
+            (ActorJwt, ActorJwtSecret, "actor_jwt", "Actor JWT"),
             (AwsAuth, AwsAuthSecret, "aws_auth", "AWS Auth"),
             (OauthToken, OauthTokenSecret, "oauth_token", "OAuth Token"),
             (PgDsn, PgDsnSecret, "pg_dsn", "Postgres DSN"),
@@ -66,7 +67,7 @@ macro_rules! define_secret_kinds {
         }
 
         impl SecretKind {
-            pub const ALL: [Self; 8] = [$(Self::$variant,)*];
+            pub const ALL: [Self; 9] = [$(Self::$variant,)*];
 
             pub fn parse(slug: &str) -> Option<Self> {
                 Self::ALL.into_iter().find(|kind| kind.slug() == slug)
@@ -154,6 +155,7 @@ impl SecretKind {
             Self::Static => "static_secret_id",
             Self::GcpAuth => "gcp_auth_secret_id",
             Self::GcpIdToken => "gcp_id_token_secret_id",
+            Self::ActorJwt => "actor_jwt_secret_id",
             Self::AwsAuth => "aws_auth_secret_id",
             Self::OauthToken => "oauth_token_secret_id",
             Self::PgDsn => "pg_dsn_secret_id",
@@ -168,6 +170,7 @@ impl SecretKind {
             Self::Static => Some("static_secret_id"),
             Self::GcpAuth => Some("gcp_auth_secret_id"),
             Self::GcpIdToken => Some("gcp_id_token_secret_id"),
+            Self::ActorJwt => None,
             Self::AwsAuth => Some("aws_auth_secret_id"),
             Self::OauthToken => Some("oauth_token_secret_id"),
             Self::PgDsn => Some("pg_dsn_secret_id"),
@@ -182,6 +185,7 @@ impl SecretKind {
             Self::Static => Some("static_secret_id"),
             Self::GcpAuth => Some("gcp_auth_secret_id"),
             Self::GcpIdToken => Some("gcp_id_token_secret_id"),
+            Self::ActorJwt => Some("actor_jwt_secret_id"),
             Self::AwsAuth => Some("aws_auth_secret_id"),
             Self::OauthToken => Some("oauth_token_secret_id"),
             Self::Hmac => Some("hmac_secret_id"),
@@ -214,6 +218,7 @@ pub enum WriteDocument {
 /// The typed request of one bearer-only secret kind.
 #[derive(Clone, Debug)]
 pub enum BearerRequest {
+    ActorJwt(ActorJwtRequest),
     AwsAuth(AwsAuthRequest),
     OauthToken(OauthTokenRequest),
     Hmac(HmacRequest),
@@ -223,6 +228,7 @@ pub enum BearerRequest {
 impl BearerRequest {
     pub fn kind(&self) -> SecretKind {
         match self {
+            Self::ActorJwt(_) => SecretKind::ActorJwt,
             Self::AwsAuth(_) => SecretKind::AwsAuth,
             Self::OauthToken(_) => SecretKind::OauthToken,
             Self::Hmac(_) => SecretKind::Hmac,
@@ -234,6 +240,12 @@ impl BearerRequest {
 impl From<SecretDocumentPayload> for WriteDocument {
     fn from(payload: SecretDocumentPayload) -> Self {
         Self::Console(payload)
+    }
+}
+
+impl From<ActorJwtRequest> for WriteDocument {
+    fn from(request: ActorJwtRequest) -> Self {
+        Self::Bearer(BearerRequest::ActorJwt(request))
     }
 }
 
@@ -356,6 +368,10 @@ pub enum SecretFields {
         audience: String,
         header: Option<String>,
     },
+    ActorJwt {
+        audience: String,
+        header: Option<String>,
+    },
     AwsAuth {
         allowed_regions: Value,
         allowed_services: Value,
@@ -415,7 +431,10 @@ impl SecretRow {
             | SecretKind::GcpIdToken
             | SecretKind::PgDsn
             | SecretKind::SshKey => self.sources.first(),
-            SecretKind::AwsAuth | SecretKind::OauthToken | SecretKind::Hmac => None,
+            SecretKind::AwsAuth
+            | SecretKind::OauthToken
+            | SecretKind::Hmac
+            | SecretKind::ActorJwt => None,
         }
     }
 }
@@ -514,6 +533,10 @@ impl SecretTableRow {
                 scopes: self.scopes.clone(),
             },
             SecretKind::GcpIdToken => SecretFields::GcpIdToken {
+                audience: self.audience.clone().unwrap_or_default(),
+                header: self.header.clone(),
+            },
+            SecretKind::ActorJwt => SecretFields::ActorJwt {
                 audience: self.audience.clone().unwrap_or_default(),
                 header: self.header.clone(),
             },
