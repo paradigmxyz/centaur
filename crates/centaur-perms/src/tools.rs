@@ -723,6 +723,16 @@ fn parse_actor_jwt(
     };
     let audience = req_str(table, "audience")
         .wrap_err_with(|| format!("actor_jwt entry {name:?} requires a non-empty 'audience'"))?;
+    let audience_host = validate_actor_jwt_audience(&audience)
+        .wrap_err_with(|| format!("actor_jwt entry {name:?}"))?;
+    for host in &hosts {
+        let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if normalized.contains('*') || normalized != audience_host {
+            bail!(
+                "actor_jwt entry {name:?} host {host:?} must match audience host {audience_host:?}"
+            );
+        }
+    }
     let header = opt_str(table, "header")
         .map(validate_actor_jwt_header)
         .transpose()
@@ -735,16 +745,28 @@ fn parse_actor_jwt(
     })
 }
 
+fn validate_actor_jwt_audience(value: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(value.trim())
+        .wrap_err_with(|| format!("actor_jwt 'audience' must be an http(s) URL, got {value:?}"))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        bail!("actor_jwt 'audience' must use http or https, got {value:?}");
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty() && !h.contains('*'))
+        .ok_or_else(|| {
+            eyre!("actor_jwt 'audience' must have a concrete hostname, got {value:?}")
+        })?;
+    Ok(host)
+}
+
 fn validate_actor_jwt_header(value: String) -> Result<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty()
-        || !trimmed
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        bail!("actor_jwt 'header' must be a valid HTTP header name, got {value:?}");
+    if !trimmed.eq_ignore_ascii_case("X-Centaur-Actor") {
+        bail!("actor_jwt 'header' must be \"X-Centaur-Actor\", got {value:?}");
     }
-    Ok(trimmed.to_owned())
+    Ok("X-Centaur-Actor".to_owned())
 }
 
 fn parse_pg_dsn(table: &toml::Table, name: &str, secret_ref: &str) -> Result<PgDsnSecret> {

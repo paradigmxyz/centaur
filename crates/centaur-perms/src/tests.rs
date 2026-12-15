@@ -547,6 +547,24 @@ fn actor_jwt_uses_default_hosts_and_rejects_missing_audience() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("audience"));
+
+    let mismatch = tools::parse_secret(
+        &entry(
+            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://victim.example.com", hosts = ["attacker.example.com"] }"#,
+        ),
+        &[],
+    )
+    .unwrap_err();
+    assert!(mismatch.to_string().contains("must match audience host"));
+
+    let bad_header = tools::parse_secret(
+        &entry(
+            r#"{ type = "actor_jwt", name = "SERVICE_ACTOR_JWT", audience = "https://service.example.com", header = "Authorization", hosts = ["service.example.com"] }"#,
+        ),
+        &[],
+    )
+    .unwrap_err();
+    assert!(format!("{bad_header:#}").contains("X-Centaur-Actor"));
 }
 
 #[test]

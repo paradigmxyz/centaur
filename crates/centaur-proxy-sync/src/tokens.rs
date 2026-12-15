@@ -34,6 +34,7 @@ use crate::{
 pub(crate) const SANDBOX_TOKEN_AUDIENCE: &str = "centaur-sandbox";
 pub(crate) const SANDBOX_TOKEN_ISSUER: &str = "centaur-console";
 pub(crate) const ACTOR_JWT_ISSUER: &str = "centaur-actor";
+const ACTOR_JWT_HEADER: &str = "X-Centaur-Actor";
 const ACTOR_JWT_WINDOW: i64 = 600;
 const ACTOR_JWT_LIFETIME: i64 = 900;
 /// The `sandbox_id` and `binding` claim a Code Mode tenant token carries in
@@ -160,10 +161,23 @@ fn append_actor_jwts_with_key(
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
+    let Some(key) = key else {
+        return Ok(());
+    };
+    // Always overwrite any sandbox-supplied actor header across all hosts
+    // before injecting freshly signed actor JWTs for granted targets. On
+    // requester-less turns or ungranted hosts this neutralizes spoofed or
+    // replayed actor headers.
+    config.secrets.push(json!({
+        "source": { "type": "control_plane", "value": "clear" },
+        "inject": { "header": ACTOR_JWT_HEADER, "formatter": "{{ \"\" }}" },
+        "rules": [{ "host": "*" }],
+    }));
+
     if config.actor_jwts.is_empty() {
         return Ok(());
     }
-    let (Some(key), Some(principal_id), Some(email)) = (key, principal_id, actor_email) else {
+    let (Some(principal_id), Some(email)) = (principal_id, actor_email) else {
         return Ok(());
     };
     let principal = oid("prn", principal_id);
@@ -188,7 +202,7 @@ fn append_actor_jwts_with_key(
             .map_err(|_| ApiError::internal("actor JWT encoding failed"))?;
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
-            "inject": { "header": target.header, "formatter": "{{ .Value }}" },
+            "inject": { "header": ACTOR_JWT_HEADER, "formatter": "{{ .Value }}" },
             "rules": target.rules,
         }));
     }
@@ -448,8 +462,13 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(config.secrets.len(), 1);
-        let secret = &config.secrets[0];
+        assert_eq!(config.secrets.len(), 2);
+        // First entry clears X-Centaur-Actor on all hosts before injection.
+        assert_eq!(config.secrets[0]["inject"]["header"], "X-Centaur-Actor");
+        assert_eq!(config.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
+        assert_eq!(config.secrets[0]["rules"], json!([{ "host": "*" }]));
+
+        let secret = &config.secrets[1];
         assert_eq!(secret["inject"]["header"], "X-Centaur-Actor");
         assert_eq!(secret["inject"]["formatter"], "{{ .Value }}");
         assert_eq!(secret["rules"], json!([{ "host": "service.example.com" }]));
@@ -502,7 +521,12 @@ mod tests {
             2_000_000_000,
         )
         .unwrap();
-        assert!(no_email.secrets.is_empty());
+        // Without a verified actor email, only the wildcard clearing entry is
+        // emitted so any sandbox-supplied X-Centaur-Actor header is wiped.
+        assert_eq!(no_email.secrets.len(), 1);
+        assert_eq!(no_email.secrets[0]["inject"]["header"], "X-Centaur-Actor");
+        assert_eq!(no_email.secrets[0]["inject"]["formatter"], "{{ \"\" }}");
+        assert_eq!(no_email.secrets[0]["rules"], json!([{ "host": "*" }]));
 
         let mut no_key = Config {
             actor_jwts: vec![target],

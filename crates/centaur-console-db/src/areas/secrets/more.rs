@@ -654,6 +654,7 @@ impl Document {
         };
         self.foreign_id_errors(kind, foreign_id_taken, &mut errors);
         match kind {
+            SecretKind::ActorJwt => self.actor_jwt_errors(&mut errors),
             SecretKind::AwsAuth => self.aws_errors(&mut errors),
             SecretKind::OauthToken => self.oauth_token_errors(&mut errors),
             SecretKind::Hmac => self.hmac_errors(&mut errors),
@@ -736,8 +737,13 @@ fn oauth_grant(value: &Option<String>, _: &MoreValidation) -> garde::Result {
 }
 
 fn actor_jwt_audience(value: &Option<String>, _: &MoreValidation) -> garde::Result {
-    if blank(value.as_deref()) {
+    let Some(raw) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return Err(garde::Error::new("can't be blank"));
+    };
+    if actor_jwt_audience_host(raw).is_none() {
+        return Err(garde::Error::new(
+            "must be an http(s) URL with a concrete hostname",
+        ));
     }
     Ok(())
 }
@@ -746,15 +752,25 @@ fn actor_jwt_header(value: &Option<String>, _: &MoreValidation) -> garde::Result
     let Some(header) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
         return Ok(());
     };
-    let valid = header
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !valid {
-        return Err(garde::Error::new(
-            "must be a valid HTTP header name (letters, digits, hyphens, underscores)",
-        ));
+    if !header.eq_ignore_ascii_case("X-Centaur-Actor") {
+        return Err(garde::Error::new("must be X-Centaur-Actor"));
     }
     Ok(())
+}
+
+fn actor_jwt_audience_host(audience: &str) -> Option<String> {
+    let parsed = url::Url::parse(audience.trim()).ok()?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || host.contains('*') {
+        return None;
+    }
+    Some(host)
 }
 
 fn oauth_audience(value: &Option<String>, context: &MoreValidation) -> garde::Result {
@@ -820,6 +836,34 @@ fn ssh_public_key(value: &Option<String>, context: &MoreValidation) -> garde::Re
 }
 
 impl Document {
+    fn actor_jwt_errors(&self, errors: &mut Errors) {
+        let ParentRow::ActorJwt(parent) = &self.parent else {
+            return;
+        };
+        let Some(expected_host) = parent.audience.as_deref().and_then(actor_jwt_audience_host)
+        else {
+            return;
+        };
+        if self.rules.is_empty() {
+            errors.add("rules", "must include at least one matching host rule");
+            return;
+        }
+        let all_match = self.rules.iter().all(|rule| {
+            let cidr_blank = rule.cidr.as_deref().is_none_or(|c| c.trim().is_empty());
+            let host_matches = rule.host.as_deref().is_some_and(|h| {
+                let normalized = h.trim().trim_end_matches('.').to_ascii_lowercase();
+                !normalized.contains('*') && normalized == expected_host
+            });
+            cidr_blank && host_matches
+        });
+        if !all_match {
+            errors.add(
+                "rules",
+                format!("every rule must target the audience host ({expected_host})"),
+            );
+        }
+    }
+
     fn aws_errors(&self, errors: &mut Errors) {
         let roles: Vec<&str> = self
             .sources
@@ -1194,8 +1238,8 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
             }),
             SecretKind::ActorJwt => json!({
                 "foreign_id": foreign_id, "name": name, "description": description, "labels": labels,
-                "audience": value("audience", phase),
-                "header": match phase { Phase::Create => "X-Centaur-Actor", Phase::Update => "X-Custom-Actor" },
+                "audience": format!("https://{}", value("host", phase)),
+                "header": "X-Centaur-Actor",
                 "rules": [{ "host": value("host", phase) }],
             }),
             SecretKind::SshKey => json!({
@@ -1368,14 +1412,8 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
                 name,
                 description,
                 labels,
-                audience: Some(value("audience", phase)),
-                header: Some(
-                    match phase {
-                        Phase::Create => "X-Centaur-Actor",
-                        Phase::Update => "X-Custom-Actor",
-                    }
-                    .to_owned(),
-                ),
+                audience: Some(format!("https://{}", value("host", phase))),
+                header: Some("X-Centaur-Actor".to_owned()),
             }),
             SecretKind::SshKey => ParentRow::SshKey(SshKeyParent {
                 name,

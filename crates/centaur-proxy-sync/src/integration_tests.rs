@@ -81,9 +81,7 @@ impl Fixture {
             pool: pool.clone(),
             encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
-            actor_jwt_key: enabled
-                .then(|| crate::tokens::actor_jwt_signing_key(Some(&private)).unwrap())
-                .flatten(),
+            actor_jwt_key: None,
             codemode_sync_token: Some(CODEMODE_SYNC_TOKEN.to_owned()),
             codemode_token_verifier: enabled
                 .then(|| TurnTokenVerifier::from_pem(public.as_bytes()).unwrap()),
