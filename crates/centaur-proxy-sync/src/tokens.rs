@@ -257,17 +257,14 @@ fn append_centaur_id_tokens_with_key(
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
-    // Always overwrite any sandbox-supplied ID token header across all hosts
-    // before any other secret injections, even when no signing key or actor
-    // email is present.
-    config.secrets.insert(
-        0,
-        json!({
-            "source": { "type": "control_plane", "value": "clear" },
-            "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ \"\" }}" },
-            "rules": [{ "host": "*" }],
-        }),
-    );
+    // Always overwrite any sandbox-supplied (or granted static) ID token header
+    // across all hosts immediately before injecting freshly signed tokens, even
+    // when no signing key or actor email is present.
+    config.secrets.push(json!({
+        "source": { "type": "control_plane", "value": "clear" },
+        "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ \"\" }}" },
+        "rules": [{ "host": "*" }],
+    }));
 
     if targets.is_empty() {
         return Ok(());

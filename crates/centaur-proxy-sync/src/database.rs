@@ -51,6 +51,7 @@ fn actor_email_expr(actor_id: &str) -> String {
                      AND EXISTS ( \
                          SELECT 1 FROM user_identities ui \
                          WHERE ui.user_id = au.id AND ui.provider = 'slack' \
+                           AND ui.email_verified \
                            AND ui.subject ~ '^([UW][A-Z0-9]{{8,}}|USLACK)$' \
                            AND ui.team_id ~ '^[TE][A-Z0-9]{{8,}}$' \
                            AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \

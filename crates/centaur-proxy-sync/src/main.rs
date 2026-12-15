@@ -165,6 +165,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokens::CENTAUR_ID_TOKEN_AUDIENCES_ENV
         )
     })?;
+    let centaur_id_token_key = tokens::centaur_id_token_signing_key(
+        env::var(tokens::CENTAUR_ID_TOKEN_SIGNING_KEY_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|error| format!("invalid centaur id token signing key: {error}"))?;
+    if !centaur_id_token_targets.is_empty() && centaur_id_token_key.is_none() {
+        return Err(format!(
+            "{} is set but {} is not configured",
+            tokens::CENTAUR_ID_TOKEN_AUDIENCES_ENV,
+            tokens::CENTAUR_ID_TOKEN_SIGNING_KEY_ENV
+        )
+        .into());
+    }
     let state = AppState {
         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
         pool,
@@ -172,12 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         jwt_secret: env::var("CENTAUR_JWT_SIGNING_SECRET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
-        centaur_id_token_key: tokens::centaur_id_token_signing_key(
-            env::var(tokens::CENTAUR_ID_TOKEN_SIGNING_KEY_ENV)
-                .ok()
-                .as_deref(),
-        )
-        .map_err(|error| format!("invalid centaur id token signing key: {error}"))?,
+        centaur_id_token_key,
         centaur_id_token_targets,
         codemode_sync_token: env::var("CENTAUR_CODEMODE_SYNC_TOKEN")
             .ok()
