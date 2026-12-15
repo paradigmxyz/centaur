@@ -73,6 +73,16 @@ export interface User {
   [field: string]: unknown;
 }
 
+/** A Slack user profile object, as `users.profile.get` returns it (including custom `fields`). */
+export interface UserProfile {
+  email?: string;
+  title?: string;
+  display_name?: string;
+  real_name?: string;
+  fields?: Record<string, { value?: string; alt?: string; label?: string }> | null;
+  [field: string]: unknown;
+}
+
 /** A Slack file object, as `files.info` and `files.completeUploadExternal` return it. */
 export interface FileInfo {
   id: string;
@@ -452,6 +462,27 @@ export async function user_details(args: { user: string }, ctx: Ctx): Promise<{ 
     ? await centaur(ctx, `/api/slack/users/${seg(args.user)}`)
     : await slackGet(ctx, "users.info", { user: args.user.trim() });
   return { user: body.user };
+}
+
+/**
+ * One user's profile by user ID (U… or W…), including custom profile `fields` (such as Manager or
+ * GitHub). `include_labels` defaults to `true` so each custom field carries its human-readable
+ * `label`.
+ */
+export async function user_profile(
+  args: { user: string; include_labels?: boolean },
+  ctx: Ctx,
+): Promise<{ profile: UserProfile }> {
+  const includeLabels = args.include_labels ?? true;
+  const body = access(ctx) === "centaur"
+    ? await centaur(ctx, `/api/slack/users/${seg(args.user)}/profile`, {
+        include_labels: includeLabels ? "true" : "false",
+      })
+    : await slackGet(ctx, "users.profile.get", {
+        user: args.user.trim(),
+        ...(includeLabels ? { include_labels: "true" } : {}),
+      });
+  return { profile: body.profile };
 }
 
 const DEFAULT_READ_FILE_MAX_BYTES = 256 * 1024;

@@ -92,6 +92,10 @@ pub(crate) fn slack_proxy_router() -> Router<AppState> {
         .route("/api/slack/users", get(get_slack_users))
         .route("/api/slack/users/{user_id}", get(get_slack_user))
         .route(
+            "/api/slack/users/{user_id}/profile",
+            get(get_slack_user_profile),
+        )
+        .route(
             "/api/slack/users/{user_id}/email",
             get(get_slack_user_email),
         )
@@ -180,6 +184,12 @@ struct SlackUsersQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct SlackUserProfileQuery {
+    #[serde(default)]
+    include_labels: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SlackFileProxyClaims {
     slack: SlackProxyClaims,
 }
@@ -253,6 +263,12 @@ struct SlackMessagesResponse {
 struct SlackUserResponse {
     ok: bool,
     user: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct SlackUserProfileResponse {
+    ok: bool,
+    profile: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -1016,6 +1032,44 @@ async fn slack_user_info(
         .map(Value::take)
         .filter(Value::is_object)
         .ok_or_else(|| ApiError::Internal("Slack users.info response missing user".to_owned()))
+}
+
+async fn get_slack_user_profile(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<SlackUserProfileQuery>,
+) -> Result<Json<SlackUserProfileResponse>, ApiError> {
+    authorize_slack_file_proxy(&headers)?;
+    validate_slack_user_id(&user_id)?;
+
+    let profile = slack_user_profile(
+        http_client(),
+        slack_proxy_config()?,
+        &user_id,
+        query.include_labels.unwrap_or(true),
+    )
+    .await?;
+    Ok(Json(SlackUserProfileResponse { ok: true, profile }))
+}
+
+async fn slack_user_profile(
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    user_id: &str,
+    include_labels: bool,
+) -> Result<Value, ApiError> {
+    let mut form = vec![("user", user_id.to_owned())];
+    if include_labels {
+        form.push(("include_labels", "true".to_owned()));
+    }
+    let mut value = slack_api_post_form(client, config, "users.profile.get", &form).await?;
+    value
+        .get_mut("profile")
+        .map(Value::take)
+        .filter(Value::is_object)
+        .ok_or_else(|| {
+            ApiError::Internal("Slack users.profile.get response missing profile".to_owned())
+        })
 }
 
 async fn get_slack_user_email(
@@ -2854,6 +2908,44 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn user_profile_reads_users_profile_get_with_labels() {
+        let app = axum::Router::new().route(
+            "/users.profile.get",
+            axum::routing::post(
+                |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                    let include_labels = form.get("include_labels").map(String::as_str);
+                    let fields = if include_labels == Some("true") {
+                        json!({"Xf01": {"value": "Lead Name", "alt": "", "label": "Manager"}})
+                    } else {
+                        json!({"Xf01": {"value": "Lead Name", "alt": ""}})
+                    };
+                    axum::Json(json!({
+                        "ok": true,
+                        "profile": {
+                            "email": "person@example.com",
+                            "fields": fields,
+                        }
+                    }))
+                },
+            ),
+        );
+        let (config, server) = spawn_slack_api(app).await;
+
+        let with_labels = slack_user_profile(http_client(), &config, "U123456789", true)
+            .await
+            .unwrap();
+        assert_eq!(with_labels["fields"]["Xf01"]["label"], "Manager");
+        assert_eq!(with_labels["fields"]["Xf01"]["value"], "Lead Name");
+
+        let without_labels = slack_user_profile(http_client(), &config, "U123456789", false)
+            .await
+            .unwrap();
+        assert!(without_labels["fields"]["Xf01"].get("label").is_none());
+
+        server.abort();
+    }
+
     async fn spawn_slack_api(
         app: axum::Router,
     ) -> (SlackFileProxyConfig, tokio::task::JoinHandle<()>) {
@@ -3199,6 +3291,17 @@ mod tests {
         ));
         assert!(matches!(
             get_slack_user(HeaderMap::new(), Path("U123456789".to_owned())).await,
+            Err(ApiError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            get_slack_user_profile(
+                HeaderMap::new(),
+                Path("U123456789".to_owned()),
+                Query(SlackUserProfileQuery {
+                    include_labels: None,
+                }),
+            )
+            .await,
             Err(ApiError::Unauthorized(_))
         ));
         let query = Query(SlackUsersQuery {
