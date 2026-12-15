@@ -1038,7 +1038,7 @@ mod tests {
                 tool_names.push(tool["name"].as_str().unwrap_or_default().to_owned());
             }
         }
-        // Exactly the Code Mode tools: no nanocode `exec`, no subagents.
+        // Code Mode + nanocode subagent tools: no nanocode `exec`.
         tool_names.sort();
         assert_eq!(
             tool_names,
@@ -1046,6 +1046,13 @@ mod tests {
                 "centaur_catalog_load",
                 "centaur_catalog_search",
                 "centaur_execute",
+                "close_agent",
+                "interrupt_agent",
+                "list_agents",
+                "send_agent_message",
+                "spawn_agent",
+                "submit_result",
+                "wait_agent",
             ],
         );
         assert!(
@@ -1459,6 +1466,7 @@ mod tests {
             })
             .unwrap_or_default();
         assert!(tools.contains(&"centaur_execute"), "{tools:?}");
+        assert!(tools.contains(&"spawn_agent"), "{tools:?}");
         assert!(
             !request["messages"]
                 .to_string()
@@ -1652,13 +1660,192 @@ mod tests {
             centaur_codemode_protocol::tools::EXECUTE,
             centaur_codemode_protocol::tools::LOAD,
             centaur_codemode_protocol::tools::SEARCH,
+            "close_agent",
+            "interrupt_agent",
+            "list_agents",
+            "send_agent_message",
+            "spawn_agent",
+            "submit_result",
+            "wait_agent",
         ];
         expected.sort();
         let mut actual = tool_names;
         actual.sort();
         assert_eq!(
             actual, expected,
-            "Antigravity turn must expose only Code Mode tools"
+            "Antigravity turn must expose Code Mode and subagent tools"
+        );
+    }
+
+    /// A root turn can spawn a subagent, finish its first pass while the
+    /// subagent runs a Code Mode cell (inheriting the root turn's token) and
+    /// calls `submit_result`, and then synthesize the final answer in a
+    /// continuation pass—producing one `turn/completed` and one
+    /// `session.execution_completed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_turn_can_spawn_a_subagent_that_runs_a_cell_and_completes() {
+        use crate::codemode::tests::{Seen, serve};
+        use axum::extract::State;
+
+        type Bodies = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+        type StatePair = (Bodies, std::sync::Arc<tokio::sync::Semaphore>);
+
+        let seen = Seen::default();
+        let executor = serve(
+            vec![(
+                "/v1/exec",
+                200,
+                json!({"ok": true, "result": {"answer": 42}, "logs": []}),
+            )],
+            &seen,
+        )
+        .await;
+
+        async fn responses(
+            State((bodies, root_paused)): State<StatePair>,
+            Json(body): Json<Value>,
+        ) -> ([(&'static str, &'static str); 1], String) {
+            bodies.lock().unwrap().push(body.clone());
+            let input_str = body["input"].to_string();
+            let is_subagent = input_str.contains("Act as a specialist subagent.");
+            let outputs: Vec<&Value> = body["input"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|item| item["type"] == "function_call_output")
+                .collect();
+
+            let usage = json!({
+                "input_tokens": 10, "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 15
+            });
+            let resp = |status: &str, output: Value| json!({"id": "resp_1", "object": "response", "model": "luna", "status": status, "output": output, "usage": usage});
+            let msg_events = |id: &str, text: &str| {
+                let part = json!({"type": "output_text", "text": text, "annotations": []});
+                let message = |status: &str, content: Value| json!({"type": "message", "id": id, "role": "assistant", "status": status, "content": content});
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": message("in_progress", json!([]))}),
+                    json!({"type": "response.output_text.delta", "item_id": id, "output_index": 0, "content_index": 0, "delta": text}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": message("completed", json!([part]))}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([message("completed", json!([part]))]))}),
+                ]
+            };
+            let call_events = |id: &str, call_id: &str, name: &str, args: Value| {
+                let call = json!({
+                    "type": "function_call", "id": id, "call_id": call_id, "status": "completed",
+                    "name": name, "arguments": args.to_string()
+                });
+                vec![
+                    json!({"type": "response.created", "response": resp("in_progress", json!([]))}),
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": call}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                    json!({"type": "response.completed", "response": resp("completed", json!([call]))}),
+                ]
+            };
+
+            let events = if is_subagent {
+                if outputs.is_empty() {
+                    // Hold the subagent until the root finishes its first pass,
+                    // exercising the async `subagent-completion:...` continuation.
+                    let _ = root_paused.acquire().await;
+                    call_events(
+                        "fc_sub_1",
+                        "call_sub_cell",
+                        "centaur_execute",
+                        json!({"code": "return 42"}),
+                    )
+                } else if outputs.len() == 1 {
+                    call_events(
+                        "fc_sub_2",
+                        "call_sub_submit",
+                        "submit_result",
+                        json!({"output": {"answer": 42}}),
+                    )
+                } else {
+                    msg_events("msg_sub_done", "Submitted result.")
+                }
+            } else if input_str.contains("Subagent 1") {
+                msg_events("msg_root_final", "Subagent answered 42.")
+            } else if outputs.is_empty() {
+                call_events(
+                    "fc_root_1",
+                    "call_root_spawn",
+                    "spawn_agent",
+                    json!({
+                        "role": "researcher",
+                        "task": "Compute 42 using centaur_execute",
+                        "output_contract": {
+                            "kind": "object",
+                            "fields": [{"name": "answer", "schema": {"kind": "integer"}, "required": true}]
+                        }
+                    }),
+                )
+            } else {
+                let gate = std::sync::Arc::clone(&root_paused);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    gate.add_permits(1);
+                });
+                msg_events("msg_root_wait", "Waiting for researcher.")
+            };
+
+            let stream = events
+                .into_iter()
+                .enumerate()
+                .map(|(sequence, mut event)| {
+                    event["sequence_number"] = json!(sequence);
+                    format!(
+                        "event: {}\ndata: {event}\n\n",
+                        event["type"].as_str().unwrap()
+                    )
+                })
+                .collect::<String>();
+            ([("content-type", "text/event-stream")], stream)
+        }
+
+        let bodies = Bodies::default();
+        let root_paused = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let router = Router::new()
+            .route("/v1/responses", post(responses))
+            .with_state((std::sync::Arc::clone(&bodies), root_paused));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let brain = brain_with(&model_url, &executor, None).await;
+        let thread = "slack:T:C:subagent";
+        let (token, _) = brain.token(thread, now());
+        let (status, body) = brain.submit(thread, "exe_sub", Some(&token)).await;
+        assert_eq!(status, 200, "{body}");
+
+        let stream = events(&brain, thread, "exe_sub").await;
+        let lines: Vec<Value> = stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+
+        let turn_completed_count = lines
+            .iter()
+            .filter(|line| line["method"] == "turn/completed")
+            .count();
+        assert_eq!(turn_completed_count, 1, "{stream}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line["result_text"] == "Subagent answered 42."),
+            "{stream}"
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "/v1/exec");
+        assert_eq!(seen[0].1, format!("Bearer {token}"));
+        assert_eq!(
+            seen[0].2,
+            json!({"code": "return 42", "cell_id": "call_sub_cell"})
         );
     }
 

@@ -299,7 +299,10 @@ impl ThreadTracer {
             return;
         }
         if let Some(telemetry) = model_telemetry {
-            self.record_model_call(request_id, telemetry, at);
+            let subagent_id = (body["source"] == "subagent")
+                .then(|| body["update"]["id"].as_u64())
+                .flatten();
+            self.record_model_call(request_id, subagent_id, telemetry, at);
             return;
         }
         if body["source"] == "agent" {
@@ -313,15 +316,6 @@ impl ThreadTracer {
                 _ => {}
             }
         }
-    }
-
-    fn parent_context(&self, request_id: &str) -> Option<Context> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let turn = active.as_ref().filter(|t| t.request_id == request_id)?;
-        Some(Context::new().with_remote_span_context(turn.span.span_context().clone()))
     }
 
     fn common_attributes(&self, request_id: &str) -> Vec<KeyValue> {
@@ -393,7 +387,13 @@ impl ThreadTracer {
         turn.span.end_with_timestamp(at);
     }
 
-    fn record_model_call(&self, request_id: &str, telemetry: &ModelTelemetry<'_>, end: SystemTime) {
+    fn record_model_call(
+        &self,
+        request_id: &str,
+        subagent_id: Option<u64>,
+        telemetry: &ModelTelemetry<'_>,
+        end: SystemTime,
+    ) {
         let (call_index, model, duration_ns) = match telemetry {
             ModelTelemetry::CallCompleted {
                 call_index,
@@ -411,8 +411,21 @@ impl ThreadTracer {
                 return;
             }
         };
-        let Some(parent) = self.parent_context(request_id) else {
-            return;
+        let (active_request_id, parent) = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(turn) = active
+                .as_ref()
+                .filter(|t| subagent_id.is_some() || t.request_id == request_id)
+            else {
+                return;
+            };
+            (
+                turn.request_id.clone(),
+                Context::new().with_remote_span_context(turn.span.span_context().clone()),
+            )
         };
         let start = duration_ns
             .and_then(|ns| end.checked_sub(Duration::from_nanos(ns)))
@@ -420,17 +433,18 @@ impl ThreadTracer {
         let model = model
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.default_model);
-        if let Some(turn) = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .filter(|t| t.request_id == request_id)
+        if subagent_id.is_none()
+            && let Some(turn) = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .filter(|t| t.request_id == request_id)
         {
             turn.span
                 .set_attribute(KeyValue::new("centaur.model", model.to_owned()));
         }
-        let mut attributes = self.common_attributes(request_id);
+        let mut attributes = self.common_attributes(&active_request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "LLM"),
             KeyValue::new("gen_ai.operation.name", "chat"),
@@ -440,6 +454,7 @@ impl ThreadTracer {
             KeyValue::new("centaur.harness", "nanocode"),
             KeyValue::new("centaur.turn_id", request_id.to_owned()),
         ]);
+        push_u64(&mut attributes, "centaur.subagent_id", subagent_id);
         push_u64(&mut attributes, "centaur.model.call_index", call_index);
 
         let span_status = match telemetry {

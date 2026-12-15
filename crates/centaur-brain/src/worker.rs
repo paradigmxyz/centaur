@@ -567,8 +567,6 @@ impl Brain {
         let tools = tools.build()?;
         let instructions: Arc<str> =
             prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
-        // With direct tools the model would also see nanocode's subagent
-        // tools; a brain turn gets exactly the Code Mode and hand tools.
         let mut builder = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
@@ -584,8 +582,7 @@ impl Brain {
             .without_cua()
             .runner_management(false)
             .thinking(session_thinking)
-            .durability(parts.store.clone())
-            .without_subagents();
+            .durability(parts.store.clone());
         if session_model.backend.as_str() == antigravity::FAMILY {
             builder = builder.model_instructions(session_model.clone(), instructions);
         }
@@ -1084,10 +1081,13 @@ pub(crate) enum ModelTelemetry<'a> {
 }
 
 pub(crate) fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
-    if body["source"] != "agent" {
+    let event = if body["source"] == "agent" {
+        &body["event"]
+    } else if body["source"] == "subagent" && body["update"]["type"] == "event" {
+        &body["update"]["event"]
+    } else {
         return None;
-    }
-    let event = &body["event"];
+    };
     let payload = &event["payload"];
     let ns_to_ms = |key: &str| payload[key].as_u64().map(|ns| ns / 1_000_000);
     let call_index = payload["call_index"]
@@ -1273,6 +1273,7 @@ fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness
         builder = builder.api_base_url(base_url.trim_end_matches('/'));
     }
     Ok(CodexHarness::new(builder.build()?)
+        .direct_subagents(true)
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 }
 
@@ -1311,6 +1312,7 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -
     // drops the brain's direct-only tools and sends the model none.
     ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key))
         .direct_tools_for(|_| true)
+        .direct_subagents(true)
         .configure(move |mut builder| {
             let mut env = ClaudeEnvironment::new().project_instructions(instructions.to_string());
             if let Some(date) = &as_of_date {
@@ -1343,7 +1345,9 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -
 /// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
 /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
 fn google(base_url: Option<&str>) -> AntigravityHarness {
-    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
+    let mut harness = AntigravityHarness::new()
+        .direct_tools_for(|_| true)
+        .direct_subagents(true);
     if let Some(base_url) = base_url {
         let key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("GOOGLE_API_KEY"))
