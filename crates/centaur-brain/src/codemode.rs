@@ -143,6 +143,9 @@ pub fn effects() -> Effects {
         .declare(tools::SEARCH, EffectClass::None)
         .declare(tools::LOAD, EffectClass::None)
         .declare(tools::EXECUTE, EffectClass::External)
+        .declare("list_agents", EffectClass::None)
+        .declare("wait_agent", EffectClass::None)
+        .declare("list_models", EffectClass::None)
 }
 
 /// Calls the executor for every thread's tools.

@@ -61,6 +61,7 @@ pub const PAGE_LIMIT: usize = 500;
 const TURN_RESTARTS: u64 = 3;
 /// The host record that commits the log up to a published event.
 const DURABLE_KEY: &str = "centaur.durable";
+const AS_OF_KEY: &str = "centaur.as_of";
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -270,6 +271,7 @@ struct Thread {
     session_id: String,
     model: ModelSelection,
     thinking: Thinking,
+    as_of: Option<String>,
     inbox: TurnInbox<OneLog>,
     wake: watch::Sender<u64>,
     driving: AtomicBool,
@@ -524,10 +526,13 @@ impl Brain {
             ),
             (Open::Existing, None) => return Ok(None),
         };
-        let as_of = match initial_as_of {
-            Some(as_of) => Some(as_of),
-            None => persisted_as_of(&parts.log).await,
-        };
+        let persisted = persisted_as_of(&parts.log).await;
+        let as_of = persisted.clone().or(initial_as_of);
+        if persisted.is_none()
+            && let Some(as_of) = &as_of
+        {
+            parts.log.effect(AS_OF_KEY, to_raw_value(as_of)?).await?;
+        }
         let hands_on = self.hands.is_some() && as_of.is_none();
         // Direct function tools. By default nanocode offers only its own code
         // mode (`exec`, calling the tools from JavaScript) and refuses direct
@@ -567,8 +572,6 @@ impl Brain {
         let tools = tools.build()?;
         let instructions: Arc<str> =
             prompt::compose(custom.as_deref(), hands_on, as_of.as_deref()).into();
-        // With direct tools the model would also see nanocode's subagent
-        // tools; a brain turn gets exactly the Code Mode and hand tools.
         let mut builder = Nanocode::builder()
             .openai(openai(
                 self.openai_base_url.as_deref(),
@@ -584,8 +587,7 @@ impl Brain {
             .without_cua()
             .runner_management(false)
             .thinking(session_thinking)
-            .durability(parts.store.clone())
-            .without_subagents();
+            .durability(parts.store.clone());
         if session_model.backend.as_str() == antigravity::FAMILY {
             builder = builder.model_instructions(session_model.clone(), instructions);
         }
@@ -626,6 +628,7 @@ impl Brain {
             session_id: session_id.to_owned(),
             model: session_model,
             thinking: session_thinking,
+            as_of,
             inbox,
             wake,
             driving: AtomicBool::new(false),
@@ -650,6 +653,13 @@ impl Thread {
         traceparent: Option<&str>,
         goal_text: &str,
     ) -> Result<SubmitOutcome, SubmitError> {
+        if let Some(pinned) = &self.as_of
+            && tool_token.as_ref().and_then(|t| t.as_of.as_deref()) != Some(pinned.as_str())
+        {
+            return Err(SubmitError::BadRequest(format!(
+                "turn as_of does not match the session's pinned cutoff ({pinned})"
+            )));
+        }
         let internal = |error: &dyn std::fmt::Display| SubmitError::Internal(error.to_string());
         let running = self.running().await.map_err(|error| internal(&error))?;
         // The turn's Code Mode token lives in its own record, and only there:
@@ -960,25 +970,24 @@ impl InboxHost for Host {
                 if let Some(telemetry) = &model_telemetry {
                     log_model_telemetry(&self.session_id, request_id, telemetry);
                 }
-                if needs_otel
-                    && let Some(tracer) = &self.tracer
-                    && let Some(request_id) = request_id
-                {
+                if needs_otel && let Some(tracer) = &self.tracer {
                     if body["type"] == "running" {
-                        let trace_meta = turn_trace_metadata(
-                            &self.log,
-                            request_id,
-                            tracer.capture_transcripts(),
-                        )
-                        .await;
-                        tracer.start_turn(
-                            request_id,
-                            expanded.created_at,
-                            trace_meta.traceparent.as_deref(),
-                            trace_meta.input.as_deref(),
-                            trace_meta.model.as_deref(),
-                            trace_meta.turn_metadata.as_ref(),
-                        );
+                        if let Some(request_id) = request_id {
+                            let trace_meta = turn_trace_metadata(
+                                &self.log,
+                                request_id,
+                                tracer.capture_transcripts(),
+                            )
+                            .await;
+                            tracer.start_turn(
+                                request_id,
+                                expanded.created_at,
+                                trace_meta.traceparent.as_deref(),
+                                trace_meta.input.as_deref(),
+                                trace_meta.model.as_deref(),
+                                trace_meta.turn_metadata.as_ref(),
+                            );
+                        }
                     } else {
                         tracer.observe_event(
                             request_id,
@@ -1084,10 +1093,13 @@ pub(crate) enum ModelTelemetry<'a> {
 }
 
 pub(crate) fn parse_model_telemetry(body: &Value) -> Option<ModelTelemetry<'_>> {
-    if body["source"] != "agent" {
+    let event = if body["source"] == "agent" {
+        &body["event"]
+    } else if body["source"] == "subagent" && body["update"]["type"] == "event" {
+        &body["update"]["event"]
+    } else {
         return None;
-    }
-    let event = &body["event"];
+    };
     let payload = &event["payload"];
     let ns_to_ms = |key: &str| payload[key].as_u64().map(|ns| ns / 1_000_000);
     let call_index = payload["call_index"]
@@ -1273,12 +1285,22 @@ fn openai(base_url: Option<&str>, instructions: Arc<str>) -> Result<CodexHarness
         builder = builder.api_base_url(base_url.trim_end_matches('/'));
     }
     Ok(CodexHarness::new(builder.build()?)
+        .direct_subagents(true)
         .configure(move |builder| Ok(builder.additional_instructions(Arc::clone(&instructions)))))
 }
 
-/// Read `as_of` from any pending turn's persisted metadata so crash-resumed
-/// sessions keep their point-in-time cutoff.
+/// Read `as_of` from the session's durable host field, falling back to any
+/// pending turn's persisted metadata for sessions created before `AS_OF_KEY`.
 async fn persisted_as_of(log: &OneLog) -> Option<String> {
+    if let Some(as_of) = log
+        .read(|fold| {
+            fold.host(AS_OF_KEY)
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        })
+        .await
+    {
+        return Some(as_of);
+    }
     #[derive(Default, serde::Deserialize)]
     struct Metadata {
         #[serde(default)]
@@ -1311,6 +1333,7 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -
     // drops the brain's direct-only tools and sends the model none.
     ClaudeHarness::new(ClaudeClient::with_api_key(format!("{base}/messages"), key))
         .direct_tools_for(|_| true)
+        .direct_subagents(true)
         .configure(move |mut builder| {
             let mut env = ClaudeEnvironment::new().project_instructions(instructions.to_string());
             if let Some(date) = &as_of_date {
@@ -1343,7 +1366,9 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -
 /// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
 /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
 fn google(base_url: Option<&str>) -> AntigravityHarness {
-    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
+    let mut harness = AntigravityHarness::new()
+        .direct_tools_for(|_| true)
+        .direct_subagents(true);
     if let Some(base_url) = base_url {
         let key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("GOOGLE_API_KEY"))

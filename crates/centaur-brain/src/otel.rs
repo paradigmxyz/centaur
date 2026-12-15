@@ -11,7 +11,7 @@
 //! `harness-server`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -118,6 +118,7 @@ pub(crate) fn needs_event(raw: &str, capture_tool_traces: bool) -> bool {
         || raw.contains("\"model.call.")
         || raw.contains("\"tool.result\"")
         || (capture_tool_traces && raw.contains("\"tool.call\""))
+        || (raw.contains("\"source\":\"subagent\"") && raw.contains("\"added\""))
 }
 
 /// Per-thread OTLP span recorder shared between `Host::publish` and Code Mode
@@ -140,6 +141,9 @@ struct ActiveTurn {
     request_id: String,
     span: SdkSpan,
     tool_args: HashMap<String, ToolArgs>,
+    /// Subagent IDs spawned during this turn, so late events from an earlier
+    /// turn are never attributed to a subsequent turn's trace.
+    subagents: HashSet<u64>,
 }
 
 struct ToolArgs {
@@ -277,6 +281,7 @@ impl ThreadTracer {
             request_id: request_id.to_owned(),
             span,
             tool_args: HashMap::new(),
+            subagents: HashSet::new(),
         });
     }
 
@@ -284,12 +289,27 @@ impl ThreadTracer {
     /// for turns that are not active are ignored.
     pub(crate) fn observe_event(
         &self,
-        request_id: &str,
+        request_id: Option<&str>,
         created_at_ms: u64,
         body: &Value,
         model_telemetry: Option<&ModelTelemetry<'_>>,
     ) {
         let at = wall_time(created_at_ms);
+        if body["source"] == "subagent" && body["update"]["type"] == "added" {
+            if let Some(id) = body.pointer("/update/agent/id").and_then(Value::as_u64) {
+                let mut active = self
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(turn) = active.as_mut() {
+                    turn.subagents.insert(id);
+                }
+            }
+            return;
+        }
+        let Some(request_id) = request_id else {
+            return;
+        };
         if body["type"] == "result" {
             let status = body["status"].as_str().unwrap_or_default();
             if status == "cancelled" && body["steered"] == true {
@@ -298,30 +318,29 @@ impl ThreadTracer {
             self.finish_turn(request_id, status, body, at);
             return;
         }
+        let subagent_id = (body["source"] == "subagent")
+            .then(|| body["update"]["id"].as_u64())
+            .flatten();
         if let Some(telemetry) = model_telemetry {
-            self.record_model_call(request_id, telemetry, at);
+            self.record_model_call(request_id, subagent_id, telemetry, at);
             return;
         }
-        if body["source"] == "agent" {
-            match body["event"]["type"].as_str() {
-                Some("tool.call") if self.capture_tool_traces => {
-                    self.record_tool_call(request_id, &body["event"]["payload"]);
-                }
-                Some("tool.result") => {
-                    self.record_tool_result(request_id, &body["event"]["payload"], at);
-                }
-                _ => {}
+        let event = if body["source"] == "agent" {
+            &body["event"]
+        } else if body["source"] == "subagent" && body["update"]["type"] == "event" {
+            &body["update"]["event"]
+        } else {
+            return;
+        };
+        match event["type"].as_str() {
+            Some("tool.call") if self.capture_tool_traces => {
+                self.record_tool_call(request_id, subagent_id, &event["payload"]);
             }
+            Some("tool.result") => {
+                self.record_tool_result(request_id, subagent_id, &event["payload"], at);
+            }
+            _ => {}
         }
-    }
-
-    fn parent_context(&self, request_id: &str) -> Option<Context> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let turn = active.as_ref().filter(|t| t.request_id == request_id)?;
-        Some(Context::new().with_remote_span_context(turn.span.span_context().clone()))
     }
 
     fn common_attributes(&self, request_id: &str) -> Vec<KeyValue> {
@@ -393,7 +412,13 @@ impl ThreadTracer {
         turn.span.end_with_timestamp(at);
     }
 
-    fn record_model_call(&self, request_id: &str, telemetry: &ModelTelemetry<'_>, end: SystemTime) {
+    fn record_model_call(
+        &self,
+        request_id: &str,
+        subagent_id: Option<u64>,
+        telemetry: &ModelTelemetry<'_>,
+        end: SystemTime,
+    ) {
         let (call_index, model, duration_ns) = match telemetry {
             ModelTelemetry::CallCompleted {
                 call_index,
@@ -411,8 +436,21 @@ impl ThreadTracer {
                 return;
             }
         };
-        let Some(parent) = self.parent_context(request_id) else {
-            return;
+        let (active_request_id, parent) = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(turn) = active.as_ref().filter(|t| match subagent_id {
+                Some(id) => t.subagents.contains(&id),
+                None => t.request_id == request_id,
+            }) else {
+                return;
+            };
+            (
+                turn.request_id.clone(),
+                Context::new().with_remote_span_context(turn.span.span_context().clone()),
+            )
         };
         let start = duration_ns
             .and_then(|ns| end.checked_sub(Duration::from_nanos(ns)))
@@ -420,17 +458,18 @@ impl ThreadTracer {
         let model = model
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.default_model);
-        if let Some(turn) = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_mut()
-            .filter(|t| t.request_id == request_id)
+        if subagent_id.is_none()
+            && let Some(turn) = self
+                .active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+                .filter(|t| t.request_id == request_id)
         {
             turn.span
                 .set_attribute(KeyValue::new("centaur.model", model.to_owned()));
         }
-        let mut attributes = self.common_attributes(request_id);
+        let mut attributes = self.common_attributes(&active_request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "LLM"),
             KeyValue::new("gen_ai.operation.name", "chat"),
@@ -440,6 +479,7 @@ impl ThreadTracer {
             KeyValue::new("centaur.harness", "nanocode"),
             KeyValue::new("centaur.turn_id", request_id.to_owned()),
         ]);
+        push_u64(&mut attributes, "centaur.subagent_id", subagent_id);
         push_u64(&mut attributes, "centaur.model.call_index", call_index);
 
         let span_status = match telemetry {
@@ -494,7 +534,7 @@ impl ThreadTracer {
         span.end_with_timestamp(end);
     }
 
-    fn record_tool_call(&self, request_id: &str, payload: &Value) {
+    fn record_tool_call(&self, request_id: &str, subagent_id: Option<u64>, payload: &Value) {
         let Some(call_id) = payload["call_id"].as_str() else {
             return;
         };
@@ -505,27 +545,39 @@ impl ThreadTracer {
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(turn) = active.as_mut().filter(|t| t.request_id == request_id) else {
+        let Some(turn) = active.as_mut().filter(|t| match subagent_id {
+            Some(id) => t.subagents.contains(&id),
+            None => t.request_id == request_id,
+        }) else {
             return;
         };
         turn.tool_args.insert(call_id.to_owned(), args);
     }
 
-    fn record_tool_result(&self, request_id: &str, payload: &Value, end: SystemTime) {
+    fn record_tool_result(
+        &self,
+        request_id: &str,
+        subagent_id: Option<u64>,
+        payload: &Value,
+        end: SystemTime,
+    ) {
         let Some(call_id) = payload["call_id"].as_str() else {
             return;
         };
-        let (parent, args) = {
+        let (active_request_id, parent, args) = {
             let mut active = self
                 .active
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(turn) = active.as_mut().filter(|t| t.request_id == request_id) else {
+            let Some(turn) = active.as_mut().filter(|t| match subagent_id {
+                Some(id) => t.subagents.contains(&id),
+                None => t.request_id == request_id,
+            }) else {
                 return;
             };
             let parent = Context::new().with_remote_span_context(turn.span.span_context().clone());
             let args = turn.tool_args.remove(call_id);
-            (parent, args)
+            (turn.request_id.clone(), parent, args)
         };
         let tool_name = payload["tool"].as_str().unwrap_or("tool");
         let kind = tool_kind(tool_name);
@@ -539,7 +591,7 @@ impl ThreadTracer {
             .and_then(|ns| end.checked_sub(Duration::from_nanos(ns)))
             .unwrap_or(end);
         let mut span_input = json!({ "kind": kind, "tool": tool_name, "call_id": call_id });
-        let mut attributes = self.common_attributes(request_id);
+        let mut attributes = self.common_attributes(&active_request_id);
         attributes.extend([
             KeyValue::new("lmnr.span.type", "TOOL"),
             KeyValue::new("tool.kind", kind),
@@ -547,6 +599,7 @@ impl ThreadTracer {
             KeyValue::new("tool.call_id", call_id.to_owned()),
             KeyValue::new("tool.status", status.to_owned()),
         ]);
+        push_u64(&mut attributes, "centaur.subagent_id", subagent_id);
         if let Some(args) = args {
             attributes.push(KeyValue::new("tool.arguments", args.raw));
             span_input["arguments"] = args.input;
@@ -741,10 +794,15 @@ mod tests {
             }
         });
         let parsed = parse_model_telemetry(&model_body);
-        tracer.observe_event("req_1", 1_700_000_002_000, &model_body, parsed.as_ref());
+        tracer.observe_event(
+            Some("req_1"),
+            1_700_000_002_000,
+            &model_body,
+            parsed.as_ref(),
+        );
 
         tracer.observe_event(
-            "req_1",
+            Some("req_1"),
             1_700_000_003_100,
             &json!({
                 "source": "agent",
@@ -763,7 +821,7 @@ mod tests {
 
         // Steered cancellation must not end the turn span.
         tracer.observe_event(
-            "req_1",
+            Some("req_1"),
             1_700_000_003_500,
             &json!({"type": "result", "status": "cancelled", "steered": true}),
             None,
@@ -771,7 +829,7 @@ mod tests {
         assert!(tracer.traceparent("req_1").is_some());
 
         tracer.observe_event(
-            "req_1",
+            Some("req_1"),
             1_700_000_005_000,
             &json!({"type": "result", "status": "completed", "ok": {"message": "all good"}}),
             None,
@@ -779,7 +837,12 @@ mod tests {
         assert!(tracer.traceparent("req_1").is_none());
 
         // Late events after result are ignored and never open a stray turn span.
-        tracer.observe_event("req_1", 1_700_000_006_000, &model_body, parsed.as_ref());
+        tracer.observe_event(
+            Some("req_1"),
+            1_700_000_006_000,
+            &model_body,
+            parsed.as_ref(),
+        );
         assert!(tracer.traceparent("req_1").is_none());
 
         let spans = exporter.get_finished_spans().expect("finished spans");
@@ -878,7 +941,7 @@ mod tests {
             None,
         );
         tracer.observe_event(
-            "req_2",
+            Some("req_2"),
             1_700_000_001_000,
             &json!({
                 "source": "agent",
@@ -907,9 +970,14 @@ mod tests {
             }
         });
         let parsed = parse_model_telemetry(&failed_body);
-        tracer.observe_event("req_2", 1_700_000_002_000, &failed_body, parsed.as_ref());
         tracer.observe_event(
-            "req_2",
+            Some("req_2"),
+            1_700_000_002_000,
+            &failed_body,
+            parsed.as_ref(),
+        );
+        tracer.observe_event(
+            Some("req_2"),
             1_700_000_003_000,
             &json!({"type": "result", "status": "failed", "error": "rate limited"}),
             None,
@@ -958,7 +1026,7 @@ mod tests {
             None,
         );
         tracer.observe_event(
-            "req_3",
+            Some("req_3"),
             1_700_000_000_500,
             &json!({
                 "source": "agent",
@@ -974,7 +1042,7 @@ mod tests {
             None,
         );
         tracer.observe_event(
-            "req_3",
+            Some("req_3"),
             1_700_000_001_500,
             &json!({
                 "source": "agent",
@@ -991,7 +1059,7 @@ mod tests {
             None,
         );
         tracer.observe_event(
-            "req_3",
+            Some("req_3"),
             1_700_000_002_000,
             &json!({"type": "result", "status": "completed", "ok": {"message": "secret answer"}}),
             None,
@@ -1060,5 +1128,120 @@ mod tests {
             r#"{"source":"agent","event":{"type":"tool.result","payload":{}}}"#,
             false,
         ));
+        assert!(needs_event(
+            r#"{"source":"subagent","update":{"type":"added","agent":{"id":1}}}"#,
+            false,
+        ));
+    }
+
+    #[test]
+    fn attributes_subagent_llm_and_tool_spans_only_to_spawning_turn() {
+        let (exporter, _provider, tracer) = test_tracer("codex", false, true);
+        tracer.start_turn("req_1", 1_700_000_000_000, None, None, None, None);
+
+        tracer.observe_event(
+            None,
+            1_700_000_000_100,
+            &json!({"source": "subagent", "update": {"type": "added", "agent": {"id": 1}}}),
+            None,
+        );
+
+        let sub_model = json!({
+            "source": "subagent",
+            "update": {
+                "type": "event",
+                "id": 1,
+                "event": {
+                    "type": "model.call.completed",
+                    "payload": {
+                        "call_index": 1,
+                        "model": "gpt-6-luna",
+                        "status": "completed",
+                        "duration_ns": 500_000_000_u64,
+                        "usage": {"input_tokens": 100, "output_tokens": 20}
+                    }
+                }
+            }
+        });
+        let parsed = parse_model_telemetry(&sub_model);
+        tracer.observe_event(
+            Some("sub_turn_1"),
+            1_700_000_001_000,
+            &sub_model,
+            parsed.as_ref(),
+        );
+
+        tracer.observe_event(
+            Some("sub_turn_1"),
+            1_700_000_001_500,
+            &json!({
+                "source": "subagent",
+                "update": {
+                    "type": "event",
+                    "id": 1,
+                    "event": {
+                        "type": "tool.result",
+                        "payload": {
+                            "call_id": "sub_call_1",
+                            "tool": "centaur_execute",
+                            "status": "completed",
+                            "duration_ns": 200_000_000_u64
+                        }
+                    }
+                }
+            }),
+            None,
+        );
+
+        tracer.observe_event(
+            Some("req_1"),
+            1_700_000_002_000,
+            &json!({"type": "result", "status": "failed", "error": "boom"}),
+            None,
+        );
+
+        // Late events from subagent 1 (spawned in req_1) must not contaminate req_2.
+        tracer.start_turn("req_2", 1_700_000_003_000, None, None, None, None);
+        tracer.observe_event(
+            Some("sub_turn_1"),
+            1_700_000_003_500,
+            &sub_model,
+            parsed.as_ref(),
+        );
+        tracer.observe_event(
+            Some("req_2"),
+            1_700_000_004_000,
+            &json!({"type": "result", "status": "completed", "ok": {"message": "ok"}}),
+            None,
+        );
+
+        let spans = exporter.get_finished_spans().expect("finished spans");
+        let llm_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "nanocode.model.call")
+            .collect();
+        assert_eq!(llm_spans.len(), 1);
+        assert_eq!(
+            attr(llm_spans[0], "centaur.execution_id").as_deref(),
+            Some("req_1")
+        );
+        assert_eq!(
+            attr(llm_spans[0], "centaur.subagent_id").as_deref(),
+            Some("1")
+        );
+
+        let tool_spans: Vec<_> = spans
+            .iter()
+            .filter(|s| s.name == "nanocode.tool.centaur_execute")
+            .collect();
+        assert_eq!(tool_spans.len(), 1);
+        assert_eq!(
+            attr(tool_spans[0], "centaur.execution_id").as_deref(),
+            Some("req_1")
+        );
+        assert_eq!(
+            attr(tool_spans[0], "centaur.subagent_id").as_deref(),
+            Some("1")
+        );
     }
 }

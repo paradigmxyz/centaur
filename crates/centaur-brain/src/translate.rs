@@ -108,19 +108,10 @@ impl Turn {
             }
             "tool.call" => out.extend(self.tool_started(payload, at_ms)),
             "tool.result" => out.extend(self.tool_completed(payload, at_ms)),
-            "run.completed" => out.extend(self.finish(Ok(None))),
-            "run.failed" => {
-                let status = payload["status"].as_str().unwrap_or_default();
-                if matches!(status, "cancelled" | "canceled") {
-                    out.extend(self.finish(Err(())));
-                } else {
-                    let error = payload["error"]
-                        .as_str()
-                        .unwrap_or("turn failed")
-                        .to_owned();
-                    out.extend(self.finish(Ok(Some(error))));
-                }
-            }
+            // Do not finish the turn on `run.completed` or `run.failed`: a
+            // durable turn with subagents can run multiple passes (the initial
+            // pass plus `subagent-completion:...` continuation passes) under
+            // the same request id before the log records its terminal `result`.
             _ => {}
         }
         out
@@ -406,7 +397,23 @@ mod tests {
         assert_eq!(completed["params"]["item"]["text"], "Hi there");
         assert_eq!(completed["params"]["item"]["phase"], "final_answer");
 
-        let end = turn.event("run.completed", &json!({"status": "completed"}), 0);
+        // `run.completed` ends a pass, not the durable turn (which may still
+        // run subagent completion passes before `complete()`).
+        assert!(
+            turn.event("run.completed", &json!({"status": "completed"}), 0)
+                .is_empty()
+        );
+        let continuation = turn.event(
+            "assistant.delta",
+            &json!({"item_id": "msg-2", "phase": "final_answer", "text": "Done."}),
+            0,
+        );
+        assert_eq!(
+            methods(&continuation),
+            ["item/started", "item/agentMessage/delta"]
+        );
+
+        let end = turn.complete();
         assert_eq!(methods(&end), ["turn/completed"]);
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "completed");
         assert!(turn.fail("late").is_empty());
@@ -421,17 +428,27 @@ mod tests {
                 .event("run.error", &json!({"message": "rate limited"}), 0)
                 .is_empty()
         );
-        let end = failed.event(
-            "run.failed",
-            &json!({"status": "failed", "error": "boom"}),
-            0,
+        assert!(
+            failed
+                .event(
+                    "run.failed",
+                    &json!({"status": "failed", "error": "boom"}),
+                    0,
+                )
+                .is_empty()
         );
+        let end = failed.fail("boom");
         let turn = &parse(&end[0])["params"]["turn"];
         assert_eq!(turn["status"], "failed");
         assert_eq!(turn["error"]["message"], "boom");
 
         let (mut cancelled, _) = Turn::start("t", "turn-2", false);
-        let end = cancelled.event("run.failed", &json!({"status": "cancelled"}), 0);
+        assert!(
+            cancelled
+                .event("run.failed", &json!({"status": "cancelled"}), 0)
+                .is_empty()
+        );
+        let end = cancelled.interrupt();
         assert_eq!(parse(&end[0])["params"]["turn"]["status"], "interrupted");
         assert!(cancelled.interrupt().is_empty());
 
