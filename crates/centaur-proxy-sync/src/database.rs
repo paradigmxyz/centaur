@@ -50,9 +50,22 @@ fn actor_email_expr(actor_id: &str) -> String {
                         ap.kind = 'console_user' \
                         OR ( \
                             ap.kind = 'slack_dm' \
+                            AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
+                            AND NULLIF(trim(ap.slack_team_id), '') IS NOT NULL \
+                            AND NULLIF(lower(trim(ap.slack_email)), '') = NULLIF(lower(trim(au.email)), '') \
                             AND EXISTS ( \
                                 SELECT 1 FROM slack_bot_channels sb \
                                 WHERE sb.team_id = ap.slack_team_id \
+                                  AND sb.active \
+                            ) \
+                            AND NOT EXISTS ( \
+                                SELECT 1 FROM user_identities conflict \
+                                WHERE conflict.user_id = au.id \
+                                  AND conflict.provider = 'slack' \
+                                  AND conflict.subject !~ '^\\s*$' \
+                                  AND conflict.team_id !~ '^\\s*$' \
+                                  AND (lower(trim(conflict.subject)), lower(trim(conflict.team_id))) \
+                                      IS DISTINCT FROM (lower(trim(ap.slack_user_id)), lower(trim(ap.slack_team_id))) \
                             ) \
                         ) \
                     ) \
