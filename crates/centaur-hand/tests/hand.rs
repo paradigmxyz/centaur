@@ -151,7 +151,7 @@ async fn exec_command_write_stdin_and_apply_patch_work() {
     let (status, out) = fixture
         .call_tool(
             "exec_command",
-            json!({"cmd": "sleep 1.0; echo polled_done", "yield_time_ms": 250}),
+            json!({"cmd": "sleep 1.0; echo polled_done", "tty": true, "yield_time_ms": 250}),
         )
         .await;
     assert_eq!(status, 200);
@@ -242,7 +242,7 @@ async fn client_disconnect_kills_only_that_calls_process() {
     let (status, bg) = fixture
         .call_tool(
             "exec_command",
-            json!({"cmd": "sleep 2.0; echo bg_survived", "yield_time_ms": 250}),
+            json!({"cmd": "sleep 2.0; echo bg_survived", "tty": true, "yield_time_ms": 250}),
         )
         .await;
     assert_eq!(status, 200);

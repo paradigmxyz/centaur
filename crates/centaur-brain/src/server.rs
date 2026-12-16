@@ -1055,6 +1055,7 @@ mod tests {
                 "centaur_execute",
                 "close_agent",
                 "interrupt_agent",
+                "list_agent_models",
                 "list_agents",
                 "send_agent_message",
                 "spawn_agent",
