@@ -67,6 +67,13 @@ fn actor_email_expr(actor_id: &str) -> String {
                                   AND (lower(trim(conflict.subject)), lower(trim(conflict.team_id))) \
                                       IS DISTINCT FROM (lower(trim(ap.slack_user_id)), lower(trim(ap.slack_team_id))) \
                             ) \
+                            AND NOT EXISTS ( \
+                                SELECT 1 FROM user_identities owner \
+                                WHERE owner.user_id <> au.id \
+                                  AND owner.provider = 'slack' \
+                                  AND lower(trim(owner.subject)) = lower(trim(ap.slack_user_id)) \
+                                  AND lower(trim(owner.team_id)) = lower(trim(ap.slack_team_id)) \
+                            ) \
                         ) \
                     ) \
                     AND au.id = ap.console_user_id \

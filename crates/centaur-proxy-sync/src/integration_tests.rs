@@ -2644,4 +2644,37 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
         .await;
     assert_eq!(status, StatusCode::OK, "{conflict_body}");
     assert!(centaur_id_token_for_host(&conflict_body, "service.example.com").is_none());
+
+    // 8. A Slack SSO identity owned by a different Console user fails closed.
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = 'slack'")
+        .bind(user_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let other_email = format!("owner-{}@example.com", f.unique);
+    let other_user_id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, admin, status, created_at, updated_at) \
+         VALUES ($1, false, 'active', now(), now()) RETURNING id",
+    )
+    .bind(&other_email)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_identities \
+            (user_id, provider, subject, team_id, email, email_verified, created_at, updated_at) \
+         VALUES ($1, 'slack', $2, $3, $4, false, now(), now())",
+    )
+    .bind(other_user_id)
+    .bind(format!("U{}", f.unique[..10].to_uppercase()))
+    .bind(&home_team)
+    .bind(&other_email)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (status, cross_owner_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{cross_owner_body}");
+    assert!(centaur_id_token_for_host(&cross_owner_body, "service.example.com").is_none());
 }
