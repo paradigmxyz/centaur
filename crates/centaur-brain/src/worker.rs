@@ -5,7 +5,7 @@
 //! executor-agnostic channels.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{
@@ -22,9 +22,9 @@ use nanocode::{
     backend::Prompt,
     claude::{ClaudeEnvironment, ClaudeTools},
     durability::{
-        FactLog, FactLogs, InitialSettings, KnownSummary, Migrated, OwnedState, OwnerId,
-        OwnerToken, SessionRecord, SessionStore, Sql, SqlDialect, SqlStatement, StateStore,
-        StateSummary, StoreError, StoreFuture, StoreRecord, StoredState,
+        FactLog, FactLogs, InitialSettings, Migrated, OwnedState, OwnerId, OwnerToken,
+        SessionRecord, SessionStore, Sql, SqlDialect, SqlStatement, StateStore, StateSummary,
+        StoreError, StoreFuture, StoreRecord, StoredState,
     },
     gates::{
         AntigravityExtract, ClaudeExtract, CodexExtract, Extract, GateConfig, GateFacts,
@@ -546,7 +546,7 @@ impl Brain {
             Open::Create { as_of, .. } => as_of.clone(),
             Open::Existing => None,
         };
-        let existing = self.storage.load_record(session_id).await?;
+        let existing = load_record(self.storage.sql.as_ref(), session_id).await?;
         if existing.is_none()
             && self
                 .storage
@@ -586,7 +586,7 @@ impl Brain {
         ));
         let (facts, store) = self
             .storage
-            .open_session_store(&session_model, Some(Arc::clone(&session_log)))?;
+            .open_session_store(&session_model, Arc::clone(&session_log))?;
         let mut durable = last_seq(&session_log).await?;
         if durable == 0
             && self.storage.has_legacy_log
@@ -690,10 +690,8 @@ impl Brain {
         if let Some(as_of) = &as_of {
             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
         }
-        if existing.is_none() {
-            self.storage.save_record(&record, false).await?;
-        } else if existing_as_of.is_none() && as_of.is_some() {
-            self.storage.save_record(&record, true).await?;
+        if existing.is_none() || (existing_as_of.is_none() && as_of.is_some()) {
+            save_record(self.storage.sql.as_ref(), &record, existing.is_some()).await?;
         }
         let (inbox, pump) = TurnInbox::open(
             (*runtime).clone(),
@@ -1539,58 +1537,70 @@ impl Storage {
     fn open_session_store(
         &self,
         model: &ModelSelection,
-        log: Option<Arc<SessionLog<dyn Sql>>>,
+        log: Arc<SessionLog<dyn Sql>>,
     ) -> Result<(Arc<GateFacts>, SessionStore), Error> {
         let facts = gate_facts(
             Arc::clone(&self.gates),
             self.effects.clone(),
             extract_for_model(model),
         );
-        let store = nanocode::session_store(SqlIndexedGateStore {
+        let store = nanocode::session_store(BrainGateStore {
             inner: GateStateStore::new(Arc::clone(&facts)),
-            sql: Arc::clone(&self.sql),
             log,
-            persisted: HashSet::new(),
         })?;
         Ok((facts, store))
     }
-
-    async fn load_record(&self, session_id: &str) -> Result<Option<SessionRecord>, Error> {
-        let Some(summary) = read_summary(self.sql.as_ref(), session_id).await? else {
-            return Ok(None);
-        };
-        Ok(Some(serde_json::from_str(&summary.value)?))
-    }
-
-    async fn save_record(&self, record: &SessionRecord, overwrite: bool) -> Result<(), Error> {
-        let summary = StateSummary {
-            value: serde_json::to_string(record)?,
-            ..StateSummary::default()
-        };
-        write_summary(self.sql.as_ref(), &record.session_id, &summary, overwrite).await?;
-        Ok(())
-    }
 }
 
-/// Wraps [`GateStateStore`] to persist session summaries in SQL.
-///
-/// `SqlGates::log` (nanocode's Postgres layout) reports `keeps_records() == false`,
-/// so `GateStateStore`'s built-in index keeps summaries only in memory. Persisting
-/// `remember_summaries` / `read_summary` in `centaur_session_summaries` lets
-/// `SessionStore` reload `SessionRecord` after a restart.
-struct SqlIndexedGateStore {
+/// Thin [`StateStore`] wrapper over [`GateStateStore`] that attaches
+/// [`SessionFactLogs`] for `answers_after` fallback.
+struct BrainGateStore {
     inner: GateStateStore,
-    sql: Arc<dyn Sql>,
-    log: Option<Arc<SessionLog<dyn Sql>>>,
-    /// Session IDs already known to exist in `centaur_session_summaries`, so
-    /// per-commit `remember_summaries` calls do not repeat SQL writes.
-    persisted: HashSet<String>,
+    log: Arc<SessionLog<dyn Sql>>,
 }
 
-/// Wraps [`GateFacts`] as [`FactLogs`] to fall back to [`SessionLog`] for
-/// `answers_after` when nanocode's `GateFacts::answers_after` returns empty
-/// (upstream `final_text` inspects only `Block::Text`, while `CodexExtract`
-/// stores assistant messages as `Block::Native`).
+impl StateStore for BrainGateStore {
+    fn facts(&self) -> Option<Arc<dyn FactLogs>> {
+        Some(Arc::new(SessionFactLogs {
+            inner: self.inner.facts()?,
+            log: Arc::clone(&self.log),
+        }))
+    }
+    fn facts_only(&self) -> bool {
+        self.inner.facts_only()
+    }
+    fn read_record<'a>(
+        &'a mut self,
+        id: &'a str,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+        self.inner.read_record(id, key)
+    }
+    fn peek<'a>(&'a mut self, id: &'a str) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+        self.inner.peek(id)
+    }
+    fn acquire<'a>(
+        &'a mut self,
+        id: &'a str,
+        owner: OwnerId,
+    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+        self.inner.acquire(id, owner)
+    }
+    fn replace<'a>(
+        &'a mut self,
+        id: &'a str,
+        owner: &'a OwnerToken,
+        rev: u64,
+        payload: &'a str,
+        records: &'a [StoreRecord],
+    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+        self.inner.replace(id, owner, rev, payload, records)
+    }
+}
+
+/// Falls back to [`SessionLog`] for `answers_after` when `GateFacts::answers_after`
+/// returns empty (upstream `final_text` inspects only `Block::Text`, while
+/// `CodexExtract` stores assistant messages as `Block::Native`).
 struct SessionFactLogs {
     inner: Arc<dyn FactLogs>,
     log: Arc<SessionLog<dyn Sql>>,
@@ -1600,7 +1610,6 @@ impl FactLogs for SessionFactLogs {
     fn scoped(&self, state: &str, turns: bool) -> Arc<dyn FactLog> {
         self.inner.scoped(state, turns)
     }
-
     fn described(
         &self,
         state: String,
@@ -1608,19 +1617,16 @@ impl FactLogs for SessionFactLogs {
     ) -> StoreFuture<'_, Result<(), StoreError>> {
         self.inner.described(state, summary)
     }
-
     fn history(&self, state: String) -> StoreFuture<'_, Result<Option<Value>, StoreError>> {
         self.inner.history(state)
     }
-
     fn steer_read(
         &self,
         state: String,
-        message_id: String,
+        msg_id: String,
     ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
-        self.inner.steer_read(state, message_id)
+        self.inner.steer_read(state, msg_id)
     }
-
     fn answers_after(
         &self,
         state: String,
@@ -1634,8 +1640,7 @@ impl FactLogs for SessionFactLogs {
             if inner.as_ref().is_some_and(|v| !v.is_empty()) || state != self.log.scope() {
                 return Ok(inner);
             }
-            let mut cursor = 0;
-            let mut passes: Vec<(String, Option<String>)> = Vec::new();
+            let (mut cursor, mut passes) = (0, Vec::<(String, Option<String>)>::new());
             loop {
                 let page = self.log.page(cursor, PAGE_LIMIT).await?;
                 for event in page.events {
@@ -1648,18 +1653,18 @@ impl FactLogs for SessionFactLogs {
                     let ev = &body["event"];
                     match ev["type"].as_str() {
                         Some("input.accepted") => {
-                            if let Some(turn_req) = ev["payload"]["request_id"].as_str()
-                                && passes.last().is_none_or(|(id, _)| id != turn_req)
+                            if let Some(id) = ev["payload"]["request_id"].as_str()
+                                && passes.last().is_none_or(|(last, _)| last != id)
                             {
-                                passes.push((turn_req.to_owned(), None));
+                                passes.push((id.to_owned(), None));
                             }
                         }
                         Some("assistant.message") => {
-                            if let (Some((_, answer)), Some(text)) =
+                            if let (Some((_, ans)), Some(text)) =
                                 (passes.last_mut(), ev["payload"]["text"].as_str())
                                 && !text.is_empty()
                             {
-                                *answer = Some(text.to_owned());
+                                *ans = Some(text.to_owned());
                             }
                         }
                         _ => {}
@@ -1683,114 +1688,15 @@ impl FactLogs for SessionFactLogs {
     }
 }
 
-impl StateStore for SqlIndexedGateStore {
-    fn facts(&self) -> Option<Arc<dyn FactLogs>> {
-        let inner = self.inner.facts()?;
-        match &self.log {
-            Some(log) => Some(Arc::new(SessionFactLogs {
-                inner,
-                log: Arc::clone(log),
-            })),
-            None => Some(inner),
-        }
-    }
-
-    fn facts_only(&self) -> bool {
-        self.inner.facts_only()
-    }
-
-    fn supports_summaries(&self) -> bool {
-        true
-    }
-
-    fn remember_summaries<'a>(
-        &'a mut self,
-        summaries: Vec<KnownSummary>,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            // Persist once per session before updating in-memory state so a SQL
-            // error cannot desync memory from storage. Ignore `None` ("unlisted")
-            // updates: deleting the row would drop the only durable copy of the
-            // record.
-            for known in &summaries {
-                if let Some(summary) = &known.summary
-                    && !self.persisted.contains(&known.state_id)
-                {
-                    write_summary(self.sql.as_ref(), &known.state_id, summary, false).await?;
-                    self.persisted.insert(known.state_id.clone());
-                }
-            }
-            self.inner.remember_summaries(summaries).await
-        })
-    }
-
-    fn read_summary<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<StateSummary>, StoreError>> {
-        Box::pin(async move {
-            if let Some(summary) = self.inner.read_summary(state_id).await? {
-                return Ok(Some(summary));
-            }
-            let Some(summary) = read_summary(self.sql.as_ref(), state_id).await? else {
-                return Ok(None);
-            };
-            self.persisted.insert(state_id.to_owned());
-            self.inner
-                .remember_summaries(vec![KnownSummary {
-                    state_id: state_id.to_owned(),
-                    revision: 0,
-                    summary: Some(summary.clone()),
-                }])
-                .await?;
-            Ok(Some(summary))
-        })
-    }
-
-    fn read_record<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        key: &'a str,
-    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
-        self.inner.read_record(state_id, key)
-    }
-
-    fn peek<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        self.inner.peek(state_id)
-    }
-
-    fn acquire<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.inner.acquire(state_id, owner_id)
-    }
-
-    fn replace<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner: &'a OwnerToken,
-        expected_revision: u64,
-        payload: &'a str,
-        records: &'a [StoreRecord],
-    ) -> StoreFuture<'a, Result<u64, StoreError>> {
-        self.inner
-            .replace(state_id, owner, expected_revision, payload, records)
-    }
-}
-
 async fn sql_scalar(
     sql: &dyn Sql,
     op: &'static str,
     query: &'static str,
     params: Vec<&str>,
 ) -> Result<Option<String>, StoreError> {
-    let stmt = SqlStatement { sql: query, params };
-    let results = sql.transaction(op, &[stmt]).await?;
+    let results = sql
+        .transaction(op, &[SqlStatement { sql: query, params }])
+        .await?;
     Ok(results
         .into_iter()
         .next()
@@ -1815,12 +1721,11 @@ async fn migrate_brain_tables(sql: &dyn Sql) -> Result<(), StoreError> {
         .map(|_| ())
 }
 
-async fn write_summary(
-    sql: &dyn Sql,
-    session_id: &str,
-    summary: &StateSummary,
-    overwrite: bool,
-) -> Result<(), StoreError> {
+/// Persists a session's [`SessionRecord`] in `centaur_session_summaries`.
+/// `SqlGates::log` (nanocode's Postgres layout) reports `keeps_records() == false`,
+/// so `centaur-brain` stores the record here to recover model, thinking, and
+/// `as_of` across restarts.
+async fn save_record(sql: &dyn Sql, record: &SessionRecord, overwrite: bool) -> Result<(), Error> {
     let query = match (sql.dialect() == SqlDialect::Postgres, overwrite) {
         (true, true) => {
             "INSERT INTO centaur_session_summaries (session_id, body) VALUES ($1::text, $2::text) ON CONFLICT (session_id) DO UPDATE SET body = EXCLUDED.body"
@@ -1835,19 +1740,21 @@ async fn write_summary(
             "INSERT INTO centaur_session_summaries (session_id, body) VALUES (?1, ?2) ON CONFLICT (session_id) DO NOTHING"
         }
     };
-    let body =
-        serde_json::to_string(summary).map_err(|error| StoreError::Backend(error.to_string()))?;
+    let body = serde_json::to_string(&StateSummary {
+        value: serde_json::to_string(record)?,
+        ..StateSummary::default()
+    })?;
     sql_scalar(
         sql,
         "write_centaur_session_summary",
         query,
-        vec![session_id, body.as_str()],
+        vec![&record.session_id, &body],
     )
     .await?;
     Ok(())
 }
 
-async fn read_summary(sql: &dyn Sql, session_id: &str) -> Result<Option<StateSummary>, StoreError> {
+async fn load_record(sql: &dyn Sql, session_id: &str) -> Result<Option<SessionRecord>, Error> {
     let query = if sql.dialect() == SqlDialect::Postgres {
         "SELECT body FROM centaur_session_summaries WHERE session_id = $1::text"
     } else {
@@ -1858,9 +1765,8 @@ async fn read_summary(sql: &dyn Sql, session_id: &str) -> Result<Option<StateSum
     else {
         return Ok(None);
     };
-    serde_json::from_str(&body)
-        .map(Some)
-        .map_err(|error| StoreError::Backend(format!("invalid session summary: {error}")))
+    let summary: StateSummary = serde_json::from_str(&body)?;
+    Ok(Some(serde_json::from_str(&summary.value)?))
 }
 
 async fn bump_turn_restarts(
@@ -2200,7 +2106,7 @@ mod tests {
     }
 
     #[test]
-    fn sql_indexed_gate_store_recovers_session_summary_after_restart() {
+    fn session_record_survives_restart() {
         run_on_executor(async {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("restart.sqlite");
@@ -2214,36 +2120,26 @@ mod tests {
                     thinking: Thinking::High,
                     service_tier: ServiceTier::default(),
                 });
-                storage.save_record(&record, false).await.unwrap();
-                let (_, store) = storage.open_session_store(&model, None).unwrap();
-                store.session(record).await.unwrap();
+                record
+                    .metadata
+                    .insert(AS_OF_KEY.to_owned(), json!("2025-01-01"));
+                save_record(storage.sql.as_ref(), &record, false)
+                    .await
+                    .unwrap();
             }
 
             {
                 let storage = test_storage(&db_path).await;
-                let (facts, _) = storage.open_session_store(&model, None).unwrap();
-                let mut indexed = SqlIndexedGateStore {
-                    inner: GateStateStore::new(facts),
-                    sql: Arc::clone(&storage.sql),
-                    log: None,
-                    persisted: HashSet::new(),
-                };
-                indexed
-                    .remember_summaries(vec![KnownSummary {
-                        state_id: session_id.clone(),
-                        revision: 0,
-                        summary: None,
-                    }])
-                    .await
-                    .unwrap();
-
-                let recovered = storage
-                    .load_record(&session_id)
+                let recovered = load_record(storage.sql.as_ref(), &session_id)
                     .await
                     .unwrap()
-                    .expect("session record must survive restart and unlisted updates");
+                    .expect("session record must survive restart");
                 assert_eq!(recovered.model, model);
                 assert_eq!(recovered.initial.map(|i| i.thinking), Some(Thinking::High));
+                assert_eq!(
+                    recovered.metadata.get(AS_OF_KEY),
+                    Some(&json!("2025-01-01"))
+                );
             }
         });
     }
