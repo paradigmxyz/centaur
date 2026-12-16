@@ -15,11 +15,11 @@ centaur-telemetry.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 harness-server = { path = "../harness-server" }
-nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "7cf552eee843cf9b06a1258b0f3ab511665b9c13", default-features = false, features = ["codex", "antigravity", "subagents-lite"] }
-nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "7cf552eee843cf9b06a1258b0f3ab511665b9c13" }
-nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "7cf552eee843cf9b06a1258b0f3ab511665b9c13" }
-nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "7cf552eee843cf9b06a1258b0f3ab511665b9c13" }
-nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "7cf552eee843cf9b06a1258b0f3ab511665b9c13" }
+nanocode = { git = "https://github.com/nanocodexyz/nanocode", rev = "ac63eaf7e77da5da7062240be85fee82997acd43", default-features = false, features = ["codex", "antigravity", "subagents-lite"] }
+nanocode-executor = { git = "https://github.com/nanocodexyz/nanocode", rev = "ac63eaf7e77da5da7062240be85fee82997acd43" }
+nanocode-store-sql = { git = "https://github.com/nanocodexyz/nanocode", rev = "ac63eaf7e77da5da7062240be85fee82997acd43" }
+nanocode-store-sqlite = { git = "https://github.com/nanocodexyz/nanocode", rev = "ac63eaf7e77da5da7062240be85fee82997acd43" }
+nanocode-types-core = { git = "https://github.com/nanocodexyz/nanocode", rev = "ac63eaf7e77da5da7062240be85fee82997acd43" }
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 reqwest.workspace = true

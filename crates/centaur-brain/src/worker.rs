@@ -22,9 +22,8 @@ use nanocode::{
     backend::Prompt,
     claude::{ClaudeEnvironment, ClaudeTools},
     durability::{
-        FactLog, FactLogs, InitialSettings, Migrated, OwnedState, OwnerId, OwnerToken,
-        SessionRecord, SessionStore, Sql, SqlDialect, SqlStatement, StateStore, StateSummary,
-        StoreError, StoreFuture, StoreRecord, StoredState,
+        InitialSettings, Migrated, SessionRecord, SessionStore, Sql, SqlDialect, SqlStatement,
+        StateSummary, StoreError,
     },
     gates::{
         AntigravityExtract, ClaudeExtract, CodexExtract, Extract, GateConfig, GateFacts,
@@ -584,9 +583,7 @@ impl Brain {
             session_id,
             &self.storage.session_log_migrated,
         ));
-        let (facts, store) = self
-            .storage
-            .open_session_store(&session_model, Arc::clone(&session_log))?;
+        let (facts, store) = self.storage.open_session_store(&session_model)?;
         let mut durable = last_seq(&session_log).await?;
         if durable == 0
             && self.storage.has_legacy_log
@@ -1442,10 +1439,9 @@ fn claude(base_url: Option<&str>, instructions: Arc<str>, as_of: Option<&str>) -
 /// from the environment (`AGY_LLM_GATEWAY_URL`, `GOOGLE_GENAI_USE_VERTEXAI`,
 /// `GEMINI_API_KEY` / `GOOGLE_API_KEY`, or Vertex AI ADC).
 fn google(base_url: Option<&str>) -> AntigravityHarness {
-    // Do not enable `direct_subagents(true)`: nanocode's `spawn_agent` schema
-    // has a required-field `$ref` cycle (`$defs.array.properties.items.anyOf.1`)
-    // that the Gemini API rejects with HTTP 400.
-    let mut harness = AntigravityHarness::new().direct_tools_for(|_| true);
+    let mut harness = AntigravityHarness::new()
+        .direct_tools_for(|_| true)
+        .direct_subagents(true);
     if let Some(base_url) = base_url {
         let key = std::env::var("GEMINI_API_KEY")
             .or_else(|_| std::env::var("GOOGLE_API_KEY"))
@@ -1537,154 +1533,14 @@ impl Storage {
     fn open_session_store(
         &self,
         model: &ModelSelection,
-        log: Arc<SessionLog<dyn Sql>>,
     ) -> Result<(Arc<GateFacts>, SessionStore), Error> {
         let facts = gate_facts(
             Arc::clone(&self.gates),
             self.effects.clone(),
             extract_for_model(model),
         );
-        let store = nanocode::session_store(BrainGateStore {
-            inner: GateStateStore::new(Arc::clone(&facts)),
-            log,
-        })?;
+        let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))?;
         Ok((facts, store))
-    }
-}
-
-/// Thin [`StateStore`] wrapper over [`GateStateStore`] that attaches
-/// [`SessionFactLogs`] for `answers_after` fallback.
-struct BrainGateStore {
-    inner: GateStateStore,
-    log: Arc<SessionLog<dyn Sql>>,
-}
-
-impl StateStore for BrainGateStore {
-    fn facts(&self) -> Option<Arc<dyn FactLogs>> {
-        Some(Arc::new(SessionFactLogs {
-            inner: self.inner.facts()?,
-            log: Arc::clone(&self.log),
-        }))
-    }
-    fn facts_only(&self) -> bool {
-        self.inner.facts_only()
-    }
-    fn read_record<'a>(
-        &'a mut self,
-        id: &'a str,
-        key: &'a str,
-    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
-        self.inner.read_record(id, key)
-    }
-    fn peek<'a>(&'a mut self, id: &'a str) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        self.inner.peek(id)
-    }
-    fn acquire<'a>(
-        &'a mut self,
-        id: &'a str,
-        owner: OwnerId,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.inner.acquire(id, owner)
-    }
-    fn replace<'a>(
-        &'a mut self,
-        id: &'a str,
-        owner: &'a OwnerToken,
-        rev: u64,
-        payload: &'a str,
-        records: &'a [StoreRecord],
-    ) -> StoreFuture<'a, Result<u64, StoreError>> {
-        self.inner.replace(id, owner, rev, payload, records)
-    }
-}
-
-/// Falls back to [`SessionLog`] for `answers_after` when `GateFacts::answers_after`
-/// returns empty (upstream `final_text` inspects only `Block::Text`, while
-/// `CodexExtract` stores assistant messages as `Block::Native`).
-struct SessionFactLogs {
-    inner: Arc<dyn FactLogs>,
-    log: Arc<SessionLog<dyn Sql>>,
-}
-
-impl FactLogs for SessionFactLogs {
-    fn scoped(&self, state: &str, turns: bool) -> Arc<dyn FactLog> {
-        self.inner.scoped(state, turns)
-    }
-    fn described(
-        &self,
-        state: String,
-        summary: StateSummary,
-    ) -> StoreFuture<'_, Result<(), StoreError>> {
-        self.inner.described(state, summary)
-    }
-    fn history(&self, state: String) -> StoreFuture<'_, Result<Option<Value>, StoreError>> {
-        self.inner.history(state)
-    }
-    fn steer_read(
-        &self,
-        state: String,
-        msg_id: String,
-    ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
-        self.inner.steer_read(state, msg_id)
-    }
-    fn answers_after(
-        &self,
-        state: String,
-        request_id: String,
-    ) -> StoreFuture<'_, Result<Option<Vec<(String, String)>>, StoreError>> {
-        Box::pin(async move {
-            let inner = self
-                .inner
-                .answers_after(state.clone(), request_id.clone())
-                .await?;
-            if inner.as_ref().is_some_and(|v| !v.is_empty()) || state != self.log.scope() {
-                return Ok(inner);
-            }
-            let (mut cursor, mut passes) = (0, Vec::<(String, Option<String>)>::new());
-            loop {
-                let page = self.log.page(cursor, PAGE_LIMIT).await?;
-                for event in page.events {
-                    let Ok(body) = serde_json::from_str::<Value>(event.event.get()) else {
-                        continue;
-                    };
-                    if body["source"] != "agent" {
-                        continue;
-                    }
-                    let ev = &body["event"];
-                    match ev["type"].as_str() {
-                        Some("input.accepted") => {
-                            if let Some(id) = ev["payload"]["request_id"].as_str()
-                                && passes.last().is_none_or(|(last, _)| last != id)
-                            {
-                                passes.push((id.to_owned(), None));
-                            }
-                        }
-                        Some("assistant.message") => {
-                            if let (Some((_, ans)), Some(text)) =
-                                (passes.last_mut(), ev["payload"]["text"].as_str())
-                                && !text.is_empty()
-                            {
-                                *ans = Some(text.to_owned());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                cursor = page.next_cursor;
-                if !page.has_more {
-                    break;
-                }
-            }
-            let Some(at) = passes.iter().position(|(id, _)| *id == request_id) else {
-                return Ok(Some(Vec::new()));
-            };
-            Ok(Some(
-                passes[at + 1..]
-                    .iter()
-                    .filter_map(|(id, ans)| Some((id.clone(), ans.clone()?)))
-                    .collect(),
-            ))
-        })
     }
 }
 

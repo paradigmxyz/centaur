@@ -1672,25 +1672,44 @@ mod tests {
             system_text.contains("Always greet cheerfully."),
             "custom system prompt missing from Antigravity systemInstruction"
         );
-        let tool_names: Vec<&str> = req_body["tools"]
+        let declarations: Vec<&Value> = req_body["tools"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|t| t["functionDeclarations"].as_array())
             .flatten()
+            .collect();
+        let tool_names: Vec<&str> = declarations
+            .iter()
             .filter_map(|d| d["name"].as_str())
             .collect();
         let mut expected = vec![
             centaur_codemode_protocol::tools::EXECUTE,
             centaur_codemode_protocol::tools::LOAD,
             centaur_codemode_protocol::tools::SEARCH,
+            "close_agent",
+            "interrupt_agent",
+            "list_agents",
+            "send_agent_message",
+            "spawn_agent",
+            "submit_result",
+            "wait_agent",
         ];
         expected.sort();
         let mut actual = tool_names;
         actual.sort();
         assert_eq!(
             actual, expected,
-            "Antigravity turn must expose only Code Mode tools"
+            "Antigravity turn must expose Code Mode and subagent tools"
+        );
+        let spawn_decl = declarations
+            .iter()
+            .find(|d| d["name"] == "spawn_agent")
+            .expect("spawn_agent declaration present");
+        let spawn_schema = spawn_decl["parametersJsonSchema"].to_string();
+        assert!(
+            !spawn_schema.contains("$defs") && !spawn_schema.contains("$ref"),
+            "Gemini spawn_agent schema must not contain cyclic $defs/$ref: {spawn_schema}"
         );
     }
 
