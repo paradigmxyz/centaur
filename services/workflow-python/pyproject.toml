@@ -10,6 +10,7 @@ dependencies = [
     "google-auth-httplib2>=0.2.0",
     "google-auth-oauthlib>=1.2.0",
     "google-cloud-bigquery>=3.25.0",
+    "grpcio>=1.86.1",
     "httplib2>=0.20.0",
     "httpx>=0.28.0",
     "openai>=2.53.0",
