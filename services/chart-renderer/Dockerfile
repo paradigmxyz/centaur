@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 FROM rust:1-bookworm AS builder
-ARG SCCACHE_VERSION=0.20.1
+ARG SCCACHE_VERSION=0.21.0
 ARG TARGETARCH
 RUN case "$TARGETARCH" in \
-      amd64) archive_arch=x86_64; checksum=c9f6c5a3ae84d9da0956b28c357a365827bda33f3383647fc0b67484c74a5ea9 ;; \
-      arm64) archive_arch=aarch64; checksum=505324daad5fcbb1a3cab5d57d26ef42baf4d10b236df7de93a008196f1f2230 ;; \
+      amd64) archive_arch=x86_64; checksum=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80 ;; \
+      arm64) archive_arch=aarch64; checksum=3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918 ;; \
       *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 2 ;; \
     esac && \
     archive="sccache-v${SCCACHE_VERSION}-${archive_arch}-unknown-linux-musl.tar.gz" && \
