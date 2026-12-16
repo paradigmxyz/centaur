@@ -38,7 +38,7 @@ pub use write::{
     replace_slack_channel_permissions, upsert_principal, upsert_role,
     upsert_slack_channel_permission,
 };
-pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx};
+pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx, merge_user_principals};
 
 use std::collections::BTreeMap;
 
@@ -113,10 +113,8 @@ pub const GRANT_COLUMNS: &str = "id, principal_id, role_id, static_secret_id, \
 pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
     "unknown",
     "user",
-    "console_user",
     "workflow",
     "slack_channel",
-    "slack_dm",
     "discord_channel",
     "linear_issue",
     "github_user",

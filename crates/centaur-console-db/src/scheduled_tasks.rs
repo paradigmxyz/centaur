@@ -308,30 +308,33 @@ async fn run_input(
         }
         input.insert("principal".to_owned(), json!(foreign_id));
     } else if let Some(author_id) = task.author_id {
-        let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-            .bind(author_id)
-            .fetch_optional(&mut *connection)
-            .await?;
-        let Some(email) = email else {
-            return Ok(Err("the task's author no longer exists".to_owned()));
-        };
-        let foreign_id = console_user_foreign_id(&email);
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM principals WHERE foreign_id = $1)")
-                .bind(&foreign_id)
+        let user_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+                .bind(author_id)
                 .fetch_one(&mut *connection)
                 .await?;
-        if !exists {
+        if !user_exists {
+            return Ok(Err("the task's author no longer exists".to_owned()));
+        }
+        let principal_row: Option<(i64, Option<String>)> =
+            sqlx::query_as("SELECT id, foreign_id FROM principals WHERE console_user_id = $1")
+                .bind(author_id)
+                .fetch_optional(&mut *connection)
+                .await?;
+        let Some((principal_id, foreign_id)) = principal_row else {
             return Ok(Err(
                 "the task's author has no Console principal; save the task to create one"
                     .to_owned(),
             ));
-        }
+        };
+        let principal_ident = foreign_id
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| oid("prn", principal_id));
         let identity = slack_policy(connection, author_id).await?;
         if !author_may_deliver(connection, &task.delivery_channel, &identity).await? {
             return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
         }
-        input.insert("principal".to_owned(), json!(foreign_id));
+        input.insert("principal".to_owned(), json!(principal_ident));
         if let Some(slack_user_id) = identity.slack_user_id {
             input.insert("slack_user_id".to_owned(), json!(slack_user_id));
         }

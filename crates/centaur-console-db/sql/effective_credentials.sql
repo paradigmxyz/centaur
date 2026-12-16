@@ -42,11 +42,9 @@ WITH candidate_grants AS (
 ),
 -- An owner-only app's token serves only its owner, through the owner's own
 -- direct grant, whichever principal the turn runs as. The owner is the
--- requester (or the principal itself when there is none): a Console-user
--- principal of the connecting user, or a Slack principal whose user id and
--- team match the connecting user's single verified Slack identity. Keep in
--- step with PrincipalCredentialReconciliation#connection_owner? and
--- UserIdentity.unambiguous_slack_identity in Console.
+-- requester (or the principal itself when there is none): a unified `user`
+-- principal linked to the connecting Console user (`console_user_id`). Keep in
+-- step with `reconciliation::connection_owner_for`.
 effective_grants AS (
     SELECT g.* FROM candidate_grants g
     LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
@@ -54,27 +52,9 @@ effective_grants AS (
     LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
     LEFT JOIN principals actor ON actor.id = COALESCE($2, $1)
     WHERE oa.owner_only IS NOT TRUE OR (
-        NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id AND (
-            (actor.kind = 'console_user' AND actor.console_user_id = bc.created_by_id) OR
-            (actor.kind IS DISTINCT FROM 'console_user' AND EXISTS (
-                SELECT 1 FROM user_identities ui
-                WHERE ui.user_id = bc.created_by_id AND ui.provider = 'slack'
-                  AND ui.subject ~ '^([UW][A-Z0-9]{8,}|USLACK)$'
-                  AND ui.team_id ~ '^[TE][A-Z0-9]{8,}$'
-                  AND NULLIF(trim(actor.slack_user_id), '') IS NOT NULL
-                  AND NULLIF(trim(actor.slack_team_id), '') IS NOT NULL
-                  AND lower(trim(ui.subject)) = lower(trim(actor.slack_user_id))
-                  AND lower(trim(ui.team_id)) = lower(trim(actor.slack_team_id))
-                  -- Identities missing a subject or team are ignored, as in
-                  -- Console; any other distinct pair makes the owner ambiguous.
-                  AND NOT EXISTS (
-                      SELECT 1 FROM user_identities other
-                      WHERE other.user_id = ui.user_id AND other.provider = 'slack'
-                        AND other.subject !~ '^\s*$' AND other.team_id !~ '^\s*$'
-                        AND (other.subject, other.team_id) IS DISTINCT FROM (ui.subject, ui.team_id)
-                  )
-            ))
-        )
+        NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id
+        AND actor.kind = 'user'
+        AND actor.console_user_id = bc.created_by_id
     )
 ),
 credential_refs AS (

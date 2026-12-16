@@ -239,8 +239,7 @@ pub async fn link_or_provision_user(
     .await?;
     if slack_identity_changed {
         // `UserIdentity` after-commit hooks re-run credential reconciliation for
-        // every OAuth credential the user owns. The principals area implements
-        // the matching; until then the hook is a no-op.
+        // every OAuth credential the user owns.
         let credential_ids: Vec<i64> = sqlx::query_scalar(
             "SELECT id FROM broker_credentials \
              WHERE created_by_id = $1 AND oauth_app_id IS NOT NULL ORDER BY id",
@@ -253,9 +252,17 @@ pub async fn link_or_provision_user(
         }
     }
     tx.commit().await?;
-    Ok(find_console_user(pool, user_id)
+    let user = find_console_user(pool, user_id)
         .await?
-        .expect("the provisioned user exists"))
+        .expect("the provisioned user exists");
+    // Ensure active/pending users have their unified `user` principal
+    // (retrying on unique/deadlock races against a concurrent Slack turn).
+    // Disabled users are rejected by the SSO handler and must not provision or
+    // merge principals.
+    if user.status != crate::ConsoleUserStatus::Disabled {
+        provision_user_principal(pool, &user).await?;
+    }
+    Ok(user)
 }
 
 const MCP_CLIENT_SELECT: &str = "SELECT id, COALESCE(name, '') AS name, redirect_uris, \
@@ -574,11 +581,12 @@ pub(crate) async fn provision_console_user_principal(
     provision_user_principal(pool, &user).await.map(Some)
 }
 
-/// Postgres' `unique_violation`.
+/// Postgres' `unique_violation` (23505) or `deadlock_detected` (40P01).
 fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(
         error,
-        sqlx::Error::Database(database) if database.code().as_deref() == Some("23505")
+        sqlx::Error::Database(database)
+            if matches!(database.code().as_deref(), Some("23505" | "40P01"))
     )
 }
 
@@ -590,12 +598,13 @@ async fn provision_user_principal_once(pool: &PgPool, user: &ConsoleUser) -> Res
 }
 
 /// The provisioner's transaction body. Shared by every path that provisions a
-/// console-user principal so they cannot drift.
+/// unified `user` principal so Console SSO, MCP consent, scheduled tasks, and
+/// Slack DMs all converge onto one principal row.
 async fn provision_principal_in_tx(
     tx: &mut PgConnection,
     user: &ConsoleUser,
 ) -> Result<UserPrincipal> {
-    let foreign_id = console_user_foreign_id(&user.email);
+    let default_foreign_id = console_user_foreign_id(&user.email);
     let name = user
         .name
         .as_deref()
@@ -603,15 +612,113 @@ async fn provision_principal_in_tx(
         .filter(|name| !name.is_empty())
         .unwrap_or(&user.email);
 
-    let existing =
-        model::find_by_foreign_id::<Principal, ProvisionedPrincipalRow, _>(&mut *tx, &foreign_id)
+    let (raw_slack_user_id, raw_slack_team_id) =
+        unambiguous_slack_identity(&mut *tx, user.id).await?;
+    // Only bind/merge Slack identities belonging to a home workspace; external
+    // Slack Connect identities must remain isolated from Console user principals.
+    let (mut slack_user_id, mut slack_team_id) = match (raw_slack_user_id, raw_slack_team_id) {
+        (Some(su), Some(st)) => {
+            let is_home: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)",
+            )
+            .bind(&st)
+            .fetch_one(&mut *tx)
             .await?;
-    let (principal_id, foreign_id, newly_created) = match existing {
+            if is_home {
+                (Some(su), Some(st))
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
+    };
+
+    let by_user: Option<ProvisionedPrincipalRow> = sqlx::query_as(
+        "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
+                slack_user_id, slack_team_id, labels, sandbox_repo_cache \
+         FROM principals WHERE console_user_id = $1",
+    )
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let by_slack: Option<ProvisionedPrincipalRow> =
+        if let (Some(su), Some(st)) = (&slack_user_id, &slack_team_id) {
+            sqlx::query_as(
+                "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
+                        slack_user_id, slack_team_id, labels, sandbox_repo_cache \
+                 FROM principals WHERE slack_team_id = $1 AND slack_user_id = $2",
+            )
+            .bind(st)
+            .bind(su)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+
+    // If `by_slack` is already linked to a different Console user, do not copy
+    // that Slack pair onto this user's principal (would collide on the unique index).
+    if let Some(ref s_row) = by_slack
+        && s_row.console_user_id.is_some()
+        && s_row.console_user_id != Some(user.id)
+    {
+        slack_user_id = None;
+        slack_team_id = None;
+    }
+
+    // If a Console-first principal and a separate unlinked home-team Slack
+    // principal both exist for this user, merge the Console principal into the
+    // Slack principal so live Slack sessions keep their `prn_...` OID.
+    let existing = match (by_user, by_slack) {
+        (Some(u_row), Some(s_row)) if u_row.id != s_row.id && s_row.console_user_id.is_none() => {
+            crate::areas::principals::merge_user_principals(&mut *tx, s_row.id, u_row.id)
+                .await
+                .map_err(|error| crate::Error::InvalidData(format!("{error:?}")))?;
+            sqlx::query_as(
+                "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
+                        slack_user_id, slack_team_id, labels, sandbox_repo_cache \
+                 FROM principals WHERE id = $1",
+            )
+            .bind(s_row.id)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        (Some(u_row), _) => Some(u_row),
+        (None, Some(s_row)) if s_row.console_user_id.is_none() => Some(s_row),
+        (None, _) => {
+            let by_fid = model::find_by_foreign_id::<Principal, ProvisionedPrincipalRow, _>(
+                &mut *tx,
+                &default_foreign_id,
+            )
+            .await?;
+            if by_fid.is_some() {
+                by_fid
+            } else {
+                // Claim a home-team unlinked Slack principal with matching email.
+                let mut candidates: Vec<ProvisionedPrincipalRow> = sqlx::query_as(
+                    "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
+                            slack_user_id, slack_team_id, labels, sandbox_repo_cache \
+                     FROM principals \
+                     WHERE kind = 'user' AND console_user_id IS NULL \
+                       AND lower(btrim(slack_email)) = lower($1) \
+                       AND slack_team_id IS NOT NULL \
+                       AND EXISTS (SELECT 1 FROM slack_bot_channels c WHERE c.team_id = slack_team_id) \
+                     LIMIT 2",
+                )
+                .bind(&user.email)
+                .fetch_all(&mut *tx)
+                .await?;
+                (candidates.len() == 1).then(|| candidates.remove(0))
+            }
+        }
+    };
+
+    let (principal_id, foreign_id, newly_created, newly_linked) = match existing {
         Some(row) => {
             let id = row.id;
             let saved_foreign_id = row.foreign_id;
-            let (slack_user_id, slack_team_id) =
-                unambiguous_slack_identity(&mut *tx, user.id).await?;
+            let was_unlinked = row.console_user_id.is_none();
             // Only the identity fields that were found are merged, so an absent
             // identity leaves a stored link alone, and the repo-cache label is
             // re-derived from the row's own capability value.
@@ -619,19 +726,16 @@ async fn provision_principal_in_tx(
             let next_slack_team_id = slack_team_id.as_deref().or(row.slack_team_id.as_deref());
             let labels = principal_labels(&row.labels, &row.sandbox_repo_cache);
             let changed = row.name.as_deref() != Some(name)
-                || row.kind != "console_user"
+                || row.kind != "user"
                 || row.console_user_id != Some(user.id)
                 || row.created_by_id.is_none()
                 || row.slack_user_id.as_deref() != next_slack_user_id
                 || row.slack_team_id.as_deref() != next_slack_team_id
                 || row.labels != labels;
             if changed {
-                // `created_by_id` is only filled in when it is still empty;
-                // every other assignment is a plain literal now that the label
-                // set is computed in Rust.
                 sqlx::query(
                     "UPDATE principals SET \
-                     created_by_id = COALESCE(created_by_id, $2), name = $3, kind = 'console_user', \
+                     created_by_id = COALESCE(created_by_id, $2), name = $3, kind = 'user', \
                      console_user_id = $2, slack_user_id = $4, slack_team_id = $5, labels = $6, \
                      updated_at = now() WHERE id = $1",
                 )
@@ -644,11 +748,9 @@ async fn provision_principal_in_tx(
                 .execute(&mut *tx)
                 .await?;
             }
-            (id, saved_foreign_id, false)
+            (id, saved_foreign_id, false, was_unlinked)
         }
         None => {
-            let (slack_user_id, slack_team_id) =
-                unambiguous_slack_identity(&mut *tx, user.id).await?;
             let sql = write::insert_returning_sql(
                 Principal::TABLE,
                 &[
@@ -664,26 +766,21 @@ async fn provision_principal_in_tx(
                 "id",
             );
             let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-                .bind(&foreign_id)
+                .bind(&default_foreign_id)
                 .bind(name)
-                .bind("console_user")
+                .bind("user")
                 .bind(user.id)
                 .bind(user.id)
-                // A new `principals` row takes the schema's `sandbox_repo_cache`
-                // default ("all"), which `apply_sandbox_repo_cache_label` copies
-                // into the labels before the insert.
                 .bind(principal_labels(&json!({}), "all"))
                 .bind(slack_user_id)
                 .bind(slack_team_id)
                 .fetch_one(&mut *tx)
                 .await?;
-            (id, foreign_id, true)
+            (id, default_foreign_id, true, true)
         }
     };
 
     if newly_created {
-        // Assigning the default roles is a set-style insert, so it produces no
-        // per-record sync-config invalidation.
         sqlx::query(
             "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) \
              SELECT $1, id, now(), now() FROM roles WHERE assign_by_default = true \
@@ -692,9 +789,10 @@ async fn provision_principal_in_tx(
         .bind(principal_id)
         .execute(&mut *tx)
         .await?;
+    }
+    if newly_created || newly_linked {
         seed_user_mcp_role(&mut *tx, user.id, principal_id).await?;
     }
-    // `Principal`'s after-commit hook reconciles matching OAuth credentials.
     crate::areas::reconciliation::apply_for_principal(&mut *tx, principal_id).await?;
     Ok(UserPrincipal {
         id: principal_id,

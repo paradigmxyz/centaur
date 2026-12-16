@@ -587,6 +587,20 @@ async fn exchange_refresh_token(
         }
         return invalid_grant("User account is not active.");
     }
+    // Defense in depth: verify the refresh token's principal still belongs to
+    // this Console user before issuing a new access token.
+    let principal_owner: Option<Option<i64>> =
+        match sqlx::query_scalar("SELECT console_user_id FROM principals WHERE id = $1")
+            .bind(refresh.principal_id)
+            .fetch_optional(&pool)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(error) => return ConsoleError::internal(error).into_response(),
+        };
+    if principal_owner != Some(Some(user.id)) {
+        return invalid_grant("Refresh token principal no longer matches user.");
+    }
     let rotated = match rotate_refresh_token(
         &pool,
         refresh.id,

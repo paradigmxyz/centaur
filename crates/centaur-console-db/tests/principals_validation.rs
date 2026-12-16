@@ -250,19 +250,69 @@ async fn an_update_only_revalidates_the_fields_it_changes() {
 /// matches a Console user, an explicit non-matching email clears the link, and
 /// an omitted (or blank) email leaves the stored link alone.
 #[tokio::test]
-async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
+async fn a_user_upsert_links_console_user_only_for_home_team() {
     let Some(fixture) = Fixture::new().await else {
         return;
     };
     let admin_email = format!("validation-{}@example.com", fixture.unique);
-    let unmatched_email = format!("unmatched-{}@example.com", fixture.unique);
-    let foreign_id = fixture.name("dm-link");
+    let slack_only_email = format!("slack-only-{}@example.com", fixture.unique);
+    let home_team = format!(
+        "T{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
+    );
+    let ext_team = format!(
+        "T{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
+    );
+    let slack_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
+    );
+    let slack_only_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
+    );
+    let ext_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_002
+    );
 
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(fixture.name("ch"))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // External (non-home-team) Slack Connect user must NEVER link to a Console user.
+    let (ext_view, was_new) = upsert_principal(
+        &fixture.pool,
+        &fixture.name("ext-link"),
+        &PrincipalWrite {
+            kind: Some(Some("user".to_owned())),
+            slack_team_id: Some(Some(ext_team)),
+            slack_user_id: Some(Some(ext_user)),
+            slack_email: Some(Some(admin_email.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+    )
+    .await
+    .unwrap();
+    assert!(was_new);
+    assert_eq!(ext_view.row.console_user_id, None);
+
+    // Home-team user upsert links to the matching Console user and records user_identities.
+    let foreign_id = fixture.name("dm-link");
     let (view, was_new) = upsert_principal(
         &fixture.pool,
         &foreign_id,
         &PrincipalWrite {
-            kind: Some(Some("slack_dm".to_owned())),
+            kind: Some(Some("user".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_user_id: Some(Some(slack_user.clone())),
             slack_email: Some(Some(admin_email.clone())),
             ..PrincipalWrite::default()
         },
@@ -273,64 +323,40 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     assert!(was_new);
     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
 
-    // An omitted email never re-runs the lookup, so the link survives.
-    let (view, _) = upsert_principal(
+    // A Slack-only home-team user with no existing Console account gets an
+    // active users row + user_identities row auto-provisioned.
+    let (slack_only_view, was_new) = upsert_principal(
         &fixture.pool,
-        &foreign_id,
+        &fixture.name("slack-only"),
         &PrincipalWrite {
-            name: Some(Some("Renamed".to_owned())),
+            kind: Some(Some("user".to_owned())),
+            name: Some(Some("Slack DM @Ada".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_user_id: Some(Some(slack_only_user.clone())),
+            slack_email: Some(Some(slack_only_email.clone())),
             ..PrincipalWrite::default()
         },
         fixture.user_id,
     )
     .await
     .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
+    assert!(was_new);
+    let auto_user_id = slack_only_view
+        .row
+        .console_user_id
+        .expect("home-team Slack-only user should auto-provision a users row");
+    let (email, name, status, admin): (String, Option<String>, String, bool) =
+        sqlx::query_as("SELECT email, name, status, admin FROM users WHERE id = $1")
+            .bind(auto_user_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(email, slack_only_email);
+    assert_eq!(name.as_deref(), Some("Ada"));
+    assert_eq!(status, "active");
+    assert!(!admin);
 
-    // A supplied email with no matching Console user clears the previous link.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(unmatched_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, None);
-
-    // A supplied matching email links again.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(Some(admin_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // An explicit null (or blank) email is blank, so it keeps the link.
-    let (view, _) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            slack_email: Some(None),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert_eq!(view.row.console_user_id, Some(fixture.user_id));
-
-    // A direct console_user_id still sets and clears the link when no email is
-    // supplied; the email lookup never runs in that case.
+    // A direct console_user_id still sets and clears the link when supplied.
     let (view, _) = upsert_principal(
         &fixture.pool,
         &foreign_id,
@@ -356,12 +382,13 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     .unwrap();
     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
 
-    // Only a `slack_dm` principal has the Slack email bridge.
-    let (view, was_new) = upsert_principal(
+    // Only a `user` principal has the Slack email bridge.
+    let (ch_view, was_new) = upsert_principal(
         &fixture.pool,
         &fixture.name("channel-link"),
         &PrincipalWrite {
             kind: Some(Some("slack_channel".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
             slack_email: Some(Some(admin_email)),
             ..PrincipalWrite::default()
         },
@@ -370,9 +397,26 @@ async fn a_slack_dm_upsert_links_console_user_only_from_an_explicit_email() {
     .await
     .unwrap();
     assert!(was_new);
-    assert_eq!(view.row.console_user_id, None);
+    assert_eq!(ch_view.row.console_user_id, None);
 
+    // Clean up extra rows created by this test.
+    sqlx::query("DELETE FROM user_identities WHERE user_id IN ($1, $2)")
+        .bind(fixture.user_id)
+        .bind(auto_user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
     fixture.cleanup().await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(auto_user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
