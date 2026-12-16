@@ -273,7 +273,8 @@ fn parse_channel(channel: &Value) -> Option<RemoteChannel> {
     Some(RemoteChannel {
         id: id.to_owned(),
         name: name.to_owned(),
-        private: channel.get("is_private") == Some(&Value::Bool(true)),
+        private: channel.get("is_private") == Some(&Value::Bool(true))
+            || channel.get("is_mpim") == Some(&Value::Bool(true)),
         archived: channel.get("is_archived") == Some(&Value::Bool(true)),
     })
 }
@@ -318,6 +319,9 @@ mod tests {
         );
         let legacy = json!({"id": "G2", "name": "legacy", "name_normalized": ""});
         assert_eq!(parse_channel(&legacy).unwrap().name, "legacy");
+        let mpim =
+            parse_channel(&json!({"id": "G5", "name": "mpdm-a--b-1", "is_mpim": true})).unwrap();
+        assert!(mpim.private);
         assert!(parse_channel(&json!({"id": "D3", "name": "dm"})).is_none());
         assert!(parse_channel(&json!({"id": "C4"})).is_none());
     }
