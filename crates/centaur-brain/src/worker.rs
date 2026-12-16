@@ -594,12 +594,12 @@ impl Brain {
         {
             durable = seed_cutover_seq(&session_log).await?;
         }
-        let persisted = existing
+        let existing_as_of = existing
             .as_ref()
             .and_then(|record| record.metadata.get(AS_OF_KEY))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let persisted = match persisted {
+        let persisted = match existing_as_of.clone() {
             Some(as_of) => Some(as_of),
             None => persisted_as_of(&session_log).await,
         };
@@ -691,7 +691,9 @@ impl Brain {
             record.metadata.insert(AS_OF_KEY.to_owned(), json!(as_of));
         }
         if existing.is_none() {
-            self.storage.save_record_if_absent(&record).await?;
+            self.storage.save_record(&record, false).await?;
+        } else if existing_as_of.is_none() && as_of.is_some() {
+            self.storage.save_record(&record, true).await?;
         }
         let (inbox, pump) = TurnInbox::open(
             (*runtime).clone(),
@@ -1560,12 +1562,12 @@ impl Storage {
         Ok(Some(serde_json::from_str(&summary.value)?))
     }
 
-    async fn save_record_if_absent(&self, record: &SessionRecord) -> Result<(), Error> {
+    async fn save_record(&self, record: &SessionRecord, overwrite: bool) -> Result<(), Error> {
         let summary = StateSummary {
             value: serde_json::to_string(record)?,
             ..StateSummary::default()
         };
-        write_summary_if_absent(self.sql.as_ref(), &record.session_id, &summary).await?;
+        write_summary(self.sql.as_ref(), &record.session_id, &summary, overwrite).await?;
         Ok(())
     }
 }
@@ -1625,8 +1627,11 @@ impl FactLogs for SessionFactLogs {
         request_id: String,
     ) -> StoreFuture<'_, Result<Option<Vec<(String, String)>>, StoreError>> {
         Box::pin(async move {
-            let inner = self.inner.answers_after(state, request_id.clone()).await?;
-            if inner.as_ref().is_some_and(|v| !v.is_empty()) {
+            let inner = self
+                .inner
+                .answers_after(state.clone(), request_id.clone())
+                .await?;
+            if inner.as_ref().is_some_and(|v| !v.is_empty()) || state != self.log.scope() {
                 return Ok(inner);
             }
             let mut cursor = 0;
@@ -1711,7 +1716,7 @@ impl StateStore for SqlIndexedGateStore {
                 if let Some(summary) = &known.summary
                     && !self.persisted.contains(&known.state_id)
                 {
-                    write_summary_if_absent(self.sql.as_ref(), &known.state_id, summary).await?;
+                    write_summary(self.sql.as_ref(), &known.state_id, summary, false).await?;
                     self.persisted.insert(known.state_id.clone());
                 }
             }
@@ -1810,15 +1815,25 @@ async fn migrate_brain_tables(sql: &dyn Sql) -> Result<(), StoreError> {
         .map(|_| ())
 }
 
-async fn write_summary_if_absent(
+async fn write_summary(
     sql: &dyn Sql,
     session_id: &str,
     summary: &StateSummary,
+    overwrite: bool,
 ) -> Result<(), StoreError> {
-    let query = if sql.dialect() == SqlDialect::Postgres {
-        "INSERT INTO centaur_session_summaries (session_id, body) VALUES ($1::text, $2::text) ON CONFLICT (session_id) DO NOTHING"
-    } else {
-        "INSERT INTO centaur_session_summaries (session_id, body) VALUES (?1, ?2) ON CONFLICT (session_id) DO NOTHING"
+    let query = match (sql.dialect() == SqlDialect::Postgres, overwrite) {
+        (true, true) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES ($1::text, $2::text) ON CONFLICT (session_id) DO UPDATE SET body = EXCLUDED.body"
+        }
+        (false, true) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES (?1, ?2) ON CONFLICT (session_id) DO UPDATE SET body = excluded.body"
+        }
+        (true, false) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES ($1::text, $2::text) ON CONFLICT (session_id) DO NOTHING"
+        }
+        (false, false) => {
+            "INSERT INTO centaur_session_summaries (session_id, body) VALUES (?1, ?2) ON CONFLICT (session_id) DO NOTHING"
+        }
     };
     let body =
         serde_json::to_string(summary).map_err(|error| StoreError::Backend(error.to_string()))?;
@@ -2199,7 +2214,7 @@ mod tests {
                     thinking: Thinking::High,
                     service_tier: ServiceTier::default(),
                 });
-                storage.save_record_if_absent(&record).await.unwrap();
+                storage.save_record(&record, false).await.unwrap();
                 let (_, store) = storage.open_session_store(&model, None).unwrap();
                 store.session(record).await.unwrap();
             }
