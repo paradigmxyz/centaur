@@ -343,7 +343,7 @@ async fn exchange_code(
         ("code".to_owned(), code.to_owned()),
         ("redirect_uri".to_owned(), redirect_uri.to_owned()),
     ];
-    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut headers = provider.extra_token_headers();
     match provider.token_endpoint_auth_method() {
         "client_secret_basic" => {
             let Some(secret) = client_secret.filter(|value| !value.is_empty()) else {

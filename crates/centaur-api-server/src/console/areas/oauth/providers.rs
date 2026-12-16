@@ -396,6 +396,15 @@ impl Provider {
         }
     }
 
+    pub(crate) fn extra_token_headers(&self) -> Vec<http::Header> {
+        // GitHub defaults to a form-encoded response, but exchange_code expects JSON.
+        if self.kind == GITHUB_KEY {
+            vec![http::header("Accept", "application/json")]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) fn extra_token_params(&self) -> Vec<(String, String)> {
         if self.kind == CUSTOM_KEY {
             self.config_str("resource")
@@ -1461,6 +1470,16 @@ pub(crate) fn tool_label(app: &OauthApp) -> Map<String, Value> {
 mod tests {
     use super::*;
     use garde::Validate;
+
+    #[test]
+    fn github_token_exchange_requests_json() {
+        let github = Provider::registry(GITHUB_KEY).unwrap();
+        assert_eq!(
+            github.extra_token_headers(),
+            vec![http::header("Accept", "application/json")]
+        );
+        assert!(custom(Map::new()).extra_token_headers().is_empty());
+    }
 
     #[test]
     fn foreign_id_subject_escapes_unsafe_bytes_only() {
