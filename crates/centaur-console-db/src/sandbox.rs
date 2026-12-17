@@ -8,9 +8,8 @@ use crate::{Result, decode_oid};
 pub struct ConsoleProxy {
     pub id: i64,
     pub name: String,
-    pub labels: serde_json::Value,
-    pub principal_id: Option<i64>,
     pub labels: Value,
+    pub principal_id: Option<i64>,
 }
 
 impl ConsoleProxy {

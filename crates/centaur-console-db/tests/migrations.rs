@@ -298,11 +298,11 @@ async fn the_system_user_is_created_once_and_does_not_block_bootstrap() {
 }
 
 #[tokio::test]
-async fn migration_0012_unifies_console_user_and_slack_dm_principals() {
+async fn migration_0013_unifies_console_user_and_slack_dm_principals() {
     let Some(db) = Scratch::new().await else {
         return;
     };
-    // Apply migrations 0001..=0011 manually so we can seed pre-0012 data.
+    // Apply migrations 0001..=0012 manually so we can seed pre-0013 data.
     for sql in [
         include_str!("../migrations/0001_baseline.sql"),
         include_str!("../migrations/0002_system_settings_system_prompt.sql"),
@@ -315,6 +315,7 @@ async fn migration_0012_unifies_console_user_and_slack_dm_principals() {
         include_str!("../migrations/0009_bot_editors.sql"),
         include_str!("../migrations/0010_sync_config_cache_triggers.sql"),
         include_str!("../migrations/0011_system_settings_model_routing.sql"),
+        include_str!("../migrations/0012_broker_credential_private_key.sql"),
     ] {
         sqlx::raw_sql(sql).execute(&db.pool).await.unwrap();
     }
@@ -382,7 +383,7 @@ async fn migration_0012_unifies_console_user_and_slack_dm_principals() {
     .await
     .unwrap();
 
-    // Seed Eve (external Slack Connect user who had console_user_id linked before 0012).
+    // Seed Eve (external Slack Connect user who had console_user_id linked before 0013).
     let eve_p: i64 = sqlx::query_scalar(
         "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, slack_email, console_user_id, created_by_id, created_at, updated_at)          VALUES ('slack-user-text00001-ueve00001', 'Slack DM @Eve', 'slack_dm', 'TEXT00001', 'UEVE00001', 'alice@example.com', $1, $1, now(), now()) RETURNING id",
     )
@@ -391,8 +392,8 @@ async fn migration_0012_unifies_console_user_and_slack_dm_principals() {
     .await
     .unwrap();
 
-    // Apply migration 0012.
-    sqlx::raw_sql(include_str!("../migrations/0012_unify_user_principals.sql"))
+    // Apply migration 0013.
+    sqlx::raw_sql(include_str!("../migrations/0013_unify_user_principals.sql"))
         .execute(&db.pool)
         .await
         .unwrap();

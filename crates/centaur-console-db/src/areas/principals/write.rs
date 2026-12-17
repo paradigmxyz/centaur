@@ -264,16 +264,19 @@ impl PrincipalDraft {
             && crate::validation::rules::matches(super::rules::EMAIL_PATTERN, email)
             && slack_auto_provision_email_allowed(email)
         {
-            let matched: Option<(i64, String)> = sqlx::query_as(
-                "SELECT id, status FROM users WHERE lower(email) = $1 ORDER BY id LIMIT 1",
+            let matched: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM users WHERE lower(email) = $1 ORDER BY id LIMIT 1",
             )
             .bind(email)
             .fetch_optional(&mut *conn)
             .await?;
             match matched {
-                Some((existing_id, status)) if status == "active" => {
-                    // Do not attach if this user already has a verified Slack
-                    // identity pointing to a different Slack user/team.
+                Some(existing_id) => {
+                    // Link even when the existing user is disabled/pending so
+                    // `effective_credentials.sql`'s active-user gate blocks
+                    // credential delivery rather than leaving an unlinked
+                    // principal with default roles. Still refuse if a verified
+                    // Slack identity points to a different Slack user/team.
                     let conflicts: bool = if let Some(ref su) = slack_user_id {
                         sqlx::query_scalar(
                             "SELECT EXISTS(SELECT 1 FROM user_identities \
@@ -293,9 +296,6 @@ impl PrincipalDraft {
                     if !conflicts {
                         user_id = Some(existing_id);
                     }
-                }
-                Some(_) => {
-                    // Existing user is disabled/pending: never link or recreate.
                 }
                 None => {
                     let clean_name = self
@@ -872,7 +872,7 @@ async fn upsert_principal_once(
                 {
                     let candidate: Option<i64> = sqlx::query_scalar(
                         "SELECT id FROM users \
-                         WHERE lower(email) = $1 AND status = 'active' \
+                         WHERE lower(email) = $1 \
                          ORDER BY id LIMIT 1",
                     )
                     .bind(&email)

@@ -607,7 +607,6 @@ mod tests {
         ConsoleProxy {
             id: 9,
             name: "sandbox-name".to_owned(),
-            labels: serde_json::json!({}),
             principal_id,
             labels: serde_json::json!({ "centaur.slack_dm": "true" }),
         }

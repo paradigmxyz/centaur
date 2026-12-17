@@ -173,26 +173,21 @@ BEGIN
 END;
 $$;
 
--- 1. Unlink console_user_id and mark non-home-team slack_dm principals as
---    external_slack_user when the home-team catalog is populated (external
---    Slack Connect users must never share a Console user identity).
-DO $$
-BEGIN
-    IF EXISTS (SELECT 1 FROM public.slack_bot_channels) THEN
-        UPDATE public.principals p
-        SET kind = 'external_slack_user',
-            console_user_id = NULL,
-            updated_at = now()
-        WHERE p.kind = 'slack_dm'
-          AND (
-              p.slack_team_id IS NULL
-              OR NOT EXISTS (
-                  SELECT 1 FROM public.slack_bot_channels c WHERE c.team_id = p.slack_team_id
-              )
-          );
-    END IF;
-END;
-$$;
+-- 1. Unlink console_user_id and mark non-home-team (or unknown-team)
+--    slack_dm principals as external_slack_user so external Slack Connect
+--    users can never share a Console user identity even if slack_bot_channels
+--    is empty during migration.
+UPDATE public.principals p
+SET kind = 'external_slack_user',
+    console_user_id = NULL,
+    updated_at = now()
+WHERE p.kind = 'slack_dm'
+  AND (
+      p.slack_team_id IS NULL
+      OR NOT EXISTS (
+          SELECT 1 FROM public.slack_bot_channels c WHERE c.team_id = p.slack_team_id
+      )
+  );
 
 -- 2. Merge existing home-team (slack_dm, console_user) pairs that share
 --    console_user_id, keeping the slack_dm row as winner so existing Slack
@@ -246,6 +241,10 @@ BEGIN
           AND s.console_user_id IS NULL
           AND EXISTS (
               SELECT 1 FROM public.slack_bot_channels ch WHERE ch.team_id = s.slack_team_id
+          )
+          AND (
+              c.slack_user_id IS NULL OR btrim(c.slack_user_id) = ''
+              OR (c.slack_team_id = s.slack_team_id AND c.slack_user_id = s.slack_user_id)
           )
         ORDER BY s.id, c.id
     LOOP
@@ -361,20 +360,22 @@ BEGIN
         matched_user_id := NULL;
         clean_email := NULLIF(lower(btrim(COALESCE(p.slack_email, ''))), '');
 
-        -- Check verified Slack user_identity first (active users only).
+        -- Check verified Slack user_identity first (regardless of status, so a
+        -- disabled verified owner never falls through to email-matching another
+        -- user, and linking preserves the disabled-user credential gate).
         IF p.slack_user_id IS NOT NULL AND btrim(p.slack_user_id) <> '' THEN
             SELECT ui.user_id INTO matched_user_id
             FROM public.user_identities ui
-            JOIN public.users u ON u.id = ui.user_id AND u.status = 'active'
             WHERE ui.provider = 'slack'
               AND ui.subject = btrim(p.slack_user_id)
               AND (ui.team_id IS NULL OR ui.team_id = btrim(p.slack_team_id))
             LIMIT 1;
         END IF;
 
-        -- Otherwise match an existing active user (without a conflicting
-        -- verified Slack identity) or create a new active non-admin users row
-        -- by home-team slack_email.
+        -- Otherwise match an existing user (without a conflicting verified
+        -- Slack identity, including disabled users so the active-user gate
+        -- revokes their Slack credentials) or create a new active non-admin
+        -- users row by home-team slack_email.
         IF matched_user_id IS NULL
            AND clean_email IS NOT NULL
            AND clean_email <> 'system@centaur.invalid'
@@ -383,7 +384,6 @@ BEGIN
             SELECT u.id INTO matched_user_id
             FROM public.users u
             WHERE lower(u.email) = clean_email
-              AND u.status = 'active'
               AND NOT EXISTS (
                   SELECT 1 FROM public.user_identities conflict
                   WHERE conflict.user_id = u.id
