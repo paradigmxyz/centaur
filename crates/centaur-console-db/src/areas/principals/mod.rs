@@ -123,6 +123,7 @@ pub const PRINCIPAL_KINDS: &[&str] = &[
     "teams_user",
     "teams_conversation",
     "bot",
+    "external_conversation",
 ];
 
 /// The model's opaque-id prefixes, which a `foreign_id` must not shadow.

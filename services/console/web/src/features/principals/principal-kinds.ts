@@ -9,6 +9,7 @@ export const PRINCIPAL_KINDS = {
   discord_channel: "Discord channel",
   teams_user: "Teams user",
   teams_conversation: "Teams conversation",
+  external_conversation: "External conversation",
   unknown: "Unknown",
 } as const;
 
