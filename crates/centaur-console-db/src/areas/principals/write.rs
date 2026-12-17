@@ -253,40 +253,68 @@ impl PrincipalDraft {
             self.console_user_id = None;
         }
 
-        // 2. If there is no verified Slack identity and this principal is not
-        //    yet linked, auto-provision a brand-new active non-admin `users`
-        //    row ONLY when no existing user already holds that email (never
-        //    attach an unverified Slack profile email to an existing account).
+        // 2. Otherwise match an existing active Console user (without a
+        //    conflicting verified Slack identity) or auto-provision a new
+        //    active non-admin `users` row by home-team Slack email, respecting
+        //    `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS`.
         let mut user_id = verified_user_id;
         if user_id.is_none()
-            && self.console_user_id.is_none()
             && let Some(ref email) = slack_email
             && email != crate::SYSTEM_USER_EMAIL
             && crate::validation::rules::matches(super::rules::EMAIL_PATTERN, email)
             && slack_auto_provision_email_allowed(email)
         {
-            let existing_email_user: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE lower(email) = $1)")
+            let matched: Option<(i64, String)> = sqlx::query_as(
+                "SELECT id, status FROM users WHERE lower(email) = $1 ORDER BY id LIMIT 1",
+            )
+            .bind(email)
+            .fetch_optional(&mut *conn)
+            .await?;
+            match matched {
+                Some((existing_id, status)) if status == "active" => {
+                    // Do not attach if this user already has a verified Slack
+                    // identity pointing to a different Slack user/team.
+                    let conflicts: bool = if let Some(ref su) = slack_user_id {
+                        sqlx::query_scalar(
+                            "SELECT EXISTS(SELECT 1 FROM user_identities \
+                             WHERE user_id = $1 AND provider = 'slack' \
+                               AND subject !~ '^\\s*$' AND team_id !~ '^\\s*$' \
+                               AND (lower(btrim(subject)), lower(btrim(team_id))) \
+                                   IS DISTINCT FROM (lower($2), lower($3)))",
+                        )
+                        .bind(existing_id)
+                        .bind(su)
+                        .bind(&team_id)
+                        .fetch_one(&mut *conn)
+                        .await?
+                    } else {
+                        false
+                    };
+                    if !conflicts {
+                        user_id = Some(existing_id);
+                    }
+                }
+                Some(_) => {
+                    // Existing user is disabled/pending: never link or recreate.
+                }
+                None => {
+                    let clean_name = self
+                        .name
+                        .as_deref()
+                        .map(|n| n.trim().strip_prefix("Slack DM @").unwrap_or(n.trim()))
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty() && !n.starts_with("Slack User "));
+                    user_id = sqlx::query_scalar(
+                        "INSERT INTO users (email, name, status, admin, created_at, updated_at) \
+                         VALUES ($1, $2, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
+                         ON CONFLICT (email) DO NOTHING \
+                         RETURNING id",
+                    )
                     .bind(email)
-                    .fetch_one(&mut *conn)
+                    .bind(clean_name)
+                    .fetch_optional(&mut *conn)
                     .await?;
-            if !existing_email_user {
-                let clean_name = self
-                    .name
-                    .as_deref()
-                    .map(|n| n.trim().strip_prefix("Slack DM @").unwrap_or(n.trim()))
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty() && !n.starts_with("Slack User "));
-                user_id = sqlx::query_scalar(
-                    "INSERT INTO users (email, name, status, admin, created_at, updated_at) \
-                     VALUES ($1, $2, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
-                     ON CONFLICT (email) DO NOTHING \
-                     RETURNING id",
-                )
-                .bind(email)
-                .bind(clean_name)
-                .fetch_optional(&mut *conn)
-                .await?;
+                }
             }
         }
 
@@ -817,10 +845,7 @@ async fn upsert_principal_once(
             .fetch_one(&mut *tx)
             .await?;
             if is_home_team {
-                // Only converge onto an existing Console-first principal via a
-                // verified Slack identity in `user_identities`, never via an
-                // unverified Slack profile email.
-                let user_id: Option<i64> = if let Some(uid) = slack_user {
+                let mut user_id: Option<i64> = if let Some(uid) = slack_user {
                     sqlx::query_scalar(
                         "SELECT user_id FROM user_identities \
                          WHERE provider = 'slack' AND subject = $1 \
@@ -834,6 +859,47 @@ async fn upsert_principal_once(
                 } else {
                     None
                 };
+                if user_id.is_none()
+                    && let Some(email) = write
+                        .slack_email
+                        .as_ref()
+                        .and_then(|v| v.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_lowercase)
+                        .filter(|e| e != crate::SYSTEM_USER_EMAIL)
+                        .filter(|e| slack_auto_provision_email_allowed(e))
+                {
+                    let candidate: Option<i64> = sqlx::query_scalar(
+                        "SELECT id FROM users \
+                         WHERE lower(email) = $1 AND status = 'active' \
+                         ORDER BY id LIMIT 1",
+                    )
+                    .bind(&email)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(cid) = candidate {
+                        let conflicts: bool = if let Some(su) = slack_user {
+                            sqlx::query_scalar(
+                                "SELECT EXISTS(SELECT 1 FROM user_identities \
+                                 WHERE user_id = $1 AND provider = 'slack' \
+                                   AND subject !~ '^\\s*$' AND team_id !~ '^\\s*$' \
+                                   AND (lower(btrim(subject)), lower(btrim(team_id))) \
+                                       IS DISTINCT FROM (lower($2), lower($3)))",
+                            )
+                            .bind(cid)
+                            .bind(su)
+                            .bind(team_id)
+                            .fetch_one(&mut *tx)
+                            .await?
+                        } else {
+                            false
+                        };
+                        if !conflicts {
+                            user_id = Some(cid);
+                        }
+                    }
+                }
                 if let Some(uid) = user_id {
                     found = sqlx::query_as::<_, PrincipalRow>(sqlx::AssertSqlSafe(format!(
                         "SELECT {PRINCIPAL_COLUMNS} FROM principals \

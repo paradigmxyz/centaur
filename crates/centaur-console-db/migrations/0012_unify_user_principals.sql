@@ -372,22 +372,41 @@ BEGIN
             LIMIT 1;
         END IF;
 
-        -- Otherwise create a brand-new active non-admin users row ONLY when no
-        -- existing user already holds that email (never attach an unverified
-        -- Slack profile email to an existing Console account).
+        -- Otherwise match an existing active user (without a conflicting
+        -- verified Slack identity) or create a new active non-admin users row
+        -- by home-team slack_email.
         IF matched_user_id IS NULL
            AND clean_email IS NOT NULL
            AND clean_email <> 'system@centaur.invalid'
            AND position('@' IN clean_email) > 1
-           AND NOT EXISTS (SELECT 1 FROM public.users WHERE lower(email) = clean_email)
         THEN
-            clean_name := NULLIF(btrim(regexp_replace(COALESCE(p.name, ''), '^Slack DM @', '')), '');
-            IF clean_name LIKE 'Slack User %' THEN
-                clean_name := NULL;
+            SELECT u.id INTO matched_user_id
+            FROM public.users u
+            WHERE lower(u.email) = clean_email
+              AND u.status = 'active'
+              AND NOT EXISTS (
+                  SELECT 1 FROM public.user_identities conflict
+                  WHERE conflict.user_id = u.id
+                    AND conflict.provider = 'slack'
+                    AND conflict.subject !~ '^\s*$'
+                    AND conflict.team_id !~ '^\s*$'
+                    AND (lower(btrim(conflict.subject)), lower(btrim(conflict.team_id)))
+                        IS DISTINCT FROM (lower(btrim(p.slack_user_id)), lower(btrim(p.slack_team_id)))
+              )
+            ORDER BY u.id
+            LIMIT 1;
+
+            IF matched_user_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM public.users WHERE lower(email) = clean_email)
+            THEN
+                clean_name := NULLIF(btrim(regexp_replace(COALESCE(p.name, ''), '^Slack DM @', '')), '');
+                IF clean_name LIKE 'Slack User %' THEN
+                    clean_name := NULL;
+                END IF;
+                INSERT INTO public.users (email, name, status, admin, created_at, updated_at)
+                VALUES (clean_email, clean_name, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
+                RETURNING id INTO matched_user_id;
             END IF;
-            INSERT INTO public.users (email, name, status, admin, created_at, updated_at)
-            VALUES (clean_email, clean_name, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
-            RETURNING id INTO matched_user_id;
         END IF;
 
         IF matched_user_id IS NOT NULL THEN

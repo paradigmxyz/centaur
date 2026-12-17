@@ -292,49 +292,9 @@ async fn console_first_and_slack_dm_converge_to_one_user_principal() {
             .await
             .unwrap();
 
-    // 2. Without a verified Slack identity in `user_identities`, an unverified
-    //    Slack profile email must NOT claim the existing Console principal.
-    let unverified_slack_user = format!(
-        "U{:08}",
-        (fixture.user_id.unsigned_abs() % 80_000_000) + 10_000_001
-    );
-    let unverified_fid = format!(
-        "slack-user-{}-{}",
-        home_team.to_lowercase(),
-        unverified_slack_user.to_lowercase()
-    );
-    let (unverified_view, unverified_was_new) = upsert_principal(
-        &fixture.pool,
-        &unverified_fid,
-        &PrincipalWrite {
-            kind: Some(Some("user".to_owned())),
-            name: Some(Some("Slack DM @Unverified".to_owned())),
-            slack_team_id: Some(Some(home_team.clone())),
-            slack_user_id: Some(Some(unverified_slack_user.clone())),
-            slack_email: Some(Some(email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert!(unverified_was_new);
-    assert_ne!(unverified_view.row.id, console_principal.id);
-    assert_eq!(unverified_view.row.console_user_id, None);
-
-    // 3. Once the user has a verified Slack identity in `user_identities`, a
-    //    Slack DM upsert converges onto their existing Console-first principal.
-    sqlx::query(
-        "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
-         VALUES ($1, 'slack', $2, $3, now(), now())",
-    )
-    .bind(fixture.user_id)
-    .bind(&slack_user)
-    .bind(&home_team)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
-
+    // 2. Later, a home-team Slack DM upsert arrives for the same active user
+    //    (e.g. Google-SSO-first -> Slack-later) and converges onto the single
+    //    Console-first principal.
     let slack_fid = format!(
         "slack-user-{}-{}",
         home_team.to_lowercase(),
@@ -383,9 +343,7 @@ async fn console_first_and_slack_dm_converge_to_one_user_principal() {
         .execute(&fixture.pool)
         .await
         .unwrap();
-    fixture
-        .cleanup(&[console_principal.id, unverified_view.row.id])
-        .await;
+    fixture.cleanup(&[console_principal.id]).await;
 }
 
 #[tokio::test]

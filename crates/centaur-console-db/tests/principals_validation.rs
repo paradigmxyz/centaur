@@ -306,36 +306,8 @@ async fn a_user_upsert_links_console_user_only_for_home_team() {
     assert_eq!(ext_view.row.kind, "external_slack_user");
     assert_eq!(ext_view.row.console_user_id, None);
 
-    // Home-team user upsert with an unverified slack_email matching an existing
-    // Console user does NOT hijack that user; it links once verified via user_identities.
+    // Home-team user upsert links to the matching active Console user.
     let foreign_id = fixture.name("dm-link");
-    let (unverified_view, was_new) = upsert_principal(
-        &fixture.pool,
-        &foreign_id,
-        &PrincipalWrite {
-            kind: Some(Some("user".to_owned())),
-            slack_team_id: Some(Some(home_team.clone())),
-            slack_user_id: Some(Some(slack_user.clone())),
-            slack_email: Some(Some(admin_email.clone())),
-            ..PrincipalWrite::default()
-        },
-        fixture.user_id,
-    )
-    .await
-    .unwrap();
-    assert!(was_new);
-    assert_eq!(unverified_view.row.console_user_id, None);
-
-    sqlx::query(
-        "INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) \
-         VALUES ($1, 'slack', $2, $3, now(), now())",
-    )
-    .bind(fixture.user_id)
-    .bind(&slack_user)
-    .bind(&home_team)
-    .execute(&fixture.pool)
-    .await
-    .unwrap();
     let (view, was_new) = upsert_principal(
         &fixture.pool,
         &foreign_id,
@@ -350,7 +322,7 @@ async fn a_user_upsert_links_console_user_only_for_home_team() {
     )
     .await
     .unwrap();
-    assert!(!was_new);
+    assert!(was_new);
     assert_eq!(view.row.console_user_id, Some(fixture.user_id));
 
     // A Slack-only home-team user with no existing Console account gets an
