@@ -515,3 +515,45 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
     assert_eq!(labels["team"], "finance");
     assert_eq!(labels["managed-by"], "centaur");
 }
+
+// Validates SessionRegistrar persists configured external conversation prefixes as one shared `external_conversation` principal row in Console's database.
+#[tokio::test]
+async fn register_session_persists_shared_external_conversation_principal() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let chat_id = format!("oc_{}", unique());
+    let registrar = SessionRegistrar::new(IronControlClient::new(pool.clone()))
+        .with_conversation_prefixes(["lark:".to_owned()]);
+
+    let first = registrar
+        .register_session(
+            &format!("lark:{chat_id}:om_root_1"),
+            Some(&json!({ "conversation_name": "Eng Ops" })),
+        )
+        .await
+        .expect("register first Lark thread");
+    let second = registrar
+        .register_session(&format!("lark:{chat_id}:om_root_2"), None)
+        .await
+        .expect("register second Lark thread");
+
+    assert_eq!(first.id, second.id);
+    let kind: String = sqlx::query_scalar("SELECT kind FROM principals WHERE foreign_id = $1")
+        .bind(format!("lark-conversation-{}", chat_id.replace('_', "-")))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kind, "external_conversation");
+    assert_eq!(
+        first.labels.get("external_platform").map(String::as_str),
+        Some("lark")
+    );
+    assert_eq!(
+        first
+            .labels
+            .get("external_conversation_id")
+            .map(String::as_str),
+        Some(chat_id.as_str())
+    );
+}

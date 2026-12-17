@@ -246,7 +246,7 @@ pub(crate) struct AuthenticatedCaller {
     class: CallerClass,
     identity: String,
     capabilities: BTreeSet<Capability>,
-    platform_prefixes: Option<&'static [&'static str]>,
+    platform_prefixes: Option<Arc<[String]>>,
     principal_subject: Option<String>,
     api_client_token: Option<ApiClientToken>,
     /// The effective Console user: a cookie session's user or the linked admin
@@ -276,7 +276,7 @@ impl AuthenticatedCaller {
         class: CallerClass,
         identity: impl Into<String>,
         capabilities: impl IntoIterator<Item = Capability>,
-        platform_prefixes: Option<&'static [&'static str]>,
+        platform_prefixes: Option<Arc<[String]>>,
         principal_subject: Option<String>,
     ) -> Self {
         Self {
@@ -361,8 +361,8 @@ impl AuthenticatedCaller {
         &self.identity
     }
 
-    pub(crate) const fn platform_prefixes(&self) -> Option<&'static [&'static str]> {
-        self.platform_prefixes
+    pub(crate) fn platform_prefixes(&self) -> Option<&[String]> {
+        self.platform_prefixes.as_deref()
     }
 
     pub(crate) fn principal_subject(&self) -> Option<&str> {
@@ -379,6 +379,7 @@ struct StaticCaller {
 #[derive(Clone)]
 pub struct ApiAuthConfig {
     static_callers: Arc<Vec<StaticCaller>>,
+    conversation_principal_prefixes: Arc<[String]>,
     jwt_secret: Arc<str>,
     /// Whether API clients may get and use access tokens
     /// (`CENTAUR_API_CLIENTS_ENABLED`).
@@ -387,10 +388,18 @@ pub struct ApiAuthConfig {
 
 impl ApiAuthConfig {
     pub fn from_env() -> Result<Self, ApiAuthConfigError> {
-        let jwt_secret = required_env("CENTAUR_JWT_SIGNING_SECRET")?;
+        Self::from_lookup(optional_env)
+    }
+
+    pub(crate) fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ApiAuthConfigError> {
+        let jwt_secret = lookup("CENTAUR_JWT_SIGNING_SECRET").ok_or(
+            ApiAuthConfigError::MissingEnvironment("CENTAUR_JWT_SIGNING_SECRET"),
+        )?;
 
         let mut callers = Vec::new();
-        if let Some(token) = optional_env("CENTAUR_APIRS_ADMIN_API_KEY") {
+        if let Some(token) = lookup("CENTAUR_APIRS_ADMIN_API_KEY") {
             callers.push(static_caller(
                 STATIC_ADMIN_IDENTITY,
                 CallerClass::Admin,
@@ -400,7 +409,7 @@ impl ApiAuthConfig {
             ));
         }
         for spec in INGRESS_SPECS {
-            let Some(token) = optional_env(spec.env_var) else {
+            let Some(token) = lookup(spec.env_var) else {
                 continue;
             };
             let mut capabilities = vec![Capability::SessionsRead, Capability::SessionsWrite];
@@ -417,22 +426,53 @@ impl ApiAuthConfig {
                 CallerClass::Ingress,
                 token,
                 capabilities,
-                Some(spec.platform_prefixes),
+                Some(static_prefixes(spec.platform_prefixes)),
             ));
+        }
+
+        let mut conversation_principal_prefixes = Vec::new();
+        if let Some(raw) = lookup(EXTRA_INGRESSES_ENV) {
+            for spec in parse_extra_ingresses(&raw)? {
+                if spec.principal_scope == ExtraIngressPrincipalScope::Conversation {
+                    conversation_principal_prefixes.extend(spec.platform_prefixes.iter().cloned());
+                }
+                let Some(token) = lookup(&spec.env_var) else {
+                    continue;
+                };
+                let mut capabilities = vec![Capability::SessionsRead, Capability::SessionsWrite];
+                if spec.workflow_events {
+                    capabilities.push(Capability::WorkflowsEvents);
+                }
+                callers.push(static_caller(
+                    &spec.identity,
+                    CallerClass::Ingress,
+                    token,
+                    capabilities,
+                    Some(Arc::from(spec.platform_prefixes)),
+                ));
+            }
         }
 
         validate_unique_tokens(&callers)?;
         Ok(Self {
             static_callers: Arc::new(callers),
+            conversation_principal_prefixes: Arc::from(conversation_principal_prefixes),
             jwt_secret: jwt_secret.into(),
-            api_clients_enabled: optional_env("CENTAUR_API_CLIENTS_ENABLED")
+            api_clients_enabled: lookup("CENTAUR_API_CLIENTS_ENABLED")
                 .is_some_and(|value| value.eq_ignore_ascii_case("true")),
         })
+    }
+
+    /// Thread-key prefixes configured in `CENTAUR_EXTRA_INGRESSES` with
+    /// `principal_scope: "conversation"`.
+    pub fn conversation_principal_prefixes(&self) -> &[String] {
+        &self.conversation_principal_prefixes
     }
 
     pub fn testing(jwt_secret: impl Into<String>) -> Self {
         Self {
             static_callers: Arc::new(Vec::new()),
+            conversation_principal_prefixes: Arc::from([]),
             jwt_secret: Arc::from(jwt_secret.into()),
             api_clients_enabled: true,
         }
@@ -470,10 +510,11 @@ impl ApiAuthConfig {
                 Capability::SlackExternalTeamsRead,
                 Capability::SlackBotsRead,
             ],
-            Some(&["slack:"]),
+            Some(static_prefixes(&["slack:"])),
         )];
         Self {
             static_callers: Arc::new(callers),
+            conversation_principal_prefixes: Arc::from([]),
             jwt_secret: Arc::from(jwt_secret.into()),
             api_clients_enabled: true,
         }
@@ -630,6 +671,135 @@ pub enum ApiAuthConfigError {
     MissingEnvironment(&'static str),
     #[error("api-rs authentication keys for {first} and {second} must be distinct")]
     DuplicateToken { first: String, second: String },
+    #[error("invalid {EXTRA_INGRESSES_ENV}: {0}")]
+    InvalidExtraIngresses(String),
+}
+
+const EXTRA_INGRESSES_ENV: &str = "CENTAUR_EXTRA_INGRESSES";
+const RESERVED_EXTRA_PREFIXES: &[&str] = &["api:", "chat:", "console:", "mcp:", "workflow:"];
+const RESERVED_EXTRA_ENV_VARS: &[&str] = &[
+    "CENTAUR_JWT_SIGNING_SECRET",
+    "CENTAUR_APIRS_ADMIN_API_KEY",
+    EXTRA_INGRESSES_ENV,
+];
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ExtraIngressPrincipalScope {
+    #[default]
+    Thread,
+    Conversation,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtraIngressSpec {
+    identity: String,
+    env_var: String,
+    platform_prefixes: Vec<String>,
+    #[serde(default)]
+    workflow_events: bool,
+    #[serde(default)]
+    principal_scope: ExtraIngressPrincipalScope,
+}
+
+fn parse_extra_ingresses(raw: &str) -> Result<Vec<ExtraIngressSpec>, ApiAuthConfigError> {
+    let entries: Vec<ExtraIngressSpec> = serde_json::from_str(raw)
+        .map_err(|error| ApiAuthConfigError::InvalidExtraIngresses(error.to_string()))?;
+
+    let mut seen_identities = BTreeSet::new();
+    let mut seen_env_vars = BTreeSet::new();
+    let mut seen_prefixes = BTreeSet::new();
+    let mut validated = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        let identity = entry.identity.trim().to_owned();
+        if identity.is_empty() {
+            return Err(ApiAuthConfigError::InvalidExtraIngresses(
+                "identity must not be empty".to_owned(),
+            ));
+        }
+        if identity == STATIC_ADMIN_IDENTITY
+            || INGRESS_SPECS.iter().any(|spec| spec.identity == identity)
+        {
+            return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                "identity {identity:?} is reserved for a built-in caller"
+            )));
+        }
+        if !seen_identities.insert(identity.clone()) {
+            return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                "duplicate identity {identity:?}"
+            )));
+        }
+
+        let env_var = entry.env_var.trim().to_owned();
+        if env_var.is_empty() {
+            return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                "ingress {identity:?} env_var must not be empty"
+            )));
+        }
+        if RESERVED_EXTRA_ENV_VARS.contains(&env_var.as_str())
+            || INGRESS_SPECS.iter().any(|spec| spec.env_var == env_var)
+        {
+            return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                "env_var {env_var:?} is reserved for a built-in credential"
+            )));
+        }
+        if !seen_env_vars.insert(env_var.clone()) {
+            return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                "duplicate env_var {env_var:?}"
+            )));
+        }
+
+        if entry.platform_prefixes.is_empty() {
+            return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                "ingress {identity:?} must declare at least one platform prefix"
+            )));
+        }
+        let mut prefixes = Vec::with_capacity(entry.platform_prefixes.len());
+        for raw_prefix in entry.platform_prefixes {
+            let prefix = raw_prefix.trim().to_owned();
+            let Some(label) = prefix.strip_suffix(':') else {
+                return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                    "ingress {identity:?} prefix {prefix:?} must end with ':'"
+                )));
+            };
+            if label.is_empty() || label.contains(':') || label.chars().any(char::is_whitespace) {
+                return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                    "ingress {identity:?} prefix {prefix:?} must be a single non-empty namespace ending with ':'"
+                )));
+            }
+            if RESERVED_EXTRA_PREFIXES.contains(&prefix.as_str())
+                || INGRESS_SPECS
+                    .iter()
+                    .any(|spec| spec.platform_prefixes.contains(&prefix.as_str()))
+            {
+                return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                    "prefix {prefix:?} is reserved for a built-in ingress"
+                )));
+            }
+            if !seen_prefixes.insert(prefix.clone()) {
+                return Err(ApiAuthConfigError::InvalidExtraIngresses(format!(
+                    "duplicate platform prefix {prefix:?}"
+                )));
+            }
+            prefixes.push(prefix);
+        }
+
+        validated.push(ExtraIngressSpec {
+            identity,
+            env_var,
+            platform_prefixes: prefixes,
+            workflow_events: entry.workflow_events,
+            principal_scope: entry.principal_scope,
+        });
+    }
+
+    Ok(validated)
+}
+
+fn static_prefixes(prefixes: &[&str]) -> Arc<[String]> {
+    prefixes.iter().map(|prefix| (*prefix).to_owned()).collect()
 }
 
 /// Every ingress key and the session thread-key families it is allowed to
@@ -687,7 +857,7 @@ fn static_caller(
     class: CallerClass,
     token: String,
     capabilities: impl IntoIterator<Item = Capability>,
-    platform_prefixes: Option<&'static [&'static str]>,
+    platform_prefixes: Option<Arc<[String]>>,
 ) -> StaticCaller {
     StaticCaller {
         token_digest: Sha256::digest(token.as_bytes()).into(),
@@ -720,10 +890,6 @@ fn validate_unique_tokens(callers: &[StaticCaller]) -> Result<(), ApiAuthConfigE
     Ok(())
 }
 
-fn required_env(name: &'static str) -> Result<String, ApiAuthConfigError> {
-    optional_env(name).ok_or(ApiAuthConfigError::MissingEnvironment(name))
-}
-
 fn optional_env(name: &str) -> Option<String> {
     env::var(name)
         .ok()
@@ -750,6 +916,7 @@ mod tests {
                 Capability::API_RS,
                 None,
             )]),
+            conversation_principal_prefixes: Arc::from([]),
             jwt_secret: Arc::from("jwt-secret"),
             api_clients_enabled: true,
         };
@@ -920,19 +1087,123 @@ mod tests {
                 CallerClass::Ingress,
                 "same".to_owned(),
                 [Capability::SessionsWrite],
-                Some(&["slack:"]),
+                Some(static_prefixes(&["slack:"])),
             ),
             static_caller(
                 "githubbot",
                 CallerClass::Ingress,
                 "same".to_owned(),
                 [Capability::SessionsWrite],
-                Some(&["github:"]),
+                Some(static_prefixes(&["github:"])),
             ),
         ];
 
         assert!(matches!(
             validate_unique_tokens(&callers),
+            Err(ApiAuthConfigError::DuplicateToken { .. })
+        ));
+    }
+
+    // Validates CENTAUR_EXTRA_INGRESSES registers prefix-scoped callers with least-privilege capabilities, skips unset key env vars, and tracks conversation principal prefixes.
+    #[test]
+    fn extra_ingresses_register_prefix_scoped_callers_and_conversation_prefixes() {
+        let env = std::collections::BTreeMap::from([
+            ("CENTAUR_JWT_SIGNING_SECRET", "jwt-secret"),
+            ("LARKBOT_API_KEY", "lark-token"),
+            (
+                "CENTAUR_EXTRA_INGRESSES",
+                r#"[
+                    {"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"],"principal_scope":"conversation"},
+                    {"identity":"telegrambot","env_var":"TELEGRAMBOT_API_KEY","platform_prefixes":["telegram:"],"workflow_events":true,"principal_scope":"conversation"},
+                    {"identity":"matrixbot","env_var":"MATRIXBOT_API_KEY","platform_prefixes":["matrix:"],"workflow_events":true}
+                ]"#,
+            ),
+            ("MATRIXBOT_API_KEY", "matrix-token"),
+        ]);
+
+        let auth =
+            ApiAuthConfig::from_lookup(|name| env.get(name).map(|value| (*value).to_owned()))
+                .unwrap();
+
+        let lark = auth.authenticate(&bearer("lark-token")).unwrap();
+        assert_eq!(lark.class(), CallerClass::Ingress);
+        assert_eq!(lark.identity(), "larkbot");
+        assert!(lark.has_capability(Capability::SessionsRead));
+        assert!(lark.has_capability(Capability::SessionsWrite));
+        assert!(!lark.has_capability(Capability::WorkflowsEvents));
+        assert!(!lark.has_capability(Capability::WorkflowsActions));
+        assert_eq!(lark.platform_prefixes(), Some(&["lark:".to_owned()][..]));
+
+        let matrix = auth.authenticate(&bearer("matrix-token")).unwrap();
+        assert_eq!(matrix.identity(), "matrixbot");
+        assert!(matrix.has_capability(Capability::WorkflowsEvents));
+        assert_eq!(
+            matrix.platform_prefixes(),
+            Some(&["matrix:".to_owned()][..])
+        );
+
+        assert_eq!(
+            auth.conversation_principal_prefixes(),
+            &["lark:".to_owned(), "telegram:".to_owned()]
+        );
+    }
+
+    // Validates CENTAUR_EXTRA_INGRESSES rejects malformed specs, reserved identities/env vars/prefixes, duplicates, and reused bearer tokens.
+    #[test]
+    fn extra_ingresses_reject_invalid_and_conflicting_specs() {
+        let base = |raw: &str| {
+            let env = std::collections::BTreeMap::from([
+                ("CENTAUR_JWT_SIGNING_SECRET", "jwt-secret"),
+                ("SLACKBOT_API_KEY", "slack-token"),
+                ("LARKBOT_API_KEY", "lark-token"),
+                ("CENTAUR_EXTRA_INGRESSES", raw),
+            ]);
+            ApiAuthConfig::from_lookup(|name| env.get(name).map(|value| (*value).to_owned()))
+        };
+
+        for bad_json in [
+            "not-json",
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"],"unknown":true}]"#,
+            r#"[{"identity":"","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"]}]"#,
+            r#"[{"identity":"slackbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"]}]"#,
+            r#"[{"identity":"api-rs-admin","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"SLACKBOT_API_KEY","platform_prefixes":["lark:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"CENTAUR_APIRS_ADMIN_API_KEY","platform_prefixes":["lark:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":[]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":[":"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:sub:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["slack:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["chat:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["api:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["console:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["mcp:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["workflow:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"]},{"identity":"larkbot","env_var":"OTHER_API_KEY","platform_prefixes":["other:"]}]"#,
+            r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"]},{"identity":"otherbot","env_var":"OTHER_API_KEY","platform_prefixes":["lark:"]}]"#,
+        ] {
+            assert!(
+                matches!(
+                    base(bad_json),
+                    Err(ApiAuthConfigError::InvalidExtraIngresses(_))
+                ),
+                "expected InvalidExtraIngresses for {bad_json}"
+            );
+        }
+
+        let dup_token_env = std::collections::BTreeMap::from([
+            ("CENTAUR_JWT_SIGNING_SECRET", "jwt-secret"),
+            ("SLACKBOT_API_KEY", "shared-secret"),
+            ("LARKBOT_API_KEY", "shared-secret"),
+            (
+                "CENTAUR_EXTRA_INGRESSES",
+                r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"]}]"#,
+            ),
+        ]);
+        assert!(matches!(
+            ApiAuthConfig::from_lookup(|name| dup_token_env
+                .get(name)
+                .map(|value| (*value).to_owned())),
             Err(ApiAuthConfigError::DuplicateToken { .. })
         ));
     }

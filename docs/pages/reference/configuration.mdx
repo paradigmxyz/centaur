@@ -54,6 +54,7 @@ Optional required-by-mode variables:
 | `TEAMS_BOT_APP_ID`, `TEAMS_BOT_APP_PASSWORD`, `TEAMS_BOT_APP_TENANT_ID` | Local shell before `just bootstrap-secrets`; production Secret. | Required by Teamsbot when `teamsbot.enabled=true`. |
 | `TEAMSBOT_API_KEY` | `secretManager.existingSecretName`; local bootstrap generates it when Teams credentials are present and it is omitted. | Static API key used by Teamsbot. |
 | `CENTAUR_APIRS_ADMIN_API_KEY` | `secretManager.existingSecretName` or the api-rs environment. | Optional static bearer token with every api-rs capability. Generate a distinct value with `openssl rand -hex 32`. |
+| `CENTAUR_EXTRA_INGRESSES` | `apiRs.extraEnv`. | Optional JSON array declaring out-of-tree chat ingresses (`identity`, `env_var`, `platform_prefixes`, optional `workflow_events`, and optional `principal_scope`: `thread` or `conversation`). Each entry whose `env_var` is set registers a prefix-scoped ingress caller; entries with `principal_scope: "conversation"` group `<prefix><conversation_id>[:...]` threads onto one `external_conversation` principal. |
 
 ## Console and Permission Control Plane
 

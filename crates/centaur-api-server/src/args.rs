@@ -262,8 +262,13 @@ impl Args {
             .unwrap_or_else(|| DEFAULT_CODEMODE_IMAGE.to_owned())
     }
 
-    pub(crate) async fn iron_control_runtime(&self) -> Result<IronControlRuntime, ServerError> {
-        self.sandbox.iron_control_runtime().await
+    pub(crate) async fn iron_control_runtime(
+        &self,
+        conversation_prefixes: &[String],
+    ) -> Result<IronControlRuntime, ServerError> {
+        self.sandbox
+            .iron_control_runtime(conversation_prefixes)
+            .await
     }
 
     /// Console's database pool, when configured. Call within a Tokio runtime.
@@ -1450,7 +1455,10 @@ struct SandboxArgs {
 impl SandboxArgs {
     /// Build the iron-control registrar. The warm-pool bootstrap principal
     /// stays roleless until claim-time reassignment binds the session principal.
-    async fn iron_control_runtime(&self) -> Result<IronControlRuntime, ServerError> {
+    async fn iron_control_runtime(
+        &self,
+        conversation_prefixes: &[String],
+    ) -> Result<IronControlRuntime, ServerError> {
         let client = self.iron_control.required_client()?;
         if self.iron_control_sync_infra_secrets {
             let policy = self.iron_proxy.source_policy();
@@ -1499,7 +1507,8 @@ impl SandboxArgs {
             })
             .await?;
         Ok(IronControlRuntime {
-            registrar: SessionRegistrar::new(client.clone()),
+            registrar: SessionRegistrar::new(client.clone())
+                .with_conversation_prefixes(conversation_prefixes.iter().cloned()),
             warm_pool_bootstrap_principal: bootstrap.id,
             workflow_host_principal: workflow_host.id,
             workflow_principal_registrar: WorkflowPrincipalRegistrar::new(client),

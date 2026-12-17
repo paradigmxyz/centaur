@@ -38,6 +38,7 @@ async fn main() -> Result<(), ServerError> {
     let args = Args::parse();
     info!(enabled = centaur_api_server::mcp_enabled(), "MCP endpoint");
     let api_auth = ApiAuthConfig::from_env()?;
+    let conversation_principal_prefixes = api_auth.conversation_principal_prefixes().to_vec();
     let console_session = args.console_session_config()?;
     let listener = TcpListener::bind(args.server.bind_addr).await?;
     info!(
@@ -80,7 +81,7 @@ async fn main() -> Result<(), ServerError> {
             telemetry.shutdown();
             return Ok(());
         }
-        result = initialize_runtime(args, app_state) => {
+        result = initialize_runtime(args, app_state, conversation_principal_prefixes) => {
             if let Err(error) = result {
                 server.abort();
                 telemetry.shutdown();
@@ -277,7 +278,11 @@ impl SlackBotTokenResolver for ConsoleSlackBotTokenResolver {
     }
 }
 
-async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), ServerError> {
+async fn initialize_runtime(
+    args: Args,
+    app_state: AppState,
+    conversation_principal_prefixes: Vec<String>,
+) -> Result<(), ServerError> {
     let store = PgSessionStore::connect(&args.server.database_url).await?;
     if args.server.run_migrations {
         store.run_migrations(args.server.text_search).await?;
@@ -295,7 +300,9 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     let brain = args.brain_client(codemode_token_signer.clone())?;
     let hands_signer = codemode_token_signer.clone();
     let sandbox_runtime = args.sandbox_runtime().await?;
-    let iron_control = args.iron_control_runtime().await?;
+    let iron_control = args
+        .iron_control_runtime(&conversation_principal_prefixes)
+        .await?;
     let hands_bootstrap = iron_control.warm_pool_bootstrap_principal.clone();
     let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
         .with_brain(brain)
