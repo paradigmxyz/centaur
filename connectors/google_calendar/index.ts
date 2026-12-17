@@ -64,6 +64,7 @@ export interface EventInput {
   transparency?: string;
   recurrence?: string[];
   recurringEventId?: string;
+  guestsCanModify?: boolean;
   created?: string;
   updated?: string;
   iCalUID?: string;
@@ -491,7 +492,9 @@ export async function get_event(
 /**
  * Create an event. `start`/`end` are RFC 3339 and are sent with `time_zone` (default UTC; give an
  * explicit offset in the time, or a matching zone, for local meetings), or `YYYY-MM-DD` for an
- * all-day event, where `end` is exclusive. `attendees` are emails and are emailed an invitation.
+ * all-day event, where `end` is exclusive. `attendees` are emails and are emailed an invitation
+ * unless `notify: false` is passed for silent creation. `guests_can_modify: true` lets attendees
+ * edit the event.
  * `conference: true` attaches a Google Meet; the returned `meet_link` is "" when there is none.
  * `zoom` makes an existing Zoom meeting the video call instead (pass the `meeting` from
  * `zoom.create_meeting`); guests see "Join Zoom Meeting" with its ID and passcode, and the returned
@@ -513,6 +516,8 @@ export async function create_event(
     zoom?: ZoomMeetingRef;
     time_zone?: string;
     recurrence?: string[];
+    guests_can_modify?: boolean;
+    notify?: boolean;
   },
   ctx: Ctx,
 ): Promise<{ event: CalendarEvent; meet_link: string; zoom_link: string }> {
@@ -528,8 +533,10 @@ export async function create_event(
   if (args.location) event.location = args.location;
   if (args.attendees?.length) event.attendees = args.attendees.map((email) => ({ email }));
   if (args.recurrence?.length) event.recurrence = normalizeRecurrence(args.recurrence);
+  if (args.guests_can_modify !== undefined) event.guestsCanModify = args.guests_can_modify;
 
-  const params: Params = { sendUpdates: args.attendees?.length ? "all" : "none" };
+  const notify = args.notify ?? Boolean(args.attendees?.length);
+  const params: Params = { sendUpdates: notify ? "all" : "none" };
   if (args.conference) {
     event.conferenceData = conferenceCreateRequest();
   } else if (args.zoom) {
@@ -559,7 +566,8 @@ export async function create_event(
  * has guests and the change is material (time, title, location, recurrence, new guests, new or changed
  * conference) — a description-only edit stays quiet. `recurrence` replaces the event's RFC 5545
  * recurrence rules (pass `[]` to clear recurrence and make it a single event; omit to leave existing
- * rules unchanged). Returns the updated event, its `meet_link`
+ * rules unchanged). `guests_can_modify` sets whether attendees can edit the event. Returns the
+ * updated event, its `meet_link`
  * and its `zoom_link` ("" when it has none).
  */
 export async function update_event(
@@ -577,6 +585,7 @@ export async function update_event(
     notify?: boolean;
     time_zone?: string;
     recurrence?: string[];
+    guests_can_modify?: boolean;
   },
   ctx: Ctx,
 ): Promise<{ event: CalendarEvent; meet_link: string; zoom_link: string }> {
@@ -590,6 +599,7 @@ export async function update_event(
   if (args.location) event.location = args.location;
   if (args.start) event.start = eventTime(args.start, zone);
   if (args.end) event.end = eventTime(args.end, zone);
+  if (args.guests_can_modify !== undefined) event.guestsCanModify = args.guests_can_modify;
 
   let recurrenceChanged = false;
   if (args.recurrence !== undefined) {
