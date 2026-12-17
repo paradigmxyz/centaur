@@ -267,11 +267,11 @@ RUN set -eux; \
     amp --version >/dev/null
 
 # ── agent-browser: download Chrome binary (runs as agent, deps already installed) ─
-# Pinned to Chrome for Testing Stable 159.0.8154.107, which includes the fix for CVE-2026-153100
-# (earlier pins covered CVE-2026-147913, CVE-2026-134401, CVE-2026-130963, CVE-2026-126846,
-# CVE-2026-125350, and CVE-2026-121030, -121035, -121071, -121189).
+# Pinned to Chrome for Testing Stable 159.0.8154.112, which includes the fix for CVE-2026-155242
+# (earlier pins covered CVE-2026-153100, CVE-2026-147913, CVE-2026-134401, CVE-2026-130963,
+# CVE-2026-126846, CVE-2026-125350, and CVE-2026-121030, -121035, -121071, -121189).
 # agent-browser discovers the browser at ~/.agent-browser/browsers/chrome-<version>.
-ARG CHROME_FOR_TESTING_VERSION=159.0.8154.107
+ARG CHROME_FOR_TESTING_VERSION=159.0.8154.112
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
       set -eux; \
       dest="$HOME/.agent-browser/browsers/chrome-${CHROME_FOR_TESTING_VERSION}"; \
