@@ -173,17 +173,17 @@ BEGIN
 END;
 $$;
 
--- 1. Unlink console_user_id on non-home-team slack_dm principals when the
---    home-team catalog is populated (external Slack Connect users must never
---    share a Console user identity).
+-- 1. Unlink console_user_id and mark non-home-team slack_dm principals as
+--    external_slack_user when the home-team catalog is populated (external
+--    Slack Connect users must never share a Console user identity).
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM public.slack_bot_channels) THEN
         UPDATE public.principals p
-        SET console_user_id = NULL,
+        SET kind = 'external_slack_user',
+            console_user_id = NULL,
             updated_at = now()
         WHERE p.kind = 'slack_dm'
-          AND p.console_user_id IS NOT NULL
           AND (
               p.slack_team_id IS NULL
               OR NOT EXISTS (
@@ -194,8 +194,10 @@ BEGIN
 END;
 $$;
 
--- 2. Merge existing (slack_dm, console_user) pairs that share console_user_id,
---    keeping the slack_dm row as winner so existing Slack session OIDs remain valid.
+-- 2. Merge existing home-team (slack_dm, console_user) pairs that share
+--    console_user_id, keeping the slack_dm row as winner so existing Slack
+--    session OIDs remain valid. Requires a positively identified home team so
+--    an empty slack_bot_channels catalog can never merge an external user.
 DO $$
 DECLARE
     pair record;
@@ -208,6 +210,10 @@ BEGIN
          AND c.id <> s.id
         WHERE s.kind = 'slack_dm'
           AND c.kind = 'console_user'
+          AND s.slack_team_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM public.slack_bot_channels ch WHERE ch.team_id = s.slack_team_id
+          )
           AND (
               c.slack_user_id IS NULL OR btrim(c.slack_user_id) = ''
               OR (c.slack_team_id = s.slack_team_id AND c.slack_user_id = s.slack_user_id)
@@ -355,36 +361,33 @@ BEGIN
         matched_user_id := NULL;
         clean_email := NULLIF(lower(btrim(COALESCE(p.slack_email, ''))), '');
 
-        -- Check verified Slack user_identity first.
+        -- Check verified Slack user_identity first (active users only).
         IF p.slack_user_id IS NOT NULL AND btrim(p.slack_user_id) <> '' THEN
             SELECT ui.user_id INTO matched_user_id
             FROM public.user_identities ui
+            JOIN public.users u ON u.id = ui.user_id AND u.status = 'active'
             WHERE ui.provider = 'slack'
               AND ui.subject = btrim(p.slack_user_id)
               AND (ui.team_id IS NULL OR ui.team_id = btrim(p.slack_team_id))
             LIMIT 1;
         END IF;
 
-        -- Otherwise match or create a users row by home-team slack_email.
+        -- Otherwise create a brand-new active non-admin users row ONLY when no
+        -- existing user already holds that email (never attach an unverified
+        -- Slack profile email to an existing Console account).
         IF matched_user_id IS NULL
            AND clean_email IS NOT NULL
            AND clean_email <> 'system@centaur.invalid'
            AND position('@' IN clean_email) > 1
+           AND NOT EXISTS (SELECT 1 FROM public.users WHERE lower(email) = clean_email)
         THEN
-            SELECT id INTO matched_user_id
-            FROM public.users
-            WHERE lower(email) = clean_email
-            LIMIT 1;
-
-            IF matched_user_id IS NULL THEN
-                clean_name := NULLIF(btrim(regexp_replace(COALESCE(p.name, ''), '^Slack DM @', '')), '');
-                IF clean_name LIKE 'Slack User %' THEN
-                    clean_name := NULL;
-                END IF;
-                INSERT INTO public.users (email, name, status, admin, created_at, updated_at)
-                VALUES (clean_email, clean_name, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
-                RETURNING id INTO matched_user_id;
+            clean_name := NULLIF(btrim(regexp_replace(COALESCE(p.name, ''), '^Slack DM @', '')), '');
+            IF clean_name LIKE 'Slack User %' THEN
+                clean_name := NULL;
             END IF;
+            INSERT INTO public.users (email, name, status, admin, created_at, updated_at)
+            VALUES (clean_email, clean_name, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
+            RETURNING id INTO matched_user_id;
         END IF;
 
         IF matched_user_id IS NOT NULL THEN
@@ -414,7 +417,12 @@ SET kind = 'user',
     updated_at = now()
 WHERE kind IN ('console_user', 'slack_dm');
 
--- 7. Enforce 1:1 uniqueness on console_user_id and (slack_team_id, slack_user_id).
+-- 7. Enforce 1:1 uniqueness on console_user_id and (slack_team_id, slack_user_id),
+--    and prevent external_slack_user principals from ever linking to a Console user.
+ALTER TABLE public.principals
+    ADD CONSTRAINT principals_external_slack_user_no_console_user
+    CHECK (kind <> 'external_slack_user' OR console_user_id IS NULL);
+
 DROP INDEX IF EXISTS public.index_principals_on_console_user_id;
 CREATE UNIQUE INDEX index_principals_on_console_user_id_unique
     ON public.principals USING btree (console_user_id)

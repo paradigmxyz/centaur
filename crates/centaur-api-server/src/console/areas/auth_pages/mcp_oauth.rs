@@ -502,6 +502,18 @@ async fn exchange_authorization_code(
         Ok(user) => user,
         Err(response) => return response,
     };
+    let principal_owner: Option<i64> =
+        match sqlx::query_scalar("SELECT console_user_id FROM principals WHERE id = $1")
+            .bind(code.principal_id)
+            .fetch_optional(&pool)
+            .await
+        {
+            Ok(owner) => owner.flatten(),
+            Err(error) => return ConsoleError::internal(error).into_response(),
+        };
+    if principal_owner != Some(user.id) {
+        return invalid_grant("Authorization code principal no longer matches user.");
+    }
     let consumed = match consume_authorization_code(&pool, code.id).await {
         Ok(consumed) => consumed,
         Err(error) => return ConsoleError::internal(error).into_response(),

@@ -113,6 +113,7 @@ pub const GRANT_COLUMNS: &str = "id, principal_id, role_id, static_secret_id, \
 pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
     "unknown",
     "user",
+    "external_slack_user",
     "workflow",
     "slack_channel",
     "discord_channel",

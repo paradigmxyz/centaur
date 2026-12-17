@@ -451,14 +451,14 @@ async fn migration_0012_unifies_console_user_and_slack_dm_principals() {
     .unwrap();
     assert!(!bob_identity_exists);
 
-    // Eve (external Slack Connect) was unlinked from Alice and has no users row.
+    // Eve (external Slack Connect) was unlinked from Alice and downgraded to external_slack_user.
     let (eve_kind, eve_uid): (String, Option<i64>) =
         sqlx::query_as("SELECT kind, console_user_id FROM principals WHERE id = $1")
             .bind(eve_p)
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(eve_kind, "user");
+    assert_eq!(eve_kind, "external_slack_user");
     assert_eq!(eve_uid, None);
 
     db.drop().await;

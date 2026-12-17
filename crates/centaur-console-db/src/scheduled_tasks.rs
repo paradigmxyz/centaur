@@ -308,13 +308,14 @@ async fn run_input(
         }
         input.insert("principal".to_owned(), json!(foreign_id));
     } else if let Some(author_id) = task.author_id {
-        let user_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
-                .bind(author_id)
-                .fetch_one(&mut *connection)
-                .await?;
-        if !user_exists {
-            return Ok(Err("the task's author no longer exists".to_owned()));
+        let user_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND status = 'active')",
+        )
+        .bind(author_id)
+        .fetch_one(&mut *connection)
+        .await?;
+        if !user_active {
+            return Ok(Err("the task's author is no longer active".to_owned()));
         }
         let principal_row: Option<(i64, Option<String>)> =
             sqlx::query_as("SELECT id, foreign_id FROM principals WHERE console_user_id = $1")

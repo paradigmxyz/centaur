@@ -27,8 +27,7 @@ use centaur_console_db::areas::secrets::{
 };
 use centaur_console_db::{
     find_principal, find_principal_by_console_user_id, find_principal_by_foreign_id,
-    find_principal_by_slack_identity, find_user_id_by_email, find_user_id_by_slack_identity,
-    slack_bot_home_team,
+    find_principal_by_slack_identity, find_user_id_by_slack_identity, slack_bot_home_team,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -489,24 +488,12 @@ async fn find_row_for_input(
     if allow_email_match
         && input.kind.as_deref() == Some(USER_KIND)
         && let Some(team) = team_id
+        && let Some(uid) = user_id
         && slack_bot_home_team(pool, team).await?
     {
-        let mut console_user_id = match user_id {
-            Some(uid) => find_user_id_by_slack_identity(pool, team, uid).await?,
-            None => None,
-        };
-        if console_user_id.is_none()
-            && let Some(email) = input
-                .slack_email
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_lowercase)
-                .filter(|e| e != centaur_console_db::SYSTEM_USER_EMAIL)
-        {
-            console_user_id = find_user_id_by_email(pool, &email).await?;
-        }
-        if let Some(uid) = console_user_id
+        // Only converge onto an existing Console-first principal via a verified
+        // Slack identity in `user_identities`, never via unverified profile email.
+        if let Some(uid) = find_user_id_by_slack_identity(pool, team, uid).await?
             && let Some(row) = find_principal_by_console_user_id(pool, uid).await?
             && row
                 .slack_user_id

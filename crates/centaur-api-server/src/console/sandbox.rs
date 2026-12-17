@@ -320,6 +320,9 @@ pub(crate) async fn sandbox_actor(
     let Some(user_id) = principal.console_user_id else {
         return Ok(None);
     };
+    if slack_identity_conflicts_with_user(pool, &principal, user_id).await? {
+        return Ok(None);
+    }
     let Some(user) = find_console_user(pool, user_id)
         .await
         .map_err(|error| ApiError::Internal(error.to_string()))?
@@ -364,14 +367,49 @@ async fn delegated_admin(
         None => false,
     };
     let user = match principal.console_user_id {
-        Some(user_id) => find_console_user(pool, user_id)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        Some(user_id) => {
+            if slack_identity_conflicts_with_user(pool, &principal, user_id).await? {
+                return Ok(None);
+            }
+            find_console_user(pool, user_id)
+                .await
+                .map_err(|error| ApiError::Internal(error.to_string()))?
+        }
         None => None,
     };
     Ok(sandbox_admin_allowed(&principal, home_team, user.as_ref())
         .then_some(user)
         .flatten())
+}
+
+/// Returns true if the principal carries a Slack identity that is verified in
+/// `user_identities` as belonging to a *different* Console user than `user_id`.
+async fn slack_identity_conflicts_with_user(
+    pool: &sqlx::PgPool,
+    principal: &Principal,
+    user_id: i64,
+) -> Result<bool, ApiError> {
+    let Some(team_id) = principal
+        .slack_team_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let Some(slack_user_id) = principal
+        .slack_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(false);
+    };
+    let verified_owner =
+        centaur_console_db::find_user_id_by_slack_identity(pool, team_id, slack_user_id)
+            .await
+            .map_err(|error| ApiError::Internal(error.to_string()))?;
+    Ok(verified_owner.is_some_and(|owner| owner != user_id))
 }
 
 /// HS256 signature, expiry, audience, and issuer checks.

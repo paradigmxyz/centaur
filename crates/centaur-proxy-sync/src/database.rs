@@ -95,7 +95,14 @@ fn actor_email_expr(actor_id: &str) -> String {
                      ) \
                  ) \
                  OR ( \
-                     EXISTS ( \
+                     ap.kind = 'user' \
+                     AND (ap.console_user_id IS NULL OR ap.console_user_id = au.id) \
+                     AND EXISTS ( \
+                         SELECT 1 FROM slack_bot_channels sb \
+                         WHERE sb.team_id = ap.slack_team_id \
+                           AND sb.active \
+                     ) \
+                     AND EXISTS ( \
                          SELECT 1 FROM user_identities ui \
                          WHERE ui.user_id = au.id AND ui.provider = 'slack' \
                            AND ui.email_verified \

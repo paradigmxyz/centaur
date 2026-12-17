@@ -687,30 +687,14 @@ async fn provision_principal_in_tx(
         (Some(u_row), _) => Some(u_row),
         (None, Some(s_row)) if s_row.console_user_id.is_none() => Some(s_row),
         (None, _) => {
-            let by_fid = model::find_by_foreign_id::<Principal, ProvisionedPrincipalRow, _>(
+            // Only reuse a foreign_id row if it is unowned (`console_user_id IS NULL`)
+            // so a recycled email can never steal another user's principal.
+            model::find_by_foreign_id::<Principal, ProvisionedPrincipalRow, _>(
                 &mut *tx,
                 &default_foreign_id,
             )
-            .await?;
-            if by_fid.is_some() {
-                by_fid
-            } else {
-                // Claim a home-team unlinked Slack principal with matching email.
-                let mut candidates: Vec<ProvisionedPrincipalRow> = sqlx::query_as(
-                    "SELECT id, foreign_id, name, kind, console_user_id, created_by_id, \
-                            slack_user_id, slack_team_id, labels, sandbox_repo_cache \
-                     FROM principals \
-                     WHERE kind = 'user' AND console_user_id IS NULL \
-                       AND lower(btrim(slack_email)) = lower($1) \
-                       AND slack_team_id IS NOT NULL \
-                       AND EXISTS (SELECT 1 FROM slack_bot_channels c WHERE c.team_id = slack_team_id) \
-                     LIMIT 2",
-                )
-                .bind(&user.email)
-                .fetch_all(&mut *tx)
-                .await?;
-                (candidates.len() == 1).then(|| candidates.remove(0))
-            }
+            .await?
+            .filter(|row| row.console_user_id.is_none())
         }
     };
 
@@ -719,11 +703,26 @@ async fn provision_principal_in_tx(
             let id = row.id;
             let saved_foreign_id = row.foreign_id;
             let was_unlinked = row.console_user_id.is_none();
-            // Only the identity fields that were found are merged, so an absent
-            // identity leaves a stored link alone, and the repo-cache label is
-            // re-derived from the row's own capability value.
-            let next_slack_user_id = slack_user_id.as_deref().or(row.slack_user_id.as_deref());
-            let next_slack_team_id = slack_team_id.as_deref().or(row.slack_team_id.as_deref());
+            // Never silently overwrite an existing non-blank Slack pair on a
+            // principal (which would leave existing proxy/session bindings on
+            // the same principal ID under a different Slack actor). Only fill
+            // when the stored pair is absent.
+            let stored_slack_user = row
+                .slack_user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let stored_slack_team = row
+                .slack_team_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (next_slack_user_id, next_slack_team_id) =
+                if stored_slack_user.is_some() || stored_slack_team.is_some() {
+                    (row.slack_user_id.as_deref(), row.slack_team_id.as_deref())
+                } else {
+                    (slack_user_id.as_deref(), slack_team_id.as_deref())
+                };
             let labels = principal_labels(&row.labels, &row.sandbox_repo_cache);
             let changed = row.name.as_deref() != Some(name)
                 || row.kind != "user"

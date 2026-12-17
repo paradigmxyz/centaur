@@ -209,6 +209,10 @@ impl PrincipalDraft {
         .fetch_one(&mut *conn)
         .await?;
         if !is_home_team {
+            // External Slack Connect / non-home-team actors are never `user`
+            // principals and can never link to a Console user.
+            self.kind = Some("external_slack_user".to_owned());
+            self.console_user_id = None;
             return Ok(());
         }
 
@@ -240,48 +244,53 @@ impl PrincipalDraft {
             None
         };
 
-        // 2. Otherwise match or auto-provision a `users` row by home-team Slack
-        //    email, respecting `CENTAUR_CONSOLE_SSO_EMAIL_DOMAINS` so Slack
-        //    guests outside allowed domains do not become active Console users.
+        // If a verified Slack identity belongs to a DIFFERENT Console user than
+        // the currently stored `console_user_id`, clear the stale link so the
+        // Slack actor can never retain another user's authority.
+        if let Some(v_uid) = verified_user_id
+            && self.console_user_id.is_some_and(|cur| cur != v_uid)
+        {
+            self.console_user_id = None;
+        }
+
+        // 2. If there is no verified Slack identity and this principal is not
+        //    yet linked, auto-provision a brand-new active non-admin `users`
+        //    row ONLY when no existing user already holds that email (never
+        //    attach an unverified Slack profile email to an existing account).
         let mut user_id = verified_user_id;
         if user_id.is_none()
+            && self.console_user_id.is_none()
             && let Some(ref email) = slack_email
             && email != crate::SYSTEM_USER_EMAIL
             && crate::validation::rules::matches(super::rules::EMAIL_PATTERN, email)
             && slack_auto_provision_email_allowed(email)
         {
-            user_id = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1 LIMIT 1")
-                .bind(email)
-                .fetch_optional(&mut *conn)
-                .await?;
-            if user_id.is_none() {
+            let existing_email_user: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE lower(email) = $1)")
+                    .bind(email)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if !existing_email_user {
                 let clean_name = self
                     .name
                     .as_deref()
                     .map(|n| n.trim().strip_prefix("Slack DM @").unwrap_or(n.trim()))
                     .map(str::trim)
                     .filter(|n| !n.is_empty() && !n.starts_with("Slack User "));
-                sqlx::query(
+                user_id = sqlx::query_scalar(
                     "INSERT INTO users (email, name, status, admin, created_at, updated_at) \
                      VALUES ($1, $2, 'active', false, now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
-                     ON CONFLICT (email) DO NOTHING",
+                     ON CONFLICT (email) DO NOTHING \
+                     RETURNING id",
                 )
                 .bind(email)
                 .bind(clean_name)
-                .execute(&mut *conn)
+                .fetch_optional(&mut *conn)
                 .await?;
-                user_id =
-                    sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = $1 LIMIT 1")
-                        .bind(email)
-                        .fetch_optional(&mut *conn)
-                        .await?;
             }
         }
 
         let Some(user_id) = user_id else {
-            if self.provided.contains("slack_email") && slack_email.is_some() {
-                self.console_user_id = None;
-            }
             return Ok(());
         };
 
@@ -522,6 +531,12 @@ async fn validate_principal(conn: &mut PgConnection, draft: &mut PrincipalDraft)
     }
 
     if let Some(console_user_id) = draft.console_user_id {
+        if draft.kind.as_deref() == Some("external_slack_user") {
+            validation.add(
+                "console_user_id",
+                "cannot be set on an external_slack_user principal",
+            );
+        }
         let taken: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM principals WHERE console_user_id = $1 AND id <> $2)",
         )
@@ -557,6 +572,25 @@ async fn validate_principal(conn: &mut PgConnection, draft: &mut PrincipalDraft)
         .await?;
         if taken {
             validation.add("slack_user_id", "has already been taken");
+        }
+        if let Some(console_user_id) = draft.console_user_id {
+            let conflicting_verified_owner: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM user_identities \
+                 WHERE provider = 'slack' AND subject = $1 \
+                   AND (team_id IS NULL OR team_id = $2) \
+                   AND user_id <> $3)",
+            )
+            .bind(user_id)
+            .bind(team_id)
+            .bind(console_user_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if conflicting_verified_owner {
+                validation.add(
+                    "console_user_id",
+                    "conflicts with verified Slack identity owner",
+                );
+            }
         }
     }
 
@@ -783,7 +817,10 @@ async fn upsert_principal_once(
             .fetch_one(&mut *tx)
             .await?;
             if is_home_team {
-                let mut user_id: Option<i64> = if let Some(uid) = slack_user {
+                // Only converge onto an existing Console-first principal via a
+                // verified Slack identity in `user_identities`, never via an
+                // unverified Slack profile email.
+                let user_id: Option<i64> = if let Some(uid) = slack_user {
                     sqlx::query_scalar(
                         "SELECT user_id FROM user_identities \
                          WHERE provider = 'slack' AND subject = $1 \
@@ -797,21 +834,6 @@ async fn upsert_principal_once(
                 } else {
                     None
                 };
-                if user_id.is_none()
-                    && let Some(email) = write
-                        .slack_email
-                        .as_ref()
-                        .and_then(|v| v.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_lowercase)
-                        .filter(|e| e != crate::SYSTEM_USER_EMAIL)
-                {
-                    user_id = sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-                        .bind(&email)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                }
                 if let Some(uid) = user_id {
                     found = sqlx::query_as::<_, PrincipalRow>(sqlx::AssertSqlSafe(format!(
                         "SELECT {PRINCIPAL_COLUMNS} FROM principals \

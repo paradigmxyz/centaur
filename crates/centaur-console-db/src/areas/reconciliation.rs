@@ -318,7 +318,14 @@ async fn sync_provider_labels(
     credentials: &[Credential],
 ) -> Result<()> {
     if principal.kind == USER_KIND
-        && (principal.slack_user_id.is_none() || principal.slack_team_id.is_none())
+        && principal
+            .slack_user_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && principal
+            .slack_team_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
     {
         let slack: Vec<&Credential> = credentials
             .iter()
@@ -333,9 +340,13 @@ async fn sync_provider_labels(
             unique_present(slack.iter().map(|credential| credential.team())),
         ) && matches(SLACK_USER_ID, &subject)
             && matches(SLACK_TEAM_ID, &team)
-            && (principal.slack_user_id.as_deref() != Some(subject.as_str())
-                || principal.slack_team_id.as_deref() != Some(team.as_str()))
         {
+            let is_home_team: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM slack_bot_channels WHERE team_id = $1)",
+            )
+            .bind(&team)
+            .fetch_one(&mut *conn)
+            .await?;
             let taken: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM principals \
                  WHERE slack_team_id = $1 AND slack_user_id = $2 AND id <> $3)",
@@ -345,7 +356,22 @@ async fn sync_provider_labels(
             .bind(principal.id)
             .fetch_one(&mut *conn)
             .await?;
-            if !taken {
+            let conflicting_owner: bool = if let Some(uid) = principal.console_user_id {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM user_identities \
+                     WHERE provider = 'slack' AND subject = $1 \
+                       AND (team_id IS NULL OR team_id = $2) \
+                       AND user_id <> $3)",
+                )
+                .bind(&subject)
+                .bind(&team)
+                .bind(uid)
+                .fetch_one(&mut *conn)
+                .await?
+            } else {
+                false
+            };
+            if is_home_team && !taken && !conflicting_owner {
                 sqlx::query(
                     "UPDATE principals SET slack_user_id = $1, slack_team_id = $2, updated_at = $3 \
                      WHERE id = $4",
