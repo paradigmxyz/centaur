@@ -7,7 +7,7 @@ import { createQueryKeys } from "@/lib/query-keys";
 
 export const credentialKeys = createQueryKeys("credentials");
 
-export const GRANTS = ["refresh_token", "client_credentials", "password", "preqin"] as const;
+export const GRANTS = ["refresh_token", "client_credentials", "password", "preqin", "github_app"] as const;
 export type Grant = (typeof GRANTS)[number];
 
 /** Preqin's token endpoint. */
@@ -43,6 +43,7 @@ export interface BrokerCredential {
   has_username: boolean;
   has_password: boolean;
   has_api_key: boolean;
+  has_private_key: boolean;
   oauth_app_id: string | null;
   oauth_app: { id: string; slug: string; provider: string } | null;
   static_secret: { id: string; foreign_id: string | null; name: string | null } | null;
@@ -76,6 +77,7 @@ export type CredentialPayload = {
   username?: string;
   password?: string;
   api_key?: string;
+  private_key?: string;
   labels: Record<string, string>;
 };
 

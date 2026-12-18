@@ -114,13 +114,17 @@ function CredentialDetail() {
         title="Token Client"
         rows={[
           ["Grant", grant],
-          Boolean(credential.effective_client_id) && ["Client ID", credential.effective_client_id],
+          Boolean(credential.effective_client_id) && [
+            grant === "github_app" ? "App ID" : "Client ID",
+            credential.effective_client_id,
+          ],
           ["Token endpoint", credential.token_endpoint],
           ["Scopes", credential.scopes.join("\n")],
           grant === "password" && credential.has_username && ["Username", REDACTED],
           grant === "password" && credential.has_password && ["Password", REDACTED],
           grant === "preqin" && credential.has_username && ["Username", REDACTED],
           grant === "preqin" && credential.has_api_key && ["API key", REDACTED],
+          grant === "github_app" && credential.has_private_key && ["Private key", REDACTED],
           headerNames.length > 0 && [
             "Token endpoint headers",
             headerNames.map((name) => `${name}: ${REDACTED}`).join("\n"),

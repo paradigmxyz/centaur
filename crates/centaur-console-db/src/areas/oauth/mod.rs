@@ -330,6 +330,7 @@ pub struct BrokerCredential {
     pub username: Option<String>,
     pub password: Option<String>,
     pub api_key: Option<String>,
+    pub private_key: Option<String>,
     /// Encrypted JSON: the column holds an encrypted JSON document of header
     /// names to values.
     pub token_endpoint_headers: Option<String>,
@@ -511,6 +512,7 @@ pub struct BrokerCredentialWrite {
     pub username: Option<String>,
     pub password: Option<String>,
     pub api_key: Option<String>,
+    pub private_key: Option<String>,
     pub token_endpoint_headers: Option<String>,
     pub refresh_token: Option<String>,
     pub early_refresh_fraction: f64,
@@ -542,6 +544,7 @@ pub async fn insert_broker_credential(
             "username",
             "password",
             "api_key",
+            "private_key",
             "token_endpoint_headers",
             "refresh_token",
             "early_refresh_slack_seconds",
@@ -566,6 +569,7 @@ pub async fn insert_broker_credential(
         .bind(&credential.username)
         .bind(&credential.password)
         .bind(&credential.api_key)
+        .bind(&credential.private_key)
         .bind(&credential.token_endpoint_headers)
         .bind(&credential.refresh_token)
         .bind(credential.early_refresh_slack_seconds)
@@ -604,6 +608,7 @@ pub async fn update_broker_credential(
             "username",
             "password",
             "api_key",
+            "private_key",
             "token_endpoint_headers",
             "refresh_token",
             "early_refresh_fraction",
@@ -625,6 +630,7 @@ pub async fn update_broker_credential(
         .bind(&values.username)
         .bind(&values.password)
         .bind(&values.api_key)
+        .bind(&values.private_key)
         .bind(&values.token_endpoint_headers)
         .bind(&values.refresh_token)
         .bind(values.early_refresh_fraction)

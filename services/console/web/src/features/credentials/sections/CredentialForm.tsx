@@ -52,6 +52,7 @@ const schema = z
     password: z.string(),
     preqin_username: z.string(),
     api_key: z.string(),
+    private_key: z.string(),
     labels: z.array(z.object({ key: z.string(), value: z.string() })),
   })
   .superRefine((values, ctx) => {
@@ -84,9 +85,18 @@ const FIELDS = [
   "password",
   "preqin_username",
   "api_key",
+  "private_key",
 ] as const;
 
-const SECRET_FIELDS = ["client_secret", "refresh_token", "username", "password", "preqin_username", "api_key"] as const;
+const SECRET_FIELDS = [
+  "client_secret",
+  "refresh_token",
+  "username",
+  "password",
+  "preqin_username",
+  "api_key",
+  "private_key",
+] as const;
 
 export function defaultValues(credential?: BrokerCredential): CredentialFormValues {
   return {
@@ -109,6 +119,7 @@ export function defaultValues(credential?: BrokerCredential): CredentialFormValu
     password: "",
     preqin_username: "",
     api_key: "",
+    private_key: "",
     labels: recordToRows(credential?.labels),
   };
 }
@@ -124,10 +135,11 @@ export function toPayload(values: CredentialFormValues, credential?: BrokerCrede
 
   // Only the selected grant's write-only fields are sent; the Preqin panel's
   // username is stored as `username`.
-  const grantFields: Pick<CredentialPayload, "refresh_token" | "username" | "password" | "api_key"> = {};
+  const grantFields: Pick<CredentialPayload, "refresh_token" | "username" | "password" | "api_key" | "private_key"> = {};
   if (values.grant === "refresh_token") grantFields.refresh_token = values.refresh_token;
   if (values.grant === "password") Object.assign(grantFields, { username: values.username, password: values.password });
   if (values.grant === "preqin") Object.assign(grantFields, { username: values.preqin_username, api_key: values.api_key });
+  if (values.grant === "github_app") grantFields.private_key = values.private_key;
 
   const foreignIdLocked = Boolean(credential?.foreign_id);
   const payload: CredentialPayload = {
@@ -147,7 +159,14 @@ export function toPayload(values: CredentialFormValues, credential?: BrokerCrede
     ...grantFields,
     labels: rowsToRecord(values.labels),
   };
-  return omitBlankSecrets(payload, ["client_secret", "refresh_token", "username", "password", "api_key"]) as CredentialPayload;
+  return omitBlankSecrets(payload, [
+    "client_secret",
+    "refresh_token",
+    "username",
+    "password",
+    "api_key",
+    "private_key",
+  ]) as CredentialPayload;
 }
 
 /**
@@ -223,21 +242,35 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                 control={form.control}
                 name="token_endpoint"
                 label="Token endpoint *"
-                placeholder={grant === "preqin" ? PREQIN_TOKEN_ENDPOINT : "https://oauth2.googleapis.com/token"}
-                hint="The token endpoint control refreshes against. Preqin uses its fixed Operational API endpoint."
+                placeholder={
+                  grant === "preqin"
+                    ? PREQIN_TOKEN_ENDPOINT
+                    : grant === "github_app"
+                      ? "https://api.github.com/app/installations/<installation_id>/access_tokens"
+                      : "https://oauth2.googleapis.com/token"
+                }
+                hint={
+                  grant === "github_app"
+                    ? "GitHub installation access token URL (e.g. https://api.github.com/app/installations/12345678/access_tokens)."
+                    : "The token endpoint control refreshes against. Preqin uses its fixed Operational API endpoint."
+                }
               />
               <TextField
                 control={form.control}
                 name="client_id"
-                label={grant === "preqin" ? "Client ID" : "Client ID *"}
-                hint="Not secret. Not used for Preqin."
+                label={grant === "preqin" ? "Client ID" : grant === "github_app" ? "App ID *" : "Client ID *"}
+                hint={
+                  grant === "github_app"
+                    ? "GitHub App ID (or Client ID) used as the JWT issuer (iss)."
+                    : "Not secret. Not used for Preqin."
+                }
               />
               <SecretField
                 control={form.control}
                 name="client_secret"
                 label="Client secret"
                 hasStoredValue={Boolean(credential?.has_client_secret)}
-                hint={`Stored encrypted. Not used for Preqin.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
+                hint={`Stored encrypted. Not used for Preqin or GitHub App.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
               />
               <TextareaField
                 control={form.control}
@@ -245,7 +278,7 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                 label="Scopes"
                 rows={3}
                 placeholder="https://www.googleapis.com/auth/gmail.readonly"
-                hint="One scope per line. Not used for Preqin."
+                hint="One scope per line. Not used for Preqin or GitHub App."
               />
             </div>
           </FormSection>
@@ -339,6 +372,17 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                   hint="Stored encrypted. Leave blank to keep the current API key."
                 />
               </div>
+            )}
+            {grant === "github_app" && (
+              <SecretField
+                control={form.control}
+                name="private_key"
+                label="Private key *"
+                multiline
+                hasStoredValue={Boolean(credential?.has_private_key)}
+                placeholder="-----BEGIN RSA PRIVATE KEY-----"
+                hint="GitHub App RSA private key in PEM format, stored encrypted. Leave blank to keep the current key; entering a new one reschedules the credential and clears any dead state."
+              />
             )}
           </FormSection>
 

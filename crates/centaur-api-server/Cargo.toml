@@ -35,7 +35,7 @@ getrandom = "0.4"
 pbkdf2 = "0.13"
 hmac.workspace = true
 hex.workspace = true
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
 kube.workspace = true
 reqwest.workspace = true
 regex = "1"

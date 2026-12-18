@@ -45,7 +45,13 @@ use crate::{
     },
 };
 
-const GRANTS: [&str; 4] = ["refresh_token", "client_credentials", "password", "preqin"];
+const GRANTS: [&str; 5] = [
+    "refresh_token",
+    "client_credentials",
+    "password",
+    "preqin",
+    "github_app",
+];
 
 /// The credential list: the label filter binds `$1`.
 const CREDENTIAL_LIST: ListSource = ListSource::new(
@@ -93,6 +99,8 @@ pub(super) struct BrokerCredentialInput {
     password: Patch<String>,
     #[serde(default)]
     api_key: Patch<String>,
+    #[serde(default)]
+    private_key: Patch<String>,
     #[serde(default)]
     token_endpoint_headers: Patch<EndpointHeaders>,
 }
@@ -229,6 +237,7 @@ struct ConsoleCredentialPayload {
     has_username: bool,
     has_password: bool,
     has_api_key: bool,
+    has_private_key: bool,
     effective_client_id: Option<String>,
     oauth_app: Option<CredentialAppPayload>,
     static_secret: Option<WrappingSecretPayload>,
@@ -276,6 +285,10 @@ async fn console_credential_payload(
             .is_some_and(|value| !value.is_empty()),
         has_api_key: credential
             .api_key
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()),
+        has_private_key: credential
+            .private_key
             .as_deref()
             .is_some_and(|value| !value.is_empty()),
         effective_client_id: app
@@ -345,6 +358,7 @@ struct StoredSecrets {
     username: Option<String>,
     password: Option<String>,
     api_key: Option<String>,
+    private_key: Option<String>,
     token_endpoint_headers: Option<String>,
 }
 
@@ -355,6 +369,7 @@ struct IncomingSecrets {
     username: Option<String>,
     password: Option<String>,
     api_key: Option<String>,
+    private_key: Option<String>,
     headers: Patch<EndpointHeaders>,
 }
 
@@ -402,6 +417,7 @@ impl Write {
                 username: credential.username.clone(),
                 password: credential.password.clone(),
                 api_key: credential.api_key.clone(),
+                private_key: credential.private_key.clone(),
                 token_endpoint_headers: credential.token_endpoint_headers.clone(),
             },
             incoming: IncomingSecrets::default(),
@@ -464,6 +480,7 @@ impl Write {
             (&mut self.incoming.username, &data.username),
             (&mut self.incoming.password, &data.password),
             (&mut self.incoming.api_key, &data.api_key),
+            (&mut self.incoming.private_key, &data.private_key),
         ] {
             if let Patch::Value(value) = patch
                 && !blank(value)
@@ -566,6 +583,15 @@ impl Write {
         if self.grant == "preqin" && secret_missing(&self.incoming.api_key, &self.stored.api_key) {
             validation.add("api_key", "can't be blank for the Preqin broker grant");
         }
+        if self.grant == "github_app" {
+            if secret_missing(&self.incoming.private_key, &self.stored.private_key) {
+                validation.add("private_key", "can't be blank for the GitHub App grant");
+            } else if let Some(key) = self.incoming.private_key.as_deref()
+                && jsonwebtoken::EncodingKey::from_rsa_pem(key.as_bytes()).is_err()
+            {
+                validation.add("private_key", "must be a valid RSA PEM private key");
+            }
+        }
         if headers_invalid(headers) {
             validation.add("token_endpoint_headers", HEADERS_MESSAGE);
         }
@@ -653,6 +679,8 @@ fn write_values(
             .or_else(|| write.stored.password.clone()),
         api_key: encrypt_secret(&encryption, write.incoming.api_key.as_deref())?
             .or_else(|| write.stored.api_key.clone()),
+        private_key: encrypt_secret(&encryption, write.incoming.private_key.as_deref())?
+            .or_else(|| write.stored.private_key.clone()),
         token_endpoint_headers: match headers {
             HeadersValue::Stored(value) => value.clone(),
             HeadersValue::Clear | HeadersValue::Invalid => None,
@@ -721,6 +749,7 @@ async fn save_credential(
         username: stored.username.clone(),
         password: stored.password.clone(),
         api_key: stored.api_key.clone(),
+        private_key: stored.private_key.clone(),
         token_endpoint_headers: headers_ciphertext.clone(),
         refresh_token: stored.refresh_token.clone(),
         early_refresh_fraction: write.early_refresh_fraction,
@@ -1008,6 +1037,28 @@ mod tests {
         );
         write.incoming.username = Some("user".to_owned());
         write.incoming.api_key = Some("key".to_owned());
+        assert!(
+            write
+                .validation_errors(&HeadersValue::Stored(None))
+                .is_empty()
+        );
+
+        let mut write = base_write();
+        write.grant = "github_app".to_owned();
+        write.token_endpoint =
+            "https://api.github.com/app/installations/12345/access_tokens".to_owned();
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+        write.incoming.private_key = Some("not-a-pem".to_owned());
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+        // Existing stored private key satisfies presence on edit without re-uploading.
+        write.incoming.private_key = None;
+        write.stored.private_key = Some("encrypted-pem".to_owned());
         assert!(
             write
                 .validation_errors(&HeadersValue::Stored(None))
