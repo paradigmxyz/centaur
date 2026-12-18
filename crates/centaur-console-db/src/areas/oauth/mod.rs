@@ -356,10 +356,12 @@ pub struct BrokerCredential {
 }
 
 /// The credential list's projection and filter, shared by the console and
-/// bearer indexes. The label filter binds `$1`.
+/// bearer indexes. The label filter binds `$1`, optional search pattern `$2`,
+/// and optional decoded OID row id `$3`.
 pub const CREDENTIAL_LIST_SELECT: &str = "SELECT *";
-pub const CREDENTIAL_LIST_FROM: &str =
-    "FROM broker_credentials WHERE $1::jsonb IS NULL OR labels @> $1::jsonb";
+pub const CREDENTIAL_LIST_FROM: &str = "FROM broker_credentials \
+     WHERE ($1::jsonb IS NULL OR labels @> $1::jsonb) \
+       AND ($2::text IS NULL OR name ILIKE $2 OR foreign_id ILIKE $2 OR provider_email ILIKE $2 OR id = $3)";
 pub const CREDENTIAL_LIST_ORDER: &str = "ORDER BY created_at ASC, id ASC";
 
 /// The credentials of one app: the app id binds `$1` and the label filter `$2`.
