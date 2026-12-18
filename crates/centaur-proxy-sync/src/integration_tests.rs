@@ -2198,9 +2198,11 @@ async fn disabled_apps_keep_existing_credentials_available() {
     assert_eq!(secret_hosts(&redacted), vec!["api.github.test"]);
     assert_eq!(redacted["secrets"][0]["source"]["value"], "[redacted]");
 
-    // The owner-only liveness gate does not change delivery for other apps.
+    // Expired broker credentials are withheld uniformly across all apps.
     sqlx::query(
-        "UPDATE broker_credentials SET expires_at = now() - interval '1 minute' WHERE id = $1",
+        "UPDATE broker_credentials \
+         SET expires_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute' \
+         WHERE id = $1",
     )
     .bind(credential)
     .execute(&f.pool)
@@ -2208,13 +2210,10 @@ async fn disabled_apps_keep_existing_credentials_available() {
     .unwrap();
     let proxy = f.proxy(Some(principal), None, json!({})).await;
     let body = f.sync(&proxy).await;
-    let gh_secret = body["secrets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["rules"][0]["host"] == "api.github.test")
-        .unwrap();
-    assert_eq!(gh_secret["source"]["value"], "known secret");
+    assert!(
+        !secret_hosts(&body).contains(&"api.github.test".to_owned()),
+        "expired broker credential should be withheld"
+    );
 }
 
 #[tokio::test]

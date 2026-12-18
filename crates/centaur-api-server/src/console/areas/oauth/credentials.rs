@@ -453,6 +453,7 @@ impl Write {
             }
         }
 
+        let prev_grant = self.grant.clone();
         let prev_client_id = self.client_id.clone();
         let prev_token_endpoint = self.token_endpoint.clone();
         apply_optional_string(&mut self.name, &data.name);
@@ -460,8 +461,9 @@ impl Write {
         apply_optional_string(&mut self.client_id, &data.client_id);
         apply_string(&mut self.grant, &data.grant);
         apply_string(&mut self.token_endpoint, &data.token_endpoint);
-        if self.grant == "github_app"
-            && (self.client_id != prev_client_id || self.token_endpoint != prev_token_endpoint)
+        if self.grant != prev_grant
+            || self.client_id != prev_client_id
+            || self.token_endpoint != prev_token_endpoint
         {
             self.reset_refresh_state = true;
         }
@@ -469,8 +471,11 @@ impl Write {
         if let Some(labels) = &data.labels {
             self.labels = labels.clone();
         }
-        if let Some(scopes) = &data.scopes {
+        if let Some(scopes) = &data.scopes
+            && self.scopes != *scopes
+        {
             self.scopes = scopes.clone();
+            self.reset_refresh_state = true;
         }
         if let Patch::Value(value) = &data.early_refresh_fraction {
             self.early_refresh_fraction = *value;
@@ -492,9 +497,7 @@ impl Write {
             && !blank(secret)
         {
             self.incoming.client_secret = Some(secret.clone());
-            if self.grant == "client_credentials" {
-                self.reset_refresh_state = true;
-            }
+            self.reset_refresh_state = true;
         }
         if matches!(data.private_key, Patch::Null) {
             self.incoming.clear_private_key = true;
@@ -530,6 +533,18 @@ impl Write {
         }
     }
 
+    fn stored_headers_map(&self) -> Option<Map<String, Value>> {
+        self.stored
+            .token_endpoint_headers
+            .as_deref()
+            .and_then(|ciphertext| {
+                OauthEncryption::from_env()
+                    .and_then(|encryption| encryption.decrypt(ciphertext).ok())
+            })
+            .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+            .and_then(|value| value.as_object().cloned())
+    }
+
     fn effective_headers(&self, console: bool) -> Option<HeadersValue> {
         match &self.incoming.headers {
             Patch::Missing => Some(HeadersValue::Stored(
@@ -538,18 +553,7 @@ impl Write {
             Patch::Null => Some(HeadersValue::Clear),
             Patch::Value(EndpointHeaders::Object(object)) => {
                 let mut headers = object.clone();
-                if console
-                    && let Some(stored) = self
-                        .stored
-                        .token_endpoint_headers
-                        .as_deref()
-                        .and_then(|ciphertext| {
-                            OauthEncryption::from_env()
-                                .and_then(|encryption| encryption.decrypt(ciphertext).ok())
-                        })
-                        .and_then(|json| serde_json::from_str::<Value>(&json).ok())
-                        .and_then(|value| value.as_object().cloned())
-                {
+                if console && let Some(stored) = self.stored_headers_map() {
                     for (name, value) in headers.iter_mut() {
                         if value.is_null()
                             && let Some(stored_value) = stored.get(name)
@@ -561,6 +565,19 @@ impl Write {
                 Some(HeadersValue::Object(headers))
             }
             Patch::Value(EndpointHeaders::Invalid) => Some(HeadersValue::Invalid),
+        }
+    }
+
+    fn headers_changed(&self, headers: &HeadersValue) -> bool {
+        match headers {
+            HeadersValue::Stored(_) | HeadersValue::Invalid => false,
+            HeadersValue::Clear => self.stored.token_endpoint_headers.is_some(),
+            HeadersValue::Object(object) => {
+                if object.is_empty() && self.stored.token_endpoint_headers.is_none() {
+                    return false;
+                }
+                self.stored_headers_map().as_ref() != Some(object)
+            }
         }
     }
 
@@ -753,6 +770,9 @@ async fn save_credential(
     let headers = write
         .effective_headers(console)
         .unwrap_or(HeadersValue::Clear);
+    if write.headers_changed(&headers) {
+        write.reset_refresh_state = true;
+    }
     let errors = write.validation_errors(&headers);
     if !errors.is_empty() {
         return Err(errors.into());
@@ -1172,5 +1192,27 @@ mod tests {
         };
         write.apply(&input);
         assert!(!write.reset_refresh_state);
+
+        // Changing scopes, client_secret, or clearing stored headers also resets refresh state.
+        let input = BrokerCredentialInput {
+            scopes: Some(vec!["read".to_owned()]),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(write.reset_refresh_state);
+
+        write.reset_refresh_state = false;
+        let input = BrokerCredentialInput {
+            client_secret: Patch::Value("new-secret".to_owned()),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(write.reset_refresh_state);
+
+        write.stored.token_endpoint_headers = Some("encrypted-headers".to_owned());
+        assert!(write.headers_changed(&HeadersValue::Clear));
+        assert!(!write.headers_changed(&HeadersValue::Stored(
+            write.stored.token_endpoint_headers.clone()
+        )));
     }
 }

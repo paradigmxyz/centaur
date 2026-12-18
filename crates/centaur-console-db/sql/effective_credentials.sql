@@ -148,17 +148,24 @@ sources AS (
         sr.kind,
         sr.credential_id,
         jsonb_agg(
-            sr.source || jsonb_strip_nulls(jsonb_build_object('broker_access_token',
-                -- An owner-only token is delivered only while live, from an
-                -- enabled app and an active owner, through its own wrapper.
-                CASE WHEN oa.owner_only IS NOT TRUE THEN bc.access_token
-                     WHEN NOT bc.dead AND (bc.expires_at IS NULL OR bc.expires_at > CURRENT_TIMESTAMP)
-                          AND oa.enabled AND credential_owner.status = 'active'
+            sr.source || jsonb_strip_nulls(jsonb_build_object(
+                'broker_access_token',
+                -- A broker token is delivered only while live and unexpired;
+                -- owner-only tokens additionally require an enabled app, active
+                -- owner, and their own wrapper.
+                CASE WHEN bc.dead OR (bc.expires_at IS NOT NULL AND bc.expires_at <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) THEN NULL
+                     WHEN oa.owner_only IS NOT TRUE THEN bc.access_token
+                     WHEN oa.enabled AND credential_owner.status = 'active'
                           AND sr.kind = 'static' AND EXISTS (
                               SELECT 1 FROM static_secrets wrapper
                               WHERE wrapper.id = sr.credential_id AND wrapper.broker_credential_id = bc.id
                           )
-                     THEN bc.access_token END))
+                     THEN bc.access_token END,
+                'broker_expires_at',
+                CASE WHEN bc.expires_at IS NOT NULL
+                          AND NOT bc.dead
+                          AND bc.expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+                     THEN FLOOR(EXTRACT(EPOCH FROM (bc.expires_at AT TIME ZONE 'UTC')))::bigint END))
             ORDER BY sr.source_id
         ) AS sources
     FROM source_rows AS sr

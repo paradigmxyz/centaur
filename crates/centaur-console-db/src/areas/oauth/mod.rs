@@ -641,16 +641,27 @@ pub async fn update_broker_credential(
         .execute(&mut *tx)
         .await?;
     if values.reset_refresh_state {
-        // `apply_initial_values` revives the credential: it is no longer dead
-        // and is due for a refresh now.
+        // `apply_initial_values` revives the credential: it is no longer dead,
+        // clears any previously minted token, and is due for a refresh now.
         let sql = write::update_sql(
             BrokerCredentialModel::TABLE,
-            &["dead", "dead_reason", "failure_count", "next_attempt_at"],
+            &[
+                "dead",
+                "dead_reason",
+                "failure_count",
+                "access_token",
+                "expires_at",
+                "last_refresh",
+                "next_attempt_at",
+            ],
         );
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(false)
             .bind(Option::<String>::None)
             .bind(0_i32)
+            .bind(Option::<String>::None)
+            .bind(Option::<PrimitiveDateTime>::None)
+            .bind(Option::<PrimitiveDateTime>::None)
             .bind(timestamp::now())
             .bind(id)
             .execute(&mut *tx)
