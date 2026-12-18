@@ -169,6 +169,7 @@ up() {
   deploy_model_server
   deploy_ssh_gateway
   deploy_fake_slack
+  kubectl apply -f e2e/infra/nodelocal-dns.yaml > /dev/null
 
   # An interrupted install leaves the release locked as pending; start it over.
   if helm status "$RELEASE" -n "$NAMESPACE" -o json 2> /dev/null | grep -q '"status":"pending-'; then
