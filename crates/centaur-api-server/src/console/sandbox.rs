@@ -259,6 +259,13 @@ pub(crate) async fn authenticate_sandbox(
         .iter()
         .filter_map(|name| Capability::from_str(name))
         .filter(|capability| *capability != Capability::ConsoleDelegate)
+        // Re-check live proxy workload binding for MCP-only subagents: never
+        // honor `sandbox.subagents` from a non-codemode proxy or from the
+        // shared multi-tenant executor (`proxy: None`).
+        .filter(|capability| {
+            *capability != Capability::SandboxSubagents
+                || proxy.as_ref().is_some_and(ConsoleProxy::is_mcp_codemode)
+        })
         .collect();
     let identity = if claims.proxy_id.is_empty() {
         claims.sandbox_id.clone()
@@ -560,6 +567,7 @@ mod tests {
         ConsoleProxy {
             id: 9,
             name: "sandbox-name".to_owned(),
+            labels: serde_json::json!({}),
             principal_id,
         }
     }

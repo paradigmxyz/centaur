@@ -272,7 +272,15 @@ impl AgentSandboxBackend {
         })?;
         let pg = self.resolved_pg();
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
-        let labels = spec.iron_control_proxy_labels.clone();
+        let mut labels = spec.iron_control_proxy_labels.clone();
+        if centaur_sandbox_core::is_codemode_workload(&spec.labels) {
+            labels.insert(
+                centaur_sandbox_core::WORKLOAD_LABEL.to_owned(),
+                centaur_sandbox_core::CODEMODE_WORKLOAD.to_owned(),
+            );
+        } else {
+            labels.remove(centaur_sandbox_core::WORKLOAD_LABEL);
+        }
 
         Ok(Some(self.resolved_iron_proxy_for_principal(
             id,
@@ -359,11 +367,23 @@ impl AgentSandboxBackend {
         let pg = self.resolved_pg_for_recreation(Some(&sandbox));
         let replace_placeholders = self.effective_replace_placeholders(&principal_id).await?;
         let observability_enabled = sandbox_observability_enabled(&sandbox);
+        let mut labels = BTreeMap::new();
+        if sandbox
+            .metadata
+            .labels
+            .as_ref()
+            .is_some_and(centaur_sandbox_core::is_codemode_workload)
+        {
+            labels.insert(
+                centaur_sandbox_core::WORKLOAD_LABEL.to_owned(),
+                centaur_sandbox_core::CODEMODE_WORKLOAD.to_owned(),
+            );
+        }
         Ok(Some(self.resolved_iron_proxy_for_principal(
             id,
             principal_id,
             requester_principal_id,
-            BTreeMap::new(),
+            labels,
             ResolvedIronProxyRuntime {
                 pg,
                 replace_placeholders,

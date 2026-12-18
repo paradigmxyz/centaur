@@ -37,7 +37,9 @@ impl Reloader {
         if revision == engine.catalog().revision {
             return false;
         }
-        match catalog::Catalog::load(&self.roots, engine.catalog().files) {
+        let current = engine.catalog();
+        match catalog::Catalog::load_with_mcp(&self.roots, current.files, current.include_mcp_only)
+        {
             Ok(catalog) if catalog.connectors.is_empty() => {
                 tracing::warn!("catalog reload found no connectors; keeping the loaded catalog");
                 false

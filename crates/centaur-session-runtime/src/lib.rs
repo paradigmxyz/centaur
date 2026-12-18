@@ -918,6 +918,53 @@ impl SessionRuntime {
         Ok(self.store.get_session(thread_key).await?)
     }
 
+    /// Load the persisted JSON metadata for a session.
+    pub async fn session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Value, SessionRuntimeError> {
+        Ok(self.store.get_session_metadata(thread_key).await?)
+    }
+
+    /// Merge top-level fields into a session's persisted JSON metadata.
+    pub async fn merge_session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+        patch: &Value,
+    ) -> Result<(), SessionRuntimeError> {
+        Ok(self.store.merge_session_metadata(thread_key, patch).await?)
+    }
+
+    /// Query `centaur-brain` for a `nanocode` thread's active/unfinished turns.
+    pub async fn brain_thread_status(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<brain::ThreadStatus, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain.thread_status(thread_key).await?)
+    }
+
+    /// Open a `nanocode` thread's event stream from `centaur-brain`.
+    pub async fn brain_events(
+        &self,
+        thread_key: &ThreadKey,
+        after_event_id: i64,
+        execution_id: Option<&str>,
+    ) -> Result<brain::BrainEventStream, SessionRuntimeError> {
+        let brain = self.brain.as_ref().ok_or_else(|| {
+            SessionRuntimeError::BadRequest(
+                "nanocode brain is not configured on this control plane".to_owned(),
+            )
+        })?;
+        Ok(brain
+            .events(thread_key, after_event_id, execution_id)
+            .await?)
+    }
+
     fn resolve_stored_persona(
         &self,
         persona_id: Option<&str>,
@@ -2640,6 +2687,31 @@ impl SessionRuntime {
                 .bot_config(slug)
                 .await
                 .map(|cfg| cfg.map(|c| (c, true)))
+                .map_err(|error| {
+                    SessionRuntimeError::SystemPrompt(format!(
+                        "failed to load config for bot {slug:?}: {error}"
+                    ))
+                });
+        }
+        if thread_key.as_str().starts_with("mcp-subagent:")
+            && let Ok(metadata) = self.store.get_session_metadata(thread_key).await
+            && let Some(slug) = metadata
+                .get("bot_slug")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return source
+                .bot_config(slug)
+                .await
+                .map(|cfg| {
+                    cfg.map(|mut c| {
+                        // MCP subagents always run strictly under the caller's
+                        // principal — never layer the bot's own principal.
+                        c.principal_id = None;
+                        (c, true)
+                    })
+                })
                 .map_err(|error| {
                     SessionRuntimeError::SystemPrompt(format!(
                         "failed to load config for bot {slug:?}: {error}"

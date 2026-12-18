@@ -220,7 +220,12 @@ async fn run(cli: Cli) -> Result<()> {
     // gives every cell an ephemeral per-cell scratch directory, and the CLI
     // shows the whole catalog (failing with a clear error without `--files-dir`).
     let files = !matches!(command, Command::Serve { .. }) || common.files_dir.is_some();
-    let catalog = Arc::new(Catalog::load(&common.roots, files)?);
+    let include_mcp_only = matches!(command, Command::Serve { .. });
+    let catalog = Arc::new(Catalog::load_with_mcp(
+        &common.roots,
+        files,
+        include_mcp_only,
+    )?);
     let require_as_of = common.as_of.is_some();
     match command {
         Command::List => {

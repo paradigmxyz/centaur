@@ -7,14 +7,27 @@ use crate::{Result, decode_oid};
 pub struct ConsoleProxy {
     pub id: i64,
     pub name: String,
+    pub labels: serde_json::Value,
     pub principal_id: Option<i64>,
 }
 
 impl ConsoleProxy {
+    pub const MCP_CODEMODE_WORKLOAD_LABEL: &'static str = "centaur.ai/workload";
+    pub const MCP_CODEMODE_WORKLOAD_VALUE: &'static str = "codemode";
+
     /// Console only treats a proxy as authoritative while it carries a
     /// principal; an unassigned proxy can boot and wait for assignment.
     pub fn assigned(&self) -> bool {
         self.principal_id.is_some()
+    }
+
+    /// Whether this proxy row was registered for a per-principal MCP Code Mode
+    /// sandbox (`centaur.ai/workload = codemode`).
+    pub fn is_mcp_codemode(&self) -> bool {
+        self.labels
+            .get(Self::MCP_CODEMODE_WORKLOAD_LABEL)
+            .and_then(serde_json::Value::as_str)
+            == Some(Self::MCP_CODEMODE_WORKLOAD_VALUE)
     }
 }
 
@@ -24,7 +37,7 @@ pub async fn find_console_proxy(pool: &PgPool, oid: &str) -> Result<Option<Conso
         return Ok(None);
     };
     Ok(
-        sqlx::query_as("SELECT id, name, principal_id FROM proxies WHERE id = $1")
+        sqlx::query_as("SELECT id, name, labels, principal_id FROM proxies WHERE id = $1")
             .bind(id)
             .fetch_optional(pool)
             .await?,
