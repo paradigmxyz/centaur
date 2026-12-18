@@ -9,7 +9,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -209,7 +209,7 @@ async fn run(config: Config, mut commands: mpsc::UnboundedReceiver<Command>) -> 
         thinking: config.thinking.parse()?,
         openai_base_url: config.openai_base_url,
         anthropic_base_url: config.anthropic_base_url,
-        gemini_base_url: config.gemini_base_url,
+        google: google(config.gemini_base_url.as_deref()),
         code_mode: config.code_mode,
         hands: config.hands,
         activity_events: config.activity_events,
@@ -283,7 +283,10 @@ struct Brain {
     thinking: Thinking,
     openai_base_url: Option<String>,
     anthropic_base_url: Option<String>,
-    gemini_base_url: Option<String>,
+    /// Shared across sessions so `AntigravityHarness`'s internal `OnceCell`
+    /// caches and single-flights Vertex AI `Endpoint` / ADC discovery, the
+    /// `GoogleAuth` token source, and the HTTP client.
+    google: AntigravityHarness,
     code_mode: Arc<CodeMode>,
     hands: Option<Arc<hands::Hands>>,
     activity_events: Option<mpsc::Sender<ActivityInput>>,
@@ -291,11 +294,72 @@ struct Brain {
     capture_transcripts: bool,
     capture_tool_traces: bool,
     threads: Mutex<HashMap<String, Arc<Thread>>>,
-    /// Serializes opening, so a thread is opened once.
-    opening: tokio::sync::Mutex<()>,
+    /// Per-session locks so a thread is opened once without serializing
+    /// unrelated sessions across DB or network I/O.
+    opening: OpeningLocks,
     /// Bumped whenever a thread opens, so an event stream waiting for a
     /// thread's first turn looks again at once.
     opened: watch::Sender<u64>,
+}
+
+/// Per-session mutex map that cleans up entries once no caller references them.
+#[derive(Default)]
+struct OpeningLocks {
+    locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+struct OpeningEntry<'a> {
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    session_id: String,
+    locks: &'a Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl OpeningLocks {
+    fn entry(&self, session_id: &str) -> OpeningEntry<'_> {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = locks
+            .get(session_id)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
+                lock
+            });
+        OpeningEntry {
+            lock: Some(lock),
+            session_id: session_id.to_owned(),
+            locks: &self.locks,
+        }
+    }
+}
+
+impl OpeningEntry<'_> {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock
+            .as_ref()
+            .expect("opening lock present until drop")
+            .lock()
+            .await
+    }
+}
+
+impl Drop for OpeningEntry<'_> {
+    fn drop(&mut self) {
+        self.lock.take();
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if locks
+            .get(&self.session_id)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            locks.remove(&self.session_id);
+        }
+    }
 }
 
 /// How [`Brain::thread`] may open a thread that is not open yet.
@@ -506,7 +570,8 @@ impl Brain {
         let Some(system_prompt) = thread.system_prompt.as_deref() else {
             return Ok(None);
         };
-        let _opening = self.opening.lock().await;
+        let opening = self.opening.entry(&session_id);
+        let _opening = opening.lock().await;
         if let Some(open) = self.open_thread(&session_id) {
             return Ok(Some(open));
         }
@@ -657,7 +722,7 @@ impl Brain {
                 Arc::clone(&instructions),
                 as_of.as_deref(),
             ))
-            .google(google(self.gemini_base_url.as_deref()))
+            .google(self.google.clone())
             .tools(tools)
             .without_cua()
             .runner_management(false)
@@ -2038,6 +2103,54 @@ mod tests {
                 log.turn("req-poison").await.unwrap().unwrap().state,
                 TurnState::Failed
             );
+        });
+    }
+
+    #[test]
+    fn opening_locks_serialize_same_session_without_blocking_others() {
+        run_on_executor(async {
+            let opening = Arc::new(OpeningLocks::default());
+
+            // Hold session A's opening lock.
+            let entry_a1 = opening.entry("sess-a");
+            let guard_a1 = entry_a1.lock().await;
+
+            // Session B opens concurrently without blocking on session A.
+            {
+                let entry_b = opening.entry("sess-b");
+                let _guard_b = entry_b.lock().await;
+            }
+            assert!(!opening.locks.lock().unwrap().contains_key("sess-b"));
+
+            // A second caller for session A waits until the first releases.
+            let acquired_a2 = Arc::new(AtomicBool::new(false));
+            let opening_a2 = Arc::clone(&opening);
+            let flag_a2 = Arc::clone(&acquired_a2);
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let waiter = nanocode_executor::spawn(async move {
+                let entry_a2 = opening_a2.entry("sess-a");
+                let _ = entered_tx.send(());
+                let _guard_a2 = entry_a2.lock().await;
+                flag_a2.store(true, Ordering::Release);
+            });
+            entered_rx.await.unwrap();
+            nanocode_executor::sleep(Duration::from_millis(20)).await;
+            assert!(!acquired_a2.load(Ordering::Acquire));
+
+            // A cancelled waiter for session A does not leak its entry.
+            let cancelled = {
+                let entry_a3 = opening.entry("sess-a");
+                drop(entry_a3);
+                true
+            };
+            assert!(cancelled);
+
+            // Releasing session A lets the queued waiter proceed and cleans up.
+            drop(guard_a1);
+            drop(entry_a1);
+            waiter.await.unwrap();
+            assert!(acquired_a2.load(Ordering::Acquire));
+            assert!(opening.locks.lock().unwrap().is_empty());
         });
     }
 }
