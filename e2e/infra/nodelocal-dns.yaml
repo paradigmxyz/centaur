@@ -1,0 +1,30 @@
+# Additive NetworkPolicy for the e2e stack's node-local CoreDNS (169.254.20.10,
+# set up by e2e/stack.sh and e2e/infra/kind.yaml). The chart's allow-dns policy
+# matches only kube-system pods, so kindnet's kube-network-policies drops
+# queries to the node-local dummy IP; because those packets also bypass
+# conntrack via NOTRACK, replies from 169.254.20.10:53 arrive untracked and are
+# evaluated as ingress to the requesting pod's ephemeral port, so both egress
+# and ingress must be admitted here.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: e2e-nodelocal-dns
+  namespace: centaur
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 169.254.20.10/32
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 169.254.20.10/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
