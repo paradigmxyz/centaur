@@ -32,7 +32,7 @@ export const REFERENCE_LABELS: Record<string, string> = {
   aws_ssm: "Parameter name",
   "1password": "Secret reference",
   "1password_connect": "Secret reference",
-  token_broker: "Credential ID",
+  token_broker: "Credential",
 };
 
 export const AWS_SOURCE_TYPES = ["aws_sm", "aws_ssm"];

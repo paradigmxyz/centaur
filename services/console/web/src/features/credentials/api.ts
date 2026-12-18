@@ -87,10 +87,22 @@ export function credentialTitle(credential: Pick<BrokerCredential, "id" | "name"
   return credential.name || credential.foreign_id || credential.id;
 }
 
+const CREDENTIAL_PICKER_LIMIT = 200;
+
 export function useCredentialList(page: number) {
   return useQuery({
     queryKey: credentialKeys.list({ page }),
     queryFn: ({ signal }) => api.get<ListEnvelope<BrokerCredential>>(base, { page }, signal),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useCredentialSearch(q: string, enabled: boolean) {
+  const params = { q: q || undefined, limit: CREDENTIAL_PICKER_LIMIT };
+  return useQuery({
+    queryKey: credentialKeys.list(params),
+    queryFn: ({ signal }) => api.get<ListEnvelope<BrokerCredential>>(base, params, signal),
+    enabled,
     placeholderData: keepPreviousData,
   });
 }

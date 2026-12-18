@@ -66,12 +66,13 @@ fn is_valid_github_app_endpoint(value: &str) -> bool {
     !installation_id.is_empty() && installation_id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The credential list: the label filter binds `$1`.
+/// The credential list: the label filter binds `$1`, optional search pattern
+/// `$2`, and optional decoded OID row id `$3`.
 const CREDENTIAL_LIST: ListSource = ListSource::new(
     centaur_console_db::areas::oauth::CREDENTIAL_LIST_SELECT,
     centaur_console_db::areas::oauth::CREDENTIAL_LIST_FROM,
     centaur_console_db::areas::oauth::CREDENTIAL_LIST_ORDER,
-    1,
+    3,
 );
 
 /// One broker credential document write. Unknown fields are ignored; a field
@@ -821,10 +822,18 @@ pub(super) async fn console_index(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, ConsoleError> {
     let params = ListParams::from_query(&query)?;
+    let q_raw = query
+        .get("q")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let q = q_raw.map(centaur_console_db::areas::principals::like_pattern);
+    let oid_id = q_raw.and_then(BrokerCredentialModel::decode_oid);
     let pool = pool(&state)?;
     let (credentials, total) =
         list_rows::<BrokerCredential, _>(&pool, &params, CREDENTIAL_LIST, |arguments| {
-            bind(arguments, label_filter(&params))
+            bind(arguments, label_filter(&params))?;
+            bind(arguments, q.clone())?;
+            bind(arguments, oid_id)
         })
         .await?;
     let mut data = Vec::with_capacity(credentials.len());
@@ -844,7 +853,11 @@ pub(super) async fn bearer_index(
         &pool,
         &params,
         CREDENTIAL_LIST,
-        |arguments| bind(arguments, label_filter(&params)),
+        |arguments| {
+            bind(arguments, label_filter(&params))?;
+            bind(arguments, Option::<String>::None)?;
+            bind(arguments, Option::<i64>::None)
+        },
         payload,
     )
     .await?;
