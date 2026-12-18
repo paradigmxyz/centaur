@@ -119,7 +119,7 @@ function CredentialDetail() {
             credential.effective_client_id,
           ],
           ["Token endpoint", credential.token_endpoint],
-          ["Scopes", credential.scopes.join("\n")],
+          grant !== "github_app" && ["Scopes", credential.scopes.join("\n")],
           grant === "password" && credential.has_username && ["Username", REDACTED],
           grant === "password" && credential.has_password && ["Password", REDACTED],
           grant === "preqin" && credential.has_username && ["Username", REDACTED],

@@ -453,11 +453,18 @@ impl Write {
             }
         }
 
+        let prev_client_id = self.client_id.clone();
+        let prev_token_endpoint = self.token_endpoint.clone();
         apply_optional_string(&mut self.name, &data.name);
         apply_optional_string(&mut self.description, &data.description);
         apply_optional_string(&mut self.client_id, &data.client_id);
         apply_string(&mut self.grant, &data.grant);
         apply_string(&mut self.token_endpoint, &data.token_endpoint);
+        if self.grant == "github_app"
+            && (self.client_id != prev_client_id || self.token_endpoint != prev_token_endpoint)
+        {
+            self.reset_refresh_state = true;
+        }
 
         if let Some(labels) = &data.labels {
             self.labels = labels.clone();
@@ -1130,5 +1137,40 @@ mod tests {
         ] {
             assert!(!is_valid_github_app_endpoint(bad), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn github_app_resets_refresh_state_when_app_id_or_endpoint_changes() {
+        let mut write = base_write();
+        write.grant = "github_app".to_owned();
+        write.client_id = Some("111".to_owned());
+        write.token_endpoint =
+            "https://api.github.com/app/installations/222/access_tokens".to_owned();
+        write.reset_refresh_state = false;
+
+        let input = BrokerCredentialInput {
+            client_id: Patch::Value("333".to_owned()),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(write.reset_refresh_state);
+
+        write.reset_refresh_state = false;
+        let input = BrokerCredentialInput {
+            token_endpoint: Patch::Value(
+                "https://api.github.com/app/installations/444/access_tokens".to_owned(),
+            ),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(write.reset_refresh_state);
+
+        write.reset_refresh_state = false;
+        let input = BrokerCredentialInput {
+            name: Patch::Value("Renamed".to_owned()),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(!write.reset_refresh_state);
     }
 }

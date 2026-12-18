@@ -149,8 +149,8 @@ export function toPayload(values: CredentialFormValues, credential?: BrokerCrede
     grant: values.grant,
     token_endpoint: values.token_endpoint.trim(),
     client_id: values.client_id.trim() || null,
-    client_secret: values.client_secret,
-    scopes: values.scopes.split(/\s+/).filter(Boolean),
+    client_secret: values.grant === "github_app" ? "" : values.client_secret,
+    scopes: values.grant === "github_app" ? [] : values.scopes.split(/\s+/).filter(Boolean),
     token_endpoint_headers: Object.keys(headers).length > 0 ? headers : null,
     early_refresh_fraction: numberField(values.early_refresh_fraction),
     early_refresh_slack_seconds: numberField(values.early_refresh_slack_seconds),
@@ -270,21 +270,25 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                     : "Not secret. Not used for Preqin."
                 }
               />
-              <SecretField
-                control={form.control}
-                name="client_secret"
-                label="Client secret"
-                hasStoredValue={Boolean(credential?.has_client_secret)}
-                hint={`Stored encrypted. Not used for Preqin or GitHub App.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
-              />
-              <TextareaField
-                control={form.control}
-                name="scopes"
-                label="Scopes"
-                rows={3}
-                placeholder="https://www.googleapis.com/auth/gmail.readonly"
-                hint="One scope per line. Not used for Preqin or GitHub App."
-              />
+              {grant !== "github_app" && (
+                <>
+                  <SecretField
+                    control={form.control}
+                    name="client_secret"
+                    label="Client secret"
+                    hasStoredValue={Boolean(credential?.has_client_secret)}
+                    hint={`Stored encrypted. Not used for Preqin.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
+                  />
+                  <TextareaField
+                    control={form.control}
+                    name="scopes"
+                    label="Scopes"
+                    rows={3}
+                    placeholder="https://www.googleapis.com/auth/gmail.readonly"
+                    hint="One scope per line. Not used for Preqin."
+                  />
+                </>
+              )}
             </div>
           </FormSection>
 
@@ -379,15 +383,20 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
               </div>
             )}
             {grant === "github_app" && (
-              <SecretField
-                control={form.control}
-                name="private_key"
-                label="Private key *"
-                multiline
-                hasStoredValue={Boolean(credential?.has_private_key)}
-                placeholder="-----BEGIN RSA PRIVATE KEY-----"
-                hint="GitHub App RSA private key in PEM format, stored encrypted. Leave blank to keep the current key; entering a new one reschedules the credential and clears any dead state."
-              />
+              <div className="space-y-3">
+                <p className="text-xs text-muted-foreground">
+                  Mints 1-hour installation access tokens with the full permissions and repositories configured on this GitHub App installation.
+                </p>
+                <SecretField
+                  control={form.control}
+                  name="private_key"
+                  label="Private key *"
+                  multiline
+                  hasStoredValue={Boolean(credential?.has_private_key)}
+                  placeholder="-----BEGIN RSA PRIVATE KEY-----"
+                  hint="GitHub App RSA private key in PEM format, stored encrypted. Leave blank to keep the current key; entering a new one reschedules the credential and clears any dead state."
+                />
+              </div>
             )}
           </FormSection>
 
