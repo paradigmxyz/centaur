@@ -44,7 +44,7 @@ updates:
       include: scope
     open-pull-requests-limit: 5
     ignore:
-      # The sandbox/harness-server image stays pinned to ubuntu:24.04. Release
+      # The sandbox/harness-server image stays pinned to ubuntu:26.04. Release
       # upgrades change apt repo codenames and system Python paths, so they
       # need a deliberate migration.
       - dependency-name: ubuntu
