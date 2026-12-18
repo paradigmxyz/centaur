@@ -98,19 +98,21 @@ up() {
     "grep -v '^search ' /etc/resolv.conf > /tmp/resolv.conf && cat /tmp/resolv.conf > /etc/resolv.conf"
 
   # Bind a node-local dummy IP for CoreDNS (matching clusterDNS in
-  # e2e/infra/kind.yaml) and bypass conntrack for DNS traffic to it, so
-  # concurrent A+AAAA UDP lookups from pods do not race on netfilter DNAT
-  # conntrack and stall for 5s/10s.
+  # e2e/infra/kind.yaml) and bypass conntrack for UDP DNS traffic to it, so
+  # concurrent A+AAAA UDP lookups (e.g. from Go's resolver) do not race on
+  # netfilter conntrack. TCP DNS (used by glibc pods via RES_OPTIONS=use-vc)
+  # stays tracked so kindnet's NetworkPolicy table fast-paths established
+  # replies in the kernel instead of sending every packet through NFQUEUE.
   docker exec "$NODE" sh -eu -c '
     ip link show nodelocaldns >/dev/null 2>&1 || ip link add nodelocaldns type dummy
     ip addr replace 169.254.20.10/32 dev nodelocaldns
     ip link set nodelocaldns up
-    for proto in udp tcp; do
-      iptables -t raw -C PREROUTING -d 169.254.20.10/32 -p "$proto" --dport 53 -j NOTRACK 2>/dev/null \
-        || iptables -t raw -I PREROUTING -d 169.254.20.10/32 -p "$proto" --dport 53 -j NOTRACK
-      iptables -t raw -C OUTPUT -s 169.254.20.10/32 -p "$proto" --sport 53 -j NOTRACK 2>/dev/null \
-        || iptables -t raw -I OUTPUT -s 169.254.20.10/32 -p "$proto" --sport 53 -j NOTRACK
-    done
+    iptables -t raw -C PREROUTING -d 169.254.20.10/32 -p udp --dport 53 -j NOTRACK 2>/dev/null \
+      || iptables -t raw -I PREROUTING -d 169.254.20.10/32 -p udp --dport 53 -j NOTRACK
+    iptables -t raw -C OUTPUT -s 169.254.20.10/32 -p udp --sport 53 -j NOTRACK 2>/dev/null \
+      || iptables -t raw -I OUTPUT -s 169.254.20.10/32 -p udp --sport 53 -j NOTRACK
+    iptables -t raw -D PREROUTING -d 169.254.20.10/32 -p tcp --dport 53 -j NOTRACK 2>/dev/null || true
+    iptables -t raw -D OUTPUT -s 169.254.20.10/32 -p tcp --sport 53 -j NOTRACK 2>/dev/null || true
   '
 
   docker exec "$NODE" mkdir -p "$WORKFLOW_DIR"
