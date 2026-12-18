@@ -40,7 +40,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     && pip3 install --break-system-packages --no-compile \
     python-docx==1.2.0 lxml==6.2.1 docx-revisions==0.1.5 \
     matplotlib==3.11.2 numpy==2.5.5 pandas==3.1.2 \
-    python-pptx==1.0.2 openpyxl==3.1.5 PyMuPDF==1.28.2 mammoth==1.13.0 \
+    python-pptx==1.0.2 openpyxl==3.1.5 PyMuPDF==2.2 mammoth==1.13.1 \
     faster-whisper \
     asyncpg==0.32.0 \
     boto3>=1.40.0 \
@@ -56,7 +56,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     "githubkit>=0.16.1" \
     pysocks>=1.7.1 \
     rich>=13.0.0 \
-    slack-sdk==3.48.0 \
+    slack-sdk==3.50.0 \
     tomli-w==1.2.0 \
     && find /usr/local/lib/python3.12 /usr/lib/python3 -type d -name __pycache__ -prune -exec rm -rf '{}' +
 
@@ -87,7 +87,7 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
 RUN useradd -m -s /bin/bash -u 1001 agent \
     && echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/agent
 
-ARG CLAUDE_CODE_VERSION=2.1.334
+ARG CLAUDE_CODE_VERSION=2.1.340
 # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
 # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
 ARG CODEX_VERSION=0.177.4
@@ -95,7 +95,7 @@ ARG PI_CODING_AGENT_VERSION=1.10.0
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
 ARG NUSHELL_VERSION=0.117.0
-ARG KUBECTL_VERSION=v1.37.3
+ARG KUBECTL_VERSION=v1.37.4
 ARG KACHE_VERSION=v0.28.1
 # Bootstrap pnpm for agents working in JS monorepos. The exact baked version
 # doesn't constrain repos: when a repo's `packageManager` field declares a
@@ -204,9 +204,9 @@ WORKDIR /home/agent
 ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin:/home/agent/.bun/bin:${PATH}"
 
 ARG FOUNDRY_VERSION=v1.10.1
-ARG AMP_CLI_VERSION=0.0.1796227245-g2b8106
+ARG AMP_CLI_VERSION=0.0.1796817645-g356eb0
 ARG BUN_VERSION=bun-v1.4.5
-ARG UV_VERSION=0.13.12
+ARG UV_VERSION=0.13.13
 ARG OMP_VERSION=19.6.1
 
 # ── Agent-scoped toolchains ─────────────────────────────────────────────────
