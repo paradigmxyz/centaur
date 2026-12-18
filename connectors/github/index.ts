@@ -2105,3 +2105,201 @@ export async function get_security_advisory(
   const id = required(args.ghsa_id, "ghsa_id");
   return { advisory: await gh(ctx, "GET", `/advisories/${encodeURIComponent(id)}`) };
 }
+
+// ---- secret scanning alerts ----
+
+/** Location details for a detected secret (shape varies by location `type`). */
+export interface SecretScanningLocationDetails {
+  path?: string;
+  start_line?: number;
+  end_line?: number;
+  start_column?: number;
+  end_column?: number;
+  blob_sha?: string;
+  blob_url?: string;
+  commit_sha?: string;
+  commit_url?: string;
+  page_url?: string;
+  [field: string]: unknown;
+}
+
+/** A location where a secret scanning alert was detected. */
+export interface SecretScanningLocation {
+  type: string;
+  details: SecretScanningLocationDetails;
+  [field: string]: unknown;
+}
+
+/** List of locations for a secret scanning alert. */
+export interface SecretScanningLocationList {
+  locations: SecretScanningLocation[];
+}
+
+/** A secret scanning alert from `/secret-scanning/alerts`. */
+export interface SecretScanningAlert {
+  number: number;
+  created_at: string;
+  updated_at?: string | null;
+  url: string;
+  html_url: string;
+  locations_url: string;
+  state: "open" | "resolved" | string;
+  resolution:
+    | "false_positive"
+    | "wont_fix"
+    | "revoked"
+    | "pattern_edited"
+    | "pattern_deleted"
+    | "used_in_tests"
+    | string
+    | null;
+  resolved_at: string | null;
+  resolved_by: GitHubUser | null;
+  resolution_comment?: string | null;
+  secret_type?: string;
+  secret_type_display_name?: string;
+  secret?: string;
+  validity?: "active" | "inactive" | "unknown" | string;
+  push_protection_bypassed?: boolean | null;
+  push_protection_bypassed_by?: GitHubUser | null;
+  push_protection_bypassed_at?: string | null;
+  push_protection_bypass_request_reviewer?: GitHubUser | null;
+  push_protection_bypass_request_reviewer_comment?: string | null;
+  push_protection_bypass_request_comment?: string | null;
+  push_protection_bypass_request_html_url?: string | null;
+  publicly_leaked?: boolean | null;
+  multi_repo?: boolean | null;
+  is_base64_encoded?: boolean | null;
+  first_location_detected?: SecretScanningLocationDetails | null;
+  has_more_locations?: boolean;
+  /** Present on org and enterprise secret scanning alert listings. */
+  repository?: Repo;
+  [field: string]: unknown;
+}
+
+/** Cursor-paginated list of secret scanning alerts. */
+export interface SecretScanningAlertList {
+  alerts: SecretScanningAlert[];
+  next_cursor?: string;
+  prev_cursor?: string;
+}
+
+/**
+ * List and filter secret scanning alerts for a repository (`repo`), organization (`org`), or
+ * enterprise (`enterprise`), as `{ alerts, next_cursor?, prev_cursor? }`. Pass exactly one
+ * of `repo`, `org`, or `enterprise`.
+ *
+ * - `state`: `open` or `resolved`.
+ * - `secret_type`: secret type(s), e.g. `github_personal_access_token` (string or array).
+ * - `resolution`: `false_positive`, `wont_fix`, `revoked`, `pattern_edited`, `pattern_deleted`,
+ *   or `used_in_tests` (string or array).
+ * - `validity`: `active`, `inactive`, or `unknown` (string or array).
+ * - `is_publicly_leaked`: filter by whether the secret was publicly leaked.
+ * - `is_multi_repo`: filter by whether the secret was detected in multiple repositories.
+ * - `hide_secret`: when `true`, omits the raw `secret` value from returned alerts.
+ * - `sort`: `created` (default) or `updated`; `direction`: `desc` (default) or `asc`.
+ * - Cursor pagination: `per_page` (default 30, max 100), `after` (pass previous
+ *   `next_cursor`), `before` (pass previous `prev_cursor`).
+ */
+export async function list_secret_scanning_alerts(
+  args: {
+    repo?: string;
+    org?: string;
+    enterprise?: string;
+    state?: "open" | "resolved";
+    secret_type?: string | string[];
+    resolution?: string | string[];
+    validity?: string | string[];
+    is_publicly_leaked?: boolean;
+    is_multi_repo?: boolean;
+    hide_secret?: boolean;
+    sort?: "created" | "updated";
+    direction?: "asc" | "desc";
+    per_page?: number;
+    after?: string;
+    before?: string;
+  },
+  ctx: Ctx,
+): Promise<SecretScanningAlertList> {
+  const scopes = [args.repo, args.org, args.enterprise].filter((value) => (value || "").trim()).length;
+  if (scopes !== 1) {
+    throw new Error("pass exactly one of repo, org, or enterprise");
+  }
+  const path = args.repo
+    ? `${repoPath(args.repo)}/secret-scanning/alerts`
+    : args.org
+      ? `/orgs/${encodeURIComponent(required(args.org, "org"))}/secret-scanning/alerts`
+      : `/enterprises/${encodeURIComponent(required(args.enterprise, "enterprise"))}/secret-scanning/alerts`;
+  const params: Params = {
+    state: args.state,
+    secret_type: csvList(args.secret_type),
+    resolution: csvList(args.resolution),
+    validity: csvList(args.validity),
+    is_publicly_leaked: args.is_publicly_leaked,
+    is_multi_repo: args.is_multi_repo,
+    hide_secret: args.hide_secret,
+    sort: args.sort,
+    direction: args.direction,
+    per_page: args.per_page ?? 30,
+    after: args.after,
+    before: args.before,
+  };
+  const { data, headers: resHeaders } = await ghRaw(ctx, "GET", path, { params });
+  return { alerts: data as SecretScanningAlert[], ...linkCursors(resHeaders.link) };
+}
+
+/**
+ * Read one secret scanning alert by number as `{ alert }`. Pass `hide_secret: true` to omit
+ * the raw `secret` value from the response.
+ */
+export async function get_secret_scanning_alert(
+  args: { repo: string; alert_number: number; hide_secret?: boolean },
+  ctx: Ctx,
+): Promise<{ alert: SecretScanningAlert }> {
+  const path = `${repoPath(args.repo)}/secret-scanning/alerts/${positive(args.alert_number, "alert_number")}`;
+  return { alert: await gh(ctx, "GET", path, { params: { hide_secret: args.hide_secret } }) };
+}
+
+/**
+ * Resolve or reopen a secret scanning alert and return the updated `{ alert }`.
+ * `state` is `"resolved"` or `"open"`. When resolving, `resolution` is required
+ * (`false_positive`, `wont_fix`, `revoked`, or `used_in_tests`) and `resolution_comment`
+ * is optional (up to 280 characters).
+ */
+export async function update_secret_scanning_alert(
+  args: {
+    repo: string;
+    alert_number: number;
+    state: "open" | "resolved";
+    resolution?: "false_positive" | "wont_fix" | "revoked" | "used_in_tests";
+    resolution_comment?: string;
+  },
+  ctx: Ctx,
+): Promise<{ alert: SecretScanningAlert }> {
+  if (args.state === "resolved" && !args.resolution) {
+    throw new Error('resolution is required when state is "resolved"');
+  }
+  const body = defined({
+    state: args.state,
+    resolution: args.resolution,
+    resolution_comment: args.resolution_comment,
+  });
+  const path = `${repoPath(args.repo)}/secret-scanning/alerts/${positive(args.alert_number, "alert_number")}`;
+  return { alert: await gh(ctx, "PATCH", path, { body }) };
+}
+
+/**
+ * List the locations (commits, issues, pull requests, wikis, discussions) where a secret
+ * scanning alert was detected, as `{ locations }`. Page with `per_page` (default 30, max 100)
+ * and `page`.
+ */
+export async function list_secret_scanning_alert_locations(
+  args: { repo: string; alert_number: number; per_page?: number; page?: number },
+  ctx: Ctx,
+): Promise<SecretScanningLocationList> {
+  const path = `${repoPath(args.repo)}/secret-scanning/alerts/${positive(args.alert_number, "alert_number")}/locations`;
+  const locations: SecretScanningLocation[] = await gh(ctx, "GET", path, {
+    params: { per_page: args.per_page ?? 30, page: args.page },
+  });
+  return { locations };
+}
