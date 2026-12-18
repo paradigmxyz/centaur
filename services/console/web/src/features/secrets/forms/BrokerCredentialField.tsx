@@ -53,12 +53,14 @@ export function BrokerCredentialField<T extends FieldValues>({
   const rows = credentials.data?.data ?? [];
   const total = credentials.data?.meta.total ?? 0;
 
-  const selected =
+  const known =
     value && picked && matchesValue(picked, value)
       ? picked
       : value
         ? (rows.find((credential) => matchesValue(credential, value)) ?? null)
         : null;
+  const lookup = useCredentialSearch(value, Boolean(value) && !known);
+  const selected = known ?? (value ? (lookup.data?.data.find((credential) => matchesValue(credential, value)) ?? null) : null);
 
   const triggerText = selected
     ? credentialTitle(selected) === selected.id
