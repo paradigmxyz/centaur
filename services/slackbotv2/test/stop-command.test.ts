@@ -32,13 +32,42 @@ describe('Slack stop command detection', () => {
   })
 
   test('matches Chat-SDK-normalized mentions plus stop keyword', () => {
-    // The Chat SDK rewrites <@U123|name> to @name and the bot's own <@U123>
-    // to @U123 before handlers run, so live message.text carries these forms.
+    // The Chat SDK rewrites <@U123> to @<display name> before handlers run
+    // (or @U123 when it cannot look the name up), so live message.text
+    // carries these forms.
     expect(isSlackStopCommand({ text: '@centaur_ai stop' })).toBe(true)
     expect(isSlackStopCommand({ text: '@U08TEST123 stop' })).toBe(true)
     expect(isSlackStopCommand({ text: 'please @centaur_ai STOP now' })).toBe(true)
     expect(isSlackStopCommand({ text: '@centaur_ai could you stop the execution?' })).toBe(true)
     expect(isSlackStopCommand({ text: '@centaur_ai cancel' })).toBe(true)
+  })
+
+  test('uses raw Slack text when display names have multiple words', () => {
+    expect(isSlackStopCommand({ text: '@mybot (dev) stop' })).toBe(false)
+    expect(
+      isSlackStopCommand({ text: '@mybot (dev) stop', raw: { text: '<@U08TEST123> stop' } })
+    ).toBe(true)
+    expect(
+      isSlackStopCommand({
+        text: '@MyBot (Dev) cancel it',
+        raw: { text: '<@U08TEST123> cancel it' }
+      })
+    ).toBe(true)
+    expect(
+      isSlackStopCommand({
+        text: 'please @mybot (dev) STOP now',
+        raw: { message: { text: 'please <@U08TEST123> STOP now' } }
+      })
+    ).toBe(true)
+    expect(
+      isSlackStopCommand({ text: '@mybot (dev) status', raw: { text: '<@U08TEST123> status' } })
+    ).toBe(false)
+    expect(
+      isSlackStopCommand({
+        text: '@mybot (dev) stopping by to ask',
+        raw: { text: '<@U08TEST123> stopping by to ask' }
+      })
+    ).toBe(false)
   })
 
   test('does not match unrelated normalized mentions', () => {
