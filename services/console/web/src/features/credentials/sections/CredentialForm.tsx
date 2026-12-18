@@ -197,16 +197,21 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
   });
   const grant = useWatch({ control: form.control, name: "grant" });
 
-  const submit = form.handleSubmit(async (values) => {
-    try {
-      await onSubmit(toPayload(values, credential));
-    } catch (caught) {
-      // The Preqin panel's username field reports the shared `username` error.
-      applyApiErrors(form.setError, caught, FIELDS, values.grant === "preqin" ? { username: "preqin_username" } : {});
-    } finally {
+  const submit = form.handleSubmit(
+    async (values) => {
+      try {
+        await onSubmit(toPayload(values, credential));
+      } catch (caught) {
+        // The Preqin panel's username field reports the shared `username` error.
+        applyApiErrors(form.setError, caught, FIELDS, values.grant === "preqin" ? { username: "preqin_username" } : {});
+      } finally {
+        clearSecretFields();
+      }
+    },
+    () => {
       clearSecretFields();
-    }
-  });
+    },
+  );
 
   // Write-only plaintext never outlives a submit, whether it succeeded or not:
   // the inputs are blanked (a stored header keeps its name and reverts to

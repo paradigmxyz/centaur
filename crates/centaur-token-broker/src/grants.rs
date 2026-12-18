@@ -21,6 +21,28 @@ const GITHUB_API_VERSION: &str = "2022-11-28";
 /// and caps JWT lifetime at 10 minutes.
 const GITHUB_JWT_IAT_SKEW_SECONDS: i64 = 60;
 const GITHUB_JWT_TTL_SECONDS: i64 = 540;
+const MAX_PRIVATE_KEY_BYTES: usize = 16 * 1024;
+
+fn is_valid_github_app_endpoint(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://api.github.com/app/installations/") else {
+        return false;
+    };
+    let Some(installation_id) = rest.strip_suffix("/access_tokens") else {
+        return false;
+    };
+    !installation_id.is_empty() && installation_id.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[cfg(not(test))]
+fn github_app_endpoint_allowed(value: &str) -> bool {
+    is_valid_github_app_endpoint(value)
+}
+
+#[cfg(test)]
+fn github_app_endpoint_allowed(value: &str) -> bool {
+    is_valid_github_app_endpoint(value)
+        || (value.starts_with("http://127.0.0.1:") && value.ends_with("/access_tokens"))
+}
 
 /// A locked credential with its secrets decrypted. Flow-minted credentials
 /// carry their OAuth app's provider and client credentials.
@@ -178,6 +200,9 @@ pub(crate) async fn refresh(
             .await
         }
         "github_app" => {
+            if !github_app_endpoint_allowed(&credential.token_endpoint) {
+                return Err(RefreshError::config("invalid_token_endpoint"));
+            }
             let app_id = required(&credential.client_id, "client_id")?;
             let private_key = required(&credential.private_key, "private_key")?;
             let jwt = github_app_jwt(&app_id, &private_key, Utc::now().timestamp())?;
@@ -303,6 +328,9 @@ struct GitHubAppClaims<'a> {
 }
 
 fn github_app_jwt(app_id: &str, private_key_pem: &str, now: i64) -> Result<String, RefreshError> {
+    if private_key_pem.len() > MAX_PRIVATE_KEY_BYTES {
+        return Err(RefreshError::config("invalid_private_key"));
+    }
     let key = EncodingKey::from_rsa_pem(private_key_pem.as_bytes())
         .map_err(|_| RefreshError::config("invalid_private_key"))?;
     let claims = GitHubAppClaims {
@@ -523,6 +551,18 @@ mod tests {
                 .reason(),
             "invalid_private_key"
         );
+        assert_eq!(
+            github_app_jwt("123456", &"x".repeat(super::MAX_PRIVATE_KEY_BYTES + 1), now)
+                .unwrap_err()
+                .reason(),
+            "invalid_private_key"
+        );
+        assert!(super::is_valid_github_app_endpoint(
+            "https://api.github.com/app/installations/12345/access_tokens"
+        ));
+        assert!(!super::is_valid_github_app_endpoint(
+            "https://evil.example/app/installations/12345/access_tokens"
+        ));
     }
 
     #[tokio::test]

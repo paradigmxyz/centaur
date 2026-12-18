@@ -52,6 +52,19 @@ const GRANTS: [&str; 5] = [
     "preqin",
     "github_app",
 ];
+const MAX_PRIVATE_KEY_BYTES: usize = 16 * 1024;
+const GITHUB_APP_ENDPOINT_MESSAGE: &str =
+    "must be https://api.github.com/app/installations/<installation_id>/access_tokens";
+
+fn is_valid_github_app_endpoint(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://api.github.com/app/installations/") else {
+        return false;
+    };
+    let Some(installation_id) = rest.strip_suffix("/access_tokens") else {
+        return false;
+    };
+    !installation_id.is_empty() && installation_id.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// The credential list: the label filter binds `$1`.
 const CREDENTIAL_LIST: ListSource = ListSource::new(
@@ -370,6 +383,7 @@ struct IncomingSecrets {
     password: Option<String>,
     api_key: Option<String>,
     private_key: Option<String>,
+    clear_private_key: bool,
     headers: Patch<EndpointHeaders>,
 }
 
@@ -474,6 +488,9 @@ impl Write {
             if self.grant == "client_credentials" {
                 self.reset_refresh_state = true;
             }
+        }
+        if matches!(data.private_key, Patch::Null) {
+            self.incoming.clear_private_key = true;
         }
         for (target, patch) in [
             (&mut self.incoming.refresh_token, &data.refresh_token),
@@ -584,12 +601,22 @@ impl Write {
             validation.add("api_key", "can't be blank for the Preqin broker grant");
         }
         if self.grant == "github_app" {
-            if secret_missing(&self.incoming.private_key, &self.stored.private_key) {
+            if !blank(&self.token_endpoint) && !is_valid_github_app_endpoint(&self.token_endpoint) {
+                validation.add("token_endpoint", GITHUB_APP_ENDPOINT_MESSAGE);
+            }
+            let effective_stored = if self.incoming.clear_private_key {
+                &None
+            } else {
+                &self.stored.private_key
+            };
+            if secret_missing(&self.incoming.private_key, effective_stored) {
                 validation.add("private_key", "can't be blank for the GitHub App grant");
-            } else if let Some(key) = self.incoming.private_key.as_deref()
-                && jsonwebtoken::EncodingKey::from_rsa_pem(key.as_bytes()).is_err()
-            {
-                validation.add("private_key", "must be a valid RSA PEM private key");
+            } else if let Some(key) = self.incoming.private_key.as_deref() {
+                if key.len() > MAX_PRIVATE_KEY_BYTES {
+                    validation.add("private_key", "is too large (maximum 16 KiB)");
+                } else if jsonwebtoken::EncodingKey::from_rsa_pem(key.as_bytes()).is_err() {
+                    validation.add("private_key", "must be a valid RSA PEM private key");
+                }
             }
         }
         if headers_invalid(headers) {
@@ -679,8 +706,12 @@ fn write_values(
             .or_else(|| write.stored.password.clone()),
         api_key: encrypt_secret(&encryption, write.incoming.api_key.as_deref())?
             .or_else(|| write.stored.api_key.clone()),
-        private_key: encrypt_secret(&encryption, write.incoming.private_key.as_deref())?
-            .or_else(|| write.stored.private_key.clone()),
+        private_key: if write.grant != "github_app" || write.incoming.clear_private_key {
+            None
+        } else {
+            encrypt_secret(&encryption, write.incoming.private_key.as_deref())?
+                .or_else(|| write.stored.private_key.clone())
+        },
         token_endpoint_headers: match headers {
             HeadersValue::Stored(value) => value.clone(),
             HeadersValue::Clear | HeadersValue::Invalid => None,
@@ -1045,6 +1076,11 @@ mod tests {
 
         let mut write = base_write();
         write.grant = "github_app".to_owned();
+        write.token_endpoint = "https://attacker.example/steal".to_owned();
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key", "token_endpoint"]
+        );
         write.token_endpoint =
             "https://api.github.com/app/installations/12345/access_tokens".to_owned();
         assert_eq!(
@@ -1052,6 +1088,11 @@ mod tests {
             ["private_key"]
         );
         write.incoming.private_key = Some("not-a-pem".to_owned());
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+        write.incoming.private_key = Some("x".repeat(MAX_PRIVATE_KEY_BYTES + 1));
         assert_eq!(
             keys(write.validation_errors(&HeadersValue::Stored(None))),
             ["private_key"]
@@ -1064,5 +1105,30 @@ mod tests {
                 .validation_errors(&HeadersValue::Stored(None))
                 .is_empty()
         );
+        // Explicit null clears the stored private key and fails presence for github_app.
+        write.incoming.clear_private_key = true;
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+    }
+
+    #[test]
+    fn github_app_endpoint_validation_accepts_only_canonical_github_urls() {
+        assert!(is_valid_github_app_endpoint(
+            "https://api.github.com/app/installations/12345678/access_tokens"
+        ));
+        for bad in [
+            "http://api.github.com/app/installations/12345/access_tokens",
+            "https://api.github.com/app/installations//access_tokens",
+            "https://api.github.com/app/installations/abc/access_tokens",
+            "https://api.github.com/app/installations/12345/access_tokens?x=1",
+            "https://api.github.com/app/installations/12345/access_tokens#frag",
+            "https://api.github.com:443/app/installations/12345/access_tokens",
+            "https://evil.example/app/installations/12345/access_tokens",
+            "https://api.github.com/app/installations/123/../456/access_tokens",
+        ] {
+            assert!(!is_valid_github_app_endpoint(bad), "should reject {bad}");
+        }
     }
 }

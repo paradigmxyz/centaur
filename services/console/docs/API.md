@@ -896,7 +896,7 @@ The token credentials it refreshes with are fields on the credential, resolved b
 | `name`, `description`          | optional    | |
 | `labels`                       | optional    | |
 | `grant`                        | optional    | One of `refresh_token`, `client_credentials`, `password`, `preqin`, or `github_app`. Defaults to `refresh_token`. |
-| `token_endpoint`               | conditional | Token endpoint the refresh request is sent to. Required except `preqin`, which uses the fixed `https://api.preqin.com/connect/token` endpoint. For `github_app`, set to `https://api.github.com/app/installations/<installation_id>/access_tokens` (or the equivalent GitHub Enterprise Server URL). |
+| `token_endpoint`               | conditional | Token endpoint the refresh request is sent to. Required except `preqin`, which uses the fixed `https://api.preqin.com/connect/token` endpoint. For `github_app`, must be `https://api.github.com/app/installations/<installation_id>/access_tokens`. |
 | `scopes`                       | optional    | Array of strings. |
 | `client_id`                    | conditional | OAuth client id (or GitHub App ID / Client ID for `github_app`). Required for standalone `refresh_token`, `client_credentials`, `password`, and `github_app` credentials. Returned in responses. Not used for `preqin`. |
 | `client_secret`                | conditional | OAuth client secret. Required for `client_credentials`, optional for `refresh_token` and `password`, and not used for `preqin` or `github_app`. Write-only and encrypted at rest; omit for public clients. Never returned. |

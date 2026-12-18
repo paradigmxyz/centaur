@@ -165,6 +165,7 @@ impl TokenClient {
             .await
             .map_err(|error| RefreshError::network(&error, None))?;
         let status = response.status().as_u16();
+        let rate_limited = is_rate_limited(status, response.headers());
         let mut body = Vec::new();
         while body.len() < MAX_BODY_BYTES {
             match response.chunk().await {
@@ -174,8 +175,26 @@ impl TokenClient {
             }
         }
         body.truncate(MAX_BODY_BYTES);
-        interpret(status, &body, request.strict_4xx, request.response_format)
+        interpret(
+            status,
+            &body,
+            request.strict_4xx,
+            request.response_format,
+            rate_limited,
+        )
     }
+}
+
+/// GitHub signals primary and secondary rate limits with 403 plus
+/// `retry-after` or `x-ratelimit-remaining: 0` in addition to 429.
+fn is_rate_limited(status: u16, headers: &HeaderMap) -> bool {
+    status == 429
+        || (status == 403
+            && (headers.contains_key("retry-after")
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.trim() == "0")))
 }
 
 /// The `result` metrics label for one token request.
@@ -206,6 +225,7 @@ fn interpret(
     body: &[u8],
     strict_4xx: bool,
     response_format: ResponseFormat,
+    rate_limited: bool,
 ) -> Result<TokenResponse, RefreshError> {
     let parsed: Option<Value> = serde_json::from_slice(body).ok();
     let error_code = parsed
@@ -216,7 +236,7 @@ fn interpret(
         .map(str::to_owned);
 
     if !(200..300).contains(&status) {
-        if status / 100 == 5 || status == 429 {
+        if status / 100 == 5 || status == 429 || rate_limited {
             return Err(RefreshError {
                 code: error_code,
                 ..RefreshError::retryable("http", Some(status))
@@ -295,8 +315,9 @@ fn present_string(value: Option<&Value>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use chrono::{TimeDelta, Utc};
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-    use super::{RefreshError, ResponseFormat, TokenResponse, interpret};
+    use super::{RefreshError, ResponseFormat, TokenResponse, interpret, is_rate_limited};
 
     fn retryable(stage: &'static str, status: u16) -> RefreshError {
         RefreshError {
@@ -324,6 +345,7 @@ mod tests {
                 br#"{"access_token":"AT","refresh_token":"RT","expires_in":3600}"#,
                 false,
                 ResponseFormat::OAuth,
+                false,
             ),
             Ok(TokenResponse {
                 access_token: "AT".into(),
@@ -338,6 +360,7 @@ mod tests {
                 br#"{"access_token":"AT","refresh_token":""}"#,
                 false,
                 ResponseFormat::OAuth,
+                false,
             ),
             Ok(TokenResponse {
                 access_token: "AT".into(),
@@ -350,7 +373,7 @@ mod tests {
             br#"{"access_token":"AT","expires_in":60.9}"#,
         ] {
             assert_eq!(
-                interpret(200, body, false, ResponseFormat::OAuth)
+                interpret(200, body, false, ResponseFormat::OAuth, false)
                     .unwrap()
                     .expires_in,
                 Some(60)
@@ -362,7 +385,8 @@ mod tests {
     fn parses_github_app_responses() {
         let expires_at = (Utc::now() + TimeDelta::seconds(3600)).to_rfc3339();
         let body = format!(r#"{{"token":"ghs_test","expires_at":"{expires_at}"}}"#);
-        let parsed = interpret(201, body.as_bytes(), true, ResponseFormat::GitHubApp).unwrap();
+        let parsed =
+            interpret(201, body.as_bytes(), true, ResponseFormat::GitHubApp, false).unwrap();
         assert_eq!(parsed.access_token, "ghs_test");
         assert_eq!(parsed.refresh_token, None);
         let expires_in = parsed.expires_in.unwrap();
@@ -373,6 +397,7 @@ mod tests {
             br#"{"token":"ghs_test"}"#,
             true,
             ResponseFormat::GitHubApp,
+            false,
         )
         .unwrap();
         assert_eq!(no_expiry.expires_in, None);
@@ -383,15 +408,36 @@ mod tests {
                 br#"{"message":"Bad credentials"}"#,
                 true,
                 ResponseFormat::GitHubApp,
+                false,
             ),
             Err(dead("http", "http_401", 401))
         );
+        // GitHub 403 rate limits are retryable instead of permanently killing the credential.
+        assert_eq!(
+            interpret(
+                403,
+                br#"{"message":"API rate limit exceeded"}"#,
+                true,
+                ResponseFormat::GitHubApp,
+                true,
+            ),
+            Err(retryable("http", 403))
+        );
+        let mut rl_headers = HeaderMap::new();
+        rl_headers.insert(
+            HeaderName::from_static("x-ratelimit-remaining"),
+            HeaderValue::from_static("0"),
+        );
+        assert!(is_rate_limited(403, &rl_headers));
+        assert!(!is_rate_limited(403, &HeaderMap::new()));
+
         assert_eq!(
             interpret(
                 201,
                 br#"{"token":"ghs_test","expires_at":"not-a-timestamp"}"#,
                 true,
                 ResponseFormat::GitHubApp,
+                false,
             ),
             Err(retryable("parse", 201))
         );
@@ -405,6 +451,7 @@ mod tests {
                 br#"{"error":"invalid_grant"}"#,
                 false,
                 ResponseFormat::OAuth,
+                false,
             ),
             Err(dead("oauth", "invalid_grant", 400))
         );
@@ -414,11 +461,12 @@ mod tests {
                 br#"{"ok":false,"error":"invalid_refresh_token"}"#,
                 false,
                 ResponseFormat::OAuth,
+                false,
             ),
             Err(dead("oauth", "invalid_refresh_token", 200))
         );
         assert_eq!(
-            interpret(400, b"", true, ResponseFormat::OAuth),
+            interpret(400, b"", true, ResponseFormat::OAuth, false),
             Err(dead("http", "http_400", 400))
         );
         assert_eq!(
@@ -430,19 +478,19 @@ mod tests {
     #[test]
     fn transient_failures_are_retryable() {
         assert_eq!(
-            interpret(503, b"upstream down", false, ResponseFormat::OAuth),
+            interpret(503, b"upstream down", false, ResponseFormat::OAuth, false),
             Err(retryable("http", 503))
         );
         assert_eq!(
-            interpret(429, b"", true, ResponseFormat::OAuth),
+            interpret(429, b"", true, ResponseFormat::OAuth, true),
             Err(retryable("http", 429))
         );
         assert_eq!(
-            interpret(400, b"", false, ResponseFormat::OAuth),
+            interpret(400, b"", false, ResponseFormat::OAuth, false),
             Err(retryable("http", 400))
         );
         assert_eq!(
-            interpret(302, b"", false, ResponseFormat::OAuth),
+            interpret(302, b"", false, ResponseFormat::OAuth, false),
             Err(retryable("http", 302))
         );
         assert_eq!(
@@ -451,6 +499,7 @@ mod tests {
                 br#"{"error":"temporarily_unavailable"}"#,
                 false,
                 ResponseFormat::OAuth,
+                false,
             ),
             Err(RefreshError {
                 code: Some("temporarily_unavailable".into()),
@@ -464,7 +513,7 @@ mod tests {
             br#"{"access_token":"AT","expires_in":"soon"}"#,
         ] {
             assert_eq!(
-                interpret(200, body, false, ResponseFormat::OAuth),
+                interpret(200, body, false, ResponseFormat::OAuth, false),
                 Err(retryable("parse", 200))
             );
         }
