@@ -25,7 +25,11 @@ use centaur_console_db::areas::secrets::{
     AwsAuthRequest, HmacRequest, OauthTokenRequest, SecretDocumentPayload, SecretKind, SecretRow,
     WriteDocument, WriteOptions, WriteTarget, write_secret as db_write_secret,
 };
-use centaur_console_db::{find_principal, find_principal_by_foreign_id};
+use centaur_console_db::{
+    find_principal, find_principal_by_console_user_id, find_principal_by_foreign_id,
+    find_principal_by_slack_identity, find_user_id_by_email, find_user_id_by_slack_identity,
+    slack_bot_home_team,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -46,6 +50,7 @@ const ROLE_OID_PREFIX: &str = "role_";
 const PROXY_OID_PREFIX: &str = "prx_";
 const TOKEN_PREFIX: &str = "iprx_";
 const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
+const USER_KIND: &str = "user";
 
 /// Registers Centaur's Console model directly through the Console database.
 #[derive(Clone, Debug)]
@@ -122,6 +127,24 @@ impl IronControlClient {
             .await?
             .ok_or_else(|| not_found("principal", ident))?;
         principal_from_db(row)
+    }
+
+    /// Look up an existing principal by natural identity (`(slack_team_id,
+    /// slack_user_id)`, `foreign_id`, or—when `allow_email_match` is true—an
+    /// unlinked home-team Console user principal). Never creates it.
+    ///
+    /// Preapproved-only admission passes `allow_email_match = false` so a Console
+    /// SSO login never implicitly preapproves a Slack DM without an explicit Slack
+    /// principal binding.
+    pub async fn find_principal_for_input(
+        &self,
+        input: &PrincipalInput,
+        allow_email_match: bool,
+    ) -> Result<Option<Principal>> {
+        find_row_for_input(&self.pool, input, allow_email_match)
+            .await?
+            .map(principal_from_db)
+            .transpose()
     }
 
     /// Assign a role (by OID) to a principal (by OID).
@@ -437,6 +460,63 @@ impl RoleSecretWriter for IronControlClient {
     async fn create_grant(&self, grantee: &Grantee, secret: &GrantSecret) -> Result<Grant> {
         IronControlClient::create_grant(self, grantee, secret).await
     }
+}
+
+async fn find_row_for_input(
+    pool: &PgPool,
+    input: &PrincipalInput,
+    allow_email_match: bool,
+) -> Result<Option<centaur_console_db::Principal>> {
+    let team_id = input
+        .slack_team_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let user_id = input
+        .slack_user_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let (Some(team), Some(user)) = (team_id, user_id)
+        && let Some(row) = find_principal_by_slack_identity(pool, team, user).await?
+    {
+        return Ok(Some(row));
+    }
+    if let Some(row) = find_principal_by_foreign_id(pool, &input.foreign_id).await? {
+        return Ok(Some(row));
+    }
+    if allow_email_match
+        && input.kind.as_deref() == Some(USER_KIND)
+        && let Some(team) = team_id
+        && slack_bot_home_team(pool, team).await?
+    {
+        let mut console_user_id = match user_id {
+            Some(uid) => find_user_id_by_slack_identity(pool, team, uid).await?,
+            None => None,
+        };
+        if console_user_id.is_none()
+            && let Some(email) = input
+                .slack_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_lowercase)
+                .filter(|e| e != centaur_console_db::SYSTEM_USER_EMAIL)
+        {
+            console_user_id = find_user_id_by_email(pool, &email).await?;
+        }
+        if let Some(uid) = console_user_id
+            && let Some(row) = find_principal_by_console_user_id(pool, uid).await?
+            && row
+                .slack_user_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Ok(Some(row));
+        }
+    }
+    Ok(None)
 }
 
 async fn find_principal_ident(

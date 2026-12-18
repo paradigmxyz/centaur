@@ -919,7 +919,7 @@ pub async fn find_default_bot_for_principal(
     }
 }
 
-/// Resolve the Console roles held by the Slack acting user's `slack_dm` principal
+/// Resolve the Console roles held by the Slack acting user's `user` principal
 /// and the Slack channel's `slack_channel` principal.
 ///
 /// Requires `slack_team_id` so user/channel lookups never match principals from
@@ -941,7 +941,7 @@ pub async fn resolve_slack_caller_roles(
              FROM public.principals p
              JOIN public.principal_roles pr ON pr.principal_id = p.id
              JOIN public.roles r ON r.id = pr.role_id
-             WHERE p.kind = 'slack_dm'
+             WHERE p.kind = 'user'
                AND p.slack_user_id = $1
                AND p.slack_team_id = $2
              ORDER BY r.id ASC",

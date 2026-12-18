@@ -53,11 +53,14 @@ fn actor_email_expr(actor_id: &str) -> String {
              FROM principals ap \
             JOIN users au ON au.status = 'active' AND ( \
                 ( \
-                    ( \
-                        ap.kind = 'console_user' \
+                    ap.kind = 'user' \
+                    AND ( \
+                        ( \
+                            NULLIF(trim(ap.slack_user_id), '') IS NULL \
+                            AND NULLIF(trim(ap.slack_team_id), '') IS NULL \
+                        ) \
                         OR ( \
-                            ap.kind = 'slack_dm' \
-                            AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
+                            NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
                             AND NULLIF(trim(ap.slack_team_id), '') IS NOT NULL \
                             AND NULLIF(lower(trim(ap.slack_email)), '') = NULLIF(lower(trim(au.email)), '') \
                             AND EXISTS ( \
@@ -92,7 +95,13 @@ fn actor_email_expr(actor_id: &str) -> String {
                      ) \
                  ) \
                  OR ( \
-                     ap.kind IS DISTINCT FROM 'console_user' \
+                     ap.kind = 'user' \
+                     AND (ap.console_user_id IS NULL OR ap.console_user_id = au.id) \
+                     AND EXISTS ( \
+                         SELECT 1 FROM slack_bot_channels sb \
+                         WHERE sb.team_id = ap.slack_team_id \
+                           AND sb.active \
+                     ) \
                      AND EXISTS ( \
                          SELECT 1 FROM user_identities ui \
                          WHERE ui.user_id = au.id AND ui.provider = 'slack' \
