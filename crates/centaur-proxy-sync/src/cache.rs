@@ -25,7 +25,11 @@ fn generation_fingerprint(proxy: &ProxyRecord, token_windows: TokenWindows) -> O
         proxy.console_user_id,
         proxy.console_user_admin,
         &proxy.console_user_status,
-        proxy.slack_bot_home_team,
+        (
+            proxy.slack_bot_home_team,
+            proxy.slack_channel_active,
+            proxy.autonomous_channel_turn,
+        ),
         &proxy.slack_history_channel_ids,
         token_windows.sandbox,
         token_windows.centaur_id_token,
@@ -117,6 +121,7 @@ mod tests {
             fallback_principal_id: None,
             requester_principal_id: None,
             suppress_console_delegate: false,
+            autonomous_channel_turn: false,
             principal_assigned_at: Some(Utc.timestamp_opt(1_700_000_000, 0).unwrap()),
             requester_principal_assigned_at: None,
             principal_cache_version: Some(3),
@@ -127,6 +132,7 @@ mod tests {
             console_user_admin: true,
             console_user_status: Some("active".to_owned()),
             slack_bot_home_team: true,
+            slack_channel_active: false,
             slack_history_channel_ids: json!(["C12345678"]),
             has_owner_only_grant: false,
         }

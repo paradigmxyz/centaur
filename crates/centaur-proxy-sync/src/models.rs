@@ -46,6 +46,10 @@ pub(crate) struct ProxyRecord {
     /// Named Slack bot turns never receive `console.delegate` even when the
     /// primary principal is a linked Console admin's `slack_dm`.
     pub(crate) suppress_console_delegate: bool,
+    /// True only when the verified Code Mode turn token came from a workflow-
+    /// owned execution (`wf:` thread key), so interactive Slack turns with a
+    /// missing or unresolved requester never fall back to channel identity.
+    pub(crate) autonomous_channel_turn: bool,
     pub(crate) principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) requester_principal_assigned_at: Option<DateTime<Utc>>,
     pub(crate) principal_cache_version: Option<i64>,
@@ -58,6 +62,9 @@ pub(crate) struct ProxyRecord {
     pub(crate) console_user_admin: bool,
     pub(crate) console_user_status: Option<String>,
     pub(crate) slack_bot_home_team: bool,
+    /// True when the principal's `(slack_team_id, slack_channel_id)` matches an
+    /// active, unarchived row in `slack_bot_channels`.
+    pub(crate) slack_channel_active: bool,
     pub(crate) slack_history_channel_ids: Value,
     /// An owner-only token's liveness (expiry, owner status, app state) is
     /// not covered by the principal cache version, so such configs are always
@@ -71,6 +78,27 @@ impl ProxyRecord {
             .as_ref()
             .and_then(|principal| principal.get(field))
             .unwrap_or(&Value::Null)
+    }
+
+    /// Verified `(slack_team_id, slack_channel_id)` when the principal is a
+    /// `slack_channel` matching an active, unarchived `slack_bot_channels` row.
+    pub(crate) fn centaur_id_token_slack_channel(&self) -> Option<(&str, &str)> {
+        if self.principal_field("kind").as_str() != Some("slack_channel")
+            || !self.slack_channel_active
+        {
+            return None;
+        }
+        let team_id = self
+            .principal_field("slack_team_id")
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        let channel_id = self
+            .principal_field("slack_channel_id")
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())?;
+        Some((team_id, channel_id))
     }
 
     /// The same rule api-rs re-checks live: a Slack DM in the bot's home
@@ -101,6 +129,7 @@ mod tests {
             fallback_principal_id: None,
             requester_principal_id: None,
             suppress_console_delegate: false,
+            autonomous_channel_turn: false,
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,
@@ -111,6 +140,7 @@ mod tests {
             console_user_admin: true,
             console_user_status: Some("active".to_owned()),
             slack_bot_home_team: true,
+            slack_channel_active: false,
             slack_history_channel_ids: json!([]),
             has_owner_only_grant: false,
         }

@@ -19,6 +19,13 @@ fn principal_fields(principal: &str, fallback_clause: &str) -> String {
              WHERE sb.team_id = pr.slack_team_id \
          ) AS slack_bot_home_team, \
          EXISTS ( \
+             SELECT 1 FROM slack_bot_channels sb \
+             WHERE sb.team_id = pr.slack_team_id \
+               AND sb.channel_id = pr.slack_channel_id \
+               AND sb.active = true \
+               AND sb.archived = false \
+         ) AS slack_channel_active, \
+         EXISTS ( \
              SELECT 1 FROM grants rg JOIN static_secrets rs ON rs.id = rg.static_secret_id \
              JOIN broker_credentials rb ON rb.id = rs.broker_credential_id \
              JOIN oauth_apps ra ON ra.id = rb.oauth_app_id \
@@ -144,6 +151,7 @@ pub(crate) async fn load_proxy(
             fallback_principal_id: None,
             requester_principal_id: row.get("requester_principal_id"),
             suppress_console_delegate: false,
+            autonomous_channel_turn: false,
             principal_assigned_at: row.get("principal_assigned_at"),
             requester_principal_assigned_at: row.get("requester_principal_assigned_at"),
             principal_cache_version: None,
@@ -154,6 +162,7 @@ pub(crate) async fn load_proxy(
             console_user_admin: false,
             console_user_status: None,
             slack_bot_home_team: false,
+            slack_channel_active: false,
             slack_history_channel_ids: json!([]),
             has_owner_only_grant: false,
         };
@@ -171,6 +180,7 @@ pub(crate) async fn load_principal_record(
     fallback_principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
     suppress_console_delegate: bool,
+    autonomous_channel_turn: bool,
 ) -> Result<Option<ProxyRecord>, ApiError> {
     let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
     let fallback_clause = "OR ($2::bigint IS NOT NULL AND (permissions.principal_id = $2         OR permissions.role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2)))";
@@ -200,6 +210,7 @@ pub(crate) async fn load_principal_record(
             fallback_principal_id: resolved_fallback_principal_id,
             requester_principal_id,
             suppress_console_delegate,
+            autonomous_channel_turn,
             principal_assigned_at: None,
             requester_principal_assigned_at: None,
             principal_cache_version: None,
@@ -210,6 +221,7 @@ pub(crate) async fn load_principal_record(
             console_user_admin: false,
             console_user_status: None,
             slack_bot_home_team: false,
+            slack_channel_active: false,
             slack_history_channel_ids: json!([]),
             has_owner_only_grant: false,
         };
@@ -227,6 +239,7 @@ fn apply_principal_fields(row: &PgRow, record: &mut ProxyRecord) {
     record.console_user_admin = row.get("console_user_admin");
     record.console_user_status = row.get("console_user_status");
     record.slack_bot_home_team = row.get("slack_bot_home_team");
+    record.slack_channel_active = row.get("slack_channel_active");
     record.slack_history_channel_ids = row.get("slack_history_channel_ids");
     record.has_owner_only_grant = row.get("has_owner_only_grant");
 }
