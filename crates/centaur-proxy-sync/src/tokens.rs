@@ -112,10 +112,15 @@ struct CentaurIdTokenClaims<'a> {
     iss: &'static str,
     aud: &'a str,
     sub: &'a str,
-    email: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<&'a str>,
     principal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     requester: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slack_team_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slack_channel_id: Option<&'a str>,
     iat: i64,
     exp: i64,
 }
@@ -208,6 +213,16 @@ pub(crate) struct TokenWindows {
     pub(crate) centaur_id_token: Option<i64>,
 }
 
+fn has_centaur_id_token_identity(
+    actor_email: Option<&str>,
+    requester_principal_id: Option<i64>,
+    autonomous_channel_turn: bool,
+    slack_channel: Option<(&str, &str)>,
+) -> bool {
+    actor_email.is_some()
+        || (autonomous_channel_turn && requester_principal_id.is_none() && slack_channel.is_some())
+}
+
 pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> TokenWindows {
     let sandbox = proxy
         .principal_id
@@ -218,7 +233,12 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
         .filter(|_| {
             state.centaur_id_token_key.is_some()
                 && !state.centaur_id_token_targets.is_empty()
-                && proxy.actor_email.is_some()
+                && has_centaur_id_token_identity(
+                    proxy.actor_email.as_deref(),
+                    proxy.requester_principal_id,
+                    proxy.autonomous_channel_turn,
+                    proxy.centaur_id_token_slack_channel(),
+                )
         })
         .map(|principal_id| window_start(&oid("prn", principal_id), now, CENTAUR_ID_TOKEN_WINDOW));
     TokenWindows {
@@ -228,9 +248,10 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
 }
 
 /// Signs and appends an Ed25519 Centaur ID token for each configured
-/// `CENTAUR_ID_TOKEN_AUDIENCES` target when both the signing key and a
-/// verified actor email are available. Always prepends a wildcard clearing
-/// entry for `X-Centaur-Id-Token` so no sandbox-supplied header can survive.
+/// `CENTAUR_ID_TOKEN_AUDIENCES` target when the signing key and either a
+/// verified actor email or an autonomous workflow run on an active Slack
+/// channel principal are available. Always prepends a wildcard clearing entry
+/// for `X-Centaur-Id-Token` so no sandbox-supplied header can survive.
 pub(crate) fn append_centaur_id_tokens(
     state: &AppState,
     proxy: &ProxyRecord,
@@ -243,6 +264,8 @@ pub(crate) fn append_centaur_id_tokens(
         proxy.principal_id,
         proxy.requester_principal_id,
         proxy.actor_email.as_deref(),
+        proxy.autonomous_channel_turn,
+        proxy.centaur_id_token_slack_channel(),
         config,
         now,
     )
@@ -304,12 +327,15 @@ fn strip_reserved_header_transforms(transforms: &mut Vec<Value>) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_centaur_id_tokens_with_key(
     key: Option<&EncodingKey>,
     targets: &[CentaurIdTokenTarget],
     principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
     actor_email: Option<&str>,
+    autonomous_channel_turn: bool,
+    slack_channel: Option<(&str, &str)>,
     config: &mut Config,
     now: i64,
 ) -> Result<(), ApiError> {
@@ -326,14 +352,26 @@ fn append_centaur_id_tokens_with_key(
         "rules": [{ "host": "*" }],
     }));
 
-    if targets.is_empty() {
+    if targets.is_empty()
+        || !has_centaur_id_token_identity(
+            actor_email,
+            requester_principal_id,
+            autonomous_channel_turn,
+            slack_channel,
+        )
+    {
         return Ok(());
     }
-    let (Some(key), Some(principal_id), Some(email)) = (key, principal_id, actor_email) else {
+    let (Some(key), Some(principal_id)) = (key, principal_id) else {
         return Ok(());
     };
     let principal = oid("prn", principal_id);
     let requester = requester_principal_id.map(|id| oid("prn", id));
+    let sub = actor_email.unwrap_or(&principal);
+    let (slack_team_id, slack_channel_id) = match slack_channel {
+        Some((team_id, channel_id)) => (Some(team_id), Some(channel_id)),
+        None => (None, None),
+    };
     let iat = window_start(&principal, now, CENTAUR_ID_TOKEN_WINDOW);
     let exp = iat + CENTAUR_ID_TOKEN_LIFETIME;
     let mut header = Header::new(Algorithm::EdDSA);
@@ -343,10 +381,12 @@ fn append_centaur_id_tokens_with_key(
         let claims = CentaurIdTokenClaims {
             iss: CENTAUR_ID_TOKEN_ISSUER,
             aud: &target.audience,
-            sub: email,
-            email,
+            sub,
+            email: actor_email,
             principal: principal.clone(),
             requester: requester.clone(),
+            slack_team_id,
+            slack_channel_id,
             iat,
             exp,
         };
@@ -582,9 +622,11 @@ mod tests {
         iss: String,
         aud: String,
         sub: String,
-        email: String,
+        email: Option<String>,
         principal: String,
         requester: Option<String>,
+        slack_team_id: Option<String>,
+        slack_channel_id: Option<String>,
         iat: i64,
         exp: i64,
     }
@@ -609,6 +651,8 @@ mod tests {
             Some(11),
             Some(22),
             Some("alice@example.com"),
+            false,
+            Some(("T0123456789", "C0123456789")),
             &mut config,
             now,
         )
@@ -637,7 +681,7 @@ mod tests {
         assert_eq!(decoded.claims.iss, CENTAUR_ID_TOKEN_ISSUER);
         assert_eq!(decoded.claims.aud, "https://service.example.com");
         assert_eq!(decoded.claims.sub, "alice@example.com");
-        assert_eq!(decoded.claims.email, "alice@example.com");
+        assert_eq!(decoded.claims.email.as_deref(), Some("alice@example.com"));
         assert!(decoded.claims.principal.starts_with("prn_"));
         assert!(
             decoded
@@ -647,7 +691,77 @@ mod tests {
                 .unwrap()
                 .starts_with("prn_")
         );
+        assert_eq!(decoded.claims.slack_team_id.as_deref(), Some("T0123456789"));
+        assert_eq!(
+            decoded.claims.slack_channel_id.as_deref(),
+            Some("C0123456789")
+        );
         assert_eq!(decoded.claims.exp - decoded.claims.iat, 900);
+
+        // Autonomous workflow channel run (no email, no requester) mints a channel-scoped token.
+        let mut channel_only = Config::default();
+        append_centaur_id_tokens_with_key(
+            Some(&key),
+            &targets,
+            Some(11),
+            None,
+            None,
+            true,
+            Some(("T0123456789", "C0123456789")),
+            &mut channel_only,
+            now,
+        )
+        .unwrap();
+        assert_eq!(channel_only.secrets.len(), 2);
+        let ch_token = channel_only.secrets[1]["source"]["value"]
+            .as_str()
+            .expect("channel jwt");
+        let ch_decoded =
+            decode::<DecodedActorClaims>(ch_token, &decoding_key, &validation).unwrap();
+        assert_eq!(ch_decoded.claims.sub, ch_decoded.claims.principal);
+        assert!(ch_decoded.claims.email.is_none());
+        assert!(ch_decoded.claims.requester.is_none());
+        assert_eq!(
+            ch_decoded.claims.slack_team_id.as_deref(),
+            Some("T0123456789")
+        );
+        assert_eq!(
+            ch_decoded.claims.slack_channel_id.as_deref(),
+            Some("C0123456789")
+        );
+
+        // Interactive Slack channel turn with missing requester (e.g. failed users.info)
+        // must NOT fall back to channel-only identity.
+        let mut interactive_missing_requester = Config::default();
+        append_centaur_id_tokens_with_key(
+            Some(&key),
+            &targets,
+            Some(11),
+            None,
+            None,
+            false,
+            Some(("T0123456789", "C0123456789")),
+            &mut interactive_missing_requester,
+            now,
+        )
+        .unwrap();
+        assert_eq!(interactive_missing_requester.secrets.len(), 1);
+
+        // Unverified requester in a channel must not fall back to channel-only identity.
+        let mut unverified_requester = Config::default();
+        append_centaur_id_tokens_with_key(
+            Some(&key),
+            &targets,
+            Some(11),
+            Some(22),
+            None,
+            true,
+            Some(("T0123456789", "C0123456789")),
+            &mut unverified_requester,
+            now,
+        )
+        .unwrap();
+        assert_eq!(unverified_requester.secrets.len(), 1);
     }
 
     #[test]
@@ -682,6 +796,8 @@ mod tests {
             Some(11),
             None,
             None,
+            false,
+            None,
             &mut no_email,
             2_000_000_000,
         )
@@ -701,6 +817,8 @@ mod tests {
             Some(11),
             None,
             Some("alice@example.com"),
+            false,
+            None,
             &mut no_key,
             2_000_000_000,
         )

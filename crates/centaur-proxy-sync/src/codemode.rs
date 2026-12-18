@@ -45,12 +45,14 @@ pub(crate) async fn tenant_config(
         None => None,
     };
     let suppress_console_delegate = claims.thread_key.starts_with("slack:bot:");
+    let autonomous_channel_turn = claims.thread_key.starts_with("wf:");
     let Some(record) = load_principal_record(
         &state.pool,
         principal_id,
         fallback_principal_id,
         requester_principal_id,
         suppress_console_delegate,
+        autonomous_channel_turn,
     )
     .await?
     else {

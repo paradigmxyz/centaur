@@ -492,6 +492,25 @@ impl Fixture {
     fn turn_token(&self, principal: i64, requester: Option<i64>, now: i64) -> String {
         turn_token(&self.turn_signer, principal, requester, now)
     }
+
+    fn workflow_turn_token(&self, principal: i64, requester: Option<i64>, now: i64) -> String {
+        let (token, _) = self
+            .turn_signer
+            .sign(
+                &TurnGrant {
+                    principal: centaur_console_db::oid("prn", principal),
+                    fallback_principal: None,
+                    requester: requester.map(|id| centaur_console_db::oid("prn", id)),
+                    thread_key: "wf:task123:agent:console_workflow".to_owned(),
+                    execution_id: "exe_workflow".to_owned(),
+                    tools: ToolPolicy::default(),
+                    as_of: None,
+                },
+                now,
+            )
+            .unwrap();
+        token
+    }
 }
 
 /// Returns a suffix unique across tests sharing one database.
@@ -2477,13 +2496,14 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
 
     let home_team = format!("T{}", f.unique[..10].to_uppercase());
     let external_team = format!("T{}", f.unique[10..20].to_uppercase());
+    let channel_id = format!("C{}", f.unique[..10].to_uppercase());
     sqlx::query(
         "INSERT INTO slack_bot_channels \
             (team_id, channel_id, name, bot_user_id, created_at, updated_at) \
          VALUES ($1, $2, 'general', 'U-bot', now(), now())",
     )
     .bind(&home_team)
-    .bind(f.name("id-token-chan"))
+    .bind(&channel_id)
     .execute(&f.pool)
     .await
     .unwrap();
@@ -2508,7 +2528,7 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
          VALUES ($1, 'slack_channel', $2, $3, $4, now(), now()) RETURNING id",
     )
     .bind(f.name("slack-channel"))
-    .bind(format!("C{}", f.unique[..10].to_uppercase()))
+    .bind(&channel_id)
     .bind(&home_team)
     .bind(f.admin)
     .fetch_one(&f.pool)
@@ -2549,8 +2569,67 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
     assert_eq!(ch_claims["email"], email);
     assert_eq!(ch_claims["sub"], email);
     assert!(ch_claims["requester"].as_str().unwrap().starts_with("prn_"));
+    assert_eq!(ch_claims["slack_team_id"], home_team);
+    assert_eq!(ch_claims["slack_channel_id"], channel_id);
 
-    // 3. External Slack workspace (not in slack_bot_channels) fails closed.
+    // 2b. Interactive Slack channel turn with missing requester (e.g. failed users.info)
+    // must NOT fall back to channel-only identity.
+    let interactive_no_req_turn = f.turn_token(channel_principal, None, now());
+    let (status, interactive_no_req_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&interactive_no_req_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{interactive_no_req_body}");
+    assert!(centaur_id_token_for_host(&interactive_no_req_body, "service.example.com").is_none());
+
+    // 2c. Autonomous workflow run on an active, unarchived home-team Slack channel
+    // (no requester, e.g. channel scheduled task) mints a channel-scoped token.
+    let auto_channel_turn = f.workflow_turn_token(channel_principal, None, now());
+    let (status, auto_channel_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&auto_channel_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{auto_channel_body}");
+    let auto_jwt = centaur_id_token_for_host(&auto_channel_body, "service.example.com")
+        .expect("signed X-Centaur-Id-Token for autonomous home-team Slack channel");
+    let auto_claims = jsonwebtoken::decode::<Value>(auto_jwt, &decoding_key, &validation)
+        .unwrap()
+        .claims;
+    assert_eq!(auto_claims["sub"], auto_claims["principal"]);
+    assert!(auto_claims.get("email").is_none());
+    assert!(auto_claims.get("requester").is_none());
+    assert_eq!(auto_claims["slack_team_id"], home_team);
+    assert_eq!(auto_claims["slack_channel_id"], channel_id);
+
+    // 2d. Archived or inactive channels fail closed for autonomous channel runs.
+    sqlx::query("UPDATE slack_bot_channels SET archived = true WHERE channel_id = $1")
+        .bind(&channel_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, archived_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&auto_channel_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{archived_body}");
+    assert!(centaur_id_token_for_host(&archived_body, "service.example.com").is_none());
+    sqlx::query("UPDATE slack_bot_channels SET archived = false WHERE channel_id = $1")
+        .bind(&channel_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // 3. External Slack workspace (not in slack_bot_channels) fails closed,
+    // including when an external requester triggers a turn in a home-team channel.
     sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
         .bind(&external_team)
         .bind(dm_principal)
@@ -2562,6 +2641,34 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
         .await;
     assert_eq!(status, StatusCode::OK, "{ext_body}");
     assert!(centaur_id_token_for_host(&ext_body, "service.example.com").is_none());
+
+    let (status, ext_ch_req_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&channel_turn), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ext_ch_req_body}");
+    assert!(centaur_id_token_for_host(&ext_ch_req_body, "service.example.com").is_none());
+
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&external_team)
+        .bind(channel_principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (status, ext_auto_ch_body) = f
+        .codemode(
+            Some(CODEMODE_SYNC_TOKEN),
+            Some(&auto_channel_turn),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{ext_auto_ch_body}");
+    assert!(centaur_id_token_for_host(&ext_auto_ch_body, "service.example.com").is_none());
+    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
+        .bind(&home_team)
+        .bind(channel_principal)
+        .execute(&f.pool)
+        .await
+        .unwrap();
 
     // 4. Unverified SSO email fails closed even on the home workspace.
     sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
