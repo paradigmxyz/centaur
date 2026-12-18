@@ -1,4 +1,4 @@
-description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; plus any other GitHub REST API endpoint, without cloning"
+description = "GitHub: search pull requests, issues and code; read repos, files, trees, commits, CI runs, checks and releases; create, edit, review and merge PRs and issues; list, filter and manage Dependabot vulnerability alerts and security advisories; plus any other GitHub REST API endpoint, without cloning"
 
 # No declared secrets. As for git and gh in the sandbox, the credential is the
 # platform GITHUB_TOKEN grant: the connector sends the GITHUB_TOKEN placeholder
