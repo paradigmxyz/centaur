@@ -137,3 +137,25 @@ def test_list_services_rejects_unsafe_limits(limit: int) -> None:
 
     with pytest.raises(ValueError, match="between 1 and 100"):
         client.list_services(limit=limit)
+
+
+@pytest.mark.parametrize("token", ["XNO", "xno", "Nano", "NANO"])
+def test_token_price_resolves_nano_without_a_paid_search(monkeypatch, token: str) -> None:
+    client = MppClient()
+    calls: list[tuple[str, dict | None]] = []
+
+    def fake_fetch(url: str, method: str = "GET", body: dict | None = None, timeout: float = 30):
+        calls.append((url, body))
+        assert not url.endswith("/coingecko/search"), "a known coin must not cost a search call"
+        return {"data": {"nano": {"usd": 0.8, "usd_24h_change": 1.5}}}
+
+    monkeypatch.setattr(client, "_tempo_fetch", fake_fetch)
+
+    result = client.get_token_price(token)
+
+    assert result["found"] is True
+    assert result["symbol"] == "XNO"
+    assert result["price"] == 0.8
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/coingecko/simple-price")
+    assert calls[0][1]["ids"] == "nano"
