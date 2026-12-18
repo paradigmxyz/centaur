@@ -82,7 +82,8 @@ up() {
   if kind get clusters | grep -qx "$CLUSTER"; then
     use_cluster
     if ! docker port "${CLUSTER}-control-plane" | grep -q '^30082/tcp' \
-      || [[ "$(kubectl get node "${CLUSTER}-control-plane" -o jsonpath='{.status.capacity.pods}')" -lt 250 ]]; then
+      || [[ "$(kubectl get node "${CLUSTER}-control-plane" -o jsonpath='{.status.capacity.pods}')" -lt 250 ]] \
+      || ! docker exec "${CLUSTER}-control-plane" grep -q '169\.254\.20\.10' /var/lib/kubelet/config.yaml; then
       echo "cluster $CLUSTER predates e2e/infra/kind.yaml; run e2e/stack.sh down first" >&2
       exit 1
     fi
@@ -96,11 +97,31 @@ up() {
   docker exec "${CLUSTER}-control-plane" sh -c \
     "grep -v '^search ' /etc/resolv.conf > /tmp/resolv.conf && cat /tmp/resolv.conf > /etc/resolv.conf"
 
+  # Bind a node-local dummy IP for CoreDNS (matching clusterDNS in
+  # e2e/infra/kind.yaml) and bypass conntrack for DNS traffic to it, so
+  # concurrent A+AAAA UDP lookups from pods do not race on netfilter DNAT
+  # conntrack and stall for 5s/10s.
+  docker exec "$NODE" sh -eu -c '
+    ip link show nodelocaldns >/dev/null 2>&1 || ip link add nodelocaldns type dummy
+    ip addr replace 169.254.20.10/32 dev nodelocaldns
+    ip link set nodelocaldns up
+    for proto in udp tcp; do
+      iptables -t raw -C PREROUTING -d 169.254.20.10/32 -p "$proto" --dport 53 -j NOTRACK 2>/dev/null \
+        || iptables -t raw -I PREROUTING -d 169.254.20.10/32 -p "$proto" --dport 53 -j NOTRACK
+      iptables -t raw -C OUTPUT -s 169.254.20.10/32 -p "$proto" --sport 53 -j NOTRACK 2>/dev/null \
+        || iptables -t raw -I OUTPUT -s 169.254.20.10/32 -p "$proto" --sport 53 -j NOTRACK
+    done
+  '
+
   docker exec "$NODE" mkdir -p "$WORKFLOW_DIR"
 
   kubectl -n kube-system create configmap coredns --from-file=Corefile=e2e/infra/Corefile \
     --dry-run=client -o yaml | apply_stdin
+  kubectl -n kube-system patch deploy/coredns --type=strategic --patch \
+    '{"spec":{"replicas":1,"strategy":{"type":"Recreate","rollingUpdate":null},"template":{"spec":{"hostNetwork":true}}}}' \
+    > /dev/null
   kubectl -n kube-system rollout restart deploy/coredns > /dev/null
+  kubectl -n kube-system rollout status deploy/coredns --timeout=60s > /dev/null
 
   local image_args=() entry service key tag
   for entry in "${IMAGES[@]}"; do

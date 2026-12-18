@@ -12,6 +12,11 @@ nodes:
       - |
         kind: KubeletConfiguration
         maxPods: 250
+        # Send pod DNS directly to CoreDNS on a node-local dummy IP (set up by
+        # e2e/stack.sh with NOTRACK) instead of kube-dns's ClusterIP, avoiding
+        # the Linux netfilter UDP conntrack race on concurrent A+AAAA lookups.
+        clusterDNS:
+          - 169.254.20.10
     extraPortMappings:
       - containerPort: 30443 # fake Slack API (fake-slack.yaml)
         hostPort: 30443
