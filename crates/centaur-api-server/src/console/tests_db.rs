@@ -1404,7 +1404,8 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
     assert_eq!(create_response.status(), StatusCode::CREATED);
 
     // Home-workspace requester can also create a personal (`owner: "me"`) task
-    // from the channel.
+    // from the channel, delivering either to their DM (default) or to the
+    // current channel, but not to another channel.
     let personal_body = json!({
         "data": {
             "name": "Personal reminder",
@@ -1427,6 +1428,65 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
     )
     .await;
     assert_eq!(personal_response.status(), StatusCode::CREATED);
+    assert_eq!(
+        json_body(personal_response).await["data"]["delivery_channel"],
+        "U12345678"
+    );
+
+    let personal_channel_body = json!({
+        "data": {
+            "name": "Personal channel update",
+            "prompt": "Post update",
+            "cron_expression": "0 9 * * 1-5",
+            "owner": "me",
+            "delivery_channel": channel_id,
+        }
+    });
+    let personal_channel_response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/sandbox/scheduled_tasks",
+            &[
+                ("authorization", &home_auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(personal_channel_body.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(personal_channel_response.status(), StatusCode::CREATED);
+    assert_eq!(
+        json_body(personal_channel_response).await["data"]["delivery_channel"],
+        channel_id
+    );
+
+    let personal_other_channel_body = json!({
+        "data": {
+            "name": "Personal wrong channel",
+            "prompt": "Post elsewhere",
+            "cron_expression": "0 9 * * 1-5",
+            "owner": "me",
+            "delivery_channel": "C000OTHER",
+        }
+    });
+    let personal_other_channel_response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/sandbox/scheduled_tasks",
+            &[
+                ("authorization", &home_auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(personal_other_channel_body.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(
+        personal_other_channel_response.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 
     // Missing requester, Slack Connect guest, and unknown requester are all 403.
     for (case, requester) in [

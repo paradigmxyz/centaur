@@ -427,9 +427,11 @@ export async function scheduled_task(
  * task; otherwise pass five cron fields, interpreted in Pacific Time. Omit `delivery_channel` to
  * deliver to the caller's DM, or to the current channel in a Slack channel thread. `enabled`
  * defaults to true. Pass `owner: "me"` in a Slack channel thread to create the task for the person
- * who sent the current message instead of the channel: it runs with their permissions and always
- * delivers to their DM (any other `delivery_channel` is refused). It cannot target anyone else, and
- * such tasks are listed and managed from that person's DM, not the channel. Set `harness` (codex,
+ * who sent the current message instead of the channel: it runs with their permissions and delivers
+ * to their DM by default (omit `delivery_channel` or pass `"dm"` or their Slack user ID) or to the
+ * current channel (pass the current channel ID; any other `delivery_channel` is refused). It cannot
+ * target anyone else, and such tasks are listed and managed from that person's DM or Console, not
+ * the channel. Set `harness` (codex,
  * amp, claudecode, nanocode, hermes, pi, omp), `model` (an exact model ID the selected harness
  * serves), or `reasoning` (none, minimal, low, medium, high, xhigh, max, ultra) only when the user
  * names them; omitted, each run uses the deployment defaults.

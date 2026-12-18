@@ -533,11 +533,11 @@ async fn sandbox_index(
     context: SandboxContext,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
-        Ok(owner) => owner,
+    let sandbox = match sandbox_owner(&pool, &context, None, false).await? {
+        Ok(sandbox) => sandbox,
         Err(response) => return Ok(response),
     };
-    let tasks = match owner {
+    let tasks = match sandbox.owner {
         db::TaskOwner::Author(author_id) => db::list_author_tasks(&pool, author_id).await,
         db::TaskOwner::Channel(principal_id) => db::list_principal_tasks(&pool, principal_id).await,
     }
@@ -556,11 +556,11 @@ async fn sandbox_show(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
-        Ok(owner) => owner,
+    let sandbox = match sandbox_owner(&pool, &context, None, false).await? {
+        Ok(sandbox) => sandbox,
         Err(response) => return Ok(response),
     };
-    let Some(task) = sandbox_task(&pool, owner, &id).await? else {
+    let Some(task) = sandbox_task(&pool, sandbox.owner, &id).await? else {
         return Ok(no_store(record_not_found(ScheduledTaskModel::not_found())));
     };
     Ok(no_store(
@@ -577,15 +577,15 @@ async fn sandbox_create(
     ConsoleData(data): ConsoleData<SandboxTaskData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), true).await? {
-        Ok(owner) => owner,
+    let sandbox = match sandbox_owner(&pool, &context, Some(&data), true).await? {
+        Ok(sandbox) => sandbox,
         Err(response) => return Ok(response),
     };
-    let draft = match sandbox_draft(&pool, owner, personal, &data, true).await? {
+    let draft = match sandbox_draft(&pool, &sandbox, &data, true).await? {
         Ok(draft) => draft,
         Err(error) => return Ok(no_store(error.into_response())),
     };
-    let write = db::create_task(&pool, owner, draft)
+    let write = db::create_task(&pool, sandbox.owner, draft)
         .await
         .map_err(internal)?;
     Ok(no_store(sandbox_write_response(write, StatusCode::CREATED)))
@@ -598,18 +598,18 @@ async fn sandbox_update(
     ConsoleData(data): ConsoleData<SandboxTaskData>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, personal) = match sandbox_owner(&pool, &context, Some(&data), false).await? {
-        Ok(owner) => owner,
+    let sandbox = match sandbox_owner(&pool, &context, Some(&data), false).await? {
+        Ok(sandbox) => sandbox,
         Err(response) => return Ok(response),
     };
     let Some(task_id) = ScheduledTaskModel::decode_oid(&id) else {
         return Ok(no_store(record_not_found(ScheduledTaskModel::not_found())));
     };
-    let draft = match sandbox_draft(&pool, owner, personal, &data, false).await? {
+    let draft = match sandbox_draft(&pool, &sandbox, &data, false).await? {
         Ok(draft) => draft,
         Err(error) => return Ok(no_store(error.into_response())),
     };
-    let write = db::update_task(&pool, owner, task_id, draft)
+    let write = db::update_task(&pool, sandbox.owner, task_id, draft)
         .await
         .map_err(internal)?;
     match write {
@@ -624,14 +624,14 @@ async fn sandbox_destroy(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
-        Ok(owner) => owner,
+    let sandbox = match sandbox_owner(&pool, &context, None, false).await? {
+        Ok(sandbox) => sandbox,
         Err(response) => return Ok(response),
     };
     let Some(task_id) = ScheduledTaskModel::decode_oid(&id) else {
         return Ok(no_store(record_not_found(ScheduledTaskModel::not_found())));
     };
-    let deleted = db::delete_task(&pool, owner, task_id)
+    let deleted = db::delete_task(&pool, sandbox.owner, task_id)
         .await
         .map_err(internal)?;
     if !deleted {
@@ -646,11 +646,11 @@ async fn sandbox_run(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let pool = pool(&state)?;
-    let (owner, _) = match sandbox_owner(&pool, &context, None, false).await? {
-        Ok(owner) => owner,
+    let sandbox = match sandbox_owner(&pool, &context, None, false).await? {
+        Ok(sandbox) => sandbox,
         Err(response) => return Ok(response),
     };
-    let Some(task) = sandbox_task(&pool, owner, &id).await? else {
+    let Some(task) = sandbox_task(&pool, sandbox.owner, &id).await? else {
         return Ok(no_store(record_not_found(ScheduledTaskModel::not_found())));
     };
     if !task.enabled {
@@ -727,6 +727,12 @@ fn requested_owner(data: Option<&SandboxTaskData>, creating: bool) -> Result<boo
     }
 }
 
+struct SandboxOwner {
+    owner: db::TaskOwner,
+    personal: bool,
+    channel_id: Option<String>,
+}
+
 /// The task owner a sandbox request may manage, or the response that refuses
 /// it.
 async fn sandbox_owner(
@@ -734,7 +740,7 @@ async fn sandbox_owner(
     context: &SandboxContext,
     data: Option<&SandboxTaskData>,
     creating: bool,
-) -> Result<Result<(db::TaskOwner, bool), Response>, ApiError> {
+) -> Result<Result<SandboxOwner, Response>, ApiError> {
     let personal = match requested_owner(data, creating) {
         Ok(personal) => personal,
         Err(error) => return Ok(Err(no_store(error.into_response()))),
@@ -744,15 +750,27 @@ async fn sandbox_owner(
     };
     if principal.kind == "slack_channel" {
         if personal {
+            let channel_id = principal
+                .slack_channel_id
+                .map(|id| id.trim().to_owned())
+                .filter(|id| !id.is_empty());
             return Ok(match personal_channel_author(pool, context).await? {
-                Some(author_id) => Ok((db::TaskOwner::Author(author_id), true)),
+                Some(author_id) => Ok(SandboxOwner {
+                    owner: db::TaskOwner::Author(author_id),
+                    personal: true,
+                    channel_id,
+                }),
                 None => Err(sandbox_forbidden()),
             });
         }
         if channel_requester(pool, context).await?.is_none() {
             return Ok(Err(sandbox_forbidden()));
         }
-        return Ok(Ok((db::TaskOwner::Channel(principal.id), false)));
+        return Ok(Ok(SandboxOwner {
+            owner: db::TaskOwner::Channel(principal.id),
+            personal: false,
+            channel_id: None,
+        }));
     }
     let Some(user_id) = principal.console_user_id else {
         return Ok(Err(sandbox_forbidden()));
@@ -762,7 +780,11 @@ async fn sandbox_owner(
         .map_err(internal)?;
     Ok(
         match user.filter(|user| user.status == ConsoleUserStatus::Active) {
-            Some(user) => Ok((db::TaskOwner::Author(user.id), personal)),
+            Some(user) => Ok(SandboxOwner {
+                owner: db::TaskOwner::Author(user.id),
+                personal,
+                channel_id: None,
+            }),
             None => Err(sandbox_forbidden()),
         },
     )
@@ -886,8 +908,7 @@ struct SandboxTaskData {
 
 async fn sandbox_draft(
     pool: &sqlx::PgPool,
-    owner: db::TaskOwner,
-    personal: bool,
+    sandbox: &SandboxOwner,
     data: &SandboxTaskData,
     creating: bool,
 ) -> Result<Result<db::TaskDraft, ConsoleError>, ApiError> {
@@ -901,7 +922,7 @@ async fn sandbox_draft(
         model: data.model.clone(),
         reasoning: data.reasoning.clone(),
     };
-    match (personal, owner) {
+    match (sandbox.personal, sandbox.owner) {
         (true, db::TaskOwner::Author(author_id)) => {
             let requested = draft.delivery_channel.clone().flatten().unwrap_or_default();
             let requested = requested.trim();
@@ -914,12 +935,22 @@ async fn sandbox_draft(
                 || dm_user_id.as_deref().is_some_and(|identity| {
                     !identity.is_empty() && requested.eq_ignore_ascii_case(identity)
                 });
-            if !delivers_to_dm {
-                return Ok(Err(ConsoleError::unprocessable(
-                    "personal tasks always deliver to your DM",
-                )));
+            if delivers_to_dm {
+                draft.delivery_channel = Some(dm_user_id);
+            } else if let Some(channel) = sandbox
+                .channel_id
+                .as_deref()
+                .filter(|channel| requested.eq_ignore_ascii_case(channel))
+            {
+                draft.delivery_channel = Some(Some(channel.to_owned()));
+            } else {
+                let message = if sandbox.channel_id.is_some() {
+                    "personal tasks created in a Slack channel deliver to your DM or that channel"
+                } else {
+                    "personal tasks always deliver to your DM"
+                };
+                return Ok(Err(ConsoleError::unprocessable(message)));
             }
-            draft.delivery_channel = Some(dm_user_id);
         }
         (_, db::TaskOwner::Channel(principal_id)) => {
             let channel: Option<String> =
