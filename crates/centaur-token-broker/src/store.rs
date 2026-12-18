@@ -247,7 +247,9 @@ pub(crate) async fn record_dead(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE broker_credentials \
-         SET dead = TRUE, dead_reason = $2, updated_at = $3 WHERE id = $1",
+         SET dead = TRUE, dead_reason = $2, access_token = NULL, expires_at = NULL, \
+             updated_at = $3 \
+         WHERE id = $1",
     )
     .bind(id)
     .bind(reason)

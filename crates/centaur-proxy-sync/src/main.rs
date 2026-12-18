@@ -289,7 +289,7 @@ async fn sync(
         if let Some(config_hash) =
             state
                 .sync_cache
-                .matching_hash(&proxy, token_windows, client_hash)
+                .matching_hash(&proxy, token_windows, client_hash, now)
         {
             record_cache_lookup("hit");
             return Ok(Json(json!({ "config_hash": config_hash })));
@@ -304,9 +304,12 @@ async fn sync(
         "postgres": config.postgres,
     });
     let config_hash = config_hash(&proxy, &config_value)?;
-    state
-        .sync_cache
-        .store(&proxy, token_windows, config_hash.clone());
+    state.sync_cache.store(
+        &proxy,
+        token_windows,
+        config_hash.clone(),
+        config.earliest_broker_expiry,
+    );
     if request
         .config_hash
         .as_deref()

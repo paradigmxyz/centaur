@@ -85,6 +85,19 @@ pub async fn build_config(
     suppress(&mut credentials);
 
     let mut config = Config::default();
+    for credential in &credentials {
+        for source in &credential.sources {
+            if source.source_type == "token_broker"
+                && source.broker_access_token.is_some()
+                && let Some(expires_at) = source.broker_expires_at
+            {
+                config.earliest_broker_expiry = Some(match config.earliest_broker_expiry {
+                    Some(current) => current.min(expires_at),
+                    None => expires_at,
+                });
+            }
+        }
+    }
     for credential in credentials
         .iter()
         .filter(|credential| credential.kind == CredentialKind::Static)

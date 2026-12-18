@@ -417,3 +417,111 @@ async fn reads_api_clients_and_their_principals() {
         ]
     );
 }
+
+#[tokio::test]
+async fn dead_or_expired_broker_credentials_are_withheld() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let principal = fixture.principal("subject").await;
+    let broker = fixture.broker_credential("broker").await;
+    let secret = fixture
+        .static_secret("brokered", json!({ "header": "Authorization" }), None)
+        .await;
+    fixture
+        .source(
+            "static_secret_id",
+            secret,
+            "token_broker",
+            None,
+            Some(broker),
+        )
+        .await;
+    fixture
+        .rule("static_secret_id", secret, "brokered.example")
+        .await;
+    fixture.grant(principal, "static_secret_id", secret).await;
+
+    let encryption = ActiveRecordEncryption::new(PRIMARY_KEY, SALT);
+    let empty_ids = json!([]);
+    let empty_labels = json!({});
+    let subject = Subject {
+        principal_id: principal,
+        principal: None,
+        console_user_id: None,
+        console_user_email: None,
+        slack_history_channel_ids: &empty_ids,
+        proxy_labels: &empty_labels,
+    };
+
+    let live = build_config(
+        &fixture.pool,
+        SecretValues::Live(&encryption),
+        &subject,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(live.secrets.len(), 1);
+
+    // Dead credential is withheld.
+    sqlx::query("UPDATE broker_credentials SET dead = TRUE WHERE id = $1")
+        .bind(broker)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    let dead = build_config(
+        &fixture.pool,
+        SecretValues::Live(&encryption),
+        &subject,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(dead.secrets.is_empty());
+
+    // Revived but expired credential is withheld.
+    sqlx::query(
+        "UPDATE broker_credentials \
+         SET dead = FALSE, expires_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute' \
+         WHERE id = $1",
+    )
+    .bind(broker)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let expired = build_config(
+        &fixture.pool,
+        SecretValues::Live(&encryption),
+        &subject,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(expired.secrets.is_empty());
+
+    // Live credential with future expiry is delivered and reports earliest expiry.
+    sqlx::query(
+        "UPDATE broker_credentials \
+         SET expires_at = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '1 hour' \
+         WHERE id = $1",
+    )
+    .bind(broker)
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    let future = build_config(
+        &fixture.pool,
+        SecretValues::Live(&encryption),
+        &subject,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(future.secrets.len(), 1);
+    assert!(future.earliest_broker_expiry.is_some());
+}

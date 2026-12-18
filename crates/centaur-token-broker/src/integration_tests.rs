@@ -415,13 +415,17 @@ async fn transient_failures_back_off_and_rejections_mark_the_credential_dead() {
         (400, json!({"error": "invalid_grant"}))
     ];
     let id = fixture
-        .credential("refresh_token", &[("refresh_token", "RT")])
+        .credential(
+            "refresh_token",
+            &[("refresh_token", "RT"), ("access_token", "AT-old")],
+        )
         .await;
     let [direct, _] = fixture.grantees(id).await;
     let before = fixture.cache_versions(&[direct]).await[0];
 
     let stored = fixture.refresh(id).await;
     assert_eq!((stored.failure_count, stored.dead), (1, false));
+    assert_eq!(stored.access_token.as_deref(), Some("AT-old"));
     assert!(within(stored.next_attempt_in, 5));
     assert_eq!(fixture.cache_versions(&[direct]).await, [before]);
 
@@ -429,6 +433,8 @@ async fn transient_failures_back_off_and_rejections_mark_the_credential_dead() {
     let stored = fixture.refresh(id).await;
     assert!(stored.dead);
     assert_eq!(stored.dead_reason.as_deref(), Some("invalid_grant"));
+    assert_eq!(stored.access_token, None);
+    assert_eq!(stored.expires_in, None);
     assert_eq!(stored.refresh_token.as_deref(), Some("RT"));
     assert_eq!(fixture.cache_versions(&[direct]).await, [before + 1]);
 }
