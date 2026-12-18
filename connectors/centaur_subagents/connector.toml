@@ -1,0 +1,2 @@
+description = "Spawn and coordinate Centaur nanocode subagents running under your Centaur principal"
+mcp_only = true

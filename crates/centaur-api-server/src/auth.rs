@@ -67,6 +67,7 @@ pub(crate) enum Capability {
     SandboxSkills,
     SandboxTasks,
     SandboxOauthApps,
+    SandboxSubagents,
     // A sandbox credential that may act as the linked active Console admin.
     ConsoleDelegate,
 }
@@ -120,6 +121,7 @@ impl Capability {
             Self::SandboxSkills => "sandbox.skills",
             Self::SandboxTasks => "sandbox.tasks",
             Self::SandboxOauthApps => "sandbox.oauth_apps",
+            Self::SandboxSubagents => "sandbox.subagents",
             Self::ConsoleDelegate => "console.delegate",
         }
     }
@@ -127,7 +129,7 @@ impl Capability {
     /// Parses a sandbox token capability name. Unknown names are ignored so a
     /// newer proxy-sync can add one without breaking an older api-rs.
     pub(crate) fn from_str(name: &str) -> Option<Self> {
-        const ALL: [Capability; 22] = [
+        const ALL: [Capability; 23] = [
             Capability::SessionsRead,
             Capability::SessionsWrite,
             Capability::SessionsSandboxRelease,
@@ -149,6 +151,7 @@ impl Capability {
             Capability::SandboxSkills,
             Capability::SandboxTasks,
             Capability::SandboxOauthApps,
+            Capability::SandboxSubagents,
             Capability::ConsoleDelegate,
         ];
         ALL.into_iter()
@@ -192,7 +195,8 @@ impl Capability {
             Self::SandboxPermissions
             | Self::SandboxSkills
             | Self::SandboxTasks
-            | Self::SandboxOauthApps => Surface::Sandbox,
+            | Self::SandboxOauthApps
+            | Self::SandboxSubagents => Surface::Sandbox,
             Self::SessionsRead
             | Self::SessionsWrite
             | Self::SessionsSandboxRelease

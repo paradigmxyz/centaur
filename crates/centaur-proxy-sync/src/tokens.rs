@@ -491,6 +491,9 @@ async fn sandbox_secret(
         capabilities.push("workflows.write");
     }
     capabilities.extend(SANDBOX_API_CAPABILITIES);
+    if grants_sandbox_subagents(proxy.is_mcp_codemode(), token.binding) {
+        capabilities.push("sandbox.subagents");
+    }
     if proxy.console_delegate() {
         capabilities.push("console.delegate");
     }
@@ -521,6 +524,10 @@ async fn sandbox_secret(
     })))
 }
 
+fn grants_sandbox_subagents(is_mcp_codemode: bool, binding: Option<&'static str>) -> bool {
+    binding.is_none() && is_mcp_codemode
+}
+
 /// Host-only rules: the sandbox token is the default credential for every
 /// api-rs path on every api-rs host, including the Console host.
 fn host_rules(hosts: &[String]) -> Vec<Value> {
@@ -549,9 +556,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CENTAUR_ID_TOKEN_ISSUER, CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW,
-        SANDBOX_API_CAPABILITIES, append_centaur_id_tokens_with_key, centaur_id_token_signing_key,
-        host_rules, parse_centaur_id_token_audiences, window_start,
+        CENTAUR_ID_TOKEN_ISSUER, CODEMODE_SYNC_BINDING, CODEMODE_TOKEN_LIFETIME,
+        CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES, append_centaur_id_tokens_with_key,
+        centaur_id_token_signing_key, grants_sandbox_subagents, host_rules,
+        parse_centaur_id_token_audiences, window_start,
     };
 
     #[test]
@@ -615,6 +623,14 @@ mod tests {
                 "{capability}"
             );
         }
+        assert!(!SANDBOX_API_CAPABILITIES.contains(&"sandbox.subagents"));
+    }
+
+    #[test]
+    fn sandbox_subagents_capability_is_only_granted_to_mcp_codemode_proxies() {
+        assert!(!grants_sandbox_subagents(false, None));
+        assert!(grants_sandbox_subagents(true, None));
+        assert!(!grants_sandbox_subagents(true, Some(CODEMODE_SYNC_BINDING)));
     }
 
     #[derive(Debug, Deserialize)]

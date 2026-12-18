@@ -101,6 +101,14 @@ impl ProxyRecord {
         Some((team_id, channel_id))
     }
 
+    /// Whether this proxy row belongs to a per-principal MCP Code Mode sandbox.
+    pub(crate) fn is_mcp_codemode(&self) -> bool {
+        self.labels
+            .get("centaur.ai/workload")
+            .and_then(Value::as_str)
+            == Some("codemode")
+    }
+
     /// The same rule api-rs re-checks live: a Slack DM in the bot's home
     /// workspace linked to an active Console admin may act as that admin on the
     /// Console API. Named Slack bots never receive `console.delegate`.

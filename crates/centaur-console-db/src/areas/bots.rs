@@ -975,6 +975,28 @@ pub async fn resolve_slack_caller_roles(
     Ok(roles)
 }
 
+/// Resolve the role IDs held directly by a Console principal (used when an MCP
+/// subagent invokes a named bot).
+pub async fn resolve_principal_caller_roles(
+    pool: &PgPool,
+    principal_id: i64,
+) -> Result<SlackCallerRoles> {
+    let user_role_ids = sqlx::query_scalar(
+        "SELECT DISTINCT r.id
+         FROM public.principal_roles pr
+         JOIN public.roles r ON r.id = pr.role_id
+         WHERE pr.principal_id = $1
+         ORDER BY r.id ASC",
+    )
+    .bind(principal_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(SlackCallerRoles {
+        user_role_ids,
+        channel_role_ids: Vec::new(),
+    })
+}
+
 async fn validate_role_ids(
     pool: &PgPool,
     ids: &[i64],

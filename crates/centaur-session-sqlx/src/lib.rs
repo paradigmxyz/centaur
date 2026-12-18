@@ -351,6 +351,47 @@ impl PgSessionStore {
         Ok(title)
     }
 
+    pub async fn get_session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+    ) -> Result<Value, SessionStoreError> {
+        let metadata = sqlx::query_scalar::<_, Value>(
+            r#"
+            select metadata
+            from sessions
+            where thread_key = $1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| SessionStoreError::NotFound {
+            thread_key: thread_key.as_str().to_owned(),
+        })?;
+
+        Ok(metadata)
+    }
+
+    pub async fn merge_session_metadata(
+        &self,
+        thread_key: &ThreadKey,
+        patch: &Value,
+    ) -> Result<(), SessionStoreError> {
+        sqlx::query(
+            r#"
+            update sessions
+            set metadata = coalesce(metadata, '{}'::jsonb) || $2::jsonb,
+                updated_at = now()
+            where thread_key = $1
+            "#,
+        )
+        .bind(thread_key.as_str())
+        .bind(patch)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn append_messages(
         &self,
         thread_key: &ThreadKey,
