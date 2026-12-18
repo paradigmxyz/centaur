@@ -18,7 +18,7 @@ pub(crate) type Error = Box<dyn std::error::Error + Send + Sync>;
 const REFRESHABLE: &str = "broker_credentials.dead = FALSE \
      AND ((broker_credentials.\"grant\" = 'refresh_token' \
            AND (broker_credentials.last_refresh IS NULL OR broker_credentials.refresh_token IS NOT NULL)) \
-          OR broker_credentials.\"grant\" IN ('client_credentials', 'password', 'preqin')) \
+          OR broker_credentials.\"grant\" IN ('client_credentials', 'password', 'preqin', 'github_app')) \
      AND (broker_credentials.next_attempt_at IS NULL OR broker_credentials.next_attempt_at <= $1)";
 
 pub(crate) async fn due_credential_ids(
@@ -87,6 +87,7 @@ pub(crate) async fn lock_due_credential(
                 broker_credentials.client_id, broker_credentials.client_secret, \
                 broker_credentials.refresh_token, broker_credentials.username, \
                 broker_credentials.password, broker_credentials.api_key, \
+                broker_credentials.private_key, \
                 broker_credentials.token_endpoint_headers, broker_credentials.scopes, \
                 broker_credentials.refresh_timeout_seconds, broker_credentials.failure_count, \
                 broker_credentials.early_refresh_slack_seconds, \
@@ -138,6 +139,7 @@ pub(crate) async fn lock_due_credential(
             username: decrypt("username")?,
             password: decrypt("password")?,
             api_key: decrypt("api_key")?,
+            private_key: decrypt("private_key")?,
             token_endpoint_headers: headers(decrypt("token_endpoint_headers")?)?,
             scopes: row.try_get::<Json<Vec<String>>, _>("scopes")?.0,
             resource: row.try_get("resource")?,

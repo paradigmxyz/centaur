@@ -23,6 +23,11 @@ Grants:
 - `preqin`: like `password`, with Preqin's username and API key, as multipart
   forms. Refresh tokens go to the token endpoint's sibling `refresh_token`
   endpoint.
+- `github_app`: signs an RS256 JWT with `client_id` (the GitHub App ID or
+  Client ID) and the encrypted RSA PEM `private_key`, and posts to
+  `token_endpoint` (e.g.
+  `https://api.github.com/app/installations/<installation_id>/access_tokens`) to
+  mint a short-lived installation access token.
 
 Credentials minted by Console's OAuth flows use their OAuth app's client
 credentials and the provider's rules in

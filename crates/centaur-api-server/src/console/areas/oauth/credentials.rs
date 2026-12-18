@@ -45,7 +45,26 @@ use crate::{
     },
 };
 
-const GRANTS: [&str; 4] = ["refresh_token", "client_credentials", "password", "preqin"];
+const GRANTS: [&str; 5] = [
+    "refresh_token",
+    "client_credentials",
+    "password",
+    "preqin",
+    "github_app",
+];
+const MAX_PRIVATE_KEY_BYTES: usize = 16 * 1024;
+const GITHUB_APP_ENDPOINT_MESSAGE: &str =
+    "must be https://api.github.com/app/installations/<installation_id>/access_tokens";
+
+fn is_valid_github_app_endpoint(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("https://api.github.com/app/installations/") else {
+        return false;
+    };
+    let Some(installation_id) = rest.strip_suffix("/access_tokens") else {
+        return false;
+    };
+    !installation_id.is_empty() && installation_id.bytes().all(|b| b.is_ascii_digit())
+}
 
 /// The credential list: the label filter binds `$1`.
 const CREDENTIAL_LIST: ListSource = ListSource::new(
@@ -93,6 +112,8 @@ pub(super) struct BrokerCredentialInput {
     password: Patch<String>,
     #[serde(default)]
     api_key: Patch<String>,
+    #[serde(default)]
+    private_key: Patch<String>,
     #[serde(default)]
     token_endpoint_headers: Patch<EndpointHeaders>,
 }
@@ -229,6 +250,7 @@ struct ConsoleCredentialPayload {
     has_username: bool,
     has_password: bool,
     has_api_key: bool,
+    has_private_key: bool,
     effective_client_id: Option<String>,
     oauth_app: Option<CredentialAppPayload>,
     static_secret: Option<WrappingSecretPayload>,
@@ -276,6 +298,10 @@ async fn console_credential_payload(
             .is_some_and(|value| !value.is_empty()),
         has_api_key: credential
             .api_key
+            .as_deref()
+            .is_some_and(|value| !value.is_empty()),
+        has_private_key: credential
+            .private_key
             .as_deref()
             .is_some_and(|value| !value.is_empty()),
         effective_client_id: app
@@ -345,6 +371,7 @@ struct StoredSecrets {
     username: Option<String>,
     password: Option<String>,
     api_key: Option<String>,
+    private_key: Option<String>,
     token_endpoint_headers: Option<String>,
 }
 
@@ -355,6 +382,8 @@ struct IncomingSecrets {
     username: Option<String>,
     password: Option<String>,
     api_key: Option<String>,
+    private_key: Option<String>,
+    clear_private_key: bool,
     headers: Patch<EndpointHeaders>,
 }
 
@@ -402,6 +431,7 @@ impl Write {
                 username: credential.username.clone(),
                 password: credential.password.clone(),
                 api_key: credential.api_key.clone(),
+                private_key: credential.private_key.clone(),
                 token_endpoint_headers: credential.token_endpoint_headers.clone(),
             },
             incoming: IncomingSecrets::default(),
@@ -423,11 +453,18 @@ impl Write {
             }
         }
 
+        let prev_client_id = self.client_id.clone();
+        let prev_token_endpoint = self.token_endpoint.clone();
         apply_optional_string(&mut self.name, &data.name);
         apply_optional_string(&mut self.description, &data.description);
         apply_optional_string(&mut self.client_id, &data.client_id);
         apply_string(&mut self.grant, &data.grant);
         apply_string(&mut self.token_endpoint, &data.token_endpoint);
+        if self.grant == "github_app"
+            && (self.client_id != prev_client_id || self.token_endpoint != prev_token_endpoint)
+        {
+            self.reset_refresh_state = true;
+        }
 
         if let Some(labels) = &data.labels {
             self.labels = labels.clone();
@@ -459,11 +496,15 @@ impl Write {
                 self.reset_refresh_state = true;
             }
         }
+        if matches!(data.private_key, Patch::Null) {
+            self.incoming.clear_private_key = true;
+        }
         for (target, patch) in [
             (&mut self.incoming.refresh_token, &data.refresh_token),
             (&mut self.incoming.username, &data.username),
             (&mut self.incoming.password, &data.password),
             (&mut self.incoming.api_key, &data.api_key),
+            (&mut self.incoming.private_key, &data.private_key),
         ] {
             if let Patch::Value(value) = patch
                 && !blank(value)
@@ -566,6 +607,25 @@ impl Write {
         if self.grant == "preqin" && secret_missing(&self.incoming.api_key, &self.stored.api_key) {
             validation.add("api_key", "can't be blank for the Preqin broker grant");
         }
+        if self.grant == "github_app" {
+            if !blank(&self.token_endpoint) && !is_valid_github_app_endpoint(&self.token_endpoint) {
+                validation.add("token_endpoint", GITHUB_APP_ENDPOINT_MESSAGE);
+            }
+            let effective_stored = if self.incoming.clear_private_key {
+                &None
+            } else {
+                &self.stored.private_key
+            };
+            if secret_missing(&self.incoming.private_key, effective_stored) {
+                validation.add("private_key", "can't be blank for the GitHub App grant");
+            } else if let Some(key) = self.incoming.private_key.as_deref() {
+                if key.len() > MAX_PRIVATE_KEY_BYTES {
+                    validation.add("private_key", "is too large (maximum 16 KiB)");
+                } else if jsonwebtoken::EncodingKey::from_rsa_pem(key.as_bytes()).is_err() {
+                    validation.add("private_key", "must be a valid RSA PEM private key");
+                }
+            }
+        }
         if headers_invalid(headers) {
             validation.add("token_endpoint_headers", HEADERS_MESSAGE);
         }
@@ -653,6 +713,12 @@ fn write_values(
             .or_else(|| write.stored.password.clone()),
         api_key: encrypt_secret(&encryption, write.incoming.api_key.as_deref())?
             .or_else(|| write.stored.api_key.clone()),
+        private_key: if write.grant != "github_app" || write.incoming.clear_private_key {
+            None
+        } else {
+            encrypt_secret(&encryption, write.incoming.private_key.as_deref())?
+                .or_else(|| write.stored.private_key.clone())
+        },
         token_endpoint_headers: match headers {
             HeadersValue::Stored(value) => value.clone(),
             HeadersValue::Clear | HeadersValue::Invalid => None,
@@ -721,6 +787,7 @@ async fn save_credential(
         username: stored.username.clone(),
         password: stored.password.clone(),
         api_key: stored.api_key.clone(),
+        private_key: stored.private_key.clone(),
         token_endpoint_headers: headers_ciphertext.clone(),
         refresh_token: stored.refresh_token.clone(),
         early_refresh_fraction: write.early_refresh_fraction,
@@ -1013,5 +1080,97 @@ mod tests {
                 .validation_errors(&HeadersValue::Stored(None))
                 .is_empty()
         );
+
+        let mut write = base_write();
+        write.grant = "github_app".to_owned();
+        write.token_endpoint = "https://attacker.example/steal".to_owned();
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key", "token_endpoint"]
+        );
+        write.token_endpoint =
+            "https://api.github.com/app/installations/12345/access_tokens".to_owned();
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+        write.incoming.private_key = Some("not-a-pem".to_owned());
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+        write.incoming.private_key = Some("x".repeat(MAX_PRIVATE_KEY_BYTES + 1));
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+        // Existing stored private key satisfies presence on edit without re-uploading.
+        write.incoming.private_key = None;
+        write.stored.private_key = Some("encrypted-pem".to_owned());
+        assert!(
+            write
+                .validation_errors(&HeadersValue::Stored(None))
+                .is_empty()
+        );
+        // Explicit null clears the stored private key and fails presence for github_app.
+        write.incoming.clear_private_key = true;
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["private_key"]
+        );
+    }
+
+    #[test]
+    fn github_app_endpoint_validation_accepts_only_canonical_github_urls() {
+        assert!(is_valid_github_app_endpoint(
+            "https://api.github.com/app/installations/12345678/access_tokens"
+        ));
+        for bad in [
+            "http://api.github.com/app/installations/12345/access_tokens",
+            "https://api.github.com/app/installations//access_tokens",
+            "https://api.github.com/app/installations/abc/access_tokens",
+            "https://api.github.com/app/installations/12345/access_tokens?x=1",
+            "https://api.github.com/app/installations/12345/access_tokens#frag",
+            "https://api.github.com:443/app/installations/12345/access_tokens",
+            "https://evil.example/app/installations/12345/access_tokens",
+            "https://api.github.com/app/installations/123/../456/access_tokens",
+        ] {
+            assert!(!is_valid_github_app_endpoint(bad), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn github_app_resets_refresh_state_when_app_id_or_endpoint_changes() {
+        let mut write = base_write();
+        write.grant = "github_app".to_owned();
+        write.client_id = Some("111".to_owned());
+        write.token_endpoint =
+            "https://api.github.com/app/installations/222/access_tokens".to_owned();
+        write.reset_refresh_state = false;
+
+        let input = BrokerCredentialInput {
+            client_id: Patch::Value("333".to_owned()),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(write.reset_refresh_state);
+
+        write.reset_refresh_state = false;
+        let input = BrokerCredentialInput {
+            token_endpoint: Patch::Value(
+                "https://api.github.com/app/installations/444/access_tokens".to_owned(),
+            ),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(write.reset_refresh_state);
+
+        write.reset_refresh_state = false;
+        let input = BrokerCredentialInput {
+            name: Patch::Value("Renamed".to_owned()),
+            ..Default::default()
+        };
+        write.apply(&input);
+        assert!(!write.reset_refresh_state);
     }
 }
