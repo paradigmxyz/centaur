@@ -47,6 +47,10 @@ def health():
 
 console = Console()
 
+# Dune returns QUERY_STATE_COMPLETED_PARTIAL when the result was too large and
+# was truncated; the (partial) rows are still available from the results endpoint.
+COMPLETED_STATES = frozenset({"QUERY_STATE_COMPLETED", "QUERY_STATE_COMPLETED_PARTIAL"})
+
 
 @app.command()
 def execute(
@@ -99,8 +103,10 @@ def status(
         "QUERY_STATE_PENDING": "yellow",
         "QUERY_STATE_EXECUTING": "blue",
         "QUERY_STATE_COMPLETED": "green",
+        "QUERY_STATE_COMPLETED_PARTIAL": "green",
         "QUERY_STATE_FAILED": "red",
         "QUERY_STATE_CANCELLED": "dim",
+        "QUERY_STATE_EXPIRED": "dim",
     }.get(state, "white")
 
     console.print(f"Execution ID: [cyan]{execution_id}[/]")
@@ -128,7 +134,7 @@ def results(
         return
 
     state = result.get("state")
-    if state != "QUERY_STATE_COMPLETED":
+    if state not in COMPLETED_STATES:
         console.print(f"[yellow]Execution not complete. State: {state}[/]")
         raise typer.Exit(1)
 
@@ -201,7 +207,7 @@ def run(
 
             state = status_result.get("state", "unknown")
 
-            if state == "QUERY_STATE_COMPLETED":
+            if state in COMPLETED_STATES:
                 status_spinner.update("[bold green]Complete!")
                 break
             elif state == "QUERY_STATE_FAILED":
@@ -211,6 +217,9 @@ def run(
                 raise typer.Exit(1)
             elif state == "QUERY_STATE_CANCELLED":
                 console.print("[yellow]Query was cancelled[/]")
+                raise typer.Exit(1)
+            elif state == "QUERY_STATE_EXPIRED":
+                console.print("[yellow]Query execution expired[/]")
                 raise typer.Exit(1)
 
             queue_pos = status_result.get("queue_position", "")
