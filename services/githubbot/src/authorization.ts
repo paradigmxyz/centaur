@@ -52,11 +52,93 @@ export function isCommentAuthorAllowed(
   raw: unknown,
   options: Pick<GithubbotOptions, "allowedAuthorAssociations">,
 ): boolean {
+  return isAuthorAssociationAllowed(authorAssociationFromRaw(raw), options);
+}
+
+export function isAuthorAssociationAllowed(
+  association: string | undefined,
+  options: Pick<GithubbotOptions, "allowedAuthorAssociations">,
+): boolean {
   const allowed = resolveAllowedAuthorAssociations(
     options.allowedAuthorAssociations,
   );
   if (allowed.includes(ALLOW_ALL)) return true;
-  const association = authorAssociationFromRaw(raw);
   if (!association) return false;
   return allowed.includes(association.toUpperCase());
+}
+
+export type CommentLookup = {
+  owner: string;
+  repo: string;
+  commentId: number;
+  authorLogin: string;
+  kind: "issue" | "review";
+};
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** Identify the exact GitHub comment to re-read when its webhook association is stale. */
+export function commentLookupFromRaw(raw: unknown): CommentLookup | undefined {
+  const event = asRecord(raw);
+  const comment = asRecord(event?.comment);
+  const repository = asRecord(event?.repository);
+  const fullName = repository?.full_name;
+  const commentId = comment?.id;
+  const authorLogin = asRecord(comment?.user)?.login;
+  if (
+    typeof fullName !== "string" ||
+    typeof commentId !== "number" ||
+    !Number.isSafeInteger(commentId) ||
+    commentId <= 0 ||
+    typeof authorLogin !== "string" ||
+    !authorLogin
+  ) {
+    return undefined;
+  }
+  const [owner, repo, ...rest] = fullName.split("/");
+  if (!owner || !repo || rest.length > 0) return undefined;
+  const kind =
+    event?.type === "review_comment" ||
+    comment.pull_request_review_id !== undefined ||
+    comment.diff_hunk !== undefined
+      ? "review"
+      : "issue";
+  return { owner, repo, commentId, authorLogin, kind };
+}
+
+/**
+ * Re-check a rejected webhook association against the authenticated API.
+ * The returned comment must have the same ID and author; lookup errors fail closed.
+ */
+export async function resolveCommentAuthorAllowed(
+  raw: unknown,
+  options: Pick<GithubbotOptions, "allowedAuthorAssociations">,
+  verify: (lookup: CommentLookup) => Promise<unknown>,
+): Promise<boolean> {
+  if (isCommentAuthorAllowed(raw, options)) return true;
+  const lookup = commentLookupFromRaw(raw);
+  if (!lookup) return false;
+  try {
+    const comment = asRecord(await verify(lookup));
+    const authorLogin = asRecord(comment?.user)?.login;
+    if (
+      !comment ||
+      comment.id !== lookup.commentId ||
+      typeof authorLogin !== "string" ||
+      authorLogin.toLowerCase() !== lookup.authorLogin.toLowerCase()
+    ) {
+      return false;
+    }
+    const association =
+      typeof comment.author_association === "string"
+        ? comment.author_association
+        : undefined;
+    return isAuthorAssociationAllowed(association, options);
+  } catch {
+    return false;
+  }
 }
