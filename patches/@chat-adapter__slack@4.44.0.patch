@@ -1,5 +1,5 @@
 diff --git a/dist/index.js b/dist/index.js
-index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e05c330b6 100644
+index 15079461bef1214fb56d6db919d59f4fa547327e..0f13f3725e6af7f52dadecd61971a422621c74bf 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -1,3 +1,368 @@
@@ -440,24 +440,88 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
            throw error;
          }
          switchToFallback(error);
-@@ -5615,6 +5983,8 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5615,22 +5983,71 @@ var SlackAdapter = class _SlackAdapter {
          disableStructuredChunks(chunk.type, error);
        }
      };
 +    let sourceConsumed = false;
++    // Slack ends a native stream about five minutes after it starts, and the
++    // age rotation above runs only when new content arrives. A source that
++    // goes quiet for longer (a long test run, a subagent) outlived its stream,
++    // and the next append failed with message_not_in_streaming_state. While
++    // the source is quiet, a timer rotates the segment as well. Every stream
++    // operation runs through one queue, so the timer never interleaves with
++    // a chunk.
++    let streamWork = Promise.resolve();
++    const exclusive = (work) => {
++      const run = streamWork.then(work);
++      streamWork = run.catch(() => {
++      });
++      return run;
++    };
++    let keepAliveError;
++    // Same deadline as a rotation mid-paragraph: the age limit plus its grace,
++    // shortened for small test limits so it always lands before expiry.
++    const keepAliveAgeMs = this.streamSegmentMaxAgeMs + Math.min(STREAM_SEGMENT_ROTATION_GRACE_MS, Math.floor(this.streamSegmentMaxAgeMs / 2));
++    const keepAliveDue = () => keepAliveError === void 0 && fallback.mode === "native" && segment.startedAt !== void 0 && segmentAgeMs() >= keepAliveAgeMs;
++    const keepAliveTimer = setInterval(() => {
++      if (!keepAliveDue()) {
++        return;
++      }
++      exclusive(async () => {
++        if (keepAliveDue()) {
++          this.logger.debug("Slack: rotating a quiet stream before it expires", { channel, ageMs: segmentAgeMs() });
++          await rotateSegment("");
++        }
++      }).catch((error) => {
++        keepAliveError = error;
++      });
++    }, Math.max(10, Math.min(5e3, Math.floor(this.streamSegmentMaxAgeMs / 4))));
++    keepAliveTimer.unref?.();
++    const stopKeepAlive = async () => {
++      clearInterval(keepAliveTimer);
++      await streamWork;
++      if (keepAliveError !== void 0) {
++        throw keepAliveError;
++      }
++    };
 +    try {
      for await (const chunk of textStream) {
++      if (keepAliveError !== void 0) {
++        throw keepAliveError;
++      }
        if (options?.signal?.aborted) {
          break;
-@@ -5631,6 +6001,7 @@ var SlackAdapter = class _SlackAdapter {
+       }
+-      if (typeof chunk === "string") {
+-        renderer.push(chunk);
+-        await flushCommitted();
+-      } else if (chunk.type === "markdown_text") {
+-        renderer.push(chunk.text);
+-        await flushCommitted();
+-      } else {
+-        await sendStructuredChunk(chunk);
+-      }
++      await exclusive(async () => {
++        if (typeof chunk === "string") {
++          renderer.push(chunk);
++          await flushCommitted();
++        } else if (chunk.type === "markdown_text") {
++          renderer.push(chunk.text);
++          await flushCommitted();
++        } else {
++          await sendStructuredChunk(chunk);
++        }
++      });
      }
++    await stopKeepAlive();
      renderer.finish();
      await flushCommitted(true);
 +    sourceConsumed = true;
      if (fallback.mode === "fallback") {
        if (options?.stopBlocks || this.feedbackButtons) {
          this.logger.warn(
-@@ -5655,9 +6026,14 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5655,9 +6072,14 @@ var SlackAdapter = class _SlackAdapter {
      };
      let result;
      try {
@@ -474,7 +538,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
          switchToFallback(error);
          await flushFallback(true);
          this.logger.debug("Slack: fallback stream complete", {
-@@ -5666,7 +6042,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5666,7 +6088,7 @@ var SlackAdapter = class _SlackAdapter {
          await this.endTyping(threadId, options?.sessionStatus ?? "active");
          return toStreamResult(fallback.message);
        }
@@ -483,11 +547,13 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
          throw error;
        }
        const unconfirmed = lastAppended.slice(lastFlushed.length);
-@@ -5712,7 +6088,18 @@ var SlackAdapter = class _SlackAdapter {
+@@ -5712,7 +6134,20 @@ var SlackAdapter = class _SlackAdapter {
        threadId,
        raw: result
      });
 +    } catch (error) {
++      clearInterval(keepAliveTimer);
++      await streamWork;
 +      let cleanupFailed = false;
 +      try {
 +        await segment.streamer.stop({ token });
@@ -502,7 +568,7 @@ index 15079461bef1214fb56d6db919d59f4fa547327e..09b537232ed910ea47b8a414e49d451e
    /**
     * Open a direct message conversation with a user.
     * Returns a thread ID that can be used to post messages.
-@@ -6029,7 +6416,7 @@ var SlackAdapter = class _SlackAdapter {
+@@ -6029,7 +6464,7 @@ var SlackAdapter = class _SlackAdapter {
          userId: event.user || event.bot_profile?.user_id || event.bot_id || "unknown",
          userName,
          fullName,

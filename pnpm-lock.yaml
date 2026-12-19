@@ -12,7 +12,7 @@ patchedDependencies:
     hash: fce7a692b030cfe3d325b020a4472b9424b8976aa2f7faded6ad4c83421e9132
     path: patches/@chat-adapter__linear@4.31.0.patch
   '@chat-adapter/slack@4.44.0':
-    hash: f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3
+    hash: b227156a10e3b628ffce9c014ac130d1f62d8d4c6f813e145cd715d0bf8d9b96
     path: patches/@chat-adapter__slack@4.44.0.patch
   '@chat-adapter/state-pg@4.31.0':
     hash: 69262b03c278ca9d4af0bed7b4e05f9d7a5a36d3d79fad31df2a85da4d349274
@@ -334,7 +334,7 @@ importers:
         version: link:../../packages/rendering
       '@chat-adapter/slack':
         specifier: 4.44.0
-        version: 4.44.0(patch_hash=f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3)(zod@4.6.7)
+        version: 4.44.0(patch_hash=b227156a10e3b628ffce9c014ac130d1f62d8d4c6f813e145cd715d0bf8d9b96)(zod@4.6.7)
       '@chat-adapter/state-pg':
         specifier: 4.44.0
         version: 4.44.0(zod@4.6.7)
@@ -4489,7 +4489,7 @@ snapshots:
       - workflow
       - zod
 
-  '@chat-adapter/slack@4.44.0(patch_hash=f1c9c9694ad1a487c4e3e0779a549ab67678765399c955d17476eddd2603ccb3)(zod@4.6.7)':
+  '@chat-adapter/slack@4.44.0(patch_hash=b227156a10e3b628ffce9c014ac130d1f62d8d4c6f813e145cd715d0bf8d9b96)(zod@4.6.7)':
     dependencies:
       '@chat-adapter/shared': 4.44.0(zod@4.6.7)
       '@slack/socket-mode': 2.0.7
