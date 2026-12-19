@@ -28,6 +28,14 @@ Grants:
   `token_endpoint` (e.g.
   `https://api.github.com/app/installations/<installation_id>/access_tokens`) to
   mint a short-lived installation access token.
+- `gcp_workload_identity`: mints short-lived GCP OAuth2 access tokens by
+  impersonating the required target GCP service account email in `client_id`
+  (`*.gserviceaccount.com`) via IAM Credentials `:generateAccessToken`, using
+  the broker's Workload Identity (via GKE metadata server or Workload Identity
+  Federation STS token exchange when `GCP_WORKLOAD_IDENTITY_AUDIENCE` is set).
+  The broker's base Workload Identity token is never returned directly. Defaults
+  to the `https://www.googleapis.com/auth/cloud-platform` scope when `scopes`
+  is empty.
 
 Credentials minted by Console's OAuth flows use their OAuth app's client
 credentials and the provider's rules in

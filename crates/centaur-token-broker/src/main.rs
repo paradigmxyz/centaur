@@ -14,7 +14,7 @@ use active_record_encryption::ActiveRecordEncryption;
 use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
 use broker::Broker;
 use clap::Parser;
-use client::TokenClient;
+use client::{DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH, GcpWorkloadIdentityConfig, TokenClient};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::{signal::unix::SignalKind, sync::watch};
 use tracing::{error, info};
@@ -53,6 +53,18 @@ struct Config {
     /// Serves /healthz and /metrics.
     #[arg(long, env = "BIND_ADDR", default_value = "0.0.0.0:8080")]
     bind_addr: SocketAddr,
+    /// Workload Identity Federation audience (`//iam.googleapis.com/...`).
+    /// When set, exchanges a projected Kubernetes ServiceAccount JWT via STS
+    /// instead of calling the GKE metadata server.
+    #[arg(long, env = "GCP_WORKLOAD_IDENTITY_AUDIENCE")]
+    gcp_workload_identity_audience: Option<String>,
+    /// Path to the projected Kubernetes ServiceAccount JWT used with STS.
+    #[arg(
+        long,
+        env = "GCP_WORKLOAD_IDENTITY_TOKEN_PATH",
+        default_value = DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH
+    )]
+    gcp_workload_identity_token_path: String,
 }
 
 #[tokio::main]
@@ -85,7 +97,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             &config.active_record_primary_key,
             &config.active_record_key_derivation_salt,
         )),
-        client: TokenClient::new()?,
+        client: TokenClient::with_gcp_workload_identity(GcpWorkloadIdentityConfig {
+            audience: config.gcp_workload_identity_audience,
+            token_path: config.gcp_workload_identity_token_path,
+            ..Default::default()
+        })?,
         concurrency: config.concurrency as usize,
     };
 

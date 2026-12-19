@@ -7,11 +7,20 @@ import { createQueryKeys } from "@/lib/query-keys";
 
 export const credentialKeys = createQueryKeys("credentials");
 
-export const GRANTS = ["refresh_token", "client_credentials", "password", "preqin", "github_app"] as const;
+export const GRANTS = [
+  "refresh_token",
+  "client_credentials",
+  "password",
+  "preqin",
+  "github_app",
+  "gcp_workload_identity",
+] as const;
 export type Grant = (typeof GRANTS)[number];
 
 /** Preqin's token endpoint. */
 export const PREQIN_TOKEN_ENDPOINT = "https://api.preqin.com/connect/token";
+/** Default token endpoint for GCP Workload Identity credentials. */
+export const GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT = "https://iamcredentials.googleapis.com";
 
 export type CredentialStatus = "live" | "dead" | "bootstrapping";
 

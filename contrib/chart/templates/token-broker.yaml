@@ -4,6 +4,14 @@
 {{- $prefix := .Values.secretManager.envPrefix }}
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
 {{- $tokenBroker := .Values.tokenBroker }}
+{{- $wiAudience := (($tokenBroker.workloadIdentity | default dict).audience | default "") }}
+{{- $wiTokenAudience := $wiAudience }}
+{{- if hasPrefix "//" $wiAudience }}
+{{- $wiTokenAudience = printf "https:%s" $wiAudience }}
+{{- end }}
+{{- if and $wiAudience (not $tokenBroker.serviceAccountName) }}
+{{- fail "tokenBroker.serviceAccountName must be set when tokenBroker.workloadIdentity.audience is configured" }}
+{{- end }}
 {{- $metricsAnnotations := dict -}}
 {{- if $tokenBroker.metrics.scrapeAnnotations -}}
 {{- $metricsAnnotations = dict "prometheus.io/scrape" "true" "prometheus.io/path" $tokenBroker.metrics.path "prometheus.io/port" (printf "%v" $tokenBroker.port) -}}
@@ -30,6 +38,9 @@ spec:
       labels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "token-broker") | nindent 8 }}
     spec:
+      {{- with $tokenBroker.serviceAccountName }}
+      serviceAccountName: {{ . | quote }}
+      {{- end }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ $tokenBroker.terminationGracePeriodSeconds }}
       {{- with .Values.global.imagePullSecrets }}
@@ -78,6 +89,12 @@ spec:
                   key: {{ printf "%sIRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT" $prefix }}
             - name: RUST_LOG
               value: info
+{{- if $wiAudience }}
+            - name: GCP_WORKLOAD_IDENTITY_AUDIENCE
+              value: {{ $wiAudience | quote }}
+            - name: GCP_WORKLOAD_IDENTITY_TOKEN_PATH
+              value: /var/run/secrets/gcp-workload-identity/token
+{{- end }}
           ports:
             - name: http
               containerPort: {{ $tokenBroker.port }}
@@ -93,6 +110,20 @@ spec:
 {{ toYaml $tokenBroker.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
+{{- if $wiAudience }}
+          volumeMounts:
+            - name: gcp-workload-identity
+              mountPath: /var/run/secrets/gcp-workload-identity
+              readOnly: true
+      volumes:
+        - name: gcp-workload-identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: {{ $wiTokenAudience | quote }}
+                  expirationSeconds: 3600
+                  path: token
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -116,4 +147,20 @@ spec:
     - ports:
         - protocol: TCP
           port: 443
+{{- if and $tokenBroker.serviceAccountName (not $wiAudience) }}
+    # GKE Workload Identity metadata server for token-broker only
+    # (169.254.169.252:988 is required on GKE Dataplane V2).
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.254/32
+      ports:
+        - protocol: TCP
+          port: 80
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.252/32
+      ports:
+        - protocol: TCP
+          port: 988
+{{- end }}
 {{- end }}
