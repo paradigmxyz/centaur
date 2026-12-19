@@ -46,14 +46,51 @@ pub const DEFAULT_EARLY_REFRESH_FRACTION: f64 = 0.2;
 pub const DEFAULT_MAX_REFRESH_INTERVAL_SECONDS: i32 = 86_400;
 /// The Preqin token endpoint.
 pub const PREQIN_TOKEN_ENDPOINT: &str = "https://api.preqin.com/connect/token";
-/// Default token endpoint for GCP Workload Identity credentials without a
-/// target service account to impersonate.
+/// Default token endpoint for GCP Workload Identity credentials when no valid
+/// target service account has been supplied yet.
 pub const GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT: &str = "https://iamcredentials.googleapis.com";
-/// Default IAM Credentials endpoint for a GCP Workload Identity credential.
-/// When `service_account` is present, targets `:generateAccessToken` for that
-/// service account; otherwise returns [`GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT`].
+/// Maximum length of a GCP service account email.
+const MAX_GCP_SERVICE_ACCOUNT_LEN: usize = 256;
+
+/// Returns whether `value` is a canonical GCP service account email
+/// (`<local>@<domain>.gserviceaccount.com`) safe to embed in an IAM Credentials
+/// URL path.
+pub fn is_valid_gcp_service_account(value: &str) -> bool {
+    let sa = value.trim();
+    if sa.is_empty() || sa.len() > MAX_GCP_SERVICE_ACCOUNT_LEN {
+        return false;
+    }
+    let Some((local, domain)) = sa.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || local.is_empty() || local.starts_with('.') || local.ends_with('.') {
+        return false;
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    if !domain.ends_with(".gserviceaccount.com") || domain == ".gserviceaccount.com" {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Pinned IAM Credentials endpoint for a GCP Workload Identity credential.
 pub fn gcp_workload_identity_token_endpoint(service_account: Option<&str>) -> String {
-    match service_account.map(str::trim).filter(|sa| !sa.is_empty()) {
+    match service_account
+        .map(str::trim)
+        .filter(|sa| is_valid_gcp_service_account(sa))
+    {
         Some(sa) => format!(
             "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken"
         ),

@@ -232,6 +232,7 @@ pub(crate) async fn refresh(
             refreshed(token)
         }
         "gcp_workload_identity" => {
+            let service_account = required(&credential.client_id, "client_id")?;
             let scopes = if credential.scopes.is_empty() {
                 vec!["https://www.googleapis.com/auth/cloud-platform".to_owned()]
             } else {
@@ -240,7 +241,7 @@ pub(crate) async fn refresh(
             let token = client
                 .gcp_workload_identity_token(
                     &credential.provider_label(),
-                    present(&credential.client_id),
+                    &service_account,
                     &scopes,
                     credential.timeout,
                 )
@@ -762,17 +763,27 @@ mod tests {
             );
         }
 
-        // An invalid service account fails before calling the metadata server.
+        // An invalid or missing service account fails before calling the metadata server.
         let mut invalid = cred;
         invalid.client_id = Some("bad/sa@proj.iam.gserviceaccount.com".into());
         let err = super::refresh(&invalid, &client).await.err().unwrap();
         assert_eq!(err.reason(), "invalid_gcp_service_account");
+        invalid.client_id = Some("not-a-gcp-sa@example.com".into());
+        let err = super::refresh(&invalid, &client).await.err().unwrap();
+        assert_eq!(err.reason(), "invalid_gcp_service_account");
+        invalid.client_id = None;
+        let err = super::refresh(&invalid, &client).await.err().unwrap();
+        assert_eq!(err.reason(), "missing_client_id");
         assert_eq!(captured.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
     async fn gcp_workload_identity_uses_sts_when_audience_configured() {
-        use axum::{Router, http::StatusCode, routing::post};
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+        };
         use serde_json::{Value, json};
         use std::sync::{Arc, Mutex};
 
@@ -784,22 +795,46 @@ mod tests {
 
         let sts_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
         let sts_capture = sts_bodies.clone();
-        let app = Router::new().route(
-            "/sts",
-            post(move |body: String| {
-                let capture = sts_capture.clone();
-                async move {
-                    capture
-                        .lock()
-                        .unwrap()
-                        .push(serde_json::from_str(&body).unwrap());
-                    (
-                        StatusCode::OK,
-                        json!({"access_token": "sts-tok", "expires_in": 1800}).to_string(),
-                    )
-                }
-            }),
-        );
+        let iam_auths = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let iam_capture = iam_auths.clone();
+        let app = Router::new()
+            .route(
+                "/sts",
+                post(move |body: String| {
+                    let capture = sts_capture.clone();
+                    async move {
+                        capture
+                            .lock()
+                            .unwrap()
+                            .push(serde_json::from_str(&body).unwrap());
+                        (
+                            StatusCode::OK,
+                            json!({"access_token": "sts-base-tok", "expires_in": 1800}).to_string(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/projects/-/serviceAccounts/{account}",
+                post(move |headers: HeaderMap, _body: String| {
+                    let capture = iam_capture.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        capture.lock().unwrap().push(auth);
+                        (
+                            StatusCode::OK,
+                            json!({
+                                "accessToken": "sts-impersonated-tok",
+                                "expireTime": "2099-01-01T00:00:00Z"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -808,6 +843,7 @@ mod tests {
             audience: Some("//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s".into()),
             token_path: token_file.to_string_lossy().into_owned(),
             sts_url: format!("http://{addr}/sts"),
+            iam_credentials_base_url: format!("http://{addr}"),
             ..Default::default()
         })
         .unwrap();
@@ -815,7 +851,7 @@ mod tests {
         let mut cred = credential(None);
         cred.grant = "gcp_workload_identity".into();
         cred.token_endpoint = "https://iamcredentials.googleapis.com".into();
-        cred.client_id = None;
+        cred.client_id = Some("target@proj.iam.gserviceaccount.com".into());
         cred.scopes = vec![];
 
         let outcome = super::refresh(&cred, &client).await.unwrap();
@@ -823,8 +859,8 @@ mod tests {
         let super::Outcome::Refreshed { token, .. } = outcome else {
             panic!("expected refreshed token");
         };
-        assert_eq!(token.access_token, "sts-tok");
-        assert_eq!(token.expires_in, Some(1800));
+        assert_eq!(token.access_token, "sts-impersonated-tok");
+        assert!(token.expires_in.unwrap() > 0);
 
         let bodies = sts_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1);
@@ -832,6 +868,10 @@ mod tests {
         assert_eq!(
             bodies[0]["scope"],
             "https://www.googleapis.com/auth/cloud-platform"
+        );
+        assert_eq!(
+            iam_auths.lock().unwrap().as_slice(),
+            &[Some("Bearer sts-base-tok".to_owned())]
         );
     }
 }

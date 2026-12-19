@@ -276,7 +276,7 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                 name="client_id"
                 label={
                   grant === "gcp_workload_identity"
-                    ? "Target service account"
+                    ? "Target service account *"
                     : grant === "preqin"
                       ? "Client ID"
                       : grant === "github_app"
@@ -290,7 +290,7 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                   grant === "github_app"
                     ? "GitHub App ID (or Client ID) used as the JWT issuer (iss)."
                     : grant === "gcp_workload_identity"
-                      ? "Optional. GCP service account email to impersonate via IAM Credentials. Leave blank to use the broker's own Workload Identity."
+                      ? "Required. GCP service account email (*.gserviceaccount.com) to impersonate via IAM Credentials."
                       : "Not secret. Not used for Preqin."
                 }
               />
@@ -434,9 +434,8 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
             )}
             {grant === "gcp_workload_identity" && (
               <p className="text-xs text-muted-foreground">
-                Mints short-lived GCP OAuth2 access tokens from the token broker&apos;s Workload Identity, optionally
-                impersonating the target service account above via IAM Credentials. No static keyfile or secret is
-                required.
+                Mints short-lived GCP OAuth2 access tokens by impersonating the target service account above via IAM
+                Credentials using the token broker&apos;s Workload Identity. No static keyfile or secret is required.
               </p>
             )}
           </FormSection>

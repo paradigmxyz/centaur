@@ -19,7 +19,7 @@ use centaur_console_db::{
         DEFAULT_EARLY_REFRESH_SLACK_SECONDS, DEFAULT_MAX_REFRESH_INTERVAL_SECONDS, OauthEncryption,
         PREQIN_TOKEN_ENDPOINT, URL_SAFE_MESSAGE, credential_referenced_by_secret_source,
         delete_broker_credential, gcp_workload_identity_token_endpoint, insert_broker_credential,
-        oauth_app_for_credential, update_broker_credential, url_safe,
+        is_valid_gcp_service_account, oauth_app_for_credential, update_broker_credential, url_safe,
         wrapping_secret_for_credential,
     },
     model::{
@@ -609,9 +609,7 @@ impl Write {
         {
             validation.add("foreign_id", "cannot be changed once set");
         }
-        if !matches!(self.grant.as_str(), "preqin" | "gcp_workload_identity")
-            && self.client_id.as_deref().is_none_or(blank)
-        {
+        if self.grant != "preqin" && self.client_id.as_deref().is_none_or(blank) {
             validation.add("client_id", "can't be blank");
         }
         if self.grant == "gcp_workload_identity"
@@ -620,15 +618,11 @@ impl Write {
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-            && (sa
-                .chars()
-                .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '\\' | '%'))
-                || sa == "."
-                || sa == "..")
+            && !is_valid_gcp_service_account(sa)
         {
             validation.add(
                 "client_id",
-                "must be a GCP service account email without whitespace or URL delimiters",
+                "must be a valid GCP service account email (*.gserviceaccount.com)",
             );
         }
         if self.grant == "client_credentials" && self.effective_client_secret().is_none_or(blank) {
@@ -1213,28 +1207,30 @@ mod tests {
         );
         assert!(write.reset_refresh_state);
 
-        // Base Workload Identity without impersonation is also valid.
+        // Omitting client_id is rejected so the broker's base identity is never exported directly.
         let mut write = Write::defaults(None);
         write.apply(&BrokerCredentialInput {
             grant: Patch::Value("gcp_workload_identity".to_owned()),
             ..Default::default()
         });
         assert_eq!(
-            write.token_endpoint,
-            "https://iamcredentials.googleapis.com"
-        );
-        assert!(
-            write
-                .validation_errors(&HeadersValue::Stored(None))
-                .is_empty()
-        );
-
-        // Rejects invalid service account characters that would corrupt the URL path.
-        write.client_id = Some("bad/account@proj.iam.gserviceaccount.com".to_owned());
-        assert_eq!(
             keys(write.validation_errors(&HeadersValue::Stored(None))),
             ["client_id"]
         );
+
+        // Rejects invalid service account formats and URL delimiters.
+        for bad in [
+            "bad/account@proj.iam.gserviceaccount.com",
+            "user@example.com",
+            "not-an-email",
+        ] {
+            write.client_id = Some(bad.to_owned());
+            assert_eq!(
+                keys(write.validation_errors(&HeadersValue::Stored(None))),
+                ["client_id"],
+                "should reject {bad}"
+            );
+        }
     }
 
     #[test]

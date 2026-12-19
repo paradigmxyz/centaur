@@ -184,13 +184,13 @@ impl TokenClient {
         result
     }
 
-    /// Mints a GCP OAuth2 access token from the broker's Workload Identity,
-    /// optionally impersonating `target_service_account` via the pinned IAM
-    /// Credentials endpoint.
+    /// Mints a GCP OAuth2 access token by impersonating `target_service_account`
+    /// via the pinned IAM Credentials endpoint using the broker's Workload
+    /// Identity. The base Workload Identity token is never returned directly.
     pub async fn gcp_workload_identity_token(
         &self,
         provider: &str,
-        target_service_account: Option<&str>,
+        target_service_account: &str,
         scopes: &[String],
         timeout: Duration,
     ) -> Result<TokenResponse, RefreshError> {
@@ -239,25 +239,18 @@ impl TokenClient {
 
     async fn send_gcp_workload_identity(
         &self,
-        target_service_account: Option<&str>,
+        target_service_account: &str,
         scopes: &[String],
         timeout: Duration,
     ) -> Result<TokenResponse, RefreshError> {
         // Validate the target and build the pinned impersonation URL before
         // minting a base token so invalid targets never trigger metadata/STS
         // calls and the base token can never be sent to an arbitrary host.
-        let impersonate_url = match target_service_account {
-            Some(sa) => Some(pinned_impersonate_url(
-                &self.gcp_workload_identity.iam_credentials_base_url,
-                sa,
-            )?),
-            None => None,
-        };
-        let base_scopes: Vec<String> = if impersonate_url.is_some() {
-            vec![GCP_CLOUD_PLATFORM_SCOPE.to_owned()]
-        } else {
-            scopes.to_vec()
-        };
+        let endpoint = pinned_impersonate_url(
+            &self.gcp_workload_identity.iam_credentials_base_url,
+            target_service_account,
+        )?;
+        let base_scopes = [GCP_CLOUD_PLATFORM_SCOPE.to_owned()];
         let base = if let Some(audience) = self
             .gcp_workload_identity
             .audience
@@ -268,9 +261,6 @@ impl TokenClient {
             self.gcp_sts_token(audience, &base_scopes, timeout).await?
         } else {
             self.gcp_metadata_token(&base_scopes, timeout).await?
-        };
-        let Some(endpoint) = impersonate_url else {
-            return Ok(base);
         };
         self.gcp_impersonate_access_token(endpoint, &base.access_token, scopes, timeout)
             .await
@@ -362,15 +352,43 @@ impl TokenClient {
 
 /// Builds the pinned IAM Credentials `:generateAccessToken` URL from the
 /// broker's configured base URL and a validated service account identifier.
+const MAX_GCP_SERVICE_ACCOUNT_LEN: usize = 256;
+
+fn is_valid_gcp_service_account(value: &str) -> bool {
+    let sa = value.trim();
+    if sa.is_empty() || sa.len() > MAX_GCP_SERVICE_ACCOUNT_LEN {
+        return false;
+    }
+    let Some((local, domain)) = sa.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') || local.is_empty() || local.starts_with('.') || local.ends_with('.') {
+        return false;
+    }
+    if !local
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    if !domain.ends_with(".gserviceaccount.com") || domain == ".gserviceaccount.com" {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+/// Builds the pinned IAM Credentials `:generateAccessToken` URL from the
+/// broker's configured base URL and a validated GCP service account email.
 fn pinned_impersonate_url(base_url: &str, service_account: &str) -> Result<Url, RefreshError> {
     let sa = service_account.trim();
-    if sa.is_empty()
-        || sa
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '\\' | '%'))
-        || sa == "."
-        || sa == ".."
-    {
+    if !is_valid_gcp_service_account(sa) {
         return Err(RefreshError::config("invalid_gcp_service_account"));
     }
     let mut url = Url::parse(base_url)
