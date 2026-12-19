@@ -14,10 +14,7 @@ use active_record_encryption::ActiveRecordEncryption;
 use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
 use broker::Broker;
 use clap::Parser;
-use client::{
-    DEFAULT_GCP_METADATA_TOKEN_URL, DEFAULT_GCP_STS_URL, DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH,
-    GcpWorkloadIdentityConfig, TokenClient,
-};
+use client::{DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH, GcpWorkloadIdentityConfig, TokenClient};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::{signal::unix::SignalKind, sync::watch};
 use tracing::{error, info};
@@ -68,20 +65,6 @@ struct Config {
         default_value = DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH
     )]
     gcp_workload_identity_token_path: String,
-    /// STS token-exchange endpoint for Workload Identity Federation.
-    #[arg(
-        long,
-        env = "GCP_WORKLOAD_IDENTITY_STS_URL",
-        default_value = DEFAULT_GCP_STS_URL
-    )]
-    gcp_workload_identity_sts_url: String,
-    /// GKE/GCE metadata server token endpoint used when no STS audience is set.
-    #[arg(
-        long,
-        env = "GCP_METADATA_TOKEN_URL",
-        default_value = DEFAULT_GCP_METADATA_TOKEN_URL
-    )]
-    gcp_metadata_token_url: String,
 }
 
 #[tokio::main]
@@ -117,8 +100,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         client: TokenClient::with_gcp_workload_identity(GcpWorkloadIdentityConfig {
             audience: config.gcp_workload_identity_audience,
             token_path: config.gcp_workload_identity_token_path,
-            sts_url: config.gcp_workload_identity_sts_url,
-            metadata_token_url: config.gcp_metadata_token_url,
             ..Default::default()
         })?,
         concurrency: config.concurrency as usize,
