@@ -122,6 +122,7 @@ pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
     "github_user",
     "teams_user",
     "teams_conversation",
+    "external_conversation",
     "bot",
 ];
 
