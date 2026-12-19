@@ -611,7 +611,7 @@ fn interpret_gcp_impersonation(
         None | Some(Value::Null) => None,
         Some(Value::String(expire_time)) => {
             let parsed_time = DateTime::parse_from_rfc3339(expire_time).map_err(|_| malformed())?;
-            Some((parsed_time.with_timezone(&Utc) - now).num_seconds().max(0))
+            Some((parsed_time.with_timezone(&Utc) - now).num_seconds().max(1))
         }
         Some(_) => return Err(malformed()),
     };

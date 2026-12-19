@@ -156,7 +156,8 @@ export function toPayload(values: CredentialFormValues, credential?: BrokerCrede
     grant: values.grant,
     token_endpoint: values.token_endpoint.trim(),
     client_id: values.client_id.trim() || null,
-    client_secret: values.grant === "github_app" ? "" : values.client_secret,
+    client_secret:
+      values.grant === "github_app" || values.grant === "gcp_workload_identity" ? "" : values.client_secret,
     scopes: values.grant === "github_app" ? [] : values.scopes.split(/\s+/).filter(Boolean),
     token_endpoint_headers: Object.keys(headers).length > 0 ? headers : null,
     early_refresh_fraction: numberField(values.early_refresh_fraction),

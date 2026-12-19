@@ -5,6 +5,10 @@
 {{- $console := include "centaur.consoleValues" . | fromYaml }}
 {{- $tokenBroker := .Values.tokenBroker }}
 {{- $wiAudience := (($tokenBroker.workloadIdentity | default dict).audience | default "") }}
+{{- $wiTokenAudience := $wiAudience }}
+{{- if hasPrefix "//" $wiAudience }}
+{{- $wiTokenAudience = printf "https:%s" $wiAudience }}
+{{- end }}
 {{- if and $wiAudience (not $tokenBroker.serviceAccountName) }}
 {{- fail "tokenBroker.serviceAccountName must be set when tokenBroker.workloadIdentity.audience is configured" }}
 {{- end }}
@@ -116,7 +120,7 @@ spec:
           projected:
             sources:
               - serviceAccountToken:
-                  audience: {{ $wiAudience | quote }}
+                  audience: {{ $wiTokenAudience | quote }}
                   expirationSeconds: 3600
                   path: token
 {{- end }}
@@ -144,12 +148,19 @@ spec:
         - protocol: TCP
           port: 443
 {{- if and $tokenBroker.serviceAccountName (not $wiAudience) }}
-    # GKE Workload Identity metadata server for token-broker only.
+    # GKE Workload Identity metadata server for token-broker only
+    # (169.254.169.252:988 is required on GKE Dataplane V2).
     - to:
         - ipBlock:
             cidr: 169.254.169.254/32
       ports:
         - protocol: TCP
           port: 80
+    - to:
+        - ipBlock:
+            cidr: 169.254.169.252/32
+      ports:
+        - protocol: TCP
+          port: 988
 {{- end }}
 {{- end }}
