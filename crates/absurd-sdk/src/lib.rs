@@ -2304,6 +2304,72 @@ mod tests {
         Ok(())
     }
 
+    /// Callers key side effects on the checkpoint name of a step they never
+    /// complete (centaur-workflows does this for agent turns). That name must
+    /// be the same after a sleep resumes the task and earlier steps replay
+    /// from cache, or the side effect runs twice.
+    #[tokio::test]
+    async fn integration_uncompleted_step_name_is_stable_across_resume() -> Result<()> {
+        let Some(pool) = optional_test_pool().await? else {
+            return Ok(());
+        };
+
+        let queue = unique_queue("rust_replay_key");
+        let app = Client::from_pool_with_options(
+            pool,
+            ClientOptions {
+                queue_name: queue.clone(),
+                ..ClientOptions::default()
+            },
+        )?;
+        app.create_queue(None, Default::default()).await?;
+
+        let keys = Arc::new(Mutex::new(Vec::<String>::new()));
+        app.register_task("replay_key", {
+            let keys = keys.clone();
+            move |_params: Value, ctx| {
+                let keys = keys.clone();
+                async move {
+                    ctx.step("index", || async { Ok(1) }).await?;
+                    let handle = ctx.begin_step::<Value>("ctx.run_agents").await?;
+                    keys.lock().unwrap().push(handle.checkpoint_name);
+                    ctx.step("index", || async { Ok(2) }).await?;
+                    ctx.sleep_for("wait", Duration::from_millis(10)).await?;
+                    let handle = ctx.begin_step::<Value>("ctx.run_agents").await?;
+                    keys.lock().unwrap().push(handle.checkpoint_name);
+                    Ok(json!({}))
+                }
+            }
+        })?;
+
+        let spawned = app
+            .spawn("replay_key", json!({}), Default::default())
+            .await?;
+        for _ in 0..2 {
+            app.work_batch(WorkBatchOptions {
+                worker_id: "rust-test-worker".to_string(),
+                ..WorkBatchOptions::default()
+            })
+            .await?;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let snapshot = app
+            .await_task_result(&spawned.task_id, None, Some(Duration::from_secs(5)))
+            .await?;
+        assert!(matches!(snapshot, TaskResultSnapshot::Completed { .. }));
+        assert_eq!(
+            *keys.lock().unwrap(),
+            vec![
+                "ctx.run_agents".to_string(),
+                "ctx.run_agents".to_string(),
+                "ctx.run_agents#2".to_string(),
+            ]
+        );
+
+        Ok(())
+    }
+
     #[tokio::test]
     async fn integration_events_retries_policy_and_idempotency_when_database_url_is_set(
     ) -> Result<()> {
