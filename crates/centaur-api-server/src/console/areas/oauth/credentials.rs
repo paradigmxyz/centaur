@@ -18,8 +18,9 @@ use centaur_console_db::{
         BrokerCredential, BrokerCredentialWrite, DEFAULT_EARLY_REFRESH_FRACTION,
         DEFAULT_EARLY_REFRESH_SLACK_SECONDS, DEFAULT_MAX_REFRESH_INTERVAL_SECONDS, OauthEncryption,
         PREQIN_TOKEN_ENDPOINT, URL_SAFE_MESSAGE, credential_referenced_by_secret_source,
-        delete_broker_credential, insert_broker_credential, oauth_app_for_credential,
-        update_broker_credential, url_safe, wrapping_secret_for_credential,
+        delete_broker_credential, gcp_workload_identity_token_endpoint, insert_broker_credential,
+        oauth_app_for_credential, update_broker_credential, url_safe,
+        wrapping_secret_for_credential,
     },
     model::{
         self, BrokerCredential as BrokerCredentialModel, ConsoleModel, OauthApp as OauthAppModel,
@@ -45,12 +46,13 @@ use crate::{
     },
 };
 
-const GRANTS: [&str; 5] = [
+const GRANTS: [&str; 6] = [
     "refresh_token",
     "client_credentials",
     "password",
     "preqin",
     "github_app",
+    "gcp_workload_identity",
 ];
 const MAX_PRIVATE_KEY_BYTES: usize = 16 * 1024;
 const GITHUB_APP_ENDPOINT_MESSAGE: &str =
@@ -457,11 +459,17 @@ impl Write {
         let prev_grant = self.grant.clone();
         let prev_client_id = self.client_id.clone();
         let prev_token_endpoint = self.token_endpoint.clone();
+
         apply_optional_string(&mut self.name, &data.name);
         apply_optional_string(&mut self.description, &data.description);
         apply_optional_string(&mut self.client_id, &data.client_id);
         apply_string(&mut self.grant, &data.grant);
         apply_string(&mut self.token_endpoint, &data.token_endpoint);
+        if self.grant == "gcp_workload_identity" {
+            // Always pin the endpoint to Google IAM Credentials so a Console
+            // caller cannot redirect the broker's base Workload Identity token.
+            self.token_endpoint = gcp_workload_identity_token_endpoint(self.client_id.as_deref());
+        }
         if self.grant != prev_grant
             || self.client_id != prev_client_id
             || self.token_endpoint != prev_token_endpoint
@@ -601,8 +609,27 @@ impl Write {
         {
             validation.add("foreign_id", "cannot be changed once set");
         }
-        if self.grant != "preqin" && self.client_id.as_deref().is_none_or(blank) {
+        if !matches!(self.grant.as_str(), "preqin" | "gcp_workload_identity")
+            && self.client_id.as_deref().is_none_or(blank)
+        {
             validation.add("client_id", "can't be blank");
+        }
+        if self.grant == "gcp_workload_identity"
+            && let Some(sa) = self
+                .client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            && (sa
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '\\' | '%'))
+                || sa == "."
+                || sa == "..")
+        {
+            validation.add(
+                "client_id",
+                "must be a GCP service account email without whitespace or URL delimiters",
+            );
         }
         if self.grant == "client_credentials" && self.effective_client_secret().is_none_or(blank) {
             validation.add("client_secret", "can't be blank");
@@ -1150,6 +1177,63 @@ mod tests {
         assert_eq!(
             keys(write.validation_errors(&HeadersValue::Stored(None))),
             ["private_key"]
+        );
+    }
+
+    #[test]
+    fn gcp_workload_identity_pins_endpoint_and_validates_target() {
+        let mut write = Write::defaults(None);
+        write.apply(&BrokerCredentialInput {
+            grant: Patch::Value("gcp_workload_identity".to_owned()),
+            client_id: Patch::Value("deploy@my-project.iam.gserviceaccount.com".to_owned()),
+            // Any caller-supplied endpoint is overridden with the pinned IAM Credentials URL.
+            token_endpoint: Patch::Value("https://attacker.example/steal".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(
+            write.token_endpoint,
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/deploy@my-project.iam.gserviceaccount.com:generateAccessToken"
+        );
+        assert!(
+            write
+                .validation_errors(&HeadersValue::Stored(None))
+                .is_empty()
+        );
+
+        // Switching target service account updates the pinned endpoint and
+        // resets refresh state (which clears any previously minted access token).
+        write.reset_refresh_state = false;
+        write.apply(&BrokerCredentialInput {
+            client_id: Patch::Value("reader@my-project.iam.gserviceaccount.com".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(
+            write.token_endpoint,
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/reader@my-project.iam.gserviceaccount.com:generateAccessToken"
+        );
+        assert!(write.reset_refresh_state);
+
+        // Base Workload Identity without impersonation is also valid.
+        let mut write = Write::defaults(None);
+        write.apply(&BrokerCredentialInput {
+            grant: Patch::Value("gcp_workload_identity".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(
+            write.token_endpoint,
+            "https://iamcredentials.googleapis.com"
+        );
+        assert!(
+            write
+                .validation_errors(&HeadersValue::Stored(None))
+                .is_empty()
+        );
+
+        // Rejects invalid service account characters that would corrupt the URL path.
+        write.client_id = Some("bad/account@proj.iam.gserviceaccount.com".to_owned());
+        assert_eq!(
+            keys(write.validation_errors(&HeadersValue::Stored(None))),
+            ["client_id"]
         );
     }
 

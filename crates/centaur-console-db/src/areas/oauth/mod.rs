@@ -46,6 +46,20 @@ pub const DEFAULT_EARLY_REFRESH_FRACTION: f64 = 0.2;
 pub const DEFAULT_MAX_REFRESH_INTERVAL_SECONDS: i32 = 86_400;
 /// The Preqin token endpoint.
 pub const PREQIN_TOKEN_ENDPOINT: &str = "https://api.preqin.com/connect/token";
+/// Default token endpoint for GCP Workload Identity credentials without a
+/// target service account to impersonate.
+pub const GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT: &str = "https://iamcredentials.googleapis.com";
+/// Default IAM Credentials endpoint for a GCP Workload Identity credential.
+/// When `service_account` is present, targets `:generateAccessToken` for that
+/// service account; otherwise returns [`GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT`].
+pub fn gcp_workload_identity_token_endpoint(service_account: Option<&str>) -> String {
+    match service_account.map(str::trim).filter(|sa| !sa.is_empty()) {
+        Some(sa) => format!(
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{sa}:generateAccessToken"
+        ),
+        None => GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT.to_owned(),
+    }
+}
 /// The dead reason recorded on disconnect.
 pub const DISCONNECTED_DEAD_REASON: &str = "disconnected";
 /// The URL-safe identifier format shared by OAuth apps and broker credentials.

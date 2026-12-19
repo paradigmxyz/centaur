@@ -578,6 +578,16 @@ tokenBroker:
     scrapeAnnotations: true
     path: /metrics
     annotations: {}
+  # Kubernetes ServiceAccount for GCP Workload Identity (GKE Workload Identity
+  # or Workload Identity Federation). Only token-broker holds this identity;
+  # sandboxes and iron-proxy never access the metadata server or base identity.
+  serviceAccountName: ""
+  workloadIdentity:
+    # Workload Identity Federation audience (e.g. //iam.googleapis.com/projects/...).
+    # When set, mounts a projected ServiceAccount token volume and exchanges it
+    # via sts.googleapis.com. When empty and serviceAccountName is set, uses the
+    # GKE metadata server (169.254.169.254:80).
+    audience: ""
   resources: {}
 
 # Rust nanocode harness service (`centaur-brain`). Runs `nanocode` turns outside

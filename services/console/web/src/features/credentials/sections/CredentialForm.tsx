@@ -17,7 +17,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 
-import { GRANTS, PREQIN_TOKEN_ENDPOINT, type BrokerCredential, type CredentialPayload, type Grant } from "../api";
+import {
+  GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT,
+  GRANTS,
+  PREQIN_TOKEN_ENDPOINT,
+  type BrokerCredential,
+  type CredentialPayload,
+  type Grant,
+} from "../api";
 import { grantLabel } from "./provider";
 
 const UNCHANGED = "•••••••• (unchanged)";
@@ -246,46 +253,73 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
               <TextField
                 control={form.control}
                 name="token_endpoint"
-                label="Token endpoint *"
+                label={grant === "gcp_workload_identity" ? "Token endpoint" : "Token endpoint *"}
                 placeholder={
                   grant === "preqin"
                     ? PREQIN_TOKEN_ENDPOINT
                     : grant === "github_app"
                       ? "https://api.github.com/app/installations/<installation_id>/access_tokens"
-                      : "https://oauth2.googleapis.com/token"
+                      : grant === "gcp_workload_identity"
+                        ? GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT
+                        : "https://oauth2.googleapis.com/token"
                 }
                 hint={
                   grant === "github_app"
                     ? "GitHub installation access token URL (e.g. https://api.github.com/app/installations/12345678/access_tokens)."
-                    : "The token endpoint control refreshes against. Preqin uses its fixed Operational API endpoint."
+                    : grant === "gcp_workload_identity"
+                      ? "Pinned to Google IAM Credentials and derived from the target service account."
+                      : "The token endpoint control refreshes against. Preqin uses its fixed Operational API endpoint."
                 }
               />
               <TextField
                 control={form.control}
                 name="client_id"
-                label={grant === "preqin" ? "Client ID" : grant === "github_app" ? "App ID *" : "Client ID *"}
+                label={
+                  grant === "gcp_workload_identity"
+                    ? "Target service account"
+                    : grant === "preqin"
+                      ? "Client ID"
+                      : grant === "github_app"
+                        ? "App ID *"
+                        : "Client ID *"
+                }
+                placeholder={
+                  grant === "gcp_workload_identity" ? "my-sa@my-project.iam.gserviceaccount.com" : undefined
+                }
                 hint={
                   grant === "github_app"
                     ? "GitHub App ID (or Client ID) used as the JWT issuer (iss)."
-                    : "Not secret. Not used for Preqin."
+                    : grant === "gcp_workload_identity"
+                      ? "Optional. GCP service account email to impersonate via IAM Credentials. Leave blank to use the broker's own Workload Identity."
+                      : "Not secret. Not used for Preqin."
                 }
               />
               {grant !== "github_app" && (
                 <>
-                  <SecretField
-                    control={form.control}
-                    name="client_secret"
-                    label="Client secret"
-                    hasStoredValue={Boolean(credential?.has_client_secret)}
-                    hint={`Stored encrypted. Not used for Preqin.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
-                  />
+                  {grant !== "gcp_workload_identity" && (
+                    <SecretField
+                      control={form.control}
+                      name="client_secret"
+                      label="Client secret"
+                      hasStoredValue={Boolean(credential?.has_client_secret)}
+                      hint={`Stored encrypted. Not used for Preqin.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
+                    />
+                  )}
                   <TextareaField
                     control={form.control}
                     name="scopes"
                     label="Scopes"
                     rows={3}
-                    placeholder="https://www.googleapis.com/auth/gmail.readonly"
-                    hint="One scope per line. Not used for Preqin."
+                    placeholder={
+                      grant === "gcp_workload_identity"
+                        ? "https://www.googleapis.com/auth/cloud-platform"
+                        : "https://www.googleapis.com/auth/gmail.readonly"
+                    }
+                    hint={
+                      grant === "gcp_workload_identity"
+                        ? "One scope per line. Defaults to cloud-platform when blank."
+                        : "One scope per line. Not used for Preqin."
+                    }
                   />
                 </>
               )}
@@ -397,6 +431,13 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                   hint="GitHub App RSA private key in PEM format, stored encrypted. Leave blank to keep the current key; entering a new one reschedules the credential and clears any dead state."
                 />
               </div>
+            )}
+            {grant === "gcp_workload_identity" && (
+              <p className="text-xs text-muted-foreground">
+                Mints short-lived GCP OAuth2 access tokens from the token broker&apos;s Workload Identity, optionally
+                impersonating the target service account above via IAM Credentials. No static keyfile or secret is
+                required.
+              </p>
             )}
           </FormSection>
 

@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use reqwest::{
-    header::{ACCEPT, HeaderMap},
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap},
     multipart, redirect,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+use url::Url;
 
 use crate::telemetry;
 
@@ -19,6 +20,40 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 /// most two requests, fits in the shutdown grace period (see the chart's
 /// `tokenBroker.terminationGracePeriodSeconds`).
 pub(crate) const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const DEFAULT_GCP_METADATA_TOKEN_URL: &str =
+    "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token";
+pub(crate) const DEFAULT_GCP_STS_URL: &str = "https://sts.googleapis.com/v1/token";
+pub(crate) const DEFAULT_GCP_IAM_CREDENTIALS_URL: &str = "https://iamcredentials.googleapis.com";
+pub(crate) const DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH: &str =
+    "/var/run/secrets/gcp-workload-identity/token";
+const GCP_CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+
+#[derive(Clone, Debug)]
+pub(crate) struct GcpWorkloadIdentityConfig {
+    /// Workload Identity Federation audience (`//iam.googleapis.com/...`).
+    /// When set, the broker reads a projected Kubernetes ServiceAccount JWT
+    /// from `token_path` and exchanges it at `sts_url` instead of calling the
+    /// GKE metadata server.
+    pub audience: Option<String>,
+    pub token_path: String,
+    pub sts_url: String,
+    pub metadata_token_url: String,
+    /// Pinned base URL for Google IAM Credentials impersonation requests.
+    /// Never taken from a credential row's `token_endpoint`.
+    pub iam_credentials_base_url: String,
+}
+
+impl Default for GcpWorkloadIdentityConfig {
+    fn default() -> Self {
+        Self {
+            audience: None,
+            token_path: DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH.to_owned(),
+            sts_url: DEFAULT_GCP_STS_URL.to_owned(),
+            metadata_token_url: DEFAULT_GCP_METADATA_TOKEN_URL.to_owned(),
+            iam_credentials_base_url: DEFAULT_GCP_IAM_CREDENTIALS_URL.to_owned(),
+        }
+    }
+}
 
 pub(crate) enum RequestBody {
     Form(Vec<(&'static str, String)>),
@@ -121,21 +156,47 @@ impl RefreshError {
 #[derive(Clone)]
 pub(crate) struct TokenClient {
     http: reqwest::Client,
+    gcp_workload_identity: GcpWorkloadIdentityConfig,
 }
 
 impl TokenClient {
+    #[cfg(test)]
     pub fn new() -> Result<Self, reqwest::Error> {
+        Self::with_gcp_workload_identity(GcpWorkloadIdentityConfig::default())
+    }
+
+    pub fn with_gcp_workload_identity(
+        gcp_workload_identity: GcpWorkloadIdentityConfig,
+    ) -> Result<Self, reqwest::Error> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .redirect(redirect::Policy::none())
                 .user_agent("centaur-token-broker")
                 .build()?,
+            gcp_workload_identity,
         })
     }
 
     pub async fn post(&self, request: TokenRequest<'_>) -> Result<TokenResponse, RefreshError> {
         let provider = request.provider;
         let result = self.send(request).await;
+        telemetry::record_token_request(provider, request_result(&result));
+        result
+    }
+
+    /// Mints a GCP OAuth2 access token from the broker's Workload Identity,
+    /// optionally impersonating `target_service_account` via the pinned IAM
+    /// Credentials endpoint.
+    pub async fn gcp_workload_identity_token(
+        &self,
+        provider: &str,
+        target_service_account: Option<&str>,
+        scopes: &[String],
+        timeout: Duration,
+    ) -> Result<TokenResponse, RefreshError> {
+        let result = self
+            .send_gcp_workload_identity(target_service_account, scopes, timeout)
+            .await;
         telemetry::record_token_request(provider, request_result(&result));
         result
     }
@@ -159,22 +220,14 @@ impl TokenClient {
             RequestBody::Empty => builder,
         };
         // Credential headers go last so they override the defaults.
-        let mut response = builder
+        let response = builder
             .headers(request.headers)
             .send()
             .await
             .map_err(|error| RefreshError::network(&error, None))?;
         let status = response.status().as_u16();
         let rate_limited = is_rate_limited(status, response.headers());
-        let mut body = Vec::new();
-        while body.len() < MAX_BODY_BYTES {
-            match response.chunk().await {
-                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                Ok(None) => break,
-                Err(error) => return Err(RefreshError::network(&error, Some(status))),
-            }
-        }
-        body.truncate(MAX_BODY_BYTES);
+        let (_, body) = read_body(response).await?;
         interpret(
             status,
             &body,
@@ -183,6 +236,174 @@ impl TokenClient {
             rate_limited,
         )
     }
+
+    async fn send_gcp_workload_identity(
+        &self,
+        target_service_account: Option<&str>,
+        scopes: &[String],
+        timeout: Duration,
+    ) -> Result<TokenResponse, RefreshError> {
+        // Validate the target and build the pinned impersonation URL before
+        // minting a base token so invalid targets never trigger metadata/STS
+        // calls and the base token can never be sent to an arbitrary host.
+        let impersonate_url = match target_service_account {
+            Some(sa) => Some(pinned_impersonate_url(
+                &self.gcp_workload_identity.iam_credentials_base_url,
+                sa,
+            )?),
+            None => None,
+        };
+        let base_scopes: Vec<String> = if impersonate_url.is_some() {
+            vec![GCP_CLOUD_PLATFORM_SCOPE.to_owned()]
+        } else {
+            scopes.to_vec()
+        };
+        let base = if let Some(audience) = self
+            .gcp_workload_identity
+            .audience
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            self.gcp_sts_token(audience, &base_scopes, timeout).await?
+        } else {
+            self.gcp_metadata_token(&base_scopes, timeout).await?
+        };
+        let Some(endpoint) = impersonate_url else {
+            return Ok(base);
+        };
+        self.gcp_impersonate_access_token(endpoint, &base.access_token, scopes, timeout)
+            .await
+    }
+
+    async fn gcp_metadata_token(
+        &self,
+        scopes: &[String],
+        timeout: Duration,
+    ) -> Result<TokenResponse, RefreshError> {
+        let mut url = Url::parse(&self.gcp_workload_identity.metadata_token_url)
+            .map_err(|_| RefreshError::config("invalid_gcp_metadata_url"))?;
+        if !scopes.is_empty() {
+            url.query_pairs_mut()
+                .append_pair("scopes", &scopes.join(","));
+        }
+        let response = self
+            .http
+            .get(url)
+            .timeout(timeout)
+            .header(ACCEPT, "application/json")
+            .header("Metadata-Flavor", "Google")
+            .send()
+            .await
+            .map_err(|error| RefreshError::network(&error, None))?;
+        let (status, body) = read_body(response).await?;
+        interpret_gcp_token(status, &body)
+    }
+
+    async fn gcp_sts_token(
+        &self,
+        audience: &str,
+        scopes: &[String],
+        timeout: Duration,
+    ) -> Result<TokenResponse, RefreshError> {
+        let subject_token = tokio::fs::read_to_string(&self.gcp_workload_identity.token_path)
+            .await
+            .ok()
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| RefreshError::config("gcp_workload_identity_token_missing"))?;
+        let payload = serde_json::to_vec(&json!({
+            "grantType": "urn:ietf:params:oauth:grant-type:token-exchange",
+            "audience": audience,
+            "scope": scopes.join(" "),
+            "requestedTokenType": "urn:ietf:params:oauth:token-type:access_token",
+            "subjectTokenType": "urn:ietf:params:oauth:token-type:jwt",
+            "subjectToken": subject_token,
+        }))
+        .map_err(|_| RefreshError::config("invalid_gcp_sts_payload"))?;
+        let response = self
+            .http
+            .post(&self.gcp_workload_identity.sts_url)
+            .timeout(timeout)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .body(payload)
+            .send()
+            .await
+            .map_err(|error| RefreshError::network(&error, None))?;
+        let (status, body) = read_body(response).await?;
+        interpret_gcp_token(status, &body)
+    }
+
+    async fn gcp_impersonate_access_token(
+        &self,
+        endpoint: Url,
+        base_token: &str,
+        scopes: &[String],
+        timeout: Duration,
+    ) -> Result<TokenResponse, RefreshError> {
+        let payload = serde_json::to_vec(&json!({ "scope": scopes }))
+            .map_err(|_| RefreshError::config("invalid_gcp_impersonation_payload"))?;
+        let response = self
+            .http
+            .post(endpoint)
+            .timeout(timeout)
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(AUTHORIZATION, format!("Bearer {base_token}"))
+            .body(payload)
+            .send()
+            .await
+            .map_err(|error| RefreshError::network(&error, None))?;
+        let (status, body) = read_body(response).await?;
+        interpret_gcp_impersonation(status, &body, Utc::now())
+    }
+}
+
+/// Builds the pinned IAM Credentials `:generateAccessToken` URL from the
+/// broker's configured base URL and a validated service account identifier.
+fn pinned_impersonate_url(base_url: &str, service_account: &str) -> Result<Url, RefreshError> {
+    let sa = service_account.trim();
+    if sa.is_empty()
+        || sa
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '\\' | '%'))
+        || sa == "."
+        || sa == ".."
+    {
+        return Err(RefreshError::config("invalid_gcp_service_account"));
+    }
+    let mut url = Url::parse(base_url)
+        .map_err(|_| RefreshError::config("invalid_gcp_iam_credentials_url"))?;
+    let expected_host = url.host_str().map(str::to_owned);
+    let expected_port = url.port_or_known_default();
+    let expected_scheme = url.scheme().to_owned();
+    url.set_path(&format!(
+        "/v1/projects/-/serviceAccounts/{sa}:generateAccessToken"
+    ));
+    url.set_query(None);
+    url.set_fragment(None);
+    if url.scheme() != expected_scheme
+        || url.host_str() != expected_host.as_deref()
+        || url.port_or_known_default() != expected_port
+    {
+        return Err(RefreshError::config("invalid_gcp_service_account"));
+    }
+    Ok(url)
+}
+
+async fn read_body(mut response: reqwest::Response) -> Result<(u16, Vec<u8>), RefreshError> {
+    let status = response.status().as_u16();
+    let mut body = Vec::new();
+    while body.len() < MAX_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+            Ok(None) => break,
+            Err(error) => return Err(RefreshError::network(&error, Some(status))),
+        }
+    }
+    body.truncate(MAX_BODY_BYTES);
+    Ok((status, body))
 }
 
 /// GitHub signals primary and secondary rate limits with 403 plus
@@ -312,12 +533,86 @@ fn present_string(value: Option<&Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Parses a GCE metadata server or GCP STS OAuth2 token response.
+/// Errors stay retryable so IAM propagation or transient metadata/STS issues
+/// recover automatically with backoff.
+fn interpret_gcp_token(status: u16, body: &[u8]) -> Result<TokenResponse, RefreshError> {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    if !(200..300).contains(&status) {
+        let code = parsed
+            .as_ref()
+            .and_then(|body| body.get("error"))
+            .and_then(|error| {
+                error
+                    .as_str()
+                    .or_else(|| error.get("status").and_then(Value::as_str))
+            })
+            .filter(|code| !code.trim().is_empty())
+            .map(str::to_owned);
+        return Err(RefreshError {
+            code,
+            ..RefreshError::retryable("http", Some(status))
+        });
+    }
+    interpret(status, body, false, ResponseFormat::OAuth, false)
+}
+
+/// Parses a Google IAM Credentials `:generateAccessToken` response:
+/// `{"accessToken": "...", "expireTime": "2026-04-01T12:00:00Z"}`.
+/// Errors stay retryable so IAM binding propagation heals automatically.
+fn interpret_gcp_impersonation(
+    status: u16,
+    body: &[u8],
+    now: DateTime<Utc>,
+) -> Result<TokenResponse, RefreshError> {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    if !(200..300).contains(&status) {
+        let code = parsed
+            .as_ref()
+            .and_then(|body| body.get("error"))
+            .and_then(|error| {
+                error
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .or_else(|| error.as_str())
+            })
+            .filter(|code| !code.trim().is_empty())
+            .map(str::to_owned);
+        return Err(RefreshError {
+            code,
+            ..RefreshError::retryable("http", Some(status))
+        });
+    }
+    let malformed = || RefreshError::retryable("parse", Some(status));
+    let object = parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .ok_or_else(malformed)?;
+    let access_token = present_string(object.get("accessToken")).ok_or_else(malformed)?;
+    let expires_in = match object.get("expireTime") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(expire_time)) => {
+            let parsed_time = DateTime::parse_from_rfc3339(expire_time).map_err(|_| malformed())?;
+            Some((parsed_time.with_timezone(&Utc) - now).num_seconds().max(0))
+        }
+        Some(_) => return Err(malformed()),
+    };
+    Ok(TokenResponse {
+        access_token,
+        refresh_token: None,
+        expires_in,
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeDelta, Utc};
+    use chrono::{TimeDelta, TimeZone, Utc};
     use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-    use super::{RefreshError, ResponseFormat, TokenResponse, interpret, is_rate_limited};
+    use super::{
+        RefreshError, ResponseFormat, TokenResponse, interpret, interpret_gcp_impersonation,
+        interpret_gcp_token, is_rate_limited,
+    };
 
     fn retryable(stage: &'static str, status: u16) -> RefreshError {
         RefreshError {
@@ -517,5 +812,41 @@ mod tests {
                 Err(retryable("parse", 200))
             );
         }
+    }
+
+    #[test]
+    fn parses_gcp_impersonation_responses() {
+        let now = Utc.with_ymd_and_hms(2026, 4, 1, 11, 0, 0).unwrap();
+        assert_eq!(
+            interpret_gcp_impersonation(
+                200,
+                br#"{"accessToken":"ya29.impersonated","expireTime":"2026-04-01T12:00:00Z"}"#,
+                now,
+            ),
+            Ok(TokenResponse {
+                access_token: "ya29.impersonated".into(),
+                refresh_token: None,
+                expires_in: Some(3600),
+            })
+        );
+        // IAM permission errors stay retryable so IAM propagation heals automatically.
+        assert_eq!(
+            interpret_gcp_impersonation(
+                403,
+                br#"{"error":{"code":403,"message":"denied","status":"PERMISSION_DENIED"}}"#,
+                now,
+            ),
+            Err(RefreshError {
+                code: Some("PERMISSION_DENIED".into()),
+                ..retryable("http", 403)
+            })
+        );
+        assert_eq!(
+            interpret_gcp_token(403, br#"{"error":"access_denied"}"#),
+            Err(RefreshError {
+                code: Some("access_denied".into()),
+                ..retryable("http", 403)
+            })
+        );
     }
 }

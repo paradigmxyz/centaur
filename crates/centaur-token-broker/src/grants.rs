@@ -231,6 +231,22 @@ pub(crate) async fn refresh(
                 .await?;
             refreshed(token)
         }
+        "gcp_workload_identity" => {
+            let scopes = if credential.scopes.is_empty() {
+                vec!["https://www.googleapis.com/auth/cloud-platform".to_owned()]
+            } else {
+                credential.scopes.clone()
+            };
+            let token = client
+                .gcp_workload_identity_token(
+                    &credential.provider_label(),
+                    present(&credential.client_id),
+                    &scopes,
+                    credential.timeout,
+                )
+                .await?;
+            refreshed(token)
+        }
         _ => {
             if present(&credential.refresh_token).is_none() {
                 return Ok(Outcome::Dead("missing_initial_refresh_token"));
@@ -640,5 +656,182 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded.claims.iss, "99999");
+    }
+
+    #[tokio::test]
+    async fn gcp_workload_identity_impersonates_via_metadata_server() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode},
+            routing::{get, post},
+        };
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        use crate::client::{GcpWorkloadIdentityConfig, TokenClient};
+
+        let captured = Arc::new(Mutex::new(
+            Vec::<(String, Option<String>, Option<String>)>::new(),
+        ));
+        let captured_meta = captured.clone();
+        let captured_iam = captured.clone();
+
+        let app = Router::new()
+            .route(
+                "/metadata/token",
+                get(move |headers: HeaderMap| {
+                    let captured = captured_meta.clone();
+                    async move {
+                        let flavor = headers
+                            .get("metadata-flavor")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("metadata".into(), flavor, None));
+                        (
+                            StatusCode::OK,
+                            json!({"access_token": "base-tok", "expires_in": 3600}).to_string(),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/projects/-/serviceAccounts/{account}",
+                post(move |headers: HeaderMap, body: String| {
+                    let captured = captured_iam.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(("impersonate".into(), auth, Some(body)));
+                        (
+                            StatusCode::OK,
+                            json!({
+                                "accessToken": "impersonated-tok",
+                                "expireTime": "2099-01-01T00:00:00Z"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = TokenClient::with_gcp_workload_identity(GcpWorkloadIdentityConfig {
+            audience: None,
+            metadata_token_url: format!("http://{addr}/metadata/token"),
+            iam_credentials_base_url: format!("http://{addr}"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut cred = credential(None);
+        cred.grant = "gcp_workload_identity".into();
+        // Even if a stored row somehow held a non-IAM URL, the broker ignores
+        // it and always sends the base token to its pinned IAM Credentials host.
+        cred.token_endpoint = "https://attacker.example/steal".into();
+        cred.client_id = Some("target@proj.iam.gserviceaccount.com".into());
+        cred.scopes = vec!["https://www.googleapis.com/auth/devstorage.read_only".into()];
+
+        let outcome = super::refresh(&cred, &client).await.unwrap();
+        let super::Outcome::Refreshed { token, .. } = outcome else {
+            panic!("expected refreshed token");
+        };
+        assert_eq!(token.access_token, "impersonated-tok");
+        assert!(token.expires_in.unwrap() > 0);
+
+        {
+            let log = captured.lock().unwrap();
+            assert_eq!(log.len(), 2);
+            assert_eq!(log[0].0, "metadata");
+            assert_eq!(log[0].1.as_deref(), Some("Google"));
+            assert_eq!(log[1].0, "impersonate");
+            assert_eq!(log[1].1.as_deref(), Some("Bearer base-tok"));
+            let iam_body: Value = serde_json::from_str(log[1].2.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                iam_body,
+                json!({"scope": ["https://www.googleapis.com/auth/devstorage.read_only"]})
+            );
+        }
+
+        // An invalid service account fails before calling the metadata server.
+        let mut invalid = cred;
+        invalid.client_id = Some("bad/sa@proj.iam.gserviceaccount.com".into());
+        let err = super::refresh(&invalid, &client).await.err().unwrap();
+        assert_eq!(err.reason(), "invalid_gcp_service_account");
+        assert_eq!(captured.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gcp_workload_identity_uses_sts_when_audience_configured() {
+        use axum::{Router, http::StatusCode, routing::post};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        use crate::client::{GcpWorkloadIdentityConfig, TokenClient};
+
+        let token_file =
+            std::env::temp_dir().join(format!("centaur-wi-test-{}.jwt", rand::random::<u64>()));
+        std::fs::write(&token_file, "k8s-projected-jwt\n").unwrap();
+
+        let sts_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sts_capture = sts_bodies.clone();
+        let app = Router::new().route(
+            "/sts",
+            post(move |body: String| {
+                let capture = sts_capture.clone();
+                async move {
+                    capture
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_str(&body).unwrap());
+                    (
+                        StatusCode::OK,
+                        json!({"access_token": "sts-tok", "expires_in": 1800}).to_string(),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let client = TokenClient::with_gcp_workload_identity(GcpWorkloadIdentityConfig {
+            audience: Some("//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/k8s".into()),
+            token_path: token_file.to_string_lossy().into_owned(),
+            sts_url: format!("http://{addr}/sts"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut cred = credential(None);
+        cred.grant = "gcp_workload_identity".into();
+        cred.token_endpoint = "https://iamcredentials.googleapis.com".into();
+        cred.client_id = None;
+        cred.scopes = vec![];
+
+        let outcome = super::refresh(&cred, &client).await.unwrap();
+        let _ = std::fs::remove_file(&token_file);
+        let super::Outcome::Refreshed { token, .. } = outcome else {
+            panic!("expected refreshed token");
+        };
+        assert_eq!(token.access_token, "sts-tok");
+        assert_eq!(token.expires_in, Some(1800));
+
+        let bodies = sts_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["subjectToken"], "k8s-projected-jwt");
+        assert_eq!(
+            bodies[0]["scope"],
+            "https://www.googleapis.com/auth/cloud-platform"
+        );
     }
 }
