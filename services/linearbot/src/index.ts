@@ -474,6 +474,11 @@ function handleCommentMention(
   ) {
     return null;
   }
+  // Slack-to-Linear sync creates a new Linear comment while preserving the
+  // original @mention. The webhook actor identifies the integration that
+  // copied it, while data.user identifies the original author. Do not treat
+  // an integration's mirrored comment as a second request to the bot.
+  if (event.actorType?.toLowerCase() === "integration") return null;
   // Loop guard: never answer the bot's own comments. (parseIssueCommentWebhook
   // already drops botActor-authored comments; this covers app-user authorship.)
   if (input.botUserId && event.authorId === input.botUserId) return null;

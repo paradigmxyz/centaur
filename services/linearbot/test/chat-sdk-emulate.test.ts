@@ -138,6 +138,20 @@ describe("linearbot comment-thread pipeline", () => {
     );
   });
 
+  it("does not start a second turn for an integration-synced mention", async () => {
+    const response = await postWebhook(
+      commentCreatedPayload({
+        actor: { id: "slack-sync", type: "Integration" },
+        id: "comment-synced-mention",
+        body: "@centaur please help",
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    await Bun.sleep(50);
+    expect(codexApi.executes).toHaveLength(0);
+  });
+
   it("seeds full context on the first turn, then only the compact header on later turns", async () => {
     const threadKey = `linear:${ISSUE_ID}:c:comment-twoturn`;
     await postWebhook(
@@ -790,6 +804,7 @@ function agentSessionCreatedPayload(input: {
 }
 
 function commentCreatedPayload(input: {
+  actor?: { id: string; type: string };
   body: string;
   id: string;
   parentId?: string;
@@ -800,6 +815,7 @@ function commentCreatedPayload(input: {
     type: "Comment",
     createdAt: new Date().toISOString(),
     organizationId: ORG_ID,
+    ...(input.actor ? { actor: input.actor } : {}),
     webhookTimestamp: Date.now(),
     webhookId: "wh-3",
     url: `https://linear.app/acme/comment/${input.id}`,
