@@ -1,0 +1,3 @@
+description = "Math: render LaTeX mathematical expressions and equations to PNG or SVG images"
+
+# No secrets: talks to the internal chart-renderer service (CHART_RENDERER_URL).

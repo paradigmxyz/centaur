@@ -1,5 +1,6 @@
-//! Stateless HTTP service rendering declarative Vega-Lite specifications to PNG or SVG.
+//! Stateless HTTP service rendering declarative Vega-Lite specifications and LaTeX math to PNG or SVG.
 
+mod latex;
 mod render;
 mod spec;
 
@@ -18,10 +19,14 @@ use serde_json::{Value, json};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::latex::{
+    DEFAULT_BACKGROUND, DEFAULT_COLOR, DEFAULT_FONT_SIZE_PT, DEFAULT_PADDING_PT, prepare_latex,
+};
 use crate::render::{RenderError, RendererPool};
 use crate::spec::OutputFormat;
 
 const MAX_REQUEST_BODY_BYTES: usize = 3 * 1024 * 1024;
+const MAX_LATEX_REQUEST_BODY_BYTES: usize = 32 * 1024;
 const DEFAULT_SCALE: f32 = 2.0;
 
 #[derive(Debug, Parser)]
@@ -51,8 +56,47 @@ struct RenderRequest {
     scale: f32,
 }
 
+#[derive(Debug, Deserialize)]
+struct RenderLatexRequest {
+    latex: String,
+    #[serde(default)]
+    format: OutputFormat,
+    #[serde(default = "default_scale")]
+    scale: f32,
+    #[serde(default = "default_display")]
+    display: bool,
+    #[serde(default = "default_font_size")]
+    font_size: f64,
+    #[serde(default = "default_color")]
+    color: String,
+    #[serde(default = "default_background")]
+    background: String,
+    #[serde(default = "default_padding")]
+    padding: f64,
+}
+
 fn default_scale() -> f32 {
     DEFAULT_SCALE
+}
+
+fn default_display() -> bool {
+    true
+}
+
+fn default_font_size() -> f64 {
+    DEFAULT_FONT_SIZE_PT
+}
+
+fn default_color() -> String {
+    DEFAULT_COLOR.to_owned()
+}
+
+fn default_background() -> String {
+    DEFAULT_BACKGROUND.to_owned()
+}
+
+fn default_padding() -> f64 {
+    DEFAULT_PADDING_PT
 }
 
 fn router(state: AppState) -> Router {
@@ -61,6 +105,10 @@ fn router(state: AppState) -> Router {
         .route(
             "/render",
             post(render_chart).layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES)),
+        )
+        .route(
+            "/render/latex",
+            post(render_latex).layer(DefaultBodyLimit::max(MAX_LATEX_REQUEST_BODY_BYTES)),
         )
         .with_state(state)
 }
@@ -74,16 +122,56 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
     let format = req.format;
     let scale = req.scale;
 
-    match state.pool.render(req.spec, format, scale).await {
+    render_response(
+        state.pool.render(req.spec, format, scale).await,
+        "chart",
+        format,
+        scale,
+        started,
+    )
+}
+
+async fn render_latex(
+    State(state): State<AppState>,
+    Json(req): Json<RenderLatexRequest>,
+) -> Response {
+    let started = Instant::now();
+    let format = req.format;
+    let scale = req.scale;
+
+    let result = match prepare_latex(
+        &req.latex,
+        req.display,
+        req.font_size,
+        &req.color,
+        &req.background,
+        req.padding,
+    ) {
+        Ok(prepared) => state.pool.render_latex(prepared, format, scale).await,
+        Err(err) => Err(err.into()),
+    };
+
+    render_response(result, "latex", format, scale, started)
+}
+
+fn render_response(
+    result: Result<Vec<u8>, RenderError>,
+    kind: &'static str,
+    format: OutputFormat,
+    scale: f32,
+    started: Instant,
+) -> Response {
+    match result {
         Ok(bytes) => {
             let duration_ms = started.elapsed().as_millis() as u64;
             info!(
+                kind,
                 format = format.as_str(),
                 scale,
                 bytes = bytes.len(),
                 duration_ms,
                 status = 200,
-                "chart rendered"
+                "rendered"
             );
             (
                 StatusCode::OK,
@@ -103,17 +191,18 @@ async fn render_chart(State(state): State<AppState>, Json(req): Json<RenderReque
                 }
                 RenderError::Timeout => (
                     StatusCode::GATEWAY_TIMEOUT,
-                    "chart render timed out".to_owned(),
+                    format!("{kind} render timed out"),
                 ),
                 RenderError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
             };
             warn!(
+                kind,
                 format = format.as_str(),
                 scale,
                 duration_ms,
                 status = status.as_u16(),
                 error = %message,
-                "chart render failed"
+                "render failed"
             );
             (status, Json(json!({ "error": message }))).into_response()
         }
@@ -195,10 +284,14 @@ mod tests {
         })
     }
 
-    async fn post_render(app: Router, payload: Value) -> (StatusCode, Option<String>, Vec<u8>) {
+    async fn post_json(
+        app: Router,
+        uri: &str,
+        payload: Value,
+    ) -> (StatusCode, Option<String>, Vec<u8>) {
         let req = Request::builder()
             .method("POST")
-            .uri("/render")
+            .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(serde_json::to_vec(&payload).unwrap()))
             .unwrap();
@@ -214,6 +307,17 @@ mod tests {
             .unwrap()
             .to_vec();
         (status, content_type, body)
+    }
+
+    async fn post_render(app: Router, payload: Value) -> (StatusCode, Option<String>, Vec<u8>) {
+        post_json(app, "/render", payload).await
+    }
+
+    async fn post_render_latex(
+        app: Router,
+        payload: Value,
+    ) -> (StatusCode, Option<String>, Vec<u8>) {
+        post_json(app, "/render/latex", payload).await
     }
 
     #[tokio::test]
@@ -285,6 +389,78 @@ mod tests {
             json!({ "spec": { "mark": { "type": "not-a-mark" } } }),
         )
         .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn renders_latex_to_png() {
+        let (status, content_type, body) = post_render_latex(
+            test_app(),
+            json!({
+                "latex": r"\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}",
+                "format": "png",
+                "scale": 2.0
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(content_type.as_deref(), Some("image/png"));
+        assert!(body.starts_with(b"\x89PNG"));
+        let width = u32::from_be_bytes(body[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(body[20..24].try_into().unwrap());
+        assert!(width > 50 && height > 30);
+    }
+
+    #[tokio::test]
+    async fn renders_latex_to_svg_with_options() {
+        let (status, content_type, body) = post_render_latex(
+            test_app(),
+            json!({
+                "latex": r"$$E = mc^2$$",
+                "format": "svg",
+                "color": "#0072B2",
+                "background": "transparent",
+                "padding": 10
+            }),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            content_type.as_deref(),
+            Some("image/svg+xml; charset=utf-8")
+        );
+        let svg = String::from_utf8(body).unwrap();
+        assert!(svg.contains("<svg "));
+        assert!(svg.contains("<path"));
+        assert!(svg.contains(r##"fill="#0072b2""##));
+        assert!(!svg.contains("<rect "));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_latex() {
+        let (status, _, body) =
+            post_render_latex(test_app(), json!({ "latex": r"\frac{1}" })).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("error"));
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_latex() {
+        let (status, _, body) = post_render_latex(test_app(), json!({ "latex": "   " })).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("must not be empty"));
+    }
+
+    #[tokio::test]
+    async fn rejects_non_ascii_color_without_panicking() {
+        let (status, _, _) =
+            post_render_latex(test_app(), json!({ "latex": "x", "color": "#éx" })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }
