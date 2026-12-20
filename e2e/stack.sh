@@ -157,14 +157,9 @@ up() {
   SLACKBOT_API_KEY="$(openssl rand -hex 32)" \
   OP_SERVICE_ACCOUNT_TOKEN=unused OP_VAULT=unused \
     contrib/scripts/bootstrap-k8s-secrets.sh --namespace "$NAMESPACE"
-  # iron-proxy's env secret source resolves the provider keys from here.
+  # iron-proxy's env secret source resolves the whitelisted provider keys from here.
   kubectl -n "$NAMESPACE" patch secret centaur-infra-env --type merge -p \
     "{\"stringData\":{\"OPENAI_API_KEY\":\"$OPENAI_TEST_KEY\",\"ANTHROPIC_API_KEY\":\"$ANTHROPIC_TEST_KEY\",\"E2E_CUSTOM_API_KEY\":\"$CUSTOM_TEST_KEY\",\"OPENAI_CODEX_ACCOUNT_ID\":\"$CHATGPT_ACCOUNT_ID\",\"CENTAUR_APIRS_ADMIN_API_KEY\":\"$API_ADMIN_KEY\",\"CENTAUR_SSH_SEED\":\"$SSH_SEED\"}}" > /dev/null
-  # iron-proxy pods mount the release CA at this path; trusting it lets them
-  # verify the model server, whose certificate the same CA signs below.
-  kubectl -n "$NAMESPACE" create secret generic centaur-e2e-iron-proxy-env \
-    --from-literal=SSL_CERT_FILE=/etc/iron-proxy-ca/ca-cert.pem \
-    --dry-run=client -o yaml | apply_stdin
 
   create_codemode_secret
   load_release_ca
@@ -264,8 +259,8 @@ create_codemode_secret() {
     --from-file=sync-token="$WORK/codemode-sync-token" > /dev/null
 }
 
-# The release's iron-proxy CA, which iron-proxy pods trust (see
-# centaur-e2e-iron-proxy-env); the fakes they reach present certificates it signs.
+# The release's iron-proxy CA, which iron-proxy pods trust (via SSL_CERT_FILE in
+# ironProxy.extraEnv); the fakes they reach present certificates it signs.
 load_release_ca() {
   kubectl -n "$NAMESPACE" get secret centaur-firewall-ca-key -o jsonpath='{.data.ca-cert\.pem}' \
     | base64 -d > "$WORK/ca.pem"

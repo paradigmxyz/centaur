@@ -211,21 +211,42 @@ spec:
             - name: IRON_PROXY_UPSTREAM_DENY_CIDRS
               value: {{ join "," . | quote }}
 {{- end }}
+{{- $ironProxyExtraEnv := .Values.ironProxy.extraEnv | default dict }}
 {{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
+{{- if not (hasKey $ironProxyExtraEnv "OP_CONNECT_HOST") }}
             - name: OP_CONNECT_HOST
               value: {{ include "centaur.onepasswordConnectUrl" . | quote }}
 {{- end }}
+{{- if not (hasKey $ironProxyExtraEnv "OP_CONNECT_TOKEN") }}
+            - name: OP_CONNECT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: OP_CONNECT_TOKEN
+{{- end }}
+{{- else if eq .Values.ironProxy.secretSource "onepassword" }}
+{{- if not (hasKey $ironProxyExtraEnv "OP_SERVICE_ACCOUNT_TOKEN") }}
+            - name: OP_SERVICE_ACCOUNT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.bootstrapSecretName | default (include "centaur.secretEnvName" .) | quote }}
+                  key: OP_SERVICE_ACCOUNT_TOKEN
+{{- end }}
+{{- end }}
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "IRON_TENANT_PUBLIC_KEYS" "key" "token-public-key") | indent 12 }}
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "IRON_TENANCY_CONTROL_PLANE_TOKEN" "key" "sync-token") | indent 12 }}
-          # The Secrets per-sandbox iron-proxy pods load, for 1password and
-          # 1password_connect sources. Tenancy drops `env` sources, so nothing
-          # else in them reaches a tenant.
+{{- range $name := keys $ironProxyExtraEnv | sortAlpha }}
+{{- $value := index $ironProxyExtraEnv $name }}
+            - name: {{ $name }}
+{{- if kindIs "map" $value }}
+{{ toYaml $value | nindent 14 }}
+{{- else }}
+              value: {{ $value | toString | quote }}
+{{- end }}
+{{- end }}
+{{- with .Values.ironProxy.envFrom }}
           envFrom:
-            - secretRef:
-                name: {{ include "centaur.secretEnvName" . }}
-{{- if and (has .Values.ironProxy.secretSource (list "env" "onepassword")) .Values.secrets.bootstrapSecretName }}
-            - secretRef:
-                name: {{ .Values.secrets.bootstrapSecretName | quote }}
+{{ toYaml . | nindent 12 }}
 {{- end }}
           ports:
             - name: proxy

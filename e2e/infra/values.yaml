@@ -3,13 +3,34 @@
 # that needs real credentials.
 
 # Model keys are fixed test keys in centaur-infra-env instead of 1Password.
+# Only the explicit test keys and CA trust path are mounted into iron-proxy
+# pods; centaur-infra-env is never mounted wholesale.
 ironProxy:
   secretSource: env
-
-# With the env source, iron-proxy pods (and only they) also load this Secret.
-# e2e/stack.sh puts SSL_CERT_FILE in it so they trust the model server's cert.
-secrets:
-  bootstrapSecretName: centaur-e2e-iron-proxy-env
+  extraEnv:
+    # iron-proxy pods mount the release CA at this path; trusting it lets them
+    # verify the fake model server, whose certificate the same CA signs.
+    SSL_CERT_FILE: /etc/iron-proxy-ca/ca-cert.pem
+    OPENAI_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: OPENAI_API_KEY
+    ANTHROPIC_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: ANTHROPIC_API_KEY
+    E2E_CUSTOM_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: E2E_CUSTOM_API_KEY
+    OPENAI_CODEX_ACCOUNT_ID:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: OPENAI_CODEX_ACCOUNT_ID
 
 # Sandboxes run the tools baked into the image; nothing is cloned from GitHub.
 toolServer:
@@ -90,7 +111,8 @@ hands:
 # The Code Mode executor and its tenancy iron-proxy give nanocode turns the
 # Code Mode tools. e2e/stack.sh creates centaur-e2e-codemode (turn-token
 # keypair and sync token). Like per-sandbox proxies, the tenancy iron-proxy
-# loads centaur-e2e-iron-proxy-env, so it trusts the fakes' certificates.
+# gets ironProxy.extraEnv (including SSL_CERT_FILE), so it trusts the fakes'
+# certificates.
 codemode:
   executor:
     existingSecretName: centaur-e2e-codemode

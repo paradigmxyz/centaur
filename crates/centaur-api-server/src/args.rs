@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     env, fs,
     net::SocketAddr,
     path::PathBuf,
@@ -46,6 +46,7 @@ use centaur_workflows::{
     WorkflowDiscoveryClient, WorkflowHostSandboxRuntime, WorkflowPrincipalRegistrar,
 };
 use clap::{Args as ClapArgs, Parser, ValueEnum};
+use k8s_openapi::api::core::v1::{EnvFromSource, EnvVar, EnvVarSource, SecretKeySelector};
 use sqlx::{
     PgPool,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -214,7 +215,7 @@ impl Args {
                     self.hands.resources_proxy_json.as_deref(),
                     "CENTAUR_HANDS_RESOURCES_PROXY",
                 )?,
-                iron_proxy_env_from_secret_names: proxy.env_from_secret_names.clone(),
+                iron_proxy_env_from: proxy.env_from.clone(),
                 iron_proxy_extra_env: proxy.extra_env.clone(),
                 iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
                 ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
@@ -2552,6 +2553,20 @@ struct IronProxyArgs {
         env = "KUBERNETES_IRON_PROXY_RESOURCES"
     )]
     resources_json: Option<String>,
+    /// Extra environment variables for iron-proxy containers (per-sandbox and
+    /// hand sidecars) as a JSON array of Kubernetes `EnvVar` objects.
+    #[arg(
+        long = "kubernetes-iron-proxy-extra-env",
+        env = "KUBERNETES_IRON_PROXY_EXTRA_ENV"
+    )]
+    iron_proxy_extra_env_json: Option<String>,
+    /// Extra `envFrom` sources for iron-proxy containers (per-sandbox and hand
+    /// sidecars) as a JSON array of Kubernetes `EnvFromSource` objects.
+    #[arg(
+        long = "kubernetes-iron-proxy-env-from",
+        env = "KUBERNETES_IRON_PROXY_ENV_FROM"
+    )]
+    iron_proxy_env_from_json: Option<String>,
     #[command(flatten)]
     ca: IronProxyCaArgs,
     #[command(flatten)]
@@ -2656,8 +2671,16 @@ impl IronProxyArgs {
         config.ssh = self.ssh_config()?;
 
         self.source.apply_to_config(&mut config);
+        self.append_source_secret_env(&mut config);
+        config.extra_env.extend(iron_proxy_extra_env(
+            self.iron_proxy_extra_env_json.as_deref(),
+            "KUBERNETES_IRON_PROXY_EXTRA_ENV",
+        )?);
+        config.env_from = iron_proxy_env_from(
+            self.iron_proxy_env_from_json.as_deref(),
+            "KUBERNETES_IRON_PROXY_ENV_FROM",
+        )?;
         config.fragments = harness_fragments;
-        config.env_from_secret_names = self.env_from_secret_names();
         if let Some(labels) = self
             .api_pod_label_selector
             .as_ref()
@@ -2730,18 +2753,77 @@ impl IronProxyArgs {
         Ok(env)
     }
 
-    fn env_from_secret_names(&self) -> Vec<String> {
-        let mut names = BTreeSet::new();
-        if let Some(secret_name) = non_empty(self.secret_env_name.as_deref()) {
-            names.insert(secret_name.to_owned());
+    /// Auto-inject only the single 1Password auth token required by the active
+    /// `secretSource` via `secretKeyRef`, instead of mounting the entire infra
+    /// Secret via `envFrom`. Operator `extra_env` is appended after this so
+    /// explicit overrides win.
+    fn append_source_secret_env(&self, config: &mut IronProxyConfig) {
+        let (var_name, secret_name) = match self.source.source {
+            SourceKind::OnePasswordConnect => (
+                "OP_CONNECT_TOKEN",
+                non_empty(self.secret_env_name.as_deref()),
+            ),
+            SourceKind::OnePassword => (
+                "OP_SERVICE_ACCOUNT_TOKEN",
+                non_empty(self.bootstrap_secret_name.as_deref())
+                    .or_else(|| non_empty(self.secret_env_name.as_deref())),
+            ),
+            SourceKind::Env => return,
+        };
+        if let Some(secret_name) = secret_name {
+            config
+                .extra_env
+                .push(secret_key_env(var_name, secret_name, var_name));
         }
-        if self.source.uses_bootstrap_secret()
-            && let Some(secret_name) = non_empty(self.bootstrap_secret_name.as_deref())
-        {
-            names.insert(secret_name.to_owned());
-        }
-        names.into_iter().collect()
     }
+}
+
+fn secret_key_env(name: &str, secret_name: &str, key: &str) -> EnvVar {
+    EnvVar {
+        name: name.to_owned(),
+        value_from: Some(EnvVarSource {
+            secret_key_ref: Some(SecretKeySelector {
+                name: secret_name.to_owned(),
+                key: key.to_owned(),
+                optional: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn iron_proxy_extra_env(raw: Option<&str>, env_name: &str) -> Result<Vec<EnvVar>, ServerError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let vars = serde_json::from_str::<Vec<EnvVar>>(raw).map_err(|error| {
+        ServerError::UnsupportedConfig(format!(
+            "{env_name} must be a JSON array of Kubernetes EnvVar objects: {error}"
+        ))
+    })?;
+    for var in &vars {
+        if var.name.trim().is_empty() {
+            return Err(ServerError::UnsupportedConfig(format!(
+                "{env_name} entries must have a non-empty name"
+            )));
+        }
+    }
+    Ok(vars)
+}
+
+fn iron_proxy_env_from(
+    raw: Option<&str>,
+    env_name: &str,
+) -> Result<Vec<EnvFromSource>, ServerError> {
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str::<Vec<EnvFromSource>>(raw).map_err(|error| {
+        ServerError::UnsupportedConfig(format!(
+            "{env_name} must be a JSON array of Kubernetes EnvFromSource objects: {error}"
+        ))
+    })
 }
 
 /// Reject malformed CIDRs at startup; otherwise every per-sandbox proxy
@@ -2873,15 +2955,13 @@ impl IronProxySourceArgs {
         {
             config.op_connect_port = port;
         }
-        if let Some(host) = &self.op_connect_host {
-            config
-                .extra_env
-                .insert("OP_CONNECT_HOST".to_owned(), host.clone());
+        if let Some(host) = non_empty(self.op_connect_host.as_deref()) {
+            config.extra_env.push(EnvVar {
+                name: "OP_CONNECT_HOST".to_owned(),
+                value: Some(host.to_owned()),
+                ..Default::default()
+            });
         }
-    }
-
-    fn uses_bootstrap_secret(&self) -> bool {
-        matches!(self.source, SourceKind::Env | SourceKind::OnePassword)
     }
 }
 
@@ -4468,8 +4548,82 @@ mod tests {
     }
 
     #[test]
-    fn env_secret_source_mounts_bootstrap_secret_into_iron_proxy() {
-        let args = Args::try_parse_from([
+    fn iron_proxy_secret_sources_never_mount_infra_secret_via_env_from() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let base = [
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--kubernetes-firewall-ca-secret-name",
+            "centaur-firewall-ca",
+            "--kubernetes-firewall-ca-key-secret-name",
+            "centaur-firewall-ca-key",
+            "--kubernetes-secret-env-name",
+            "centaur-secret-env",
+        ];
+
+        // env mode: nothing auto-mounted from centaur-secret-env.
+        let env_cfg = Args::try_parse_from(
+            base.iter()
+                .copied()
+                .chain(["--kubernetes-firewall-manager-secret-source", "env"]),
+        )
+        .unwrap()
+        .sandbox
+        .iron_proxy
+        .to_config()
+        .unwrap();
+        assert!(env_cfg.env_from.is_empty());
+        assert!(env_cfg.extra_env.is_empty());
+
+        // onepassword mode: only OP_SERVICE_ACCOUNT_TOKEN via secretKeyRef,
+        // preferring bootstrap_secret_name when set.
+        let op_cfg = Args::try_parse_from(base.iter().copied().chain([
+            "--kubernetes-firewall-manager-secret-source",
+            "onepassword",
+            "--kubernetes-bootstrap-secret-name",
+            "centaur-bootstrap",
+        ]))
+        .unwrap()
+        .sandbox
+        .iron_proxy
+        .to_config()
+        .unwrap();
+        assert!(op_cfg.env_from.is_empty());
+        assert_eq!(
+            op_cfg.extra_env,
+            vec![secret_key_env(
+                "OP_SERVICE_ACCOUNT_TOKEN",
+                "centaur-bootstrap",
+                "OP_SERVICE_ACCOUNT_TOKEN",
+            )]
+        );
+
+        // onepassword-connect mode: only OP_CONNECT_TOKEN via secretKeyRef.
+        let connect_cfg = Args::try_parse_from(base.iter().copied().chain([
+            "--kubernetes-firewall-manager-secret-source",
+            "onepassword-connect",
+        ]))
+        .unwrap()
+        .sandbox
+        .iron_proxy
+        .to_config()
+        .unwrap();
+        assert!(connect_cfg.env_from.is_empty());
+        assert_eq!(
+            connect_cfg.extra_env,
+            vec![secret_key_env(
+                "OP_CONNECT_TOKEN",
+                "centaur-secret-env",
+                "OP_CONNECT_TOKEN",
+            )]
+        );
+    }
+
+    #[test]
+    fn iron_proxy_extra_env_and_env_from_parse_k8s_objects() {
+        let _lock = ENV_LOCK.lock().unwrap();
+        let cfg = Args::try_parse_from([
             "centaur-api-server",
             "--database-url",
             "postgres://postgres:postgres@localhost/centaur",
@@ -4479,19 +4633,31 @@ mod tests {
             "centaur-firewall-ca-key",
             "--kubernetes-firewall-manager-secret-source",
             "env",
-            "--kubernetes-bootstrap-secret-name",
-            "centaur-infra-env",
-            "--kubernetes-secret-env-name",
-            "centaur-secret-env",
+            "--kubernetes-iron-proxy-extra-env",
+            r#"[{"name":"SSL_CERT_FILE","value":"/etc/iron-proxy-ca/ca-cert.pem"},{"name":"OPENAI_API_KEY","valueFrom":{"secretKeyRef":{"name":"my-secrets","key":"OPENAI_API_KEY"}}}]"#,
+            "--kubernetes-iron-proxy-env-from",
+            r#"[{"secretRef":{"name":"dedicated-proxy-env"}}]"#,
         ])
+        .unwrap()
+        .sandbox
+        .iron_proxy
+        .to_config()
         .unwrap();
 
+        assert_eq!(cfg.extra_env.len(), 2);
+        assert_eq!(cfg.extra_env[0].name, "SSL_CERT_FILE");
         assert_eq!(
-            args.sandbox.iron_proxy.env_from_secret_names(),
-            vec![
-                "centaur-infra-env".to_owned(),
-                "centaur-secret-env".to_owned()
-            ]
+            cfg.extra_env[0].value.as_deref(),
+            Some("/etc/iron-proxy-ca/ca-cert.pem")
+        );
+        assert_eq!(
+            cfg.extra_env[1],
+            secret_key_env("OPENAI_API_KEY", "my-secrets", "OPENAI_API_KEY")
+        );
+        assert_eq!(cfg.env_from.len(), 1);
+        assert_eq!(
+            cfg.env_from[0].secret_ref.as_ref().map(|r| r.name.as_str()),
+            Some("dedicated-proxy-env")
         );
     }
 
@@ -4580,8 +4746,8 @@ mod tests {
         assert!(off.ssh.is_none());
         assert!(
             !off.extra_env
-                .keys()
-                .any(|name| name.starts_with("IRON_SSH"))
+                .iter()
+                .any(|var| var.name.starts_with("IRON_SSH"))
         );
 
         for extra in [
@@ -4606,7 +4772,11 @@ mod tests {
         .unwrap();
         let ssh = on.ssh.expect("SSH enabled");
         assert!(!format!("{ssh:?}").contains("test-only-seed"));
-        assert!(!on.extra_env.keys().any(|name| name.starts_with("IRON_SSH")));
+        assert!(
+            !on.extra_env
+                .iter()
+                .any(|var| var.name.starts_with("IRON_SSH"))
+        );
     }
 
     #[test]

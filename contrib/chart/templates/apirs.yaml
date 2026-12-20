@@ -578,6 +578,23 @@ spec:
             - name: KUBERNETES_IRON_PROXY_RESOURCES
               value: {{ toJson .Values.ironProxy.resources | quote }}
 {{- end }}
+{{- if and .Values.ironProxy.extraEnv (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_EXTRA_ENV")) }}
+{{- $ironProxyEnvList := list }}
+{{- range $k := keys .Values.ironProxy.extraEnv | sortAlpha }}
+{{- $v := index $.Values.ironProxy.extraEnv $k }}
+{{- if kindIs "map" $v }}
+{{- $ironProxyEnvList = append $ironProxyEnvList (merge (dict "name" $k) $v) }}
+{{- else }}
+{{- $ironProxyEnvList = append $ironProxyEnvList (dict "name" $k "value" ($v | toString)) }}
+{{- end }}
+{{- end }}
+            - name: KUBERNETES_IRON_PROXY_EXTRA_ENV
+              value: {{ toJson $ironProxyEnvList | quote }}
+{{- end }}
+{{- if and .Values.ironProxy.envFrom (not (hasKey .Values.apiRs.extraEnv "KUBERNETES_IRON_PROXY_ENV_FROM")) }}
+            - name: KUBERNETES_IRON_PROXY_ENV_FROM
+              value: {{ toJson .Values.ironProxy.envFrom | quote }}
+{{- end }}
             - name: KUBERNETES_FIREWALL_CA_SECRET_NAME
               value: {{ include "centaur.trustedCaSecretName" . | quote }}
             - name: KUBERNETES_FIREWALL_CA_KEY_SECRET_NAME

@@ -11,9 +11,8 @@ use k8s_openapi::{
     api::core::v1::{
         Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource, EnvVar,
         EnvVarSource, HTTPGetAction, KeyToPath, LocalObjectReference, Pod, PodSecurityContext,
-        PodSpec, Probe, ProjectedVolumeSource, SeccompProfile, Secret, SecretEnvSource,
-        SecretKeySelector, SecretProjection, SecurityContext, Toleration, Volume, VolumeMount,
-        VolumeProjection,
+        PodSpec, Probe, ProjectedVolumeSource, SeccompProfile, Secret, SecretKeySelector,
+        SecretProjection, SecurityContext, Toleration, Volume, VolumeMount, VolumeProjection,
     },
     apimachinery::pkg::{
         api::resource::Quantity, apis::meta::v1::ObjectMeta, util::intstr::IntOrString,
@@ -112,8 +111,8 @@ pub struct HandK8sConfig {
     pub iron_proxy_image: String,
     pub iron_proxy_image_pull_policy: Option<String>,
     pub iron_proxy_resources: Option<ResourceRequirements>,
-    pub iron_proxy_env_from_secret_names: Vec<String>,
-    pub iron_proxy_extra_env: BTreeMap<String, String>,
+    pub iron_proxy_env_from: Vec<EnvFromSource>,
+    pub iron_proxy_extra_env: Vec<EnvVar>,
     pub iron_proxy_upstream_deny_cidrs: Vec<String>,
     pub ca_cert_secret_name: String,
     pub ca_cert_secret_key: String,
@@ -642,27 +641,16 @@ impl KubernetesHandInfra {
                 ),
             );
         }
-        for (name, value) in &self.config.iron_proxy_extra_env {
-            env_vars.insert(name.clone(), env(name, value));
+        for var in &self.config.iron_proxy_extra_env {
+            env_vars.insert(var.name.clone(), var.clone());
         }
         Container {
             name: "iron-proxy".to_owned(),
             image: Some(self.config.iron_proxy_image.clone()),
             image_pull_policy: self.config.iron_proxy_image_pull_policy.clone(),
             env: Some(env_vars.into_values().collect()),
-            env_from: (!self.config.iron_proxy_env_from_secret_names.is_empty()).then(|| {
-                self.config
-                    .iron_proxy_env_from_secret_names
-                    .iter()
-                    .map(|name| EnvFromSource {
-                        secret_ref: Some(SecretEnvSource {
-                            name: name.clone(),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })
-                    .collect()
-            }),
+            env_from: (!self.config.iron_proxy_env_from.is_empty())
+                .then(|| self.config.iron_proxy_env_from.clone()),
             resources: self
                 .config
                 .iron_proxy_resources

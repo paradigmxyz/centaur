@@ -45,6 +45,23 @@ ironProxy:
   secretTtl: 10m
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
+  # Extra environment variables for all iron-proxy containers (per-sandbox,
+  # hand sidecar, and Code Mode tenancy): strings or Kubernetes valueFrom
+  # objects (same shape as apiRs.extraEnv). Use valueFrom.secretKeyRef to
+  # mount specific secret keys without exposing the entire infra Secret.
+  # extraEnv:
+  #   MY_API_KEY:
+  #     valueFrom:
+  #       secretKeyRef:
+  #         name: my-proxy-secrets
+  #         key: MY_API_KEY
+  extraEnv: {}
+  # Standard Kubernetes EnvFromSource list for all iron-proxy containers.
+  # Empty by default so centaur-infra-env is never mounted wholesale.
+  # envFrom:
+  #   - secretRef:
+  #       name: my-dedicated-proxy-secret
+  envFrom: []
 
 # Base tools delivery for api-rs sandboxes. When enabled, repo-cache keeps `repo`
 # fresh on each node and a tools-bootstrap init container copies `subdir` into
