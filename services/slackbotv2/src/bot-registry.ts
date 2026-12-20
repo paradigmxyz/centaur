@@ -117,7 +117,9 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           enabledHarnesses: ['nanocode'],
           channelDefaults: undefined,
           autoJoinCreatedChannels: false,
-          proactivity: undefined,
+          proactivity: baseOptions.proactivity
+            ? { ...baseOptions.proactivity, rules: undefined }
+            : undefined,
           state: undefined,
           stateKeyPrefix: prefix
         })

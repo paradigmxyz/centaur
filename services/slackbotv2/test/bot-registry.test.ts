@@ -93,4 +93,51 @@ describe('createBotRegistry', () => {
     )
     expect(missing.status).toBe(404)
   })
+
+  test('inherits thread-level proactivity without channel rules', async () => {
+    const activeBots: ActiveSlackBotConfig[] = [
+      {
+        id: 'bot_1',
+        slug: 'ea',
+        name: 'EA',
+        bot_token: 'xoxb-ea',
+        signing_secret: 'sec-ea',
+        bot_user_id: 'UEABOT',
+        app_id: 'AEABOT',
+        principal_id: 'prn_1',
+        principal_foreign_id: 'bot-ea'
+      }
+    ]
+    const classifier = async () => ({ respond: true })
+    const created: SlackbotV2Options[] = []
+    const registry = createBotRegistry({
+      baseOptions: {
+        ...stubBaseOptions(() => activeBots),
+        proactivity: {
+          classifier,
+          debounceMs: 1_500,
+          policy: 'single_player',
+          rules: {
+            default: [{ name: 'triage', when: 'someone reports an outage' }],
+            channels: { C123: [{ name: 'alerts', when: 'alert fires' }] }
+          },
+          timeoutMs: 2_500
+        }
+      },
+      createBot: opts => {
+        created.push(opts)
+        return { app: new Hono(), chat: {} as SlackbotV2['chat'], drain: async () => 0 }
+      }
+    })
+
+    await registry.refresh()
+    expect(created).toHaveLength(1)
+    expect(created[0]?.proactivity).toEqual({
+      classifier,
+      debounceMs: 1_500,
+      policy: 'single_player',
+      rules: undefined,
+      timeoutMs: 2_500
+    })
+  })
 })
