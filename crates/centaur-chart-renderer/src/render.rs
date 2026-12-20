@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use vl_convert_rs::converter::{VlOpts, svg_to_png};
 use vl_convert_rs::{VlConverter, VlVersion};
 
+use crate::latex::{LatexError, PreparedLatex, render_latex_svg};
 use crate::spec::{OutputFormat, SpecError, prepare_spec, validate_scale};
 
 /// One process-wide `VlConverter`, matching `vl-convert-python`.
@@ -31,6 +32,16 @@ pub enum RenderError {
 impl From<SpecError> for RenderError {
     fn from(err: SpecError) -> Self {
         Self::InvalidSpec(err.0)
+    }
+}
+
+impl From<LatexError> for RenderError {
+    fn from(err: LatexError) -> Self {
+        match err {
+            LatexError::InvalidInput(msg) => Self::InvalidSpec(msg),
+            LatexError::CompileFailed(msg) => Self::CompileFailed(msg),
+            LatexError::Internal(msg) => Self::Internal(msg),
+        }
     }
 }
 
@@ -90,5 +101,36 @@ impl RendererPool {
                     })
             }
         }
+    }
+
+    pub async fn render_latex(
+        &self,
+        prepared: PreparedLatex,
+        format: OutputFormat,
+        scale: f32,
+    ) -> Result<Vec<u8>, RenderError> {
+        let scale = validate_scale(scale)?;
+
+        let _permit = self
+            .permits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| RenderError::Internal("renderer pool closed".to_owned()))?;
+
+        let handle = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, RenderError> {
+            let svg = render_latex_svg(&prepared)?;
+            match format {
+                OutputFormat::Svg => Ok(svg.into_bytes()),
+                OutputFormat::Png => svg_to_png(&svg, scale, None).map_err(|err| {
+                    RenderError::Internal(format!("PNG rasterization failed: {err}"))
+                }),
+            }
+        });
+
+        tokio::time::timeout(self.timeout, handle)
+            .await
+            .map_err(|_| RenderError::Timeout)?
+            .map_err(|err| RenderError::Internal(format!("LaTeX render task failed: {err}")))?
     }
 }

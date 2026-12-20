@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/paradigmxyz/centaur"
-description = "Stateless HTTP service rendering declarative Vega-Lite specifications to PNG or SVG"
+description = "Stateless HTTP service rendering declarative Vega-Lite specifications and LaTeX math to PNG or SVG"
 
 # Own workspace root, so deno_runtime / V8 (and its pinned hyper-util version)
 # stay out of the repository-root Cargo.lock.
@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
+latex-rust = "3.0"
 serde = { version = ">=1.0, <1.0.220", features = ["derive"] }
 serde_json = ">=1.0, <1.0.146"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
