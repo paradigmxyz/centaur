@@ -36,6 +36,7 @@ pbkdf2 = "0.13"
 hmac.workspace = true
 hex.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
+k8s-openapi.workspace = true
 kube.workspace = true
 reqwest.workspace = true
 regex = "1"

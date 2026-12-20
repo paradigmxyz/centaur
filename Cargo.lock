@@ -568,6 +568,7 @@ dependencies = [
  "hex",
  "hmac",
  "jsonwebtoken",
+ "k8s-openapi",
  "kube",
  "pbkdf2",
  "regex",

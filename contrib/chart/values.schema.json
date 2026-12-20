@@ -120,7 +120,12 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "extraEnv": { "type": "object" },
+        "envFrom": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
       }
     },
     "toolServer": {

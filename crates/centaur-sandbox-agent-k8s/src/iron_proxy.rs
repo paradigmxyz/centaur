@@ -10,8 +10,8 @@ use k8s_openapi::api::core::v1::{
     Capabilities, Container, ContainerPort, EmptyDirVolumeSource, EnvFromSource,
     EnvVar as K8sEnvVar, HTTPGetAction, KeyToPath, Pod, PodSpec, PodTemplateSpec, Probe,
     ProjectedVolumeSource, ResourceClaim as K8sResourceClaim,
-    ResourceRequirements as K8sResourceRequirements, SecretEnvSource, SecretProjection,
-    SecurityContext, Service, ServicePort, ServiceSpec, Volume, VolumeMount, VolumeProjection,
+    ResourceRequirements as K8sResourceRequirements, SecretProjection, SecurityContext, Service,
+    ServicePort, ServiceSpec, Volume, VolumeMount, VolumeProjection,
 };
 use k8s_openapi::api::networking::v1::{
     IPBlock, NetworkPolicy, NetworkPolicyEgressRule, NetworkPolicyIngressRule, NetworkPolicyPeer,
@@ -101,8 +101,8 @@ pub struct IronProxyConfig {
     pub ca_key_secret_name: String,
     /// Entry in `ca_key_secret_name` holding the PEM CA private key.
     pub ca_key_secret_key: String,
-    pub env_from_secret_names: Vec<String>,
-    pub extra_env: BTreeMap<String, String>,
+    pub env_from: Vec<EnvFromSource>,
+    pub extra_env: Vec<K8sEnvVar>,
     pub upstream_deny_cidrs: Vec<String>,
     /// SSH listener settings for paired proxies; `None` leaves SSH off.
     pub ssh: Option<crate::ssh::SshProxyConfig>,
@@ -148,8 +148,8 @@ impl IronProxyConfig {
             ca_cert_secret_key: CA_CERT_FILE.to_owned(),
             ca_key_secret_name: ca_key_secret_name.into(),
             ca_key_secret_key: CA_KEY_FILE.to_owned(),
-            env_from_secret_names: Vec::new(),
-            extra_env: BTreeMap::new(),
+            env_from: Vec::new(),
+            extra_env: Vec::new(),
             upstream_deny_cidrs: Vec::new(),
             ssh: None,
             database_cidrs: Vec::new(),
@@ -1909,8 +1909,8 @@ fn iron_proxy_env_vars(
             ),
         );
     }
-    for (name, value) in &iron_proxy.extra_env {
-        env.insert(name.clone(), env_var(name, value));
+    for var in &iron_proxy.extra_env {
+        env.insert(var.name.clone(), var.clone());
     }
     // Single-listener Postgres local config. The control plane owns every
     // upstream DSN + role (the pg_dsn secrets) and multiplexes them through this
@@ -1938,19 +1938,7 @@ fn iron_proxy_env_vars(
 }
 
 fn iron_proxy_env_from(iron_proxy: &IronProxyConfig) -> Option<Vec<EnvFromSource>> {
-    (!iron_proxy.env_from_secret_names.is_empty()).then(|| {
-        iron_proxy
-            .env_from_secret_names
-            .iter()
-            .map(|name| EnvFromSource {
-                secret_ref: Some(SecretEnvSource {
-                    name: name.clone(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .collect()
-    })
+    (!iron_proxy.env_from.is_empty()).then(|| iron_proxy.env_from.clone())
 }
 
 fn iron_proxy_volumes(iron_proxy: &IronProxyConfig) -> Vec<Volume> {
