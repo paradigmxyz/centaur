@@ -2,18 +2,26 @@
 
 use std::sync::OnceLock;
 
-use latex_rust::{Color, Dim, MathFont, SvgOptions, latex_to_svg};
+use latex_rust::{
+    BoxContent, Color, Dim, MathBox, MathFont, MathStyle, SvgOptions, layout_with_em_size_pt,
+    parse, render_svg,
+};
 
-pub const MAX_LATEX_BYTES: usize = 64 * 1024;
+pub const MAX_LATEX_BYTES: usize = 16 * 1024;
+pub const MAX_LAYOUT_BOXES: usize = 20_000;
 pub const MIN_FONT_SIZE_PT: f64 = 6.0;
 pub const MAX_FONT_SIZE_PT: f64 = 144.0;
 pub const DEFAULT_FONT_SIZE_PT: f64 = 24.0;
 pub const MIN_PADDING_PT: f64 = 0.0;
 pub const MAX_PADDING_PT: f64 = 128.0;
 pub const DEFAULT_PADDING_PT: f64 = 16.0;
-pub const MAX_OUTPUT_DIMENSION_PT: f64 = 4_000.0;
+pub const MAX_OUTPUT_DIMENSION_PT: f64 = 2_000.0;
+pub const MAX_PNG_PIXELS: f64 = 16_000_000.0;
+pub const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_COLOR: &str = "#111827";
 pub const DEFAULT_BACKGROUND: &str = "#F8F9FA";
+
+const PT_TO_PX: f64 = 96.0 / 72.0;
 
 static MATH_FONT: OnceLock<Result<MathFont, String>> = OnceLock::new();
 
@@ -100,7 +108,10 @@ pub fn prepare_latex(
     })
 }
 
-pub fn render_latex_svg(prepared: &PreparedLatex) -> Result<String, LatexError> {
+pub fn render_latex_svg(
+    prepared: &PreparedLatex,
+    png_scale: Option<f32>,
+) -> Result<String, LatexError> {
     let font = math_font().map_err(LatexError::Internal)?;
 
     let mut options = SvgOptions::new();
@@ -108,14 +119,106 @@ pub fn render_latex_svg(prepared: &PreparedLatex) -> Result<String, LatexError> 
     options.color = prepared.color;
     options.display = prepared.display;
 
-    let raw_svg = latex_to_svg(&prepared.source, font, &options)
+    let ast = parse(&prepared.source).map_err(|err| LatexError::CompileFailed(err.to_string()))?;
+    let style = if options.display {
+        MathStyle::Display
+    } else {
+        MathStyle::Text
+    };
+    let tree = layout_with_em_size_pt(&ast, font, style, &options.font_size_pt)
+        .map_err(|err| LatexError::CompileFailed(err.to_string()))?;
+
+    check_layout_limits(&tree, prepared.font_size_pt, prepared.padding_pt, png_scale)?;
+
+    let raw_svg = render_svg(&tree, font, &options)
         .map_err(|err| LatexError::CompileFailed(err.to_string()))?;
 
     apply_canvas(
         &raw_svg,
         prepared.padding_pt,
         prepared.background.as_deref(),
+        png_scale,
     )
+}
+
+fn dim_to_f64(dim: &Dim) -> Option<f64> {
+    let (num, den) = dim.as_ratio()?;
+    if den == 0 {
+        return None;
+    }
+    let val = (num as f64) / (den as f64);
+    val.is_finite().then_some(val)
+}
+
+fn check_layout_limits(
+    tree: &MathBox,
+    font_size_pt: f64,
+    padding_pt: f64,
+    png_scale: Option<f32>,
+) -> Result<(), LatexError> {
+    let mut stack = vec![tree];
+    let mut boxes = 0usize;
+    while let Some(bx) = stack.pop() {
+        boxes += 1;
+        if boxes > MAX_LAYOUT_BOXES {
+            return Err(LatexError::InvalidInput(format!(
+                "expression exceeds maximum layout complexity of {MAX_LAYOUT_BOXES} elements"
+            )));
+        }
+        match &bx.content {
+            BoxContent::HList(items) | BoxContent::VList(items) | BoxContent::Overlap(items) => {
+                stack.extend(items.iter());
+            }
+            BoxContent::Color(_, inner) | BoxContent::BackColor(_, inner) => {
+                stack.push(inner);
+            }
+            BoxContent::Frame { inner, .. } => {
+                stack.push(inner);
+            }
+            BoxContent::Empty
+            | BoxContent::Rule
+            | BoxContent::Glyph { .. }
+            | BoxContent::Kern(_)
+            | BoxContent::Line { .. } => {}
+        }
+    }
+
+    let width_pt = dim_to_f64(&tree.width)
+        .map(|w| w * font_size_pt + 2.0 * padding_pt)
+        .ok_or_else(|| LatexError::Internal("non-finite layout width".to_owned()))?;
+    let height_pt = dim_to_f64(&(&tree.height + &tree.depth))
+        .map(|h| h * font_size_pt + 2.0 * padding_pt)
+        .ok_or_else(|| LatexError::Internal("non-finite layout height".to_owned()))?;
+
+    check_output_bounds(width_pt, height_pt, png_scale)
+}
+
+fn check_output_bounds(
+    width_pt: f64,
+    height_pt: f64,
+    png_scale: Option<f32>,
+) -> Result<(), LatexError> {
+    if !width_pt.is_finite()
+        || !height_pt.is_finite()
+        || width_pt > MAX_OUTPUT_DIMENSION_PT
+        || height_pt > MAX_OUTPUT_DIMENSION_PT
+    {
+        return Err(LatexError::InvalidInput(format!(
+            "rendered expression exceeds maximum dimension of {}pt",
+            MAX_OUTPUT_DIMENSION_PT as u64
+        )));
+    }
+    if let Some(scale) = png_scale {
+        let px_w = (width_pt * PT_TO_PX * f64::from(scale)).ceil();
+        let px_h = (height_pt * PT_TO_PX * f64::from(scale)).ceil();
+        if !px_w.is_finite() || !px_h.is_finite() || px_w * px_h > MAX_PNG_PIXELS {
+            return Err(LatexError::InvalidInput(format!(
+                "rendered PNG exceeds maximum pixel area of {} pixels",
+                MAX_PNG_PIXELS as u64
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn strip_outer_math_delimiters(s: &str) -> &str {
@@ -147,6 +250,9 @@ fn strip_outer_math_delimiters(s: &str) -> &str {
 
 fn parse_hex_color(input: &str) -> Option<Color> {
     let hex = input.trim().strip_prefix('#')?;
+    if !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()?;
@@ -168,6 +274,7 @@ fn apply_canvas(
     raw_svg: &str,
     padding_pt: f64,
     background: Option<&str>,
+    png_scale: Option<f32>,
 ) -> Result<String, LatexError> {
     let svg_start = raw_svg.find("<svg ").ok_or_else(|| {
         LatexError::Internal("unexpected SVG output from latex renderer".to_owned())
@@ -197,12 +304,7 @@ fn apply_canvas(
     let width = parts[2] + 2.0 * padding_pt;
     let height = parts[3] + 2.0 * padding_pt;
 
-    if width > MAX_OUTPUT_DIMENSION_PT || height > MAX_OUTPUT_DIMENSION_PT {
-        return Err(LatexError::InvalidInput(format!(
-            "rendered expression exceeds maximum dimension of {}pt",
-            MAX_OUTPUT_DIMENSION_PT as u64
-        )));
-    }
+    check_output_bounds(width, height, png_scale)?;
 
     let mut out = String::with_capacity(raw_svg.len() + 256);
     out.push_str(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
@@ -218,6 +320,13 @@ fn apply_canvas(
         out.push('\n');
     }
     out.push_str(body.trim_start_matches('\n'));
+
+    if out.len() > MAX_SVG_BYTES {
+        return Err(LatexError::InvalidInput(format!(
+            "rendered SVG exceeds maximum size of {MAX_SVG_BYTES} bytes"
+        )));
+    }
+
     Ok(out)
 }
 
@@ -243,7 +352,7 @@ mod tests {
             DEFAULT_PADDING_PT,
         )
         .unwrap();
-        let svg = render_latex_svg(&prepared).unwrap();
+        let svg = render_latex_svg(&prepared, None).unwrap();
         assert!(svg.contains("<svg "));
         assert!(svg.contains("<path"));
         assert!(svg.contains(r##"fill="#f8f9fa""##));
@@ -253,7 +362,7 @@ mod tests {
     #[test]
     fn renders_transparent_background_without_rect() {
         let prepared = prepare_latex(r"E = mc^2", false, 20.0, "#000", "transparent", 8.0).unwrap();
-        let svg = render_latex_svg(&prepared).unwrap();
+        let svg = render_latex_svg(&prepared, None).unwrap();
         assert!(!svg.contains("<rect "));
     }
 
@@ -312,8 +421,33 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            render_latex_svg(&prepared),
+            render_latex_svg(&prepared, None),
             Err(LatexError::CompileFailed(_))
         ));
+    }
+
+    #[test]
+    fn rejects_non_ascii_hex_colors_without_panicking() {
+        for bad in ["#éx", "#ééé", "#12é45", "#🚀"] {
+            assert!(matches!(
+                prepare_latex("x", true, 24.0, bad, DEFAULT_BACKGROUND, 8.0),
+                Err(LatexError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                prepare_latex("x", true, 24.0, DEFAULT_COLOR, bad, 8.0),
+                Err(LatexError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_png_pixel_area() {
+        // 1500pt x 1500pt is within MAX_OUTPUT_DIMENSION_PT (2000pt),
+        // but at scale=3.0 it is 6000x6000 = 36M pixels (> 16M limit).
+        assert!(matches!(
+            check_output_bounds(1500.0, 1500.0, Some(3.0)),
+            Err(LatexError::InvalidInput(_))
+        ));
+        assert!(check_output_bounds(1500.0, 1500.0, None).is_ok());
     }
 }

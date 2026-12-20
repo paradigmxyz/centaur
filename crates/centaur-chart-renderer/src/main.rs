@@ -26,7 +26,7 @@ use crate::render::{RenderError, RendererPool};
 use crate::spec::OutputFormat;
 
 const MAX_REQUEST_BODY_BYTES: usize = 3 * 1024 * 1024;
-const MAX_LATEX_REQUEST_BODY_BYTES: usize = 128 * 1024;
+const MAX_LATEX_REQUEST_BODY_BYTES: usize = 32 * 1024;
 const DEFAULT_SCALE: f32 = 2.0;
 
 #[derive(Debug, Parser)]
@@ -455,5 +455,12 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let text = String::from_utf8(body).unwrap();
         assert!(text.contains("must not be empty"));
+    }
+
+    #[tokio::test]
+    async fn rejects_non_ascii_color_without_panicking() {
+        let (status, _, _) =
+            post_render_latex(test_app(), json!({ "latex": "x", "color": "#éx" })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 }

@@ -67,11 +67,9 @@ impl RendererPool {
         let scale = validate_scale(scale)?;
         let prepared = prepare_spec(spec)?;
 
-        let _permit = self
-            .permits
-            .clone()
-            .acquire_owned()
+        let permit = tokio::time::timeout(self.timeout, self.permits.clone().acquire_owned())
             .await
+            .map_err(|_| RenderError::Timeout)?
             .map_err(|_| RenderError::Internal("renderer pool closed".to_owned()))?;
 
         let mut converter = shared_converter();
@@ -89,7 +87,10 @@ impl RendererPool {
         match format {
             OutputFormat::Svg => Ok(svg.into_bytes()),
             OutputFormat::Png => {
-                let handle = tokio::task::spawn_blocking(move || svg_to_png(&svg, scale, None));
+                let handle = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    svg_to_png(&svg, scale, None)
+                });
                 tokio::time::timeout(self.timeout, handle)
                     .await
                     .map_err(|_| RenderError::Timeout)?
@@ -111,15 +112,15 @@ impl RendererPool {
     ) -> Result<Vec<u8>, RenderError> {
         let scale = validate_scale(scale)?;
 
-        let _permit = self
-            .permits
-            .clone()
-            .acquire_owned()
+        let permit = tokio::time::timeout(self.timeout, self.permits.clone().acquire_owned())
             .await
+            .map_err(|_| RenderError::Timeout)?
             .map_err(|_| RenderError::Internal("renderer pool closed".to_owned()))?;
 
+        let png_scale = matches!(format, OutputFormat::Png).then_some(scale);
         let handle = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, RenderError> {
-            let svg = render_latex_svg(&prepared)?;
+            let _permit = permit;
+            let svg = render_latex_svg(&prepared, png_scale)?;
             match format {
                 OutputFormat::Svg => Ok(svg.into_bytes()),
                 OutputFormat::Png => svg_to_png(&svg, scale, None).map_err(|err| {
