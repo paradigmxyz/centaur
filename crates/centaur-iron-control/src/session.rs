@@ -15,7 +15,7 @@ use crate::IronControlClient;
 use crate::error::{IronControlError, Result};
 use crate::models::{Principal, PrincipalInput, SlackChannelPermissionInput};
 use crate::principal::{
-    PrincipalRef, derive_github_requester_principal, derive_principal_with_slack_team,
+    PrincipalRef, derive_github_requester_principal, derive_principal_with_options,
     derive_slack_requester_principal, is_direct_message, slack_conversation_id,
 };
 
@@ -45,6 +45,7 @@ impl<'a> SessionPrincipalMetadata<'a> {
                 .or_else(|| metadata.get("discord_conversation_name"))
                 .or_else(|| metadata.get("linear_conversation_name"))
                 .or_else(|| metadata.get("teams_conversation_name"))
+                .or_else(|| metadata.get("conversation_name"))
                 .and_then(Value::as_str),
         }
     }
@@ -57,11 +58,26 @@ impl<'a> SessionPrincipalMetadata<'a> {
 #[derive(Clone, Debug)]
 pub struct SessionRegistrar {
     client: IronControlClient,
+    conversation_prefixes: Vec<String>,
 }
 
 impl SessionRegistrar {
     pub fn new(client: IronControlClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            conversation_prefixes: Vec::new(),
+        }
+    }
+
+    /// Configures external thread-key prefixes (for example `"lark:"`) whose
+    /// sessions group onto one shared conversation principal keyed by the first
+    /// segment after the prefix.
+    pub fn with_conversation_prefixes(
+        mut self,
+        prefixes: impl IntoIterator<Item = String>,
+    ) -> Self {
+        self.conversation_prefixes = prefixes.into_iter().collect();
+        self
     }
 
     /// Upsert the principal for ``thread_key`` using the session metadata the
@@ -91,11 +107,12 @@ impl SessionRegistrar {
         create_if_missing: bool,
     ) -> Result<Principal> {
         let metadata = SessionPrincipalMetadata::from_session_metadata(metadata);
-        let principal = derive_principal_with_slack_team(
+        let principal = derive_principal_with_options(
             thread_key,
             metadata.actor_user_id,
             metadata.slack_team_id,
             metadata.conversation_name,
+            &self.conversation_prefixes,
         )?;
         let mut input = principal.to_principal_input();
         apply_slack_dm_email(thread_key, metadata.slack_user_email, &mut input);
@@ -394,6 +411,26 @@ mod tests {
             })))
             .conversation_name,
             Some("Casey Harper")
+        );
+    }
+
+    // Validates generic `conversation_name` metadata works as a fallback without overriding built-in platform keys.
+    #[test]
+    fn session_principal_metadata_falls_back_to_generic_conversation_name() {
+        assert_eq!(
+            SessionPrincipalMetadata::from_session_metadata(Some(&json!({
+                "conversation_name": "Eng Ops"
+            })))
+            .conversation_name,
+            Some("Eng Ops")
+        );
+        assert_eq!(
+            SessionPrincipalMetadata::from_session_metadata(Some(&json!({
+                "slack_conversation_name": "incidents",
+                "conversation_name": "Eng Ops"
+            })))
+            .conversation_name,
+            Some("incidents")
         );
     }
 

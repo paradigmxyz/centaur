@@ -1298,7 +1298,8 @@ system-managed `infra` role.
 
 Known kinds are `unknown`, `user`, `console_user`, `workflow`,
 `slack_channel`, `slack_dm`, `discord_channel`, `linear_issue`, `teams_user`,
-and `teams_conversation`. Use one of these values for the `kind` field.
+`teams_conversation`, and `external_conversation`. Use one of these values for
+the `kind` field.
 
 ### Operations
 

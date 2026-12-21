@@ -582,8 +582,10 @@ pub(crate) fn session_thread_key_from_request<B>(request: &Request<B>) -> Option
 /// Whether an ingress caller scoped to `prefixes` may touch this session.
 /// A bot can mint several thread-key families (githubbot: `github:`,
 /// `github-manage:`, `github-review:`), so the caller carries them all.
-pub(crate) fn thread_key_matches_platform(prefixes: &[&str], thread_key: &str) -> bool {
-    prefixes.iter().any(|prefix| thread_key.starts_with(prefix))
+pub(crate) fn thread_key_matches_platform<S: AsRef<str>>(prefixes: &[S], thread_key: &str) -> bool {
+    prefixes
+        .iter()
+        .any(|prefix| thread_key.starts_with(prefix.as_ref()))
 }
 
 fn session_thread_key_from_path(path: &str) -> Option<ThreadKey> {
