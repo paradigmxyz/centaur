@@ -41,37 +41,47 @@ pub const SYSTEM_USER_EMAIL: &str = "system@centaur.invalid";
 /// The id of the system user ([`SYSTEM_USER_EMAIL`]), creating it on first use:
 /// active, not an admin, and unable to sign in.
 pub async fn system_user_id(pool: &PgPool) -> Result<i64> {
-    // A concurrent first insert by another process is invisible to this
-    // statement's snapshot, so the second attempt finds the committed row.
-    for _ in 0..2 {
-        let row: Option<(i64, bool)> = sqlx::query_as(
-            "WITH created AS ( \
-               INSERT INTO users (email, name, status, admin, created_at, updated_at) \
-               VALUES ($1, 'Centaur', 'active', false, \
-                       now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
-               ON CONFLICT (email) DO NOTHING RETURNING id, false AS has_password) \
-             SELECT id, has_password FROM created \
-             UNION ALL SELECT id, password_digest IS NOT NULL FROM users WHERE email = $1 \
-             LIMIT 1",
-        )
-        .bind(SYSTEM_USER_EMAIL)
-        .fetch_optional(pool)
-        .await?;
-        match row {
-            // Something gave it a password, so someone could sign in as it.
-            Some((_, true)) => {
-                return Err(crate::Error::InvalidData(format!(
-                    "the Console user {SYSTEM_USER_EMAIL} has a password; it is reserved for \
-                     api-rs and must not be able to sign in"
-                )));
-            }
-            Some((id, false)) => return Ok(id),
-            None => {}
-        }
+    if let Some(id) = find_system_user_id(pool).await? {
+        return Ok(id);
     }
-    Err(crate::Error::InvalidData(
-        "the Console system user could not be created".to_owned(),
-    ))
+
+    // Only attempt the insert when the row is missing so steady-state lookups
+    // do not advance `users_id_seq` on `ON CONFLICT DO NOTHING`.
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO users (email, name, status, admin, created_at, updated_at) \
+         VALUES ($1, 'Centaur', 'active', false, \
+                 now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC') \
+         ON CONFLICT (email) DO NOTHING RETURNING id",
+    )
+    .bind(SYSTEM_USER_EMAIL)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+
+    // A concurrent first insert by another process committed while we were
+    // inserting; re-read the committed row.
+    find_system_user_id(pool).await?.ok_or_else(|| {
+        crate::Error::InvalidData("the Console system user could not be created".to_owned())
+    })
+}
+
+async fn find_system_user_id(pool: &PgPool) -> Result<Option<i64>> {
+    let row: Option<(i64, bool)> =
+        sqlx::query_as("SELECT id, password_digest IS NOT NULL FROM users WHERE email = $1")
+            .bind(SYSTEM_USER_EMAIL)
+            .fetch_optional(pool)
+            .await?;
+    match row {
+        // Something gave it a password, so someone could sign in as it.
+        Some((_, true)) => Err(crate::Error::InvalidData(format!(
+            "the Console user {SYSTEM_USER_EMAIL} has a password; it is reserved for \
+             api-rs and must not be able to sign in"
+        ))),
+        Some((id, false)) => Ok(Some(id)),
+        None => Ok(None),
+    }
 }
 
 /// The Console user whose id is `id`, or `None` when it does not exist.

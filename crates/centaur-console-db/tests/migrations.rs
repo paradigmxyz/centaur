@@ -262,7 +262,18 @@ async fn the_system_user_is_created_once_and_does_not_block_bootstrap() {
     let (first, second) = tokio::join!(system_user_id(&db.pool), system_user_id(&db.pool));
     let id = first.unwrap();
     assert_eq!(second.unwrap(), id);
-    assert_eq!(system_user_id(&db.pool).await.unwrap(), id);
+    let seq_before: i64 = sqlx::query_scalar("SELECT last_value FROM users_id_seq")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        assert_eq!(system_user_id(&db.pool).await.unwrap(), id);
+    }
+    let seq_after: i64 = sqlx::query_scalar("SELECT last_value FROM users_id_seq")
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(seq_after, seq_before);
     let (email, status, is_admin, digest): (String, String, bool, Option<String>) =
         sqlx::query_as("SELECT email, status, admin, password_digest FROM users WHERE id = $1")
             .bind(id)
