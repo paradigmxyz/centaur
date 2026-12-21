@@ -30,6 +30,7 @@ RETIRED_TOOLS: dict[str, str] = {
     "centaur-console": "centaur_console",
     "coindesk": "coindesk",
     "company_context": "company_context",
+    "dune": "dune",
     "edgar": "edgar",
     "fedreg": "fedreg",
     "googlenews": "googlenews",
