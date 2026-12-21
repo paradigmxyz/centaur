@@ -535,9 +535,14 @@ export const ironControl = {
       [proxy.principal_id, proxy.requester_principal_id].map(async id => {
         if (id === null) return null
         const [row]: Principal[] = await ironControlDb`
-          select foreign_id as "foreignId", name, kind, slack_user_id as "slackUserId",
-            slack_team_id as "slackTeamId", slack_email as "slackEmail"
-          from principals where id = ${id}`
+          select p.foreign_id as "foreignId", p.name, p.kind,
+            coalesce(p.slack_user_id, ui.subject) as "slackUserId",
+            coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
+            coalesce(p.slack_email, u.email) as "slackEmail"
+          from principals p
+          left join users u on u.id = p.console_user_id
+          left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
+          where p.id = ${id}`
         return row ?? null
       })
     )
@@ -555,9 +560,15 @@ export const ironControl = {
   /** The principal for a Slack user, if iron-control has one. */
   async slackUser(user: SlackUser): Promise<Principal | undefined> {
     const [row]: Principal[] = await ironControlDb`
-      select foreign_id as "foreignId", name, kind, slack_user_id as "slackUserId",
-        slack_team_id as "slackTeamId", slack_email as "slackEmail"
-      from principals where slack_user_id = ${user.id}`
+      select p.foreign_id as "foreignId", p.name, p.kind,
+        coalesce(p.slack_user_id, ui.subject) as "slackUserId",
+        coalesce(p.slack_team_id, ui.team_id) as "slackTeamId",
+        coalesce(p.slack_email, u.email) as "slackEmail"
+      from principals p
+      left join users u on u.id = p.console_user_id
+      left join user_identities ui on ui.user_id = p.console_user_id and ui.provider = 'slack'
+      where p.slack_user_id = ${user.id} or ui.subject = ${user.id}
+      limit 1`
     return row
   }
 }

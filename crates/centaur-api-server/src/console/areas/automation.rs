@@ -789,26 +789,13 @@ async fn channel_requester(
     let Some(requester) = requester else {
         return Ok(None);
     };
-    if requester.kind != "slack_dm" || requester.slack_user_id.as_deref().is_none_or(str::is_empty)
-    {
-        return Ok(None);
-    }
-    let Some(team_id) = requester
-        .slack_team_id
-        .as_deref()
-        .filter(|team| !team.is_empty())
-    else {
-        return Ok(None);
-    };
-    let home = centaur_console_db::slack_bot_home_team(pool, team_id)
-        .await
-        .map_err(internal)?;
-    Ok(home.then_some(requester))
+    // External Slack Connect guests are `external_slack_user`; only home-workspace
+    // `user` principals (1:1 with `users`) may act for a channel.
+    Ok((requester.kind == "user" && requester.console_user_id.is_some()).then_some(requester))
 }
 
-/// The active Console user attested by the current channel turn's requester,
-/// whose own Slack DM identity must match that requester. A request parameter
-/// can never name someone else.
+/// The active Console user attested by the current channel turn's requester.
+/// A request parameter can never name someone else.
 async fn personal_channel_author_user(
     pool: &sqlx::PgPool,
     context: &SandboxContext,
@@ -825,16 +812,7 @@ async fn personal_channel_author_user(
     else {
         return Ok(None);
     };
-    if user.status != ConsoleUserStatus::Active {
-        return Ok(None);
-    }
-    let policy = db::slack_policy_for_user(pool, user.id)
-        .await
-        .map_err(internal)?;
-    let matches = policy.slack_user_id.as_deref().is_some_and(|identity| {
-        !identity.is_empty() && requester.slack_user_id.as_deref() == Some(identity)
-    });
-    Ok(matches.then_some(user))
+    Ok((user.status == ConsoleUserStatus::Active).then_some(user))
 }
 
 /// The owner of a personal task comes only from the attested identity of the
@@ -2939,6 +2917,8 @@ struct PrincipalPayload<'a> {
     foreign_id: Option<&'a str>,
     name: Option<&'a str>,
     kind: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slack_team_id: Option<&'a str>,
 }
 
 #[derive(serde::Serialize)]
@@ -2995,6 +2975,7 @@ async fn sandbox_permissions_show(
             foreign_id: record.foreign_id.as_deref(),
             name: record.name.as_deref(),
             kind: record.kind.as_str(),
+            slack_team_id: record.slack_team_id.as_deref(),
         },
         capabilities: CapabilitiesPayload {
             sandbox_repo_cache: record.sandbox_repo_cache.as_str(),

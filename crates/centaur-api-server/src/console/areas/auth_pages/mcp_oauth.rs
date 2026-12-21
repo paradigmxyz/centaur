@@ -24,10 +24,10 @@ use centaur_console_db::{
         DEFAULT_GRANT_TYPES, DEFAULT_RESPONSE_TYPES, DEFAULT_SCOPES, McpClient, NewMcpClient,
         allowed_redirect_uri, consume_authorization_code, create_authorization_code,
         create_mcp_client, create_refresh_token, find_mcp_client, find_usable_authorization_code,
-        find_usable_refresh_token, principal_foreign_id, provision_user_principal,
-        revoke_refresh_tokens_for_user, rotate_refresh_token, touch_mcp_client_last_used,
+        find_usable_refresh_token, provision_user_principal, revoke_refresh_tokens_for_user,
+        rotate_refresh_token, touch_mcp_client_last_used,
     },
-    find_console_user,
+    find_console_user, find_principal,
     model::{self, ConsoleModel},
 };
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -502,6 +502,18 @@ async fn exchange_authorization_code(
         Ok(user) => user,
         Err(response) => return response,
     };
+    let principal_owner: Option<i64> =
+        match sqlx::query_scalar("SELECT console_user_id FROM principals WHERE id = $1")
+            .bind(code.principal_id)
+            .fetch_optional(&pool)
+            .await
+        {
+            Ok(owner) => owner.flatten(),
+            Err(error) => return ConsoleError::internal(error).into_response(),
+        };
+    if principal_owner != Some(user.id) {
+        return invalid_grant("Authorization code principal no longer matches user.");
+    }
     let consumed = match consume_authorization_code(&pool, code.id).await {
         Ok(consumed) => consumed,
         Err(error) => return ConsoleError::internal(error).into_response(),
@@ -587,6 +599,20 @@ async fn exchange_refresh_token(
         }
         return invalid_grant("User account is not active.");
     }
+    // Defense in depth: verify the refresh token's principal still belongs to
+    // this Console user before issuing a new access token.
+    let principal_owner: Option<Option<i64>> =
+        match sqlx::query_scalar("SELECT console_user_id FROM principals WHERE id = $1")
+            .bind(refresh.principal_id)
+            .fetch_optional(&pool)
+            .await
+        {
+            Ok(owner) => owner,
+            Err(error) => return ConsoleError::internal(error).into_response(),
+        };
+    if principal_owner != Some(Some(user.id)) {
+        return invalid_grant("Refresh token principal no longer matches user.");
+    }
     let rotated = match rotate_refresh_token(
         &pool,
         refresh.id,
@@ -656,12 +682,9 @@ async fn render_token_response(
     };
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let scope = grant.scopes.join(" ");
-    let foreign_id = match principal_foreign_id(pool, grant.principal_id).await {
-        Ok(Some(foreign_id)) => foreign_id,
-        Ok(None) | Err(_) => {
-            return ConsoleError::internal("the console principal is missing").into_response();
-        }
-    };
+    if !matches!(find_principal(pool, grant.principal_id).await, Ok(Some(_))) {
+        return ConsoleError::internal("the console principal is missing").into_response();
+    }
     let payload = AccessTokenClaims {
         iss: public_base_url(config),
         sub: model::User::oid(grant.user.id),
@@ -673,7 +696,6 @@ async fn render_token_response(
         scope: &scope,
         client_id: grant.client.public_client_id(),
         principal_id: model::Principal::oid(grant.principal_id),
-        principal_foreign_id: foreign_id,
         email: &grant.user.email,
         name: grant
             .user
@@ -715,7 +737,6 @@ struct AccessTokenClaims<'a> {
     scope: &'a str,
     client_id: String,
     principal_id: String,
-    principal_foreign_id: String,
     email: &'a str,
     name: String,
 }

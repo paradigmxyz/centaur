@@ -29,8 +29,6 @@ use crate::areas::automation::{SlackPolicy, begin_write, slack_policy};
 use crate::timestamp::{from_chrono, to_chrono};
 use crate::{Result, cron::Schedule, oid::oid};
 
-pub use crate::areas::auth_pages::console_user_foreign_id;
-
 /// Console's opaque-id prefix for scheduled tasks.
 pub const OID_PREFIX: &str = "tsk";
 /// The workflow that runs a task's prompt and delivers the response.
@@ -308,30 +306,32 @@ async fn run_input(
         }
         input.insert("principal".to_owned(), json!(foreign_id));
     } else if let Some(author_id) = task.author_id {
-        let email: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-            .bind(author_id)
-            .fetch_optional(&mut *connection)
-            .await?;
-        let Some(email) = email else {
-            return Ok(Err("the task's author no longer exists".to_owned()));
-        };
-        let foreign_id = console_user_foreign_id(&email);
-        let exists: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM principals WHERE foreign_id = $1)")
-                .bind(&foreign_id)
-                .fetch_one(&mut *connection)
+        let user_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND status = 'active')",
+        )
+        .bind(author_id)
+        .fetch_one(&mut *connection)
+        .await?;
+        if !user_active {
+            return Ok(Err("the task's author is no longer active".to_owned()));
+        }
+        let principal_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM principals WHERE console_user_id = $1")
+                .bind(author_id)
+                .fetch_optional(&mut *connection)
                 .await?;
-        if !exists {
+        let Some(principal_id) = principal_id else {
             return Ok(Err(
                 "the task's author has no Console principal; save the task to create one"
                     .to_owned(),
             ));
-        }
+        };
+        let principal_ident = oid("prn", principal_id);
         let identity = slack_policy(connection, author_id).await?;
         if !author_may_deliver(connection, &task.delivery_channel, &identity).await? {
             return Ok(Err(DESTINATION_UNAVAILABLE.to_owned()));
         }
-        input.insert("principal".to_owned(), json!(foreign_id));
+        input.insert("principal".to_owned(), json!(principal_ident));
         if let Some(slack_user_id) = identity.slack_user_id {
             input.insert("slack_user_id".to_owned(), json!(slack_user_id));
         }
@@ -498,27 +498,6 @@ async fn record_error(connection: &mut PgConnection, id: i64, error: &str) -> Re
 mod tests {
     use super::*;
     use crate::areas::automation::{slack_team_id_valid, slack_user_id_valid};
-
-    #[test]
-    fn console_user_foreign_ids_match_console() {
-        // ConsoleUserPrincipalProvisioner.new(User.new(email: ...)).send(:foreign_id)
-        assert_eq!(
-            console_user_foreign_id("Admin@Example.com"),
-            "console-user-admin-example.com-258d8dc916db"
-        );
-        assert_eq!(
-            console_user_foreign_id(" first+last@@example.com\n"),
-            "console-user-first-last-example.com-03f672425c21"
-        );
-        assert_eq!(
-            console_user_foreign_id(&format!("{}@example.com", "a".repeat(60))),
-            format!("console-user-{}-e386173d7fd5", "a".repeat(48))
-        );
-        assert_eq!(
-            console_user_foreign_id("Zoë@Example.com"),
-            "console-user-zo-example.com-5418899f7aab"
-        );
-    }
 
     #[test]
     fn idempotency_keys_match_console() {

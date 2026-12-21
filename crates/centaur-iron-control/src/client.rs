@@ -25,7 +25,9 @@ use centaur_console_db::areas::secrets::{
     AwsAuthRequest, HmacRequest, OauthTokenRequest, SecretDocumentPayload, SecretKind, SecretRow,
     WriteDocument, WriteOptions, WriteTarget, write_secret as db_write_secret,
 };
-use centaur_console_db::{find_principal, find_principal_by_foreign_id};
+use centaur_console_db::{
+    find_principal, find_principal_by_foreign_id, find_principal_by_natural_identity,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -46,6 +48,7 @@ const ROLE_OID_PREFIX: &str = "role_";
 const PROXY_OID_PREFIX: &str = "prx_";
 const TOKEN_PREFIX: &str = "iprx_";
 const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
+const USER_KIND: &str = "user";
 
 /// Registers Centaur's Console model directly through the Console database.
 #[derive(Clone, Debug)]
@@ -122,6 +125,32 @@ impl IronControlClient {
             .await?
             .ok_or_else(|| not_found("principal", ident))?;
         principal_from_db(row)
+    }
+
+    /// Look up an existing principal by natural identity (`(slack_team_id,
+    /// slack_user_id)`, `foreign_id`, or—when `allow_email_match` is true—an
+    /// unlinked home-team Console user principal). Never creates it.
+    ///
+    /// Preapproved-only admission passes `allow_email_match = false` so a Console
+    /// SSO login never implicitly preapproves a Slack DM without an explicit Slack
+    /// principal binding.
+    pub async fn find_principal_for_input(
+        &self,
+        input: &PrincipalInput,
+        allow_email_match: bool,
+    ) -> Result<Option<Principal>> {
+        find_principal_by_natural_identity(
+            &self.pool,
+            Some(input.foreign_id.as_str()),
+            input.kind.as_deref(),
+            input.slack_team_id.as_deref(),
+            input.slack_user_id.as_deref(),
+            input.slack_email.as_deref(),
+            allow_email_match,
+        )
+        .await?
+        .map(principal_from_db)
+        .transpose()
     }
 
     /// Assign a role (by OID) to a principal (by OID).
@@ -467,8 +496,9 @@ async fn resolve_principal(pool: &PgPool, reference: Option<&str>) -> Result<Opt
 }
 
 fn principal_write(input: &PrincipalInput) -> PrincipalWrite {
+    let is_user = input.kind.as_deref() == Some(USER_KIND);
     PrincipalWrite {
-        foreign_id: Some(input.foreign_id.clone()),
+        foreign_id: (!is_user).then(|| input.foreign_id.clone()),
         name: Some(Some(input.name.clone())),
         kind: input.kind.clone().map(Some),
         labels: (!input.labels.is_empty()).then(|| string_map(&input.labels)),

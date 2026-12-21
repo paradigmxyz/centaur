@@ -28,7 +28,7 @@ use axum::Router;
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use centaur_console_db::{
     ConsoleProxy, ConsoleUser, ConsoleUserStatus, Principal, decode_oid, find_console_proxy,
-    find_console_user, find_principal, oid, slack_bot_home_team,
+    find_console_user, find_principal, oid,
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -279,14 +279,15 @@ pub(crate) async fn authenticate_sandbox(
         None,
         Some(claims.sub.clone()),
     );
+    let dm_provenance = proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
     caller.attach_sandbox(SandboxBinding {
         proxy,
         claims: claims.clone(),
     });
 
-    if claims.console_delegate {
+    if claims.console_delegate && dm_provenance {
         // api-rs never trusts the token's delegate claim alone: re-check the
-        // linked user and the DM/home-team rule on every request.
+        // linked user, DM provenance, and home-team rule on every request.
         if let Some(user) = delegated_admin(&pool, principal_id).await? {
             caller.grant([
                 Capability::ConsoleDelegate,
@@ -326,17 +327,10 @@ pub(crate) async fn sandbox_actor(
     else {
         return Ok(None);
     };
-    let acting_admin = if context.claims.console_delegate && user.admin {
-        let home_team = match principal.slack_team_id.as_deref() {
-            Some(team_id) => slack_bot_home_team(pool, team_id)
-                .await
-                .map_err(|error| ApiError::Internal(error.to_string()))?,
-            None => false,
-        };
-        sandbox_admin_allowed(&principal, home_team, Some(&user))
-    } else {
-        false
-    };
+    let dm_provenance = context.proxy.as_ref().is_none_or(ConsoleProxy::is_slack_dm);
+    let acting_admin = context.claims.console_delegate
+        && dm_provenance
+        && sandbox_admin_allowed(&principal, Some(&user));
     Ok(Some((user, acting_admin)))
 }
 
@@ -355,19 +349,13 @@ async fn delegated_admin(
     else {
         return Ok(None);
     };
-    let home_team = match principal.slack_team_id.as_deref() {
-        Some(team_id) => slack_bot_home_team(pool, team_id)
-            .await
-            .map_err(|error| ApiError::Internal(error.to_string()))?,
-        None => false,
-    };
     let user = match principal.console_user_id {
         Some(user_id) => find_console_user(pool, user_id)
             .await
             .map_err(|error| ApiError::Internal(error.to_string()))?,
         None => None,
     };
-    Ok(sandbox_admin_allowed(&principal, home_team, user.as_ref())
+    Ok(sandbox_admin_allowed(&principal, user.as_ref())
         .then_some(user)
         .flatten())
 }
@@ -441,14 +429,10 @@ fn valid_codemode_claims(claims: &SandboxClaims) -> bool {
 }
 
 /// The delegated-credential facts, kept pure so the complete rule is testable
-/// without a database.
-fn sandbox_admin_allowed(
-    principal: &Principal,
-    home_slack_team: bool,
-    user: Option<&ConsoleUser>,
-) -> bool {
-    principal.kind == "slack_dm"
-        && home_slack_team
+/// without a database. External Slack Connect actors are `external_slack_user`,
+/// so `kind == "user"` already guarantees a home-workspace Console user.
+fn sandbox_admin_allowed(principal: &Principal, user: Option<&ConsoleUser>) -> bool {
+    principal.kind == "user"
         && user.is_some_and(|user| user.status == ConsoleUserStatus::Active && user.admin)
 }
 
@@ -567,8 +551,8 @@ mod tests {
         ConsoleProxy {
             id: 9,
             name: "sandbox-name".to_owned(),
-            labels: serde_json::json!({}),
             principal_id,
+            labels: serde_json::json!({ "centaur.slack_dm": "true" }),
         }
     }
 
@@ -672,34 +656,29 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_admin_requires_slack_dm_home_team_and_active_admin() {
+    fn sandbox_admin_requires_user_home_team_and_active_admin() {
         let active_admin = user(ConsoleUserStatus::Active, true);
         assert!(sandbox_admin_allowed(
-            &principal("slack_dm"),
-            true,
+            &principal("user"),
             Some(&active_admin)
         ));
         assert!(!sandbox_admin_allowed(
             &principal("slack_channel"),
-            true,
             Some(&active_admin)
         ));
         assert!(!sandbox_admin_allowed(
-            &principal("slack_dm"),
-            false,
+            &principal("external_slack_user"),
             Some(&active_admin)
         ));
         assert!(!sandbox_admin_allowed(
-            &principal("slack_dm"),
-            true,
+            &principal("user"),
             Some(&user(ConsoleUserStatus::Pending, true))
         ));
         assert!(!sandbox_admin_allowed(
-            &principal("slack_dm"),
-            true,
+            &principal("user"),
             Some(&user(ConsoleUserStatus::Active, false))
         ));
-        assert!(!sandbox_admin_allowed(&principal("slack_dm"), true, None));
+        assert!(!sandbox_admin_allowed(&principal("user"), None));
     }
 
     #[test]

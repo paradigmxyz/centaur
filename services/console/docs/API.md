@@ -839,7 +839,7 @@ An SSH key secret is a private key that `iron-proxy` presents to a deployment-al
 
 The private key is one [secret source](#secret-sources). A `control_plane` key must be an unencrypted Ed25519, RSA, or ECDSA private key; its public key is derived on save. Other source types resolve on the proxy host, so `public_key` is required for them.
 
-A personal key (`personal: true`) belongs to a Console user, who manages it from **Integrations → SSH key**. Saving it grants it to that user's `console_user` principal and to the `slack_dm` principal of their single verified Slack identity. It reaches any other principal or role only through an explicit grant. The API can read and delete personal keys but cannot update them (`403`).
+A personal key (`personal: true`) belongs to a Console user, who manages it from **Integrations → SSH key**. Saving it grants it to that user's unified `user` principal. It reaches any other principal or role only through an explicit grant. The API can read and delete personal keys but cannot update them (`403`).
 
 ### Attributes
 
@@ -1208,7 +1208,7 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
 
 ### Sandbox-delegated console access
 
-An active admin Console user's Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
+An active admin Console user's default-bot 1:1 Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `user` principal linked to that active admin on a default-bot Slack DM turn. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
 
 The plain sandbox resources above (`permissions`, `oauth_apps`, `scheduled_tasks`, and `skills`) keep their entitlement-only behavior. There is no `/api/v1/sandbox/admin/*` namespace.
 
@@ -1291,14 +1291,14 @@ system-managed `infra` role.
 | `slack_channel_id` | optional | First-class Slack conversation identity. |
 | `slack_team_id` | optional | First-class Slack team or enterprise scope. |
 | `slack_email` | optional | First-class Slack email identity. |
-| `console_user_id` | optional | Database ID of the associated Console user. A `slack_dm` principal is linked automatically when an explicitly supplied `slack_email` matches a Console user's email. |
+| `console_user_id` | optional | Database ID of the associated Console user. Required for `user` principals (1:1 with `users`; Slack identities live in `user_identities`) and forbidden on all other kinds. |
 | `labels`     | optional    | Extensible metadata. Identity is read from the first-class fields, not from labels with matching names. |
 | `slack_channel_permissions` | optional | Direct permissions owned by the principal. Full replacement when present on create or update. |
 | `effective_slack_channel_permissions` | response only | Direct permissions merged with permissions inherited from assigned roles. |
 
-Known kinds are `unknown`, `user`, `console_user`, `workflow`,
-`slack_channel`, `slack_dm`, `discord_channel`, `linear_issue`, `teams_user`,
-and `teams_conversation`. Use one of these values for the `kind` field.
+Known kinds are `unknown`, `user`, `external_slack_user`, `workflow`,
+`slack_channel`, `discord_channel`, `linear_issue`, `github_user`, `teams_user`,
+`teams_conversation`, and `bot`. Use one of these values for the `kind` field.
 
 ### Operations
 

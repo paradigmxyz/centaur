@@ -598,8 +598,26 @@ impl ConsoleCredentials {
                    CASE WHEN EXISTS (
                        SELECT 1 FROM oauth_apps app
                        WHERE app.provider = 'slack' AND app.slug = $4 AND app.enabled = TRUE
-                   ) THEN NULLIF(BTRIM(p.slack_user_id), '') END AS slack_user_id,
-                   NULLIF(BTRIM(p.slack_team_id), '') AS slack_team_id,
+                   ) THEN COALESCE(
+                       NULLIF(BTRIM(p.slack_user_id), ''),
+                       (
+                           SELECT NULLIF(BTRIM(ui.subject), '')
+                           FROM user_identities ui
+                           WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack'
+                           ORDER BY ui.email_verified DESC, ui.id ASC
+                           LIMIT 1
+                       )
+                   ) END AS slack_user_id,
+                   COALESCE(
+                       NULLIF(BTRIM(p.slack_team_id), ''),
+                       (
+                           SELECT NULLIF(BTRIM(ui.team_id), '')
+                           FROM user_identities ui
+                           WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack'
+                           ORDER BY ui.email_verified DESC, ui.id ASC
+                           LIMIT 1
+                       )
+                   ) AS slack_team_id,
                    CASE WHEN EXISTS (
                        SELECT 1 FROM oauth_apps app
                        WHERE app.provider = 'slack' AND app.slug = $4 AND app.enabled = TRUE
@@ -740,7 +758,11 @@ mod tests {
             r#"
             CREATE TABLE principals (
                 id bigint PRIMARY KEY, labels jsonb NOT NULL DEFAULT '{}', slack_user_id text,
-                slack_team_id text, foreign_id text
+                slack_team_id text, foreign_id text, console_user_id bigint
+            );
+            CREATE TABLE user_identities (
+                id bigint PRIMARY KEY, user_id bigint NOT NULL, provider text NOT NULL,
+                subject text NOT NULL, team_id text, email_verified boolean NOT NULL DEFAULT false
             );
             CREATE TABLE roles (id bigint PRIMARY KEY, foreign_id text);
             CREATE TABLE principal_roles (principal_id bigint, role_id bigint);
@@ -759,7 +781,7 @@ mod tests {
                 history_enabled boolean NOT NULL DEFAULT false
             );
 
-            INSERT INTO principals VALUES
+            INSERT INTO principals (id, labels, slack_user_id, slack_team_id, foreign_id) VALUES
                 (1, '{}', 'U-ADA', 'T1', 'ada'),
                 (2, '{"google_subject": "G-BOB"}', NULL, NULL, NULL);
             INSERT INTO roles VALUES (1, 'eng'), (2, NULL);

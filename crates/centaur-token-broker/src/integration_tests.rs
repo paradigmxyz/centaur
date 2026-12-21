@@ -234,7 +234,7 @@ impl Fixture {
     async fn principal(&self) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, kind, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'user', $2, now(), now()) RETURNING id",
+             VALUES ($1, 'unknown', $2, now(), now()) RETURNING id",
         )
         .bind(self.name("principal"))
         .bind(self.admin)

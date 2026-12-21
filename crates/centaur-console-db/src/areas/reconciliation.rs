@@ -12,10 +12,8 @@ use sqlx::PgConnection;
 use time::PrimitiveDateTime;
 
 use crate::Result;
-use crate::validation::rules::matches;
 
 const USER_KIND: &str = "user";
-const CONSOLE_USER_KIND: &str = "console_user";
 const SLACK_PROVIDER: &str = "slack";
 const GOOGLE_PROVIDER: &str = "google";
 const GITHUB_PROVIDER: &str = "github";
@@ -34,9 +32,6 @@ const PROVIDERS: [&str; 10] = [
     "slack",
     "zoom",
 ];
-
-const SLACK_USER_ID: &str = r"^(?:[UW][A-Z0-9]{8,}|USLACK)$";
-const SLACK_TEAM_ID: &str = r"^[TE][A-Z0-9]{8,}$";
 
 fn normalize(value: Option<&str>) -> Option<String> {
     value
@@ -90,12 +85,8 @@ struct Principal {
 }
 
 impl Principal {
-    fn console_user(&self) -> bool {
-        self.kind == CONSOLE_USER_KIND
-    }
-
     fn user_principal(&self) -> bool {
-        if self.kind == USER_KIND || self.kind == CONSOLE_USER_KIND {
+        if self.kind == USER_KIND {
             return true;
         }
         if self
@@ -115,20 +106,7 @@ impl Principal {
             .any(|key| label(&self.labels, key).is_some())
     }
 
-    fn slack_identity(&self) -> Option<(String, String)> {
-        if self.console_user() {
-            return None;
-        }
-        Some((
-            normalize(self.slack_user_id.as_deref())?,
-            normalize(self.slack_team_id.as_deref())?,
-        ))
-    }
-
     fn subjects(&self, provider: &str) -> Vec<String> {
-        if self.console_user() {
-            return Vec::new();
-        }
         if provider == SLACK_PROVIDER {
             return normalize(self.slack_user_id.as_deref())
                 .into_iter()
@@ -195,22 +173,6 @@ async fn load_principal(conn: &mut PgConnection, id: i64) -> Result<Option<Princ
 }
 
 async fn principal_emails(conn: &mut PgConnection, principal: &Principal) -> Result<Vec<String>> {
-    if principal.console_user() {
-        let Some(user_id) = principal.console_user_id else {
-            return Ok(Vec::new());
-        };
-        let rows: Vec<(Option<String>,)> = sqlx::query_as(
-            "SELECT email FROM (SELECT email FROM users WHERE id = $1 \
-             UNION SELECT email FROM user_identities WHERE user_id = $1 AND email_verified) emails",
-        )
-        .bind(user_id)
-        .fetch_all(&mut *conn)
-        .await?;
-        return Ok(rows
-            .into_iter()
-            .filter_map(|(email,)| normalize(email.as_deref()))
-            .collect::<Vec<_>>());
-    }
     let mut emails: Vec<String> = EMAIL_LABELS
         .iter()
         .filter_map(|key| normalize(label(&principal.labels, key)))
@@ -218,69 +180,51 @@ async fn principal_emails(conn: &mut PgConnection, principal: &Principal) -> Res
     if let Some(email) = normalize(principal.slack_email.as_deref()) {
         emails.push(email);
     }
+    if let Some(user_id) = principal.console_user_id {
+        let rows: Vec<(Option<String>,)> = sqlx::query_as(
+            "SELECT email FROM (SELECT email FROM users WHERE id = $1 \
+             UNION SELECT email FROM user_identities WHERE user_id = $1 AND email_verified) emails",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        emails.extend(
+            rows.into_iter()
+                .filter_map(|(email,)| normalize(email.as_deref())),
+        );
+    }
     emails.sort();
     emails.dedup();
     Ok(emails)
 }
 
-/// `UserIdentity.unambiguous_slack_identity` for one owner.
-async fn owner_slack_identity(
-    conn: &mut PgConnection,
-    user_id: i64,
-) -> Result<Option<(String, String)>> {
-    let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT subject, team_id FROM user_identities WHERE provider = 'slack' AND user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for (subject, team_id) in rows {
-        let (Some(subject), Some(team_id)) = (subject, team_id) else {
-            continue;
-        };
-        if subject.trim().is_empty() || team_id.trim().is_empty() {
-            continue;
-        }
-        let pair = (subject, team_id);
-        if !pairs.contains(&pair) {
-            pairs.push(pair);
-        }
-    }
-    if pairs.len() != 1 {
-        return Ok(None);
-    }
-    let (subject, team_id) = pairs.remove(0);
-    if !matches(SLACK_USER_ID, &subject) || !matches(SLACK_TEAM_ID, &team_id) {
-        return Ok(None);
-    }
-    Ok(Some((subject.to_lowercase(), team_id.to_lowercase())))
-}
-
-async fn owner_matches(
+async fn slack_team_matches(
     conn: &mut PgConnection,
     principal: &Principal,
     credential: &Credential,
 ) -> Result<bool> {
-    let Some(identity) = principal.slack_identity() else {
-        return Ok(false);
-    };
-    let Some(owner_id) = credential.created_by_id else {
-        return Ok(false);
-    };
-    Ok(owner_slack_identity(conn, owner_id).await?.as_ref() == Some(&identity))
-}
-
-fn slack_team_matches(principal: &Principal, credential: &Credential) -> bool {
-    let principal_team = normalize(principal.slack_team_id.as_deref());
     let credential_team = credential.team();
-    if principal.console_user() && principal_team.is_none() {
-        return true;
+    if principal.kind == USER_KIND
+        && let Some(user_id) = principal.console_user_id
+    {
+        let teams: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT lower(btrim(team_id)) FROM user_identities \
+             WHERE user_id = $1 AND provider = 'slack' \
+               AND team_id IS NOT NULL AND btrim(team_id) <> ''",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *conn)
+        .await?;
+        if teams.is_empty() {
+            return Ok(true);
+        }
+        return Ok(credential_team.is_some_and(|team| teams.contains(&team)));
     }
+    let principal_team = normalize(principal.slack_team_id.as_deref());
     if principal_team.is_none() && credential_team.is_none() {
-        return true;
+        return Ok(true);
     }
-    principal_team.is_some() && principal_team == credential_team
+    Ok(principal_team.is_some() && principal_team == credential_team)
 }
 
 async fn matching_credential(
@@ -294,23 +238,21 @@ async fn matching_credential(
     if credential.owner_only {
         return connection_owner_for(conn, principal, credential).await;
     }
-    if credential.provider == SLACK_PROVIDER && !slack_team_matches(principal, credential) {
+    if credential.provider == SLACK_PROVIDER
+        && !slack_team_matches(conn, principal, credential).await?
+    {
         return Ok(false);
     }
-    let emails = principal_emails(conn, principal).await?;
-    if principal.console_user() {
-        return Ok(credential.created_by_id == principal.console_user_id
-            || normalize(credential.provider_email.as_deref())
-                .is_some_and(|email| emails.contains(&email)));
+    if principal.console_user_id.is_some() && credential.created_by_id == principal.console_user_id
+    {
+        return Ok(true);
     }
     let subjects = principal.subjects(&credential.provider);
     if !subjects.is_empty() {
         return Ok(normalize(credential.provider_subject.as_deref())
             .is_some_and(|subject| subjects.contains(&subject)));
     }
-    if owner_matches(conn, principal, credential).await? {
-        return Ok(true);
-    }
+    let emails = principal_emails(conn, principal).await?;
     Ok(
         normalize(credential.provider_email.as_deref())
             .is_some_and(|email| emails.contains(&email)),
@@ -325,18 +267,15 @@ async fn connection_owner_for(
     let Some(owner_id) = credential.created_by_id else {
         return Ok(false);
     };
+    if principal.kind != USER_KIND || principal.console_user_id != Some(owner_id) {
+        return Ok(false);
+    }
     let active: Option<bool> =
         sqlx::query_scalar("SELECT status = 'active' FROM users WHERE id = $1")
             .bind(owner_id)
             .fetch_optional(&mut *conn)
             .await?;
-    if active != Some(true) {
-        return Ok(false);
-    }
-    if principal.console_user() {
-        return Ok(principal.console_user_id == Some(owner_id));
-    }
-    owner_matches(conn, principal, credential).await
+    Ok(active == Some(true))
 }
 
 async fn grant_credential(
@@ -393,47 +332,6 @@ async fn sync_provider_labels(
     principal: &mut Principal,
     credentials: &[Credential],
 ) -> Result<()> {
-    if principal.console_user() {
-        let slack: Vec<&Credential> = credentials
-            .iter()
-            .filter(|credential| credential.provider == SLACK_PROVIDER)
-            .collect();
-        if slack.is_empty() {
-            return Ok(());
-        }
-        let Some(subject) = unique_present(
-            slack
-                .iter()
-                .map(|credential| credential.provider_subject.clone()),
-        ) else {
-            return Ok(());
-        };
-        let Some(team) = unique_present(slack.iter().map(|credential| credential.team())) else {
-            return Ok(());
-        };
-        if !matches(SLACK_USER_ID, &subject) || !matches(SLACK_TEAM_ID, &team) {
-            return Ok(());
-        }
-        if principal.slack_user_id.as_deref() == Some(subject.as_str())
-            && principal.slack_team_id.as_deref() == Some(team.as_str())
-        {
-            return Ok(());
-        }
-        sqlx::query(
-            "UPDATE principals SET slack_user_id = $1, slack_team_id = $2, updated_at = $3 \
-             WHERE id = $4",
-        )
-        .bind(&subject)
-        .bind(&team)
-        .bind(now())
-        .bind(principal.id)
-        .execute(&mut *conn)
-        .await?;
-        principal.slack_user_id = Some(subject);
-        principal.slack_team_id = Some(team);
-        return Ok(());
-    }
-
     let google: Vec<&Credential> = credentials
         .iter()
         .filter(|credential| credential.provider == GOOGLE_PROVIDER)
@@ -490,17 +388,6 @@ async fn credentials_for_principal(
         .bind(provider)
         .fetch_all(&mut *conn)
         .await?;
-
-        if principal.console_user() {
-            let mut selected = Vec::new();
-            for credential in &credentials {
-                if matching_credential(conn, principal, credential).await? {
-                    selected.push(credential.clone());
-                }
-            }
-            matched.extend(selected);
-            continue;
-        }
 
         let subjects = principal.subjects(provider);
         let mut native: Vec<Credential> = Vec::new();

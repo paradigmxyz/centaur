@@ -76,7 +76,7 @@ pub struct TurnGrant {
     /// Optional fallback principal (`prn_...`) whose credentials, roles, and
     /// capabilities fill in anything the primary principal does not grant
     /// (primary wins on conflict). Used on named Slack bot DMs so the user's
-    /// `slack_dm` principal comes first and the bot's principal layers below.
+    /// `user` principal comes first and the bot's principal layers below.
     pub fallback_principal: Option<String>,
     /// The requesting user's principal on a shared-channel turn, whose
     /// always-available OAuth credentials are layered on top.

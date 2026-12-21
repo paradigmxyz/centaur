@@ -115,6 +115,12 @@ function parseJsonObject(value: string): Record<string, unknown> | null {
   }
 }
 
+const SYSTEM_SLACK_USER_IDS = new Set(['USLACK', 'USLACKBOT'])
+
+function isSystemSlackUserId(value: string | undefined): boolean {
+  return Boolean(value && SYSTEM_SLACK_USER_IDS.has(value.trim().toUpperCase()))
+}
+
 async function isAllowedSlackInteraction(
   payload: RawSlackInteraction,
   options: SlackbotV2Options,
@@ -122,6 +128,13 @@ async function isAllowedSlackInteraction(
 ): Promise<boolean> {
   const team = isJsonObject(payload.team) ? payload.team : undefined
   const user = isJsonObject(payload.user) ? payload.user : undefined
+  const actorUserId = stringValue(user?.id)
+  if (isSystemSlackUserId(actorUserId)) {
+    logger.warn('slackbotv2_event_ignored_system_slack_user', {
+      user_id: actorUserId
+    })
+    return false
+  }
   const homeTeamId = stringValue(team?.id)
   const externalTeamId = externalSlackTeamIdForHome(homeTeamId, {
     user_team: user?.team_id
@@ -146,6 +159,15 @@ export async function isAllowedSlackMessage(
   logger: Logger
 ): Promise<boolean> {
   const raw = isRawSlackEvent(message.raw) ? message.raw : undefined
+  const authorUserId = message.author.userId || (raw ? stringValue(raw.user) : undefined)
+  if (isSystemSlackUserId(authorUserId)) {
+    logger.warn('slackbotv2_event_ignored_system_slack_user', {
+      message_id: message.id,
+      thread_id: message.threadId,
+      user_id: authorUserId
+    })
+    return false
+  }
   const externalTeamId = raw ? externalSlackTeamId(raw) : undefined
   if (externalTeamId && !(await isAllowedExternalTeamForMessage(externalTeamId, options, logger))) {
     logger.warn('slackbotv2_event_ignored_external_org_not_allowlisted', {
