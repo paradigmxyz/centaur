@@ -711,7 +711,7 @@ class RetiredToolShimTest(unittest.TestCase):
 
     def test_tools_replaced_by_same_named_connectors_are_retired(self) -> None:
         for name in (
-            "coindesk", "edgar", "fedreg", "googlenews", "kalshi", "laminar", "mercator",
+            "coindesk", "dune", "edgar", "fedreg", "googlenews", "kalshi", "laminar", "mercator",
             "polymarket", "preqin", "reth", "theblock", "vlogs", "vmetrics",
         ):
             with self.subTest(name=name):

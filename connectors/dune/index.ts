@@ -5,10 +5,21 @@ import { query, type Params } from "../_lib/http";
 // named field. Field names are Dune's (https://docs.dune.com/api-reference/overview/introduction).
 // An execution is asynchronous: `execute_query` starts it, `execution_status` reports
 // `state` (`QUERY_STATE_PENDING`, `QUERY_STATE_EXECUTING`, `QUERY_STATE_COMPLETED`,
-// `QUERY_STATE_FAILED`, `QUERY_STATE_CANCELLED`), and `execution_results` returns the rows once it
-// is completed. `run_query` does that loop for you within the 60 s call budget.
+// `QUERY_STATE_COMPLETED_PARTIAL`, `QUERY_STATE_FAILED`, `QUERY_STATE_CANCELLED`,
+// `QUERY_STATE_EXPIRED`), and `execution_results` returns the rows once it is completed
+// (including partial results when truncated). `run_query` does that loop for you within the
+// 60 s call budget.
 
 const DEFAULT_BASE = "https://api.dune.com/api/v1";
+
+// Dune returns `QUERY_STATE_COMPLETED_PARTIAL` when the result was too large and was truncated;
+// the (partial) rows are still available from the results endpoint.
+const COMPLETED_STATES = new Set(["QUERY_STATE_COMPLETED", "QUERY_STATE_COMPLETED_PARTIAL"]);
+const TERMINAL_ERROR_STATES = new Set([
+  "QUERY_STATE_FAILED",
+  "QUERY_STATE_CANCELLED",
+  "QUERY_STATE_EXPIRED",
+]);
 
 /** A started execution, from `execute_query`. */
 export interface Execution {
@@ -147,8 +158,9 @@ export async function execute_query(
 
 /**
  * One execution's state: `QUERY_STATE_PENDING`, `QUERY_STATE_EXECUTING`, `QUERY_STATE_COMPLETED`,
- * `QUERY_STATE_FAILED` or `QUERY_STATE_CANCELLED`, plus `is_execution_finished`, `queue_position`
- * and timestamps. Cheap to poll; wait a few seconds between calls with `sleep`.
+ * `QUERY_STATE_COMPLETED_PARTIAL`, `QUERY_STATE_FAILED`, `QUERY_STATE_CANCELLED`, or
+ * `QUERY_STATE_EXPIRED`, plus `is_execution_finished`, `queue_position` and timestamps. Cheap to
+ * poll; wait a few seconds between calls with `sleep`.
  */
 export async function execution_status(
   args: { execution_id: string },
@@ -203,10 +215,11 @@ export async function query_metadata(
 
 /**
  * Execute a query and wait for its rows in one call: polls `execution_status` every
- * `poll_interval_seconds` (default 2) and returns the same shape as `execution_results`.
+ * `poll_interval_seconds` (default 2) and returns the same shape as `execution_results`
+ * (including for `QUERY_STATE_COMPLETED_PARTIAL`, where truncated rows are still available).
  * `timeout_seconds` defaults to 45 and must stay under 60 (the call limit); on timeout it throws
  * with the `execution_id`, so continue polling with `execution_status` rather than re-executing.
- * Throws if the execution fails or is cancelled.
+ * Throws if the execution fails, is cancelled, or expires.
  */
 export async function run_query(
   args: {
@@ -226,8 +239,8 @@ export async function run_query(
   for (;;) {
     const { status } = await execution_status({ execution_id }, ctx);
     const state = status.state ?? "unknown";
-    if (state === "QUERY_STATE_COMPLETED") break;
-    if (state === "QUERY_STATE_FAILED" || state === "QUERY_STATE_CANCELLED") {
+    if (COMPLETED_STATES.has(state)) break;
+    if (TERMINAL_ERROR_STATES.has(state)) {
       throw new Error(`Dune query ${args.query_id} ${state} (execution ${execution_id})`);
     }
     if (elapsed >= timeout) {
