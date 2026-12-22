@@ -28,7 +28,7 @@ const CODEX_EFFORT = (codexConfig as { model_reasoning_effort: string }).model_r
 const CLAUDE_MODEL = claudeSettings.model
 // Claude Code picks its default effort per model; this is its choice for the
 // baked model. Steps on other Claude models leave effort unchecked.
-const CLAUDE_EFFORT = 'medium'
+const CLAUDE_EFFORT = 'high'
 // Deployed personas, each recognized by the first line of its prompt.
 const PERSONA_HEADINGS: Record<string, string> = {
   eng: (await Bun.file(new URL('../../tools/personas/eng/PROMPT.md', import.meta.url)).text()).split('\n')[0]!
