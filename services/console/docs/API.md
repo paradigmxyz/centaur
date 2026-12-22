@@ -1571,14 +1571,14 @@ To create a task for the requester instead, a Slack channel session sends `data.
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/sandbox/scheduled_tasks` | List the linked user's tasks. |
 | `GET` | `/api/v1/sandbox/scheduled_tasks/:id` | Read one owned task by `tsk_...` OID. |
-| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, `data.enabled`, `data.harness`, `data.model`, `data.reasoning`, and `data.owner` (`me`). |
-| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` to `null` or an empty string to make the task manual-only, and `data.harness`, `data.model`, or `data.reasoning` to `null` or an empty string to use the default. |
+| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, `data.run_at` (future RFC 3339 timestamp with timezone for a one-shot task, mutually exclusive with `data.cron_expression`), `data.enabled`, `data.harness`, `data.model`, `data.reasoning`, and `data.owner` (`me`). |
+| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` or `data.run_at` to `null` or an empty string to make the task manual-only, and `data.harness`, `data.model`, or `data.reasoning` to `null` or an empty string to use the default. |
 | `DELETE` | `/api/v1/sandbox/scheduled_tasks/:id` | Delete an owned task. Returns `204`. |
 | `POST` | `/api/v1/sandbox/scheduled_tasks/:id/run` | Start an immediate run. Returns `202` with the task, `queued: true`, and the workflow `run_id`. Disabled tasks, and tasks whose owner can no longer deliver to the destination, return `422`; `503` means the run could not be started. |
 
 The admin API also exposes `GET /api/v1/scheduled_tasks/:id` for scheduled workflows to read the task's current ID, enabled state, and delivery channel. It requires an active admin API key, returns `404` for deleted tasks, and sets `Cache-Control: no-store`.
 
-Responses include the task's optional cron expression, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit `cron_expression` when creating a manual-only task, or pass `cron_expression: ""` to `update_scheduled_task` to remove an existing recurring schedule.
+Responses include the task's optional cron expression, optional one-shot `run_at`, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit both `cron_expression` and `run_at` when creating a manual-only task, pass `run_at` for a one-shot task, or pass `cron_expression: ""` / `run_at: ""` to `update_scheduled_task` to remove an existing schedule.
 
 ## Skills
 
@@ -2348,7 +2348,8 @@ Write bodies take `data` with:
 | Field | Notes |
 |---|---|
 | `name`, `prompt`, `enabled` | Same validation as the sandbox endpoints. |
-| `schedule_preset` | `manual`, `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim, in the grammar above). Omitted keeps the stored schedule. |
+| `schedule_preset` | `manual`, `once` (uses `run_at`), `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim, in the grammar above). Omitted keeps the stored schedule. |
+| `run_at` | For `once`: an RFC 3339 timestamp with timezone in the future (e.g. `"2026-06-01T16:00:00Z"`). Once the task runs, `next_run_at` clears to `null` and it does not run again. |
 | `custom_days`, `custom_time` | For `custom`: weekday values `"1"`..`"6"` and `"0"` (Sunday), plus `"HH:MM"`. Missing days or time returns `422` on `cron_expression`. |
 | `delivery_mode` | `dm` delivers to the author's linked Slack DM and ignores `delivery_channel`; `channel` uses `delivery_channel`. A destination the author's Slack permissions do not allow returns `422` on `delivery_channel`. |
 | `harness`, `model`, `reasoning` | Same validation as the sandbox endpoints. `null` or an empty string uses the default; omitted keeps the stored value. |
@@ -2360,7 +2361,7 @@ Write bodies take `data` with:
     "author_id": "usr_...", "principal_id": null,
     "delivery_channel": "C0123456789", "delivery_mode": "channel", "delivery_name": "#support",
     "direct_message_user_id": "U0123456789",
-    "cron_expression": "0 9 * * *", "timezone": "America/Los_Angeles",
+    "cron_expression": "0 9 * * *", "run_at": null, "timezone": "America/Los_Angeles",
     "schedule_preset": "daily", "schedule_label": "Daily at 9:00 PT",
     "custom_days": ["0", "1", "2", "3", "4", "5", "6"], "custom_time": "09:00",
     "enabled": true, "harness": null, "model": null, "reasoning": "high",

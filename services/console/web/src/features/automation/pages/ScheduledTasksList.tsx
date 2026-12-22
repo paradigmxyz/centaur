@@ -79,8 +79,20 @@ function ScheduledTasksList() {
       className: "text-xs text-muted-foreground",
       cell: (task) => (
         <>
-          <div className={cn(task.schedule_label === task.cron_expression && "font-mono")}>{task.schedule_label}</div>
-          {!task.enabled && <div className="mt-1 text-muted-foreground">Disabled</div>}
+          {task.run_at ? (
+            <div>
+              Once · <LocalTime value={task.run_at} format="compact" />
+            </div>
+          ) : (
+            <div className={cn(task.schedule_label === task.cron_expression && "font-mono")}>
+              {task.schedule_label}
+            </div>
+          )}
+          {!task.enabled ? (
+            <div className="mt-1 text-muted-foreground">Disabled</div>
+          ) : task.run_at && !task.next_run_at && task.last_run_at ? (
+            <div className="mt-1 text-muted-foreground">Completed</div>
+          ) : null}
         </>
       ),
     },

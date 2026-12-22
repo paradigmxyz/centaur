@@ -763,3 +763,306 @@ async fn task_writes_validate_and_clear_model_and_reasoning_level() {
     assert_eq!(cleared_rest.harness, None);
     assert_eq!(cleared_rest.reasoning, None);
 }
+
+#[tokio::test]
+async fn one_shot_task_runs_once_and_does_not_repeat() {
+    use centaur_console_db::areas::automation::{
+        TaskDraft, TaskOwner, create_task, find_author_task, update_task,
+    };
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let pool = &fixture.admin_pool;
+    let owner = TaskOwner::Author(fixture.author);
+
+    let future_utc = Utc::now() + chrono::Duration::hours(2);
+    let future_rfc3339 = future_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let future_sec = DateTime::parse_from_rfc3339(&future_rfc3339)
+        .unwrap()
+        .with_timezone(&Utc);
+
+    let created = create_task(
+        pool,
+        owner,
+        TaskDraft {
+            name: Some(format!("One-shot {}", fixture.unique)),
+            prompt: Some("Remind me about the launch.".to_owned()),
+            delivery_channel: Some(Some(channel.clone())),
+            run_at: Some(Some(future_rfc3339.clone())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .expect("valid one-shot task");
+
+    assert_eq!(created.cron_expression, None);
+    assert!(created.run_at.is_some());
+    assert_eq!(created.next_run_at, created.run_at);
+    assert_eq!(created.schedule_preset(), "once");
+    assert!(
+        created.schedule_label().starts_with("Once on "),
+        "unexpected label: {}",
+        created.schedule_label()
+    );
+
+    // Before `run_at`, nothing runs.
+    let starter = Starter::ok();
+    let early = scheduled_tasks::run_due(
+        &fixture.pool,
+        future_sec - chrono::Duration::minutes(1),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    assert!(early.is_empty());
+
+    // At `run_at`, the task runs once and clears `next_run_at`.
+    let due = scheduled_tasks::run_due(
+        &fixture.pool,
+        future_sec + chrono::Duration::seconds(5),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(matches!(due[0], Outcome::Started { task_id, .. } if task_id == created.id));
+    assert_eq!(starter.requests().len(), 1);
+
+    let after_run = find_author_task(pool, fixture.author, created.id)
+        .await
+        .unwrap()
+        .expect("task still exists");
+    assert_eq!(after_run.run_at, created.run_at);
+    assert_eq!(after_run.next_run_at, None);
+    assert_eq!(after_run.last_enqueued_at, created.run_at);
+    assert!(after_run.last_run_id.is_some());
+    assert!(after_run.enabled);
+
+    // A later scheduler pass does not run it again.
+    let later = scheduled_tasks::run_due(
+        &fixture.pool,
+        future_sec + chrono::Duration::hours(1),
+        starter.start(),
+    )
+    .await
+    .unwrap();
+    assert!(later.is_empty());
+    assert_eq!(starter.requests().len(), 1);
+
+    // Editing a completed one-shot task without changing `run_at` succeeds
+    // and does not re-arm `next_run_at`.
+    let renamed = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            name: Some(format!("One-shot renamed {}", fixture.unique)),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("renaming completed one-shot task succeeds");
+    assert_eq!(renamed.run_at, created.run_at);
+    assert_eq!(renamed.next_run_at, None);
+
+    // Rescheduling with a new future `run_at` re-arms `next_run_at`.
+    let next_future = (Utc::now() + chrono::Duration::hours(5))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let rescheduled = update_task(
+        pool,
+        owner,
+        created.id,
+        TaskDraft {
+            run_at: Some(Some(next_future)),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("rescheduling one-shot task succeeds");
+    assert!(rescheduled.run_at.is_some());
+    assert_ne!(rescheduled.run_at, created.run_at);
+    assert_eq!(rescheduled.next_run_at, rescheduled.run_at);
+}
+
+#[tokio::test]
+async fn one_shot_task_validation_and_schedule_transitions() {
+    use centaur_console_db::areas::automation::{TaskDraft, TaskOwner, create_task, update_task};
+
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    fixture.author_principal().await;
+    fixture.slack_identity().await;
+    let channel = fixture.slack_id('C');
+    fixture.bot_channel(&channel, false, &[]).await;
+    let pool = &fixture.admin_pool;
+    let owner = TaskOwner::Author(fixture.author);
+
+    let future = (Utc::now() + chrono::Duration::hours(3))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let past = (Utc::now() - chrono::Duration::hours(1))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    // Invalid format, past time, and both cron + run_at are all rejected on `run_at`.
+    for (label, cron, run_at) in [
+        ("naive timestamp", None, Some("2028-06-01T09:00:00")),
+        ("past timestamp", None, Some(past.as_str())),
+        (
+            "both cron and run_at",
+            Some("0 9 * * *"),
+            Some(future.as_str()),
+        ),
+    ] {
+        let write = create_task(
+            pool,
+            owner,
+            TaskDraft {
+                name: Some(format!("Invalid {label} {}", fixture.unique)),
+                prompt: Some("Check status.".to_owned()),
+                delivery_channel: Some(Some(channel.clone())),
+                cron_expression: cron.map(|value| Some(value.to_owned())),
+                run_at: run_at.map(|value| Some(value.to_owned())),
+                ..TaskDraft::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(write.task.is_none(), "{label} should fail");
+        let keys: Vec<&str> = write.errors.entries().map(|(name, _)| name).collect();
+        assert_eq!(keys, ["run_at"], "{label}");
+    }
+
+    // Create a recurring task, then switch to one-shot (omitting cron clears it).
+    let recurring = create_task(
+        pool,
+        owner,
+        TaskDraft {
+            name: Some(format!("Transition {}", fixture.unique)),
+            prompt: Some("Check status.".to_owned()),
+            delivery_channel: Some(Some(channel.clone())),
+            cron_expression: Some(Some("0 9 * * *".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .task
+    .expect("recurring task");
+    assert_eq!(recurring.cron_expression.as_deref(), Some("0 9 * * *"));
+    assert_eq!(recurring.run_at, None);
+
+    let one_shot = update_task(
+        pool,
+        owner,
+        recurring.id,
+        TaskDraft {
+            run_at: Some(Some(future.clone())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("switched to one-shot");
+    assert_eq!(one_shot.cron_expression, None);
+    assert!(one_shot.run_at.is_some());
+    assert_eq!(one_shot.next_run_at, one_shot.run_at);
+
+    // Disable clears `next_run_at`; re-enable before `run_at` restores it.
+    let disabled = update_task(
+        pool,
+        owner,
+        one_shot.id,
+        TaskDraft {
+            enabled: Some(false),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("disabled");
+    assert_eq!(disabled.next_run_at, None);
+    assert_eq!(disabled.run_at, one_shot.run_at);
+
+    let reenabled = update_task(
+        pool,
+        owner,
+        one_shot.id,
+        TaskDraft {
+            enabled: Some(true),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("reenabled");
+    assert_eq!(reenabled.next_run_at, one_shot.run_at);
+
+    // Switch back to recurring (omitting `run_at` clears it).
+    let back_to_cron = update_task(
+        pool,
+        owner,
+        one_shot.id,
+        TaskDraft {
+            cron_expression: Some(Some("0 10 * * *".to_owned())),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("back to recurring");
+    assert_eq!(back_to_cron.run_at, None);
+    assert_eq!(back_to_cron.cron_expression.as_deref(), Some("0 10 * * *"));
+    assert!(back_to_cron.next_run_at.is_some());
+
+    // Switch to one-shot, then clear `run_at` to become manual-only.
+    let one_shot_again = update_task(
+        pool,
+        owner,
+        one_shot.id,
+        TaskDraft {
+            run_at: Some(Some(future)),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("one-shot again");
+    assert!(one_shot_again.run_at.is_some());
+
+    let manual = update_task(
+        pool,
+        owner,
+        one_shot.id,
+        TaskDraft {
+            run_at: Some(None),
+            ..TaskDraft::default()
+        },
+    )
+    .await
+    .unwrap()
+    .and_then(|write| write.task)
+    .expect("manual");
+    assert_eq!(manual.run_at, None);
+    assert_eq!(manual.cron_expression, None);
+    assert_eq!(manual.next_run_at, None);
+    assert_eq!(manual.schedule_preset(), "manual");
+}

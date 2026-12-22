@@ -407,6 +407,8 @@ struct ConsoleTaskData {
     schedule_preset: Option<Option<String>>,
     #[serde(default)]
     cron_expression: Option<String>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    run_at: Option<Option<String>>,
     #[serde(default)]
     custom_time: Option<String>,
     #[serde(default)]
@@ -435,20 +437,36 @@ async fn console_draft(
     };
     if let Some(preset) = &data.schedule_preset {
         let preset = preset.clone().unwrap_or_default();
-        let days = data.custom_days.clone().unwrap_or_default();
-        let cron = db::cron_for(
-            &preset,
-            data.cron_expression.as_deref(),
-            &days,
-            data.custom_time.as_deref(),
-        );
-        draft.cron_expression = Some(match cron {
-            Some(expression) if expression.is_empty() && preset == "custom" => {
-                Some(db::INVALID_CUSTOM_SCHEDULE.to_owned())
-            }
-            Some(expression) if expression.is_empty() => None,
-            other => other,
-        });
+        if preset == "once" {
+            draft.cron_expression = Some(None);
+            let run_at = data
+                .run_at
+                .clone()
+                .flatten()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            draft.run_at = Some(Some(
+                run_at.unwrap_or_else(|| db::INVALID_RUN_AT.to_owned()),
+            ));
+        } else {
+            let days = data.custom_days.clone().unwrap_or_default();
+            let cron = db::cron_for(
+                &preset,
+                data.cron_expression.as_deref(),
+                &days,
+                data.custom_time.as_deref(),
+            );
+            draft.cron_expression = Some(match cron {
+                Some(expression) if expression.is_empty() && preset == "custom" => {
+                    Some(db::INVALID_CUSTOM_SCHEDULE.to_owned())
+                }
+                Some(expression) if expression.is_empty() => None,
+                other => other,
+            });
+            draft.run_at = Some(None);
+        }
+    } else if let Some(run_at) = &data.run_at {
+        draft.run_at = Some(run_at.clone());
     }
     if data.delivery_mode.is_some() || data.delivery_channel.is_some() {
         let mode = data
@@ -848,6 +866,8 @@ struct SandboxTaskData {
     delivery_channel: Option<Option<String>>,
     #[serde(default, deserialize_with = "nullable_field")]
     cron_expression: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable_field")]
+    run_at: Option<Option<String>>,
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "nullable_field")]
@@ -875,6 +895,7 @@ async fn sandbox_draft(
         enabled: data.enabled,
         delivery_channel: data.delivery_channel.clone(),
         cron_expression: data.cron_expression.clone(),
+        run_at: data.run_at.clone(),
         harness: data.harness.clone(),
         model: data.model.clone(),
         reasoning: data.reasoning.clone(),

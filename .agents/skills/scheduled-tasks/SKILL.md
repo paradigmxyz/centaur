@@ -11,8 +11,8 @@ Manage recurring or ad-hoc agent work with the `centaur_console` connector in Co
 const cc = tools.centaur_console;
 await cc.scheduled_tasks();                                   // tasks owned by this user or channel
 await cc.scheduled_task({ task_id: "tsk_..." });
-await cc.create_scheduled_task({ name, prompt, cron_expression, delivery_channel, enabled, harness, model, reasoning });
-await cc.update_scheduled_task({ task_id, name, prompt, cron_expression, delivery_channel, enabled, harness, model, reasoning });
+await cc.create_scheduled_task({ name, prompt, cron_expression, run_at, delivery_channel, enabled, harness, model, reasoning });
+await cc.update_scheduled_task({ task_id, name, prompt, cron_expression, run_at, delivery_channel, enabled, harness, model, reasoning });
 await cc.delete_scheduled_task({ task_id });
 await cc.run_scheduled_task({ task_id });                     // queue an immediate run
 ```
@@ -30,8 +30,10 @@ Omit `harness`, `model`, and `reasoning` unless the user names them; each run th
 
 ## Schedules and prompts
 
-- Schedules are optional five-field cron expressions in Pacific Time. Omit `cron_expression` for an ad-hoc task triggered with `run_scheduled_task`; pass `cron_expression: ""` to `update_scheduled_task` to clear a schedule.
-- Encode recurrence only in the cron expression. Strip cadence phrases like "Each Monday" from the prompt, but keep time windows that affect the work, such as "messages from the past week".
+- **Recurring**: pass `cron_expression` (five-field cron expression in Pacific Time).
+- **One-shot**: pass `run_at` (a future RFC 3339 timestamp with timezone, e.g. `"2026-06-01T09:00:00-07:00"` or `"2026-06-01T16:00:00Z"`). The task runs once at that time and does not repeat. `cron_expression` and `run_at` are mutually exclusive.
+- **Manual-only**: omit both `cron_expression` and `run_at` for an ad-hoc task triggered with `run_scheduled_task`; pass `cron_expression: ""` or `run_at: ""` to `update_scheduled_task` to clear a schedule.
+- Encode recurrence or future run timing only in `cron_expression` or `run_at`. Strip schedule phrases like "Each Monday" or "Tomorrow at 9am" from the prompt, but keep time windows that affect the work, such as "messages from the past week".
 - Write the prompt so it stands alone: the task runs in a fresh session without this conversation's context.
 
 ## After a change

@@ -8,7 +8,7 @@ export const scheduledTaskKeys = createQueryKeys("scheduled_tasks");
 export const workflowKeys = createQueryKeys("workflows");
 
 export type DeliveryMode = "dm" | "channel";
-export type SchedulePreset = "manual" | "daily" | "weekdays" | "mondays" | "fridays" | "custom";
+export type SchedulePreset = "manual" | "once" | "daily" | "weekdays" | "mondays" | "fridays" | "custom";
 export type HarnessType = "codex" | "amp" | "claudecode" | "nanocode" | "hermes" | "pi" | "omp";
 export type ReasoningLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 
@@ -22,6 +22,7 @@ export interface ScheduledTask {
   delivery_name: string | null;
   direct_message_user_id: string | null;
   cron_expression: string | null;
+  run_at: string | null;
   timezone: string;
   schedule_preset: SchedulePreset;
   schedule_label: string;
@@ -44,6 +45,7 @@ export interface ScheduledTaskInput {
   delivery_mode: DeliveryMode;
   delivery_channel: string;
   schedule_preset: SchedulePreset;
+  run_at: string | null;
   custom_days: string[];
   custom_time: string;
   enabled: boolean;
