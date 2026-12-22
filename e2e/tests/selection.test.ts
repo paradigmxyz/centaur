@@ -64,7 +64,7 @@ const scenarios: Record<string, Scenario> = {
   },
   'a harness flag sticks to the thread': {
     steps: [
-      { say: '--claude hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, footer: 'Opus 5.5 · Claude Code' },
+      { say: '--claude hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, footer: 'Opus 5.6 · Claude Code' },
       { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'same', sees: [1] }
     ]
   },
@@ -99,7 +99,7 @@ const scenarios: Record<string, Scenario> = {
   },
   'claude reasoning effort applies to one turn': {
     steps: [
-      { say: '--claude -rsn low hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: 'low', footer: 'Opus 5.5 · Claude Code · Low' },
+      { say: '--claude -rsn low hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: 'low', footer: 'Opus 5.6 · Claude Code · Low' },
       { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'same' }
     ]
   },

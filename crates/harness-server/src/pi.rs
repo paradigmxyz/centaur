@@ -41,6 +41,7 @@ const MODELS: &[(&str, &str)] = &[
     ("anthropic", "claude-opus-4-8"),
     ("anthropic", "claude-opus-5"),
     ("anthropic", "claude-opus-5-5"),
+    ("anthropic", "claude-opus-5-6"),
     ("anthropic", "claude-sonnet-4-6"),
     ("anthropic", "claude-sonnet-5"),
     ("anthropic", "claude-sonnet-5-5"),

@@ -46,7 +46,7 @@ const PROVIDER_FLAGS: Record<string, ProviderMapping> = {
 const CLAUDE_MODEL_ALIASES: Record<string, string> = {
   fable: "claude-fable-5-2",
   haiku: "claude-haiku-5-5",
-  opus: "claude-opus-5-5",
+  opus: "claude-opus-5-6",
   sonnet: "claude-sonnet-5-5",
 };
 

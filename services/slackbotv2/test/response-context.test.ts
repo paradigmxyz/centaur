@@ -112,7 +112,7 @@ describe('reasoningForModel', () => {
 
   test('forwards Claude Code effort levels and rejects Codex-only efforts', () => {
     for (const effort of ['low', 'medium', 'high', 'xhigh', 'max']) {
-      for (const model of ['claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+      for (const model of ['claude-opus-5-6', 'claude-opus-5-5', 'claude-fable-5-2', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
         expect(reasoningForModel('claudecode', model, effort)).toBe(effort)
       }
     }
@@ -224,6 +224,7 @@ describe('defaultServiceTierForHarness', () => {
 
 describe('modelDisplayName', () => {
   test('formats Claude and GPT IDs as product names and uppercases other models', () => {
+    expect(modelDisplayName('claude-opus-5-6')).toBe('Opus 5.6')
     expect(modelDisplayName('claude-opus-5-5')).toBe('Opus 5.5')
     expect(modelDisplayName('claude-fable-5')).toBe('Fable 5')
     expect(modelDisplayName('claude-fable-5-1')).toBe('Fable 5.1')
