@@ -403,6 +403,30 @@ async fn migration_0013_unifies_console_user_and_slack_dm_principals() {
     .await
     .unwrap();
 
+    // Seed USLACKBOT with non-cascading dependent rows (principal_roles + slack_channel_permissions).
+    let slackbot_p: i64 = sqlx::query_scalar(
+        "INSERT INTO principals (foreign_id, name, kind, slack_team_id, slack_user_id, created_by_id, created_at, updated_at)          VALUES ('slack-user-thome0001-uslackbot', 'Slackbot', 'slack_dm', 'THOME0001', 'USLACKBOT', $1, now(), now()) RETURNING id",
+    )
+    .bind(alice_id)
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO principal_roles (principal_id, role_id, created_at, updated_at) VALUES ($1, $2, now(), now())",
+    )
+    .bind(slackbot_p)
+    .bind(role_slack)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO slack_channel_permissions (principal_id, channel_id, upload_enabled, download_enabled, history_enabled, created_at, updated_at) VALUES ($1, 'CHOME0001', true, true, true, now(), now())",
+    )
+    .bind(slackbot_p)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
     // Apply migration 0013.
     sqlx::raw_sql(include_str!("../migrations/0013_unify_user_principals.sql"))
         .execute(&db.pool)
@@ -477,6 +501,15 @@ async fn migration_0013_unifies_console_user_and_slack_dm_principals() {
             .unwrap();
     assert_eq!(eve_kind, "external_slack_user");
     assert_eq!(eve_uid, None);
+
+    // USLACKBOT and its dependent rows were cleanly deleted.
+    let slackbot_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM principals WHERE id = $1)")
+            .bind(slackbot_p)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+    assert!(!slackbot_exists);
 
     db.drop().await;
 }
