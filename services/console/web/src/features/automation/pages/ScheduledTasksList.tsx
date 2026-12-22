@@ -81,7 +81,7 @@ function ScheduledTasksList() {
         <>
           {task.run_at ? (
             <div>
-              Once · <LocalTime value={task.run_at} format="compact" />
+              Once · <LocalTime value={task.run_at} />
             </div>
           ) : (
             <div className={cn(task.schedule_label === task.cron_expression && "font-mono")}>
