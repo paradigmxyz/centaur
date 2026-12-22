@@ -19,10 +19,10 @@ use centaur_console_db::{
     ConsoleUser,
     areas::principals::{
         AssignRole, ConsolePrincipalPayload, EffectiveGrantPayload, GRANT_COLUMNS, GrantPayload,
-        GrantWrite, Grantee, PRINCIPAL_COLUMNS, PermissionSetWrite, PermissionWrite,
-        PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite, ROLE_COLUMNS, RolePayload,
-        RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload, assign_role,
-        console_grant_payload, console_principal_payload,
+        GrantWrite, Grantee, PRINCIPAL_COLUMNS, PRINCIPAL_KINDS, PermissionSetWrite,
+        PermissionWrite, PrincipalPayload, PrincipalRow, PrincipalView, PrincipalWrite,
+        ROLE_COLUMNS, RolePayload, RoleRow, RoleView, RoleWrite, SlackChannelOptionPayload,
+        assign_role, console_grant_payload, console_principal_payload,
         console_show_grant as console_grant_by_oid, create_grant, create_principal, create_role,
         delete_principal, delete_role, destroy_grant, destroy_slack_channel_permission,
         effective_grants, find_principal_by_foreign_id, find_principal_by_oid,
@@ -52,7 +52,8 @@ use crate::{
 
 const PRINCIPAL_LIST_FROM: &str = "FROM principals \
      WHERE ($1::jsonb IS NULL OR labels @> $1::jsonb) \
-       AND ($2::text IS NULL OR principals.name ILIKE $2 OR principals.foreign_id ILIKE $2)";
+       AND ($2::text IS NULL OR principals.name ILIKE $2 OR principals.foreign_id ILIKE $2) \
+       AND ($3::text[] IS NULL OR principals.kind = ANY($3::text[]))";
 const PRINCIPAL_LIST_ORDER_CREATED: &str = "ORDER BY principals.created_at ASC, principals.id ASC";
 const PRINCIPAL_LIST_ORDER_NAME: &str =
     "ORDER BY principals.name ASC NULLS LAST, principals.created_at ASC, principals.id ASC";
@@ -309,7 +310,7 @@ fn principal_list_source(order_by_name: bool) -> ListSource {
         } else {
             PRINCIPAL_LIST_ORDER_CREATED
         },
-        2,
+        3,
     )
 }
 
@@ -360,9 +361,36 @@ async fn role_views(pool: &sqlx::PgPool, rows: &[RoleRow]) -> Result<Vec<RoleVie
 
 // --- console principals ----------------------------------------------------
 
+/// Extracts and validates `kind` / `kind[]` filters from the raw query string.
+/// Blank values are ignored; any unknown kind is a 400.
+#[allow(clippy::result_large_err)]
+fn parse_kind_filter(raw: Option<&str>) -> Result<Option<Vec<String>>, ConsoleError> {
+    let mut kinds = Vec::new();
+    for (key, value) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
+        if key != "kind[]" && key != "kind" {
+            continue;
+        }
+        let kind = value.trim();
+        if kind.is_empty() {
+            continue;
+        }
+        if !PRINCIPAL_KINDS.contains(&kind) {
+            return Err(ConsoleError::bad_request(format!(
+                "kind must be one of {}",
+                PRINCIPAL_KINDS.join(", ")
+            )));
+        }
+        if !kinds.iter().any(|existing: &String| existing == kind) {
+            kinds.push(kind.to_owned());
+        }
+    }
+    Ok((!kinds.is_empty()).then_some(kinds))
+}
+
 async fn console_list_principals(
     State(state): State<AppState>,
     Query(raw): Query<HashMap<String, String>>,
+    RawQuery(raw_query): RawQuery,
     ConsoleQuery(query): ConsoleQuery<PrincipalListQuery>,
 ) -> Result<Response, ConsoleError> {
     let pool = pool(&state)?;
@@ -386,13 +414,15 @@ async fn console_list_principals(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(like_pattern);
+    let kinds = parse_kind_filter(raw_query.as_deref())?;
     let (rows, total) = list_rows::<PrincipalRow, _>(
         &pool,
         &params,
         principal_list_source(order_by_name),
         |arguments| {
             bind(arguments, labels.clone())?;
-            bind(arguments, q.clone())
+            bind(arguments, q.clone())?;
+            bind(arguments, kinds.clone())
         },
     )
     .await?;
@@ -878,7 +908,8 @@ async fn principal_list_response(
     let (rows, total) =
         list_rows::<PrincipalRow, _>(&pool, &params, principal_list_source(false), |arguments| {
             bind(arguments, labels.clone())?;
-            bind(arguments, Option::<String>::None)
+            bind(arguments, Option::<String>::None)?;
+            bind(arguments, Option::<Vec<String>>::None)
         })
         .await?;
     let views = principal_views(&pool, &rows).await?;
@@ -1153,4 +1184,38 @@ async fn destroy_grant_response(state: &AppState, id: &str) -> Result<Response, 
     let pool = pool(state)?;
     destroy_grant(&pool, id).await?;
     Ok(no_content())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_kind_filter_handles_absent_and_blank_values() {
+        assert_eq!(parse_kind_filter(None).unwrap(), None);
+        assert_eq!(parse_kind_filter(Some("q=alice&sort=name")).unwrap(), None);
+        assert_eq!(parse_kind_filter(Some("kind=&kind[]=%20")).unwrap(), None);
+    }
+
+    #[test]
+    fn parse_kind_filter_accepts_single_and_repeated_kinds() {
+        assert_eq!(
+            parse_kind_filter(Some("kind=user")).unwrap(),
+            Some(vec!["user".to_owned()])
+        );
+        assert_eq!(
+            parse_kind_filter(Some(
+                "sort=name&kind%5B%5D=user&kind%5B%5D=slack_channel&kind%5B%5D=user"
+            ))
+            .unwrap(),
+            Some(vec!["user".to_owned(), "slack_channel".to_owned()])
+        );
+    }
+
+    #[test]
+    fn parse_kind_filter_rejects_unknown_kind() {
+        let error = parse_kind_filter(Some("kind[]=user&kind[]=nope")).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert!(error.message.starts_with("kind must be one of "));
+    }
 }

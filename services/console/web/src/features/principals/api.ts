@@ -5,6 +5,8 @@ import { api, type DataEnvelope, type ListEnvelope } from "@/lib/api";
 import { createQueryKeys, sharedKeys } from "@/lib/query-keys";
 import { grantKey, type GrantableSummary, type SecretKind } from "@/lib/secret-kinds";
 
+import type { PrincipalKind } from "./principal-kinds";
+
 export const principalKeys = createQueryKeys("principals");
 
 /** Root of the shared secrets-list keys (grant picker, assignable count). */
@@ -66,11 +68,15 @@ export type SandboxAccess = Pick<
 
 const base = "/api/v1/console/principals";
 
-export function usePrincipalList(params: { q: string; page: number }) {
+export function usePrincipalList(params: { q: string; kinds: readonly PrincipalKind[]; page: number }) {
   return useQuery({
     queryKey: principalKeys.list(params),
     queryFn: ({ signal }) =>
-      api.get<ListEnvelope<Principal>>(base, { sort: "name", q: params.q, page: params.page }, signal),
+      api.get<ListEnvelope<Principal>>(
+        base,
+        { sort: "name", q: params.q, kind: params.kinds, page: params.page },
+        signal,
+      ),
     placeholderData: keepPreviousData,
   });
 }
