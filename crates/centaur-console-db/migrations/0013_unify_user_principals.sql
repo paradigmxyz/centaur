@@ -156,10 +156,26 @@ $$;
 
 -- 1. Remove built-in Slack system principals (USLACK / USLACKBOT) and isolate
 --    non-home-team (or unknown-team) slack_dm rows as external_slack_user.
-DELETE FROM public.principals p
-WHERE p.kind = 'slack_dm'
-  AND upper(btrim(COALESCE(p.slack_user_id, ''))) IN ('USLACK', 'USLACKBOT')
-  AND NOT EXISTS (SELECT 1 FROM public.bots b WHERE b.principal_id = p.id);
+DO $$
+DECLARE
+    system_ids bigint[];
+BEGIN
+    SELECT array_agg(p.id) INTO system_ids
+    FROM public.principals p
+    WHERE p.kind = 'slack_dm'
+      AND upper(btrim(COALESCE(p.slack_user_id, ''))) IN ('USLACK', 'USLACKBOT')
+      AND NOT EXISTS (SELECT 1 FROM public.bots b WHERE b.principal_id = p.id);
+
+    IF system_ids IS NOT NULL AND array_length(system_ids, 1) > 0 THEN
+        DELETE FROM public.principal_roles WHERE principal_id = ANY(system_ids);
+        DELETE FROM public.grants WHERE principal_id = ANY(system_ids);
+        DELETE FROM public.slack_channel_permissions WHERE principal_id = ANY(system_ids);
+        DELETE FROM public.mcp_oauth_authorization_codes WHERE principal_id = ANY(system_ids);
+        DELETE FROM public.mcp_oauth_refresh_tokens WHERE principal_id = ANY(system_ids);
+        DELETE FROM public.principals WHERE id = ANY(system_ids);
+    END IF;
+END;
+$$;
 
 UPDATE public.principals p
 SET kind = 'external_slack_user',
