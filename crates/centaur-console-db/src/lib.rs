@@ -33,6 +33,7 @@ pub mod validation;
 pub mod write;
 
 pub use api_clients::{ApiClient, ApiClientPrincipal, api_client_principals, find_api_client};
+pub use areas::principals::find_principal_by_natural_identity;
 pub use bootstrap::{Bootstrap, InitialAdmin, bootstrap_initial_admin};
 pub use config::{REDACTED, SecretValues, Subject, build_config};
 pub use credentials::{SlackChannels, slack_channels};

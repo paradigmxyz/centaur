@@ -34,8 +34,8 @@ pub use request::{
 };
 pub use write::{
     assign_role, create_principal, create_role, delete_principal, delete_role,
-    destroy_slack_channel_permission, principal_roles_payload, remove_role,
-    replace_slack_channel_permissions, upsert_principal, upsert_role,
+    destroy_slack_channel_permission, find_principal_by_natural_identity, principal_roles_payload,
+    remove_role, replace_slack_channel_permissions, upsert_principal, upsert_role,
     upsert_slack_channel_permission,
 };
 pub(crate) use write::{create_principal_in_tx, delete_principal_in_tx};
@@ -113,10 +113,9 @@ pub const GRANT_COLUMNS: &str = "id, principal_id, role_id, static_secret_id, \
 pub(crate) const PRINCIPAL_KINDS: &[&str] = &[
     "unknown",
     "user",
-    "console_user",
+    "external_slack_user",
     "workflow",
     "slack_channel",
-    "slack_dm",
     "discord_channel",
     "linear_issue",
     "github_user",

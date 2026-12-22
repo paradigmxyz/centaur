@@ -118,7 +118,7 @@ impl Fixture {
     async fn principal(&self, label: &str) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, kind, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'user', $2, now(), now()) RETURNING id",
+             VALUES ($1, 'unknown', $2, now(), now()) RETURNING id",
         )
         .bind(self.name(label))
         .bind(self.admin)
@@ -1021,10 +1021,9 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     .unwrap();
     let principal: i64 = sqlx::query_scalar(
         "INSERT INTO principals \
-            (foreign_id, kind, slack_team_id, console_user_id, created_by_id, created_at, updated_at) \
-         VALUES ($1, 'slack_dm', 'T-delegate', $2, $3, now(), now()) RETURNING id",
+            (kind, console_user_id, created_by_id, created_at, updated_at) \
+         VALUES ('user', $1, $2, now(), now()) RETURNING id",
     )
-    .bind(f.name("delegate"))
     .bind(user)
     .bind(f.admin)
     .fetch_one(&f.pool)
@@ -1039,7 +1038,16 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
     .execute(&f.pool)
     .await
     .unwrap();
-    let token = f.proxy(Some(principal), None, json!({})).await;
+    // Non-DM sandbox proxies (e.g. scheduled tasks / workflows) never get console_delegate.
+    let non_dm_token = f.proxy(Some(principal), None, json!({})).await;
+    let non_dm_body = f.sync(&non_dm_token).await;
+    let non_dm_claims = decode_sandbox_token(&non_dm_body["secrets"][0]);
+    assert_eq!(non_dm_claims["console_delegate"], false);
+
+    // Default-bot Slack DM proxies do get console_delegate.
+    let token = f
+        .proxy(Some(principal), None, json!({ "centaur.slack_dm": "true" }))
+        .await;
 
     let body = f.sync(&token).await;
     let sandbox_secret = body["secrets"]
@@ -1057,14 +1065,36 @@ async fn console_delegate_is_computed_for_a_linked_admin_slack_dm() {
             .contains(&json!("console.delegate"))
     );
 
-    // The tenant variant carries the same capability set and the same
-    // delegate rule, only bound to `codemode` instead of a proxy.
-    let (status, codemode) = f
+    // Non-DM codemode turns (channel / MCP / scheduled tasks) never get console_delegate.
+    let (status, non_dm_cm) = f
         .codemode(
             Some(CODEMODE_SYNC_TOKEN),
             Some(&f.turn_token(principal, None, now())),
             json!({}),
         )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{non_dm_cm}");
+    let non_dm_claims = decode_sandbox_token(codemode_sandbox_secret(&non_dm_cm));
+    assert_eq!(non_dm_claims["console_delegate"], false);
+
+    // Default-bot Slack DM codemode turns do get console_delegate.
+    let (dm_turn_token, _) = f
+        .turn_signer
+        .sign(
+            &TurnGrant {
+                principal: centaur_console_db::oid("prn", principal),
+                fallback_principal: None,
+                requester: None,
+                thread_key: "slack:T-delegate:D01234567:1.2".to_owned(),
+                execution_id: "exe_integration".to_owned(),
+                tools: ToolPolicy::default(),
+                as_of: None,
+            },
+            now(),
+        )
+        .unwrap();
+    let (status, codemode) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn_token), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{codemode}");
     let claims = decode_sandbox_token(codemode_sandbox_secret(&codemode));
@@ -2233,14 +2263,12 @@ async fn owner_only_credentials_follow_the_owner_and_stop_after_revocation() {
     let alice = f.principal("alice").await;
     let bob = f.principal("bob").await;
     for (actor, owner) in [(alice, f.admin), (bob, bob_owner)] {
-        sqlx::query(
-            "UPDATE principals SET kind = 'console_user', console_user_id = $1 WHERE id = $2",
-        )
-        .bind(owner)
-        .bind(actor)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE principals SET kind = 'user', foreign_id = NULL, console_user_id = $1 WHERE id = $2")
+            .bind(owner)
+            .bind(actor)
+            .execute(&f.pool)
+            .await
+            .unwrap();
     }
     let app = f.oauth_app("personal-mcp", true).await;
     sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
@@ -2357,7 +2385,7 @@ async fn owner_only_credentials_follow_the_owner_and_stop_after_revocation() {
 }
 
 #[tokio::test]
-async fn owner_only_requires_the_owners_verified_slack_team_and_active_account() {
+async fn owner_only_requires_linked_user_principal_and_active_account() {
     let Some(f) = Fixture::new().await else {
         return;
     };
@@ -2368,17 +2396,12 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
         .unwrap();
     let channel = f.principal("channel").await;
     let actor = f.principal("slack-user").await;
-    let subject = format!("U{}", f.unique.to_uppercase());
-    sqlx::query("INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) VALUES ($1, 'slack', $2, 'T000000001', now(), now())")
-        .bind(f.admin).bind(&subject).execute(&f.pool).await.unwrap();
-    sqlx::query(
-        "UPDATE principals SET slack_user_id = $1, slack_team_id = 'T000000001' WHERE id = $2",
-    )
-    .bind(&subject)
-    .bind(actor)
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    sqlx::query("UPDATE principals SET kind = 'user', foreign_id = NULL, console_user_id = $1 WHERE id = $2")
+        .bind(f.admin)
+        .bind(actor)
+        .execute(&f.pool)
+        .await
+        .unwrap();
     let app = f.oauth_app("personal-mcp-slack", true).await;
     sqlx::query("UPDATE oauth_apps SET owner_only = true WHERE id = $1")
         .bind(app)
@@ -2399,17 +2422,7 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
     let token = f.proxy(Some(channel), Some(actor), json!({})).await;
     assert_eq!(secret_hosts(&f.sync(&token).await), vec!["tenant.mcp.test"]);
 
-    sqlx::query("UPDATE principals SET slack_team_id = 'T000000002' WHERE id = $1")
-        .bind(actor)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    assert!(secret_hosts(&f.sync(&token).await).is_empty());
-    sqlx::query("UPDATE principals SET slack_team_id = 'T000000001' WHERE id = $1")
-        .bind(actor)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    // Disabling the owner stops delivery immediately.
     sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
         .bind(f.admin)
         .execute(&f.pool)
@@ -2422,27 +2435,22 @@ async fn owner_only_requires_the_owners_verified_slack_team_and_active_account()
         .await
         .unwrap();
 
-    // A Console principal cannot borrow another owner's Slack identity.
+    // Unlinking console_user_id or using a non-user principal blocks delivery.
     sqlx::query(
-        "UPDATE principals SET kind = 'console_user', console_user_id = NULL WHERE id = $1",
+        "UPDATE principals SET kind = 'external_slack_user', console_user_id = NULL WHERE id = $1",
     )
     .bind(actor)
     .execute(&f.pool)
     .await
     .unwrap();
     assert!(secret_hosts(&f.sync(&token).await).is_empty());
-    sqlx::query("UPDATE principals SET kind = 'user' WHERE id = $1")
-        .bind(actor)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    // Console ignores identities without a team when resolving the owner's
-    // Slack identity, so they must not make the owner ambiguous here either.
-    sqlx::query("INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) VALUES ($1, 'slack', $2, NULL, now(), now())")
-        .bind(f.admin).bind(format!("UNOTEAM{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
-    assert_eq!(secret_hosts(&f.sync(&token).await), vec!["tenant.mcp.test"]);
-    sqlx::query("INSERT INTO user_identities (user_id, provider, subject, team_id, created_at, updated_at) VALUES ($1, 'slack', $2, 'T000000002', now(), now())")
-        .bind(f.admin).bind(format!("W{}", f.unique.to_uppercase())).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "UPDATE principals SET kind = 'slack_channel', console_user_id = NULL WHERE id = $1",
+    )
+    .bind(actor)
+    .execute(&f.pool)
+    .await
+    .unwrap();
     assert!(secret_hosts(&f.sync(&token).await).is_empty());
 }
 
@@ -2509,13 +2517,9 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
 
     let dm_principal: i64 = sqlx::query_scalar(
         "INSERT INTO principals \
-            (foreign_id, kind, slack_user_id, slack_team_id, slack_email, console_user_id, created_by_id, created_at, updated_at) \
-         VALUES ($1, 'slack_dm', $2, $3, $4, $5, $6, now(), now()) RETURNING id",
+            (kind, console_user_id, created_by_id, created_at, updated_at) \
+         VALUES ('user', $1, $2, now(), now()) RETURNING id",
     )
-    .bind(f.name("slack-dm"))
-    .bind(format!("U{}", f.unique[..10].to_uppercase()))
-    .bind(&home_team)
-    .bind(&email)
     .bind(user_id)
     .bind(f.admin)
     .fetch_one(&f.pool)
@@ -2627,22 +2631,29 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
         .await
         .unwrap();
 
-    // 3. External Slack workspace (not in slack_bot_channels) fails closed,
+    // 3. External Slack Connect principals (external_slack_user) fail closed,
     // including when an external requester triggers a turn in a home-team channel.
-    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
-        .bind(&external_team)
-        .bind(dm_principal)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    let ext_principal: i64 = sqlx::query_scalar(
+        "INSERT INTO principals \
+            (kind, slack_user_id, slack_team_id, created_by_id, created_at, updated_at) \
+         VALUES ('external_slack_user', $1, $2, $3, now(), now()) RETURNING id",
+    )
+    .bind(format!("U{}", f.unique[10..20].to_uppercase()))
+    .bind(&external_team)
+    .bind(f.admin)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let ext_dm_turn = f.turn_token(ext_principal, None, now());
     let (status, ext_body) = f
-        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&ext_dm_turn), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{ext_body}");
     assert!(centaur_id_token_for_host(&ext_body, "service.example.com").is_none());
 
+    let ext_ch_turn = f.turn_token(channel_principal, Some(ext_principal), now());
     let (status, ext_ch_req_body) = f
-        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&channel_turn), json!({}))
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&ext_ch_turn), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK, "{ext_ch_req_body}");
     assert!(centaur_id_token_for_host(&ext_ch_req_body, "service.example.com").is_none());
@@ -2669,13 +2680,7 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
         .await
         .unwrap();
 
-    // 4. Unverified SSO email fails closed even on the home workspace.
-    sqlx::query("UPDATE principals SET slack_team_id = $1 WHERE id = $2")
-        .bind(&home_team)
-        .bind(dm_principal)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    // 4. Unverified SSO email fails closed.
     sqlx::query("UPDATE user_identities SET email_verified = false WHERE user_id = $1")
         .bind(user_id)
         .execute(&f.pool)
@@ -2687,100 +2692,20 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
     assert_eq!(status, StatusCode::OK, "{unverified_body}");
     assert!(centaur_id_token_for_host(&unverified_body, "service.example.com").is_none());
 
-    // Restore verified SSO email for the remaining checks.
+    // 5. Disabled Console user fails closed even with a verified SSO email.
     sqlx::query("UPDATE user_identities SET email_verified = true WHERE user_id = $1")
         .bind(user_id)
         .execute(&f.pool)
         .await
         .unwrap();
-
-    // 5. Inactive channel-catalog rows do not qualify a workspace as home.
-    sqlx::query("UPDATE slack_bot_channels SET active = false WHERE team_id = $1")
-        .bind(&home_team)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let (status, inactive_body) = f
-        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{inactive_body}");
-    assert!(centaur_id_token_for_host(&inactive_body, "service.example.com").is_none());
-    sqlx::query("UPDATE slack_bot_channels SET active = true WHERE team_id = $1")
-        .bind(&home_team)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-
-    // 6. Stale console_user_id with a cleared or mismatched slack_email fails closed.
-    for stale_email in [None, Some(format!("other-{}@example.com", f.unique))] {
-        sqlx::query("UPDATE principals SET slack_email = $1 WHERE id = $2")
-            .bind(stale_email)
-            .bind(dm_principal)
-            .execute(&f.pool)
-            .await
-            .unwrap();
-        let (status, stale_body) = f
-            .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{stale_body}");
-        assert!(centaur_id_token_for_host(&stale_body, "service.example.com").is_none());
-    }
-    sqlx::query("UPDATE principals SET slack_email = $1 WHERE id = $2")
-        .bind(&email)
-        .bind(dm_principal)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-
-    // 7. A conflicting Slack SSO identity on the linked Console user fails closed.
-    sqlx::query(
-        "INSERT INTO user_identities \
-            (user_id, provider, subject, team_id, email, email_verified, created_at, updated_at) \
-         VALUES ($1, 'slack', $2, $3, $4, true, now(), now())",
-    )
-    .bind(user_id)
-    .bind(format!("U{}", f.unique[10..20].to_uppercase()))
-    .bind(&home_team)
-    .bind(&email)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    let (status, conflict_body) = f
-        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{conflict_body}");
-    assert!(centaur_id_token_for_host(&conflict_body, "service.example.com").is_none());
-
-    // 8. A Slack SSO identity owned by a different Console user fails closed.
-    sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = 'slack'")
+    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = $1")
         .bind(user_id)
         .execute(&f.pool)
         .await
         .unwrap();
-    let other_email = format!("owner-{}@example.com", f.unique);
-    let other_user_id: i64 = sqlx::query_scalar(
-        "INSERT INTO users (email, admin, status, created_at, updated_at) \
-         VALUES ($1, false, 'active', now(), now()) RETURNING id",
-    )
-    .bind(&other_email)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO user_identities \
-            (user_id, provider, subject, team_id, email, email_verified, created_at, updated_at) \
-         VALUES ($1, 'slack', $2, $3, $4, false, now(), now())",
-    )
-    .bind(other_user_id)
-    .bind(format!("U{}", f.unique[..10].to_uppercase()))
-    .bind(&home_team)
-    .bind(&other_email)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    let (status, cross_owner_body) = f
+    let (status, disabled_body) = f
         .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&dm_turn), json!({}))
         .await;
-    assert_eq!(status, StatusCode::OK, "{cross_owner_body}");
-    assert!(centaur_id_token_for_host(&cross_owner_body, "service.example.com").is_none());
+    assert_eq!(status, StatusCode::OK, "{disabled_body}");
+    assert!(centaur_id_token_for_host(&disabled_body, "service.example.com").is_none());
 }

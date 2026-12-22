@@ -12,12 +12,24 @@ use crate::{ApiError, models::ProxyRecord, tokens::CODEMODE_SANDBOX_ID};
 fn principal_fields(principal: &str, fallback_clause: &str) -> String {
     format!(
         "pr.sync_config_cache_version AS principal_cache_version, \
-         to_jsonb(pr) AS principal, u.email AS console_user_email, u.id AS console_user_id, \
+         CASE WHEN pr.kind = 'user' THEN \
+             to_jsonb(pr) || jsonb_build_object( \
+                 'slack_user_id', ( \
+                     SELECT NULLIF(btrim(ui.subject), '') FROM user_identities ui \
+                     WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                     ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                 ), \
+                 'slack_team_id', ( \
+                     SELECT NULLIF(btrim(ui.team_id), '') FROM user_identities ui \
+                     WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                     ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                 ), \
+                 'slack_email', u.email \
+             ) \
+         ELSE to_jsonb(pr) END AS principal, \
+         u.email AS console_user_email, u.id AS console_user_id, \
          COALESCE(u.admin, false) AS console_user_admin, u.status AS console_user_status, \
-         EXISTS ( \
-             SELECT 1 FROM slack_bot_channels sb \
-             WHERE sb.team_id = pr.slack_team_id \
-         ) AS slack_bot_home_team, \
+         COALESCE(pr.kind = 'user', false) AS slack_bot_home_team, \
          EXISTS ( \
              SELECT 1 FROM slack_bot_channels sb \
              WHERE sb.team_id = pr.slack_team_id \
@@ -51,70 +63,17 @@ fn actor_email_expr(actor_id: &str) -> String {
         "( \
              SELECT NULLIF(lower(trim(au.email)), '') \
              FROM principals ap \
-            JOIN users au ON au.status = 'active' AND ( \
-                ( \
-                    ( \
-                        ap.kind = 'console_user' \
-                        OR ( \
-                            ap.kind = 'slack_dm' \
-                            AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
-                            AND NULLIF(trim(ap.slack_team_id), '') IS NOT NULL \
-                            AND NULLIF(lower(trim(ap.slack_email)), '') = NULLIF(lower(trim(au.email)), '') \
-                            AND EXISTS ( \
-                                SELECT 1 FROM slack_bot_channels sb \
-                                WHERE sb.team_id = ap.slack_team_id \
-                                  AND sb.active \
-                            ) \
-                            AND NOT EXISTS ( \
-                                SELECT 1 FROM user_identities conflict \
-                                WHERE conflict.user_id = au.id \
-                                  AND conflict.provider = 'slack' \
-                                  AND conflict.subject !~ '^\\s*$' \
-                                  AND conflict.team_id !~ '^\\s*$' \
-                                  AND (lower(trim(conflict.subject)), lower(trim(conflict.team_id))) \
-                                      IS DISTINCT FROM (lower(trim(ap.slack_user_id)), lower(trim(ap.slack_team_id))) \
-                            ) \
-                            AND NOT EXISTS ( \
-                                SELECT 1 FROM user_identities owner \
-                                WHERE owner.user_id <> au.id \
-                                  AND owner.provider = 'slack' \
-                                  AND lower(trim(owner.subject)) = lower(trim(ap.slack_user_id)) \
-                                  AND lower(trim(owner.team_id)) = lower(trim(ap.slack_team_id)) \
-                            ) \
-                        ) \
-                    ) \
-                    AND au.id = ap.console_user_id \
-                    AND EXISTS ( \
-                         SELECT 1 FROM user_identities cui \
-                         WHERE cui.user_id = au.id \
-                           AND cui.email_verified \
-                           AND NULLIF(lower(trim(cui.email)), '') = NULLIF(lower(trim(au.email)), '') \
-                     ) \
-                 ) \
-                 OR ( \
-                     ap.kind IS DISTINCT FROM 'console_user' \
-                     AND EXISTS ( \
-                         SELECT 1 FROM user_identities ui \
-                         WHERE ui.user_id = au.id AND ui.provider = 'slack' \
-                           AND ui.email_verified \
-                           AND NULLIF(lower(trim(ui.email)), '') = NULLIF(lower(trim(au.email)), '') \
-                           AND ui.subject ~ '^([UW][A-Z0-9]{{8,}}|USLACK)$' \
-                           AND ui.team_id ~ '^[TE][A-Z0-9]{{8,}}$' \
-                           AND NULLIF(trim(ap.slack_user_id), '') IS NOT NULL \
-                           AND NULLIF(trim(ap.slack_team_id), '') IS NOT NULL \
-                           AND lower(trim(ui.subject)) = lower(trim(ap.slack_user_id)) \
-                           AND lower(trim(ui.team_id)) = lower(trim(ap.slack_team_id)) \
-                           AND NOT EXISTS ( \
-                               SELECT 1 FROM user_identities other \
-                               WHERE other.user_id = ui.user_id AND other.provider = 'slack' \
-                                 AND other.subject !~ '^\\s*$' AND other.team_id !~ '^\\s*$' \
-                                 AND (other.subject, other.team_id) IS DISTINCT FROM (ui.subject, ui.team_id) \
-                           ) \
-                     ) \
-                 ) \
-             ) \
+             JOIN users au \
+               ON au.id = ap.console_user_id \
+              AND au.status = 'active' \
              WHERE ap.id = {actor_id} \
-             ORDER BY au.id \
+               AND ap.kind = 'user' \
+               AND EXISTS ( \
+                   SELECT 1 FROM user_identities cui \
+                   WHERE cui.user_id = au.id \
+                     AND cui.email_verified \
+                     AND NULLIF(lower(trim(cui.email)), '') = NULLIF(lower(trim(au.email)), '') \
+               ) \
              LIMIT 1 \
          ) AS actor_email"
     )

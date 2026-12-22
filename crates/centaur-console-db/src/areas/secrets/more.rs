@@ -1321,7 +1321,7 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
     async fn principal(pool: &PgPool, operator_id: i64) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, name, kind, labels, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Round trip', 'slack_dm', '{}', $2, now(), now()) RETURNING id",
+             VALUES ($1, 'Round trip', 'unknown', '{}', $2, now(), now()) RETURNING id",
         )
         .bind(format!("round-trip-principal-{}", suffix()))
         .bind(operator_id)

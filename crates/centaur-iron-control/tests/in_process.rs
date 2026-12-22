@@ -419,13 +419,13 @@ async fn existing_dm_principal_refreshes_its_permission() {
     };
     let (registrar, client, [team, user, _]) = registrar(&pool).await;
     let dm = format!("D{}", &user[1..]);
-    let foreign_id = format!("slack-user-{}-{}", team.to_lowercase(), user.to_lowercase());
+    let foreign_id = format!("user-{}-{}", team.to_lowercase(), user.to_lowercase());
     let existing = client
         .upsert_principal(&PrincipalInput {
             foreign_id: foreign_id.clone(),
             name: "Existing DM user".to_owned(),
             labels: BTreeMap::new(),
-            kind: Some("slack_dm".to_owned()),
+            kind: Some("user".to_owned()),
             slack_user_id: Some(user.clone()),
             slack_channel_id: None,
             slack_team_id: Some(team.clone()),
@@ -446,9 +446,10 @@ async fn existing_dm_principal_refreshes_its_permission() {
     let permission: (bool, bool, bool) = sqlx::query_as(
         "SELECT p.upload_enabled, p.download_enabled, p.history_enabled \
          FROM slack_channel_permissions p JOIN principals pr ON pr.id = p.principal_id \
-         WHERE pr.foreign_id = $1 AND p.channel_id = $2",
+         WHERE pr.slack_team_id = $1 AND pr.slack_user_id = $2 AND p.channel_id = $3",
     )
-    .bind(&foreign_id)
+    .bind(&team)
+    .bind(&user)
     .bind(&dm)
     .fetch_one(&pool)
     .await
@@ -480,13 +481,13 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
         return;
     };
     let (registrar, client, [team, user, channel]) = registrar(&pool).await;
-    let foreign_id = format!("slack-user-{}-{}", team.to_lowercase(), user.to_lowercase());
+    let foreign_id = format!("user-{}-{}", team.to_lowercase(), user.to_lowercase());
     let existing = client
         .upsert_principal(&PrincipalInput {
             foreign_id: foreign_id.clone(),
             name: "Existing requester".to_owned(),
             labels: BTreeMap::from([("team".to_owned(), "finance".to_owned())]),
-            kind: Some("slack_dm".to_owned()),
+            kind: Some("user".to_owned()),
             slack_user_id: Some(user.clone()),
             slack_channel_id: None,
             slack_team_id: Some(team.clone()),
@@ -510,7 +511,14 @@ async fn channel_requester_upsert_keeps_existing_labels_and_sets_email() {
         .expect("home-team channel requester resolves");
 
     assert_eq!(requester.id, existing.id);
-    let (_, email, labels) = principal_row(&pool, &foreign_id).await.unwrap();
+    let (email, labels): (Option<String>, serde_json::Value) = sqlx::query_as(
+        "SELECT slack_email, labels FROM principals WHERE slack_team_id = $1 AND slack_user_id = $2",
+    )
+    .bind(&team)
+    .bind(&user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert_eq!(email.as_deref(), Some("ada@example.com"));
     assert_eq!(labels["team"], "finance");
     assert_eq!(labels["managed-by"], "centaur");

@@ -703,7 +703,7 @@ async fn create_or_get_session(
                             .await?
                     } else {
                         // In a new 1:1 DM with a named Slack bot, bind the
-                        // session to the user's `slack_dm` principal so user
+                        // session to the user's `user` principal so user
                         // permissions come first and the bot's principal layers
                         // underneath at turn time. Fall back to the bot's own
                         // principal when preapproved-only admission rejects an

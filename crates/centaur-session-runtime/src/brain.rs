@@ -386,7 +386,7 @@ pub struct ModelRoute {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BotBrainConfig {
     /// The bot's own principal OID (`prn_...`), layered as a fallback below the
-    /// user's `slack_dm` principal on named-bot DM turns.
+    /// user's `user` principal on named-bot DM turns.
     pub principal_id: Option<String>,
     pub system_prompt: Option<String>,
     pub model: Option<String>,

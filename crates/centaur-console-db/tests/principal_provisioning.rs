@@ -13,7 +13,11 @@
 //! sync-config cache version the write produces) so neither path can drift.
 
 use centaur_console_db::{
-    ConsoleUser, ConsoleUserStatus, areas::auth_pages::provision_user_principal,
+    ConsoleUser, ConsoleUserStatus,
+    areas::{
+        auth_pages::{SsoIdentity, link_or_provision_user, provision_user_principal},
+        principals::{PrincipalWrite, upsert_principal},
+    },
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -170,15 +174,10 @@ async fn provisions_the_rails_row_and_assignments() {
     let principal = provision_user_principal(&fixture.pool, &fixture.user(None))
         .await
         .unwrap();
-    assert!(
-        principal
-            .foreign_id
-            .starts_with("console-user-provisioner-")
-    );
 
     let (labels, kind, console_user_id, created_by_id, version) =
         fixture.principal(principal.id).await;
-    assert_eq!(kind, "console_user");
+    assert_eq!(kind, "user");
     assert_eq!(console_user_id, Some(fixture.user_id));
     assert_eq!(created_by_id, Some(fixture.user_id));
     assert_eq!(
@@ -186,17 +185,12 @@ async fn provisions_the_rails_row_and_assignments() {
         json!({ "managed-by": "centaur", "centaur.sandbox_repo_cache": "all" }),
         "the sandbox repo-cache label plus managed-by"
     );
-    // Both the default-role insert and the `user-mcp` PrincipalRole insert
-    // fire the `principal_roles` trigger.
-    assert_eq!(version, 2);
+    // The default-role insert fires the `principal_roles` trigger once.
+    assert_eq!(version, 1);
     let roles = fixture.role_ids(principal.id).await;
     assert!(
         roles.contains(&default_role),
         "after_create :assign_default_roles, got {roles:?}"
-    );
-    assert!(
-        roles.contains(&"user-mcp".to_owned()),
-        "assign_user_mcp_role, got {roles:?}"
     );
     fixture.cleanup(&[principal.id]).await;
 }
@@ -209,10 +203,8 @@ async fn reprovisioning_is_idempotent_and_updates_like_rails() {
     let first = provision_user_principal(&fixture.pool, &fixture.user(Some("First")))
         .await
         .unwrap();
-    let (_, _, _, _, version) = fixture.principal(first.id).await;
-    assert_eq!(version, 1);
+    let (_, _, _, _, initial_version) = fixture.principal(first.id).await;
     let roles = fixture.role_ids(first.id).await;
-    assert!(roles.contains(&"user-mcp".to_owned()));
 
     // An unchanged re-run writes nothing and so produces no extra invalidation.
     let again = provision_user_principal(&fixture.pool, &fixture.user(Some("First")))
@@ -220,7 +212,7 @@ async fn reprovisioning_is_idempotent_and_updates_like_rails() {
         .unwrap();
     assert_eq!(again.id, first.id);
     let (_, _, _, _, version) = fixture.principal(first.id).await;
-    assert_eq!(version, 1);
+    assert_eq!(version, initial_version);
 
     // A changed name is a sync-config field, so it bumps the version once.
     let renamed = provision_user_principal(&fixture.pool, &fixture.user(Some("Second")))
@@ -228,7 +220,7 @@ async fn reprovisioning_is_idempotent_and_updates_like_rails() {
         .unwrap();
     assert_eq!(renamed.id, first.id);
     let (labels, _, _, _, version) = fixture.principal(first.id).await;
-    assert_eq!(version, 2);
+    assert_eq!(version, initial_version + 1);
     assert_eq!(
         labels,
         json!({ "managed-by": "centaur", "centaur.sandbox_repo_cache": "all" })
@@ -257,4 +249,273 @@ async fn a_blank_name_falls_back_to_the_email() {
         Some(format!("provisioner-{}@example.com", fixture.unique))
     );
     fixture.cleanup(&[principal.id]).await;
+}
+
+#[tokio::test]
+async fn console_first_and_slack_dm_converge_to_one_user_principal() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let home_team = format!(
+        "T{:08}",
+        (fixture.user_id.unsigned_abs() % 80_000_000) + 10_000_000
+    );
+    let slack_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 80_000_000) + 10_000_000
+    );
+    let email = format!("provisioner-{}@example.com", fixture.unique);
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(format!("C{}", fixture.unique))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // 1. Console-first principal provisioning.
+    let console_principal =
+        provision_user_principal(&fixture.pool, &fixture.user(Some("Ada Console")))
+            .await
+            .unwrap();
+
+    // 2. Later, a home-team Slack DM upsert arrives for the same active user
+    //    (e.g. Google-SSO-first -> Slack-later) and converges onto the single
+    //    Console-first principal.
+    let slack_fid = format!(
+        "slack-user-{}-{}",
+        home_team.to_lowercase(),
+        slack_user.to_lowercase()
+    );
+    let (slack_view, was_new) = upsert_principal(
+        &fixture.pool,
+        &slack_fid,
+        &PrincipalWrite {
+            kind: Some(Some("user".to_owned())),
+            name: Some(Some("Slack DM @Ada".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_user_id: Some(Some(slack_user.clone())),
+            slack_email: Some(Some(email.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+    )
+    .await
+    .unwrap();
+
+    assert!(!was_new);
+    assert_eq!(slack_view.row.id, console_principal.id);
+    assert_eq!(slack_view.row.foreign_id, None);
+    assert_eq!(slack_view.row.name.as_deref(), Some("Ada Console"));
+    assert_eq!(slack_view.row.console_user_id, Some(fixture.user_id));
+    assert_eq!(slack_view.row.slack_user_id, None);
+    assert_eq!(slack_view.row.slack_team_id, None);
+    let slack_ident: (String, Option<String>) = sqlx::query_as(
+        "SELECT subject, team_id FROM user_identities WHERE user_id = $1 AND provider = 'slack'",
+    )
+    .bind(fixture.user_id)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(slack_ident, (slack_user, Some(home_team.clone())));
+
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+        .bind(fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup(&[console_principal.id]).await;
+}
+
+#[tokio::test]
+async fn slack_first_user_and_google_sso_converge_to_one_user_and_principal() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let home_team = format!(
+        "T{:08}",
+        (fixture.user_id.unsigned_abs() % 80_000_000) + 11_000_000
+    );
+    let slack_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 80_000_000) + 11_000_000
+    );
+    let email = format!("slack-first-{}@example.com", fixture.unique);
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(format!("C{}", fixture.unique))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // 1. User starts on Slack before ever logging into Console.
+    let slack_fid = format!(
+        "slack-user-{}-{}",
+        home_team.to_lowercase(),
+        slack_user.to_lowercase()
+    );
+    let (slack_view, was_new) = upsert_principal(
+        &fixture.pool,
+        &slack_fid,
+        &PrincipalWrite {
+            kind: Some(Some("user".to_owned())),
+            name: Some(Some("Slack DM @Grace".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_user_id: Some(Some(slack_user.clone())),
+            slack_email: Some(Some(email.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+    )
+    .await
+    .unwrap();
+    assert!(was_new);
+    let auto_user_id = slack_view
+        .row
+        .console_user_id
+        .expect("auto-provisioned user");
+
+    // 2. Later, the user signs into Console via Google SSO with the same email.
+    let sso_user = link_or_provision_user(
+        &fixture.pool,
+        "google",
+        &SsoIdentity {
+            subject: format!("google-sub-{}", fixture.unique),
+            email: Some(email.clone()),
+            email_verified: true,
+            name: Some("Grace Hopper".to_owned()),
+            team_id: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sso_user.id, auto_user_id);
+
+    let principal_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM principals WHERE console_user_id = $1")
+            .bind(sso_user.id)
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(principal_ids, vec![slack_view.row.id]);
+
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+        .bind(sso_user.id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup(&[slack_view.row.id]).await;
+    sqlx::query("DELETE FROM users WHERE id = $1")
+        .bind(sso_user.id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn slack_sso_merges_preapproved_slack_principal_with_console_principal() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    let home_team = format!(
+        "T{:08}",
+        (fixture.user_id.unsigned_abs() % 80_000_000) + 12_000_000
+    );
+    let slack_user = format!(
+        "U{:08}",
+        (fixture.user_id.unsigned_abs() % 80_000_000) + 12_000_000
+    );
+    let email = format!("provisioner-{}@example.com", fixture.unique);
+    sqlx::query(
+        "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",
+    )
+    .bind(&home_team)
+    .bind(format!("C{}", fixture.unique))
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+
+    // 1. Slack DM creates the 1:1 user principal and records user_identities (email_verified = false).
+    let (slack_view, _) = upsert_principal(
+        &fixture.pool,
+        &format!(
+            "user-{}-{}",
+            home_team.to_lowercase(),
+            slack_user.to_lowercase()
+        ),
+        &PrincipalWrite {
+            kind: Some(Some("user".to_owned())),
+            name: Some(Some("Ada".to_owned())),
+            slack_team_id: Some(Some(home_team.clone())),
+            slack_user_id: Some(Some(slack_user.clone())),
+            slack_email: Some(Some(email.clone())),
+            ..PrincipalWrite::default()
+        },
+        fixture.user_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(slack_view.row.console_user_id, Some(fixture.user_id));
+
+    // 2. User later signs into Console with Slack SSO -> upgrades email_verified = true
+    //    on the same user_identities row and stays on the single user principal.
+    let sso_user = link_or_provision_user(
+        &fixture.pool,
+        "slack",
+        &SsoIdentity {
+            subject: slack_user.clone(),
+            email: Some(email),
+            email_verified: true,
+            name: Some("Ada".to_owned()),
+            team_id: Some(home_team.clone()),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sso_user.id, fixture.user_id);
+
+    let verified: bool = sqlx::query_scalar(
+        "SELECT email_verified FROM user_identities WHERE user_id = $1 AND provider = 'slack' AND subject = $2",
+    )
+    .bind(fixture.user_id)
+    .bind(&slack_user)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+    assert!(verified);
+
+    let principal_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM principals WHERE console_user_id = $1")
+            .bind(fixture.user_id)
+            .fetch_all(&fixture.pool)
+            .await
+            .unwrap();
+    assert_eq!(principal_ids, vec![slack_view.row.id]);
+
+    sqlx::query("DELETE FROM user_identities WHERE user_id = $1")
+        .bind(fixture.user_id)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM slack_bot_channels WHERE team_id = $1")
+        .bind(&home_team)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    fixture.cleanup(&[slack_view.row.id]).await;
 }

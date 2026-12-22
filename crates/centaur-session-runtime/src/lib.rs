@@ -2498,7 +2498,7 @@ impl SessionRuntime {
             }
         }
         // On a 1:1 DM with a named Slack bot, the session's primary principal is
-        // the user's `slack_dm` principal and the bot's principal layers below
+        // the user's `user` principal and the bot's principal layers below
         // as a fallback so the union of both applies with the user taking precedence.
         let fallback_principal = if thread_key.is_slack_dm() {
             resolved_bot
@@ -2879,7 +2879,7 @@ impl SessionRuntime {
 
     /// Mint an alternate Code Mode token bound strictly to a named Slack bot's
     /// principal (no fallback or requester), for 1:1 DMs where the primary
-    /// token is the user's `slack_dm` principal.
+    /// token is the user's `user` principal.
     async fn brain_bot_tool_token(
         &self,
         thread_key: &ThreadKey,
@@ -8095,6 +8095,12 @@ fn proxy_labels_from_session_metadata(
     {
         labels.insert("centaur.slack_channel_id".to_owned(), channel_id.to_owned());
     }
+    if thread_key.is_slack_dm()
+        && !thread_key.as_str().starts_with("slack:bot:")
+        && metadata.get("api_client_id").is_none()
+    {
+        labels.insert("centaur.slack_dm".to_owned(), "true".to_owned());
+    }
     labels
 }
 
@@ -9102,7 +9108,7 @@ mod tests {
             .with_codemode_token_signer(Some(signer))
             .with_system_prompt_source(Some(Arc::new(BotPrompts)));
 
-        // DM with named bot -> user's slack_dm principal is primary, bot is fallback.
+        // DM with named bot -> user's `user` principal is primary, bot is fallback.
         let dm_key = ThreadKey::try_from("slack:bot:ea:T1:D123:1700.1".to_owned()).unwrap();
         let mut dm_session = nanocode_test_session(&dm_key);
         dm_session.iron_control_principal = Some("prn_user_dm".to_owned());

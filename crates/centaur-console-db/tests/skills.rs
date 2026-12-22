@@ -27,12 +27,18 @@ async fn user(pool: &PgPool, email: &str, status: &str) -> i64 {
 }
 
 async fn principal(pool: &PgPool, foreign_id: &str, console_user_id: Option<i64>, by: i64) -> i64 {
+    let (kind, fid) = if console_user_id.is_some() {
+        ("user", None)
+    } else {
+        ("unknown", Some(foreign_id))
+    };
     sqlx::query_scalar(
         "INSERT INTO principals (foreign_id, name, kind, console_user_id, labels, created_by_id, \
              created_at, updated_at) \
-         VALUES ($1, 'Principal', 'console_user', $2, '{}', $3, now(), now()) RETURNING id",
+         VALUES ($1, 'Principal', $2, $3, '{}', $4, now(), now()) RETURNING id",
     )
-    .bind(foreign_id)
+    .bind(fid)
+    .bind(kind)
     .bind(console_user_id)
     .bind(by)
     .fetch_one(pool)

@@ -1,3 +1,4 @@
+use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::{Result, decode_oid};
@@ -7,7 +8,7 @@ use crate::{Result, decode_oid};
 pub struct ConsoleProxy {
     pub id: i64,
     pub name: String,
-    pub labels: serde_json::Value,
+    pub labels: Value,
     pub principal_id: Option<i64>,
 }
 
@@ -28,6 +29,11 @@ impl ConsoleProxy {
             .get(Self::MCP_CODEMODE_WORKLOAD_LABEL)
             .and_then(serde_json::Value::as_str)
             == Some(Self::MCP_CODEMODE_WORKLOAD_VALUE)
+    }
+
+    /// Whether this proxy was registered for a default-bot Slack DM turn.
+    pub fn is_slack_dm(&self) -> bool {
+        self.labels.get("centaur.slack_dm").and_then(Value::as_str) == Some("true")
     }
 }
 

@@ -55,7 +55,7 @@ impl Fixture {
     async fn principal(&self, label: &str) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, name, kind, labels, slack_user_id, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'Example', 'slack_dm', '{\"team\": \"core\"}', 'U12345678', $2, now(), now()) RETURNING id",
+             VALUES ($1, 'Example', 'external_slack_user', '{\"team\": \"core\"}', 'U12345678', $2, now(), now()) RETURNING id",
         )
         .bind(self.name(label))
         .bind(self.admin)
@@ -338,7 +338,7 @@ async fn reads_principals_users_and_direct_slack_permissions() {
         Some(fixture.name("principal").as_str())
     );
     assert_eq!(by_id.name.as_deref(), Some("Example"));
-    assert_eq!(by_id.kind, "slack_dm");
+    assert_eq!(by_id.kind, "external_slack_user");
     assert_eq!(by_id.labels, json!({ "team": "core" }));
     assert_eq!(by_id.slack_user_id.as_deref(), Some("U12345678"));
     assert_eq!(by_id.sandbox_repo_cache, "all");
