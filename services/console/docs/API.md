@@ -2057,7 +2057,7 @@ Console-only actions:
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/v1/console/principals` | Paginated list of console principal payloads (below). `q` matches `name` or `foreign_id` case-insensitively; `sort=name` orders by `name` (unnamed last), then creation time (any other `sort` returns `400`). `labels[k]=v` optional. |
+| `GET` | `/api/v1/console/principals` | Paginated list of console principal payloads (below). `q` matches `name` or `foreign_id` case-insensitively; `kind` / `kind[]` filters to one or more principal kinds (any unknown kind returns `400`); `sort=name` orders by `name` (unnamed last), then creation time (any other `sort` returns `400`). `labels[k]=v` optional. |
 | `GET` | `/api/v1/console/principals/:id` | One console principal payload by OID. |
 | `POST` | `/api/v1/console/principals` | Create, as the bearer `POST`. |
 | `PUT`/`PATCH` | `/api/v1/console/principals/:id` | [Upsert](#upsert-put--patch), as the bearer endpoint (the SPA sends only the changed fields, e.g. sandbox access). |
