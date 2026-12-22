@@ -28,7 +28,7 @@ const CODEX_EFFORT = (codexConfig as { model_reasoning_effort: string }).model_r
 const CLAUDE_MODEL = claudeSettings.model
 // Claude Code picks its default effort per model; this is its choice for the
 // baked model. Steps on other Claude models leave effort unchecked.
-const CLAUDE_EFFORT = 'medium'
+const CLAUDE_EFFORT = 'high'
 // Deployed personas, each recognized by the first line of its prompt.
 const PERSONA_HEADINGS: Record<string, string> = {
   eng: (await Bun.file(new URL('../../tools/personas/eng/PROMPT.md', import.meta.url)).text()).split('\n')[0]!
@@ -64,7 +64,7 @@ const scenarios: Record<string, Scenario> = {
   },
   'a harness flag sticks to the thread': {
     steps: [
-      { say: '--claude hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, footer: 'Opus 5.5 · Claude Code' },
+      { say: '--claude hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, footer: 'Opus 5.6 · Claude Code' },
       { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'same', sees: [1] }
     ]
   },
@@ -99,7 +99,7 @@ const scenarios: Record<string, Scenario> = {
   },
   'claude reasoning effort applies to one turn': {
     steps: [
-      { say: '--claude -rsn low hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: 'low', footer: 'Opus 5.5 · Claude Code · Low' },
+      { say: '--claude -rsn low hello', harness: 'claudecode', model: CLAUDE_MODEL, effort: 'low', footer: 'Opus 5.6 · Claude Code · Low' },
       { say: 'again', harness: 'claudecode', model: CLAUDE_MODEL, effort: CLAUDE_EFFORT, sandbox: 'same' }
     ]
   },

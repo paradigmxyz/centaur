@@ -19,7 +19,7 @@ const INSTRUCTIONS = [
   'A selection is an explicit instruction to the bot about how to run, such as "use X", "switch to X", "run this on X", "retry with X", "with high effort", or a leading "using X:" prefix.',
   'A selection counts wherever it appears: at the start, mid-sentence, or at the end of a long request, after quoted text, or alongside other setup such as "Using the reviewer persona and claude fable...". Only the quoted or pasted material itself is excluded.',
   'Asking to use a feature of a specific harness, such as Codex\'s /goal, selects that harness.',
-  '"using claude:" or "use claude" with no other Claude model named selects the default Claude model, Opus 5.5.',
+  '"using claude:" or "use claude" with no other Claude model named selects the default Claude model, Opus 5.6.',
   'Only explicit requests count. Words in quoted text, pasted output, code, config values like reasoning=high, task requirements, questions about the bot, or ordinary discussion of model names are not selection requests.',
   'Words merely evoking speed or depth, such as "think deeply", "deep analysis", "quick question", or "a fast answer", select neither a model nor a reasoning effort. "Fast mode", "deep mode", "the fast model", and "the deep model" are explicit Amp model selections.',
   'Reasoning effort is selected only when the user explicitly sets reasoning, effort, or a thinking level, such as "high effort" or "xhigh thinking"; then map magnitude words to the nearest level. Asking the bot to think hard or use its best or strongest thinking does not select a reasoning effort.',
@@ -64,12 +64,13 @@ const MODEL_CHOICES: Choice[] = [
   { value: 'claude-haiku-5-5', description: 'Haiku: plain "haiku" or "haiku 5.5".' },
   { value: 'claude-opus-4-7', description: 'Only when the user says "opus 4.7".' },
   { value: 'claude-opus-4-8', description: 'Only when the user says "opus 4.8".' },
-  { value: 'claude-opus-5', description: 'Only when the user says "opus 5" (not 5.5, not fast).' },
+  { value: 'claude-opus-5', description: 'Only when the user says "opus 5" (not 5.5, 5.6, or fast).' },
   { value: 'claude-opus-5-fast', description: 'Only when the user says "opus 5 fast".' },
+  { value: 'claude-opus-5-5', description: 'Only when the user says "opus 5.5".' },
   {
-    value: 'claude-opus-5-5',
+    value: 'claude-opus-5-6',
     description:
-      'Default Claude model: plain "opus", "opus 5.5", or "claude" / "using claude:" with no other Claude model named.'
+      'Default Claude model: plain "opus", "opus 5.6", or "claude" / "using claude:" with no other Claude model named.'
   },
   { value: 'claude-sonnet-4-6', description: 'Only when the user says "sonnet 4.6".' },
   { value: 'claude-sonnet-5', description: 'Only when the user says "sonnet 5" (not 5.5).' },

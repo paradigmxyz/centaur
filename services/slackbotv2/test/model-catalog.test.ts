@@ -58,8 +58,9 @@ describe('configured model selection', () => {
 
   test('accepts the classifier vocabulary for default and versioned built-in selections', () => {
     const cases = [
-      ['use claude', 'claude-opus-5-5'],
-      ['using claude:', 'claude-opus-5-5'],
+      ['use claude', 'claude-opus-5-6'],
+      ['using claude:', 'claude-opus-5-6'],
+      ['use opus 5.5', 'claude-opus-5-5'],
       ['switch to codex 5.5', 'gpt-5.5'],
       ['switch to codex5.5', 'gpt-5.5'],
       ['use gpt 5.5 pro', 'gpt-5.5-pro'],

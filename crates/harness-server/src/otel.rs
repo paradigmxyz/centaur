@@ -1281,6 +1281,15 @@ fn anthropic_pricing(model: &str) -> Option<TokenPricing> {
             source: "centaur_estimate:anthropic:fable-mythos-5:5m-cache-write",
         });
     }
+    if model.contains("opus-5-6") {
+        return Some(TokenPricing {
+            input_per_mtok: 4.0,
+            cache_creation_per_mtok: 5.0,
+            cache_read_per_mtok: 0.2,
+            output_per_mtok: 20.0,
+            source: "centaur_estimate:anthropic:opus-5-6:5m-cache-write",
+        });
+    }
     if model.contains("opus-5-5") {
         return Some(TokenPricing {
             input_per_mtok: 4.0,
@@ -2185,6 +2194,12 @@ mod tests {
         };
 
         for (model, input_cost, output_cost, source) in [
+            (
+                "claude-opus-5-6",
+                3.34,
+                2.0,
+                "centaur_estimate:anthropic:opus-5-6:5m-cache-write",
+            ),
             (
                 "claude-opus-5-5",
                 3.34,
