@@ -260,22 +260,13 @@ async fn a_user_upsert_links_console_user_only_for_home_team() {
         "T{:08}",
         (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
     );
-    let ext_team = format!(
-        "T{:08}",
-        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
-    );
+    let ext_team = format!("TEXT{:08}", fixture.user_id.unsigned_abs() % 100_000_000);
     let slack_user = format!(
         "U{:08}",
         (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_000
     );
-    let slack_only_user = format!(
-        "U{:08}",
-        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_001
-    );
-    let ext_user = format!(
-        "U{:08}",
-        (fixture.user_id.unsigned_abs() % 90_000_000) + 10_000_002
-    );
+    let slack_only_user = format!("USLK{:08}", fixture.user_id.unsigned_abs() % 100_000_000);
+    let ext_user = format!("UEXT{:08}", fixture.user_id.unsigned_abs() % 100_000_000);
 
     sqlx::query(
         "INSERT INTO slack_bot_channels (team_id, channel_id, name, bot_user_id, created_at, updated_at)          VALUES ($1, $2, 'general', 'U00000001', now(), now())",

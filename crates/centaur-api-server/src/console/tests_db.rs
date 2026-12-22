@@ -1458,6 +1458,70 @@ async fn console_session_db_codemode_channel_token_uses_requester_claim_for_sche
     .await;
     assert_eq!(personal_response.status(), StatusCode::CREATED);
 
+    // One-shot task via `run_at` (with timezone offset) sets `run_at` and
+    // `next_run_at` and leaves `cron_expression` null; sending both returns 422.
+    let future_run_at = (chrono::Utc::now() + chrono::Duration::hours(4))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let one_shot_body = json!({
+        "data": {
+            "name": "One-shot launch check",
+            "prompt": "Check launch metrics",
+            "run_at": future_run_at,
+            "owner": "me",
+        }
+    });
+    let one_shot_response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/sandbox/scheduled_tasks",
+            &[
+                ("authorization", &home_auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(one_shot_body.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(one_shot_response.status(), StatusCode::CREATED);
+    let one_shot_json = json_body(one_shot_response).await;
+    assert!(one_shot_json["data"]["cron_expression"].is_null());
+    assert!(one_shot_json["data"]["run_at"].is_string());
+    assert_eq!(
+        one_shot_json["data"]["next_run_at"],
+        one_shot_json["data"]["run_at"]
+    );
+    assert!(
+        one_shot_json["data"]["schedule_label"]
+            .as_str()
+            .is_some_and(|label| label.starts_with("Once on "))
+    );
+
+    let conflict_body = json!({
+        "data": {
+            "name": "Conflicting schedule",
+            "prompt": "Both schedules",
+            "cron_expression": "0 9 * * *",
+            "run_at": future_run_at,
+            "owner": "me",
+        }
+    });
+    let conflict_response = send(
+        &app,
+        request(
+            Method::POST,
+            "/api/v1/sandbox/scheduled_tasks",
+            &[
+                ("authorization", &home_auth),
+                ("content-type", "application/json"),
+            ],
+            Body::from(conflict_body.to_string()),
+        ),
+    )
+    .await;
+    assert_eq!(conflict_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
     // Missing requester, Slack Connect guest, and unknown requester are all 403.
     for (case, requester) in [
         ("missing requester", None),
