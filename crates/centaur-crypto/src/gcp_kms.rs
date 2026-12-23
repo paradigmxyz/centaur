@@ -15,7 +15,9 @@ const KMS_API_BASE_URL: &str = "https://cloudkms.googleapis.com";
 const METADATA_TOKEN_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+const KMS_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const KMS_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const KMS_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 /// Validates a GCP Cloud KMS CryptoKey resource path:
 /// `projects/<p>/locations/<l>/keyRings/<r>/cryptoKeys/<k>`.
@@ -102,11 +104,15 @@ impl GcpKmsKekProvider {
         let key_resource_name = validate_gcp_kms_key_name(key_resource_name.as_ref())?;
         let kms_client = reqwest::Client::builder()
             .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(KMS_CONNECT_TIMEOUT)
             .timeout(KMS_REQUEST_TIMEOUT)
             .build()
             .map_err(|_| CryptoError::KmsPermanent("failed to build KMS HTTP client".to_owned()))?;
         let metadata_client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(KMS_CONNECT_TIMEOUT)
             .timeout(KMS_REQUEST_TIMEOUT)
             .build()
             .map_err(|_| {
@@ -159,31 +165,51 @@ impl GcpKmsKekProvider {
         body: &Req,
     ) -> Result<Res, CryptoError> {
         let url = format!("{KMS_API_BASE_URL}/v1/{}:{op}", self.key_resource_name);
-        for attempt in 0..2 {
-            let token = self.bearer_token(attempt > 0).await?;
-            let response = self
+        let mut refreshed_token = false;
+        let mut retried_transient = false;
+
+        loop {
+            let token = self.bearer_token(refreshed_token).await?;
+            let response = match self
                 .kms_client
                 .post(&url)
                 .bearer_auth(&*token)
                 .json(body)
                 .send()
                 .await
-                .map_err(|_| CryptoError::KmsTransient(format!("KMS {op} request failed")))?;
-            if response.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            {
+                Ok(resp) => resp,
+                Err(_) if !retried_transient => {
+                    retried_transient = true;
+                    tokio::time::sleep(KMS_TRANSIENT_RETRY_DELAY).await;
+                    continue;
+                }
+                Err(_) => {
+                    return Err(CryptoError::KmsTransient(format!(
+                        "KMS {op} request failed"
+                    )));
+                }
+            };
+
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed_token {
+                refreshed_token = true;
                 *self.token_cache.lock().await = None;
                 continue;
             }
             if !response.status().is_success() {
-                return Err(classify_http_error(&format!("KMS {op}"), response.status()));
+                let err = classify_http_error(&format!("KMS {op}"), response.status());
+                if matches!(err, CryptoError::KmsTransient(_)) && !retried_transient {
+                    retried_transient = true;
+                    tokio::time::sleep(KMS_TRANSIENT_RETRY_DELAY).await;
+                    continue;
+                }
+                return Err(err);
             }
             return response
                 .json()
                 .await
                 .map_err(|_| CryptoError::KmsTransient(format!("invalid KMS {op} response")));
         }
-        Err(CryptoError::KmsPermanent(format!(
-            "KMS {op} unauthorized after token refresh"
-        )))
     }
 }
 
@@ -242,6 +268,11 @@ impl KekProvider for GcpKmsKekProvider {
         }
         key.copy_from_slice(&plaintext);
         Ok(key)
+    }
+
+    async fn verify_auth(&self) -> Result<(), CryptoError> {
+        let _ = self.bearer_token(false).await?;
+        Ok(())
     }
 }
 

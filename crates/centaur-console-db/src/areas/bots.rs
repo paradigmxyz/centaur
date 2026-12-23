@@ -811,7 +811,6 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
             Err(
                 error @ crate::Error::Crypto(
                     centaur_crypto::CryptoError::KmsTransient(_)
-                    | centaur_crypto::CryptoError::KmsPermanent(_)
                     | centaur_crypto::CryptoError::KekUnavailable
                     | centaur_crypto::CryptoError::LegacyKeyUnavailable,
                 ),
@@ -823,7 +822,6 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
             Err(
                 error @ crate::Error::Crypto(
                     centaur_crypto::CryptoError::KmsTransient(_)
-                    | centaur_crypto::CryptoError::KmsPermanent(_)
                     | centaur_crypto::CryptoError::KekUnavailable
                     | centaur_crypto::CryptoError::LegacyKeyUnavailable,
                 ),

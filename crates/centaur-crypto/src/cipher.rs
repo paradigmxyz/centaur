@@ -152,25 +152,47 @@ impl SecretCipher {
     ///   (`true`/`1`/`false`/`0`) activating `v2.kms.*` writes.
     /// - `primary_key_env` & `salt_env`: legacy Active Record key material.
     pub fn from_env(primary_key_env: &str, salt_env: &str) -> Result<Self, CryptoError> {
+        let primary_key = std::env::var(primary_key_env)
+            .ok()
+            .filter(|v| !v.is_empty());
+        let salt = std::env::var(salt_env).ok().filter(|v| !v.is_empty());
+        Self::from_env_with_legacy(primary_key.as_deref(), salt.as_deref())
+    }
+
+    /// Like [`Self::from_env`], accepting already-parsed legacy Active Record
+    /// key material (used by services that expose those values as CLI flags)
+    /// while still honoring `CENTAUR_KMS_KEY_NAME` and `CENTAUR_ENVELOPE_WRITE_V2`.
+    pub fn from_env_with_legacy(
+        legacy_primary_key: Option<&str>,
+        legacy_salt: Option<&str>,
+    ) -> Result<Self, CryptoError> {
         let kms_key = std::env::var("CENTAUR_KMS_KEY_NAME")
             .ok()
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty());
         let write_v2 = parse_bool_env("CENTAUR_ENVELOPE_WRITE_V2")?;
-        let primary_key = std::env::var(primary_key_env)
-            .ok()
-            .filter(|v| !v.is_empty());
-        let salt = std::env::var(salt_env).ok().filter(|v| !v.is_empty());
 
         let kms_kek: Option<Arc<dyn KekProvider>> = match kms_key {
             Some(key_name) => Some(Arc::new(GcpKmsKekProvider::new(key_name)?)),
             None => None,
         };
-        let legacy = match (primary_key, salt) {
-            (Some(pk), Some(s)) => Some(ActiveRecordEncryption::new(&pk, &s)),
+        let legacy = match (
+            legacy_primary_key.filter(|v| !v.is_empty()),
+            legacy_salt.filter(|v| !v.is_empty()),
+        ) {
+            (Some(pk), Some(s)) => Some(ActiveRecordEncryption::new(pk, s)),
             _ => None,
         };
         Self::new(kms_kek, legacy, write_v2)
+    }
+
+    /// Verifies that the configured KMS provider can obtain credentials at
+    /// startup (no-op when KMS is not configured).
+    pub async fn verify_kms_auth(&self) -> Result<(), CryptoError> {
+        if let Some(kek) = &self.kms_kek {
+            kek.verify_auth().await?;
+        }
+        Ok(())
     }
 
     /// Pins the current 1-hour process-local write DEK (or legacy cipher).

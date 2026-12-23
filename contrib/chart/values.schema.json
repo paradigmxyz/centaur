@@ -384,10 +384,30 @@
         }
       }
     },
+    "encryption": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kms": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "keyName": {
+              "type": "string",
+              "pattern": "^(|projects/[A-Za-z0-9._-]+/locations/[A-Za-z0-9._-]+/keyRings/[A-Za-z0-9._-]+/cryptoKeys/[A-Za-z0-9._-]+)$"
+            },
+            "writeV2": { "type": "boolean" }
+          }
+        },
+        "legacyEnvFallback": { "type": "boolean" }
+      }
+    },
     "proxySync": {
       "allOf": [{ "$ref": "#/definitions/podScheduling" }],
       "type": "object",
       "properties": {
+        "serviceAccountName": { "type": "string" },
         "replicaCount": { "type": "integer", "minimum": 1 },
         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "databaseMaxConnections": { "type": "integer", "minimum": 1 },
@@ -507,6 +527,10 @@
       "allOf": [{ "$ref": "#/definitions/podScheduling" }],
       "type": "object",
       "properties": {
+        "serviceAccountAnnotations": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "syncInfraSecrets": { "type": "boolean" },
         "mcpEnabled": { "type": "boolean" },
         "mcpPublicUrl": { "type": "string" },

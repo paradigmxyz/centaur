@@ -418,6 +418,9 @@ token-broker, and company-context).
 */ -}}
 {{- define "centaur.kmsEnv" -}}
 {{- if .Values.encryption.kms.enabled }}
+{{- if and (not .Values.encryption.kms.writeV2) (not .Values.encryption.legacyEnvFallback) }}
+{{- fail "encryption.legacyEnvFallback cannot be false while encryption.kms.writeV2 is false" }}
+{{- end }}
 - name: CENTAUR_KMS_KEY_NAME
   value: {{ required "encryption.kms.keyName is required when encryption.kms.enabled is true" .Values.encryption.kms.keyName | quote }}
 - name: CENTAUR_ENVELOPE_WRITE_V2
