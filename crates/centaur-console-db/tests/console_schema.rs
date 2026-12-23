@@ -4,11 +4,11 @@
 //! `cargo run -p centaur-console-db --example migrate -- <url>`. Each test inserts uniquely named rows, so tests can
 //! share one database and run in parallel.
 
-use active_record_encryption::ActiveRecordEncryption;
 use centaur_console_db::{
     ApiClient, ApiClientPrincipal, REDACTED, SecretValues, Subject, api_client_principals,
     build_config, find_api_client, find_principal, find_principal_by_foreign_id, models::Config,
 };
+use centaur_crypto::SecretCipher;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 
@@ -259,7 +259,7 @@ async fn redacted_config_is_the_live_config_without_secret_values() {
         slack_history_channel_ids: &empty,
         proxy_labels: &labels,
     };
-    let encryption = ActiveRecordEncryption::new(PRIMARY_KEY, SALT);
+    let encryption = SecretCipher::legacy_only(PRIMARY_KEY, SALT);
 
     let live = build_config(
         &fixture.pool,
@@ -442,7 +442,7 @@ async fn dead_or_expired_broker_credentials_are_withheld() {
         .await;
     fixture.grant(principal, "static_secret_id", secret).await;
 
-    let encryption = ActiveRecordEncryption::new(PRIMARY_KEY, SALT);
+    let encryption = SecretCipher::legacy_only(PRIMARY_KEY, SALT);
     let empty_ids = json!([]);
     let empty_labels = json!({});
     let subject = Subject {

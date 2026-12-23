@@ -1,7 +1,7 @@
 use std::{str::FromStr, sync::Arc};
 
-use active_record_encryption::ActiveRecordEncryption;
 use anyhow::{Context, Result, bail};
+use centaur_crypto::SecretCipher;
 use chrono::{NaiveDateTime, Utc};
 use sqlx::{
     PgPool, Row,
@@ -59,7 +59,7 @@ const SLACK_BOT_CONVERSATION_TYPES: [&str; 2] = ["public_channel", "private_chan
 #[derive(Clone)]
 pub struct ConsoleCredentials {
     pool: PgPool,
-    encryption: Arc<ActiveRecordEncryption>,
+    encryption: Arc<SecretCipher>,
     /// Whether Drive sync is scheduled; readiness requires a Drive credential
     /// only then.
     drive_enabled: bool,
@@ -141,12 +141,22 @@ impl ConsoleCredentials {
             .connect_with(options)
             .await
             .context("connect to Console database")?;
+        let encryption = Arc::new(
+            match (
+                config.active_record_primary_key.as_deref(),
+                config.active_record_key_derivation_salt.as_deref(),
+            ) {
+                (Some(pk), Some(salt)) => SecretCipher::legacy_only(pk, salt),
+                _ => SecretCipher::from_env(
+                    "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
+                    "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+                )
+                .context("configure Console database encryption")?,
+            },
+        );
         let credentials = Self {
             pool,
-            encryption: Arc::new(ActiveRecordEncryption::new(
-                &config.active_record_primary_key,
-                &config.active_record_key_derivation_salt,
-            )),
+            encryption,
             drive_enabled: config.drive_enabled,
             google_oauth_app_slug: config.google_oauth_app_slug.clone(),
             granola_oauth_app_slug: config.granola_oauth_app_slug.clone(),
@@ -288,7 +298,8 @@ impl ConsoleCredentials {
         Ok(GoogleCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Google broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Google broker access token")
+                .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
                 .unwrap_or_default(),
@@ -389,7 +400,8 @@ impl ConsoleCredentials {
         Ok(GranolaCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Granola broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Granola broker access token")
+                .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
                 .unwrap_or_default(),
@@ -560,7 +572,8 @@ impl ConsoleCredentials {
         Ok(SlackCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Slack broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Slack broker access token")
+                .await?,
             conversation_types: conversation_types(&scopes, &self.slack_conversation_types),
             can_read_files: scopes.iter().any(|scope| scope == "files:read"),
         })
@@ -677,11 +690,16 @@ impl ConsoleCredentials {
         self.pool.close().await;
     }
 
-    fn decrypt_required(&self, encrypted: Option<String>, description: &str) -> Result<String> {
+    async fn decrypt_required(
+        &self,
+        encrypted: Option<String>,
+        description: &str,
+    ) -> Result<String> {
         let encrypted = encrypted.with_context(|| format!("{description} is absent"))?;
         let value = self
             .encryption
             .decrypt(&encrypted)
+            .await
             .with_context(|| format!("decrypt {description}"))?;
         if value.trim().is_empty() {
             bail!("{description} is empty");
@@ -725,7 +743,7 @@ mod tests {
         .unwrap();
         ConsoleCredentials {
             pool: pool.clone(),
-            encryption: Arc::new(ActiveRecordEncryption::new("primary", "salt")),
+            encryption: Arc::new(SecretCipher::legacy_only("primary", "salt")),
             drive_enabled: true,
             google_oauth_app_slug: "google".to_owned(),
             granola_oauth_app_slug: "granola".to_owned(),
@@ -951,7 +969,7 @@ mod tests {
         assert!(credentials.ready().await);
 
         // A live Drive credential makes a deployment that syncs Drive ready.
-        let access_token = credentials.encryption.encrypt("token").unwrap();
+        let access_token = credentials.encryption.encrypt("token").await.unwrap();
         sqlx::query(
             r#"
             INSERT INTO broker_credentials (id, oauth_app_id, access_token, scopes)

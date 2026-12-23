@@ -180,12 +180,14 @@ async fn write_console_once(
 ) -> std::result::Result<WriteResult, WriteError> {
     let mut transaction = pool.begin().await?;
     let (existing, was_new) = resolve_target(&mut transaction, kind, target).await?;
-    let existing_secret = existing
+    let existing_secret = match existing
         .as_ref()
         .and_then(SecretRow::source)
         .and_then(|source| source.secret.as_deref())
-        .map(decrypt)
-        .transpose()?;
+    {
+        Some(raw) => Some(decrypt(raw).await?),
+        None => None,
+    };
 
     let document = ConsoleDocument::from_payload(
         kind,
@@ -242,7 +244,7 @@ async fn write_console_once(
     let pending = Pending {
         document: document.into_write(kind, sources),
         errors,
-        existing_plain: stored_plaintexts(existing.as_ref())?,
+        existing_plain: stored_plaintexts(existing.as_ref()).await?,
     };
     run_write(
         pool,
@@ -438,23 +440,21 @@ pub(super) async fn resolve_brokers(
 
 /// The decrypted inline value of each stored source, for the replacement
 /// comparison.
-pub(super) fn stored_plaintexts(
+pub(super) async fn stored_plaintexts(
     existing: Option<&SecretRow>,
 ) -> std::result::Result<Vec<Option<String>>, WriteError> {
     let Some(row) = existing else {
         return Ok(Vec::new());
     };
-    row.sources
-        .iter()
-        .map(|source| {
-            source
-                .secret
-                .as_deref()
-                .map(decrypt)
-                .transpose()
-                .map_err(WriteError::Internal)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(row.sources.len());
+    for source in &row.sources {
+        let value = match source.secret.as_deref() {
+            Some(raw) => Some(decrypt(raw).await.map_err(WriteError::Internal)?),
+            None => None,
+        };
+        out.push(value);
+    }
+    Ok(out)
 }
 
 async fn reload(
@@ -862,12 +862,10 @@ async fn replace_nested(
             ],
         );
         for source in &document.sources {
-            let encrypted = source
-                .secret
-                .as_deref()
-                .map(super::encrypt)
-                .transpose()
-                .map_err(WriteError::Internal)?;
+            let encrypted = match source.secret.as_deref() {
+                Some(raw) => Some(super::encrypt(raw).await.map_err(WriteError::Internal)?),
+                None => None,
+            };
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
                 .bind(source.source_type.clone().unwrap_or_default())

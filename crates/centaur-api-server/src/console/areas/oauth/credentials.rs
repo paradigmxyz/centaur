@@ -41,7 +41,7 @@ use crate::{
     AppState,
     console::{
         guard::BearerUser,
-        http::{ConsoleError, ListParams, ListSource, bind, list, list_response, list_rows},
+        http::{ConsoleError, ListParams, ListSource, bind, list_response, list_rows},
         request::ConsoleData,
     },
 };
@@ -158,12 +158,13 @@ fn apply_string(target: &mut String, patch: &Patch<String>) {
     }
 }
 
-fn header_names(credential: &BrokerCredential) -> Vec<String> {
+async fn header_names(credential: &BrokerCredential) -> Vec<String> {
     let Some(encryption) = OauthEncryption::from_env() else {
         return Vec::new();
     };
     credential
         .token_endpoint_header_names(&encryption)
+        .await
         .unwrap_or_default()
 }
 
@@ -204,8 +205,8 @@ pub(super) struct CredentialPayload {
     updated_at: PrimitiveDateTime,
 }
 
-impl From<&BrokerCredential> for CredentialPayload {
-    fn from(credential: &BrokerCredential) -> Self {
+impl CredentialPayload {
+    async fn from_credential(credential: &BrokerCredential) -> Self {
         Self {
             id: BrokerCredentialModel::oid(credential.id),
             foreign_id: credential.foreign_id.clone(),
@@ -216,7 +217,7 @@ impl From<&BrokerCredential> for CredentialPayload {
             token_endpoint: credential.token_endpoint.clone(),
             scopes: credential.scopes.clone(),
             client_id: credential.client_id.clone(),
-            token_endpoint_header_names: header_names(credential),
+            token_endpoint_header_names: header_names(credential).await,
             early_refresh_slack_seconds: credential.early_refresh_slack_seconds,
             early_refresh_fraction: credential.early_refresh_fraction,
             max_refresh_interval_seconds: credential.max_refresh_interval_seconds,
@@ -236,10 +237,6 @@ impl From<&BrokerCredential> for CredentialPayload {
             updated_at: credential.updated_at,
         }
     }
-}
-
-fn payload(credential: &BrokerCredential) -> CredentialPayload {
-    CredentialPayload::from(credential)
 }
 
 /// The console payload adds presence-only write-only fields, the effective
@@ -321,7 +318,7 @@ async fn console_credential_payload(
             foreign_id: secret.foreign_id.clone(),
             name: secret.name.clone(),
         }),
-        credential: CredentialPayload::from(credential),
+        credential: CredentialPayload::from_credential(credential).await,
     })
 }
 
@@ -542,19 +539,16 @@ impl Write {
         }
     }
 
-    fn stored_headers_map(&self) -> Option<Map<String, Value>> {
-        self.stored
-            .token_endpoint_headers
-            .as_deref()
-            .and_then(|ciphertext| {
-                OauthEncryption::from_env()
-                    .and_then(|encryption| encryption.decrypt(ciphertext).ok())
-            })
-            .and_then(|json| serde_json::from_str::<Value>(&json).ok())
+    async fn stored_headers_map(&self) -> Option<Map<String, Value>> {
+        let ciphertext = self.stored.token_endpoint_headers.as_deref()?;
+        let encryption = OauthEncryption::from_env()?;
+        let json = encryption.decrypt(ciphertext).await.ok()?;
+        serde_json::from_str::<Value>(&json)
+            .ok()
             .and_then(|value| value.as_object().cloned())
     }
 
-    fn effective_headers(&self, console: bool) -> Option<HeadersValue> {
+    async fn effective_headers(&self, console: bool) -> Option<HeadersValue> {
         match &self.incoming.headers {
             Patch::Missing => Some(HeadersValue::Stored(
                 self.stored.token_endpoint_headers.clone(),
@@ -562,7 +556,7 @@ impl Write {
             Patch::Null => Some(HeadersValue::Clear),
             Patch::Value(EndpointHeaders::Object(object)) => {
                 let mut headers = object.clone();
-                if console && let Some(stored) = self.stored_headers_map() {
+                if console && let Some(stored) = self.stored_headers_map().await {
                     for (name, value) in headers.iter_mut() {
                         if value.is_null()
                             && let Some(stored_value) = stored.get(name)
@@ -577,7 +571,7 @@ impl Write {
         }
     }
 
-    fn headers_changed(&self, headers: &HeadersValue) -> bool {
+    async fn headers_changed(&self, headers: &HeadersValue) -> bool {
         match headers {
             HeadersValue::Stored(_) | HeadersValue::Invalid => false,
             HeadersValue::Clear => self.stored.token_endpoint_headers.is_some(),
@@ -585,7 +579,7 @@ impl Write {
                 if object.is_empty() && self.stored.token_endpoint_headers.is_none() {
                     return false;
                 }
-                self.stored_headers_map().as_ref() != Some(object)
+                self.stored_headers_map().await.as_ref() != Some(object)
             }
         }
     }
@@ -721,41 +715,47 @@ enum HeadersValue {
     Invalid,
 }
 
-fn encrypt_secret(
+async fn encrypt_secret(
     encryption: &OauthEncryption,
     value: Option<&str>,
 ) -> Result<Option<String>, ConsoleError> {
-    value
-        .map(|value| encryption.encrypt(value).map_err(ConsoleError::from))
-        .transpose()
+    match value {
+        Some(value) => Ok(Some(
+            encryption
+                .encrypt(value)
+                .await
+                .map_err(ConsoleError::from)?,
+        )),
+        None => Ok(None),
+    }
 }
 
-fn write_values(
+async fn write_values(
     write: &Write,
     headers: &HeadersValue,
 ) -> Result<(StoredSecrets, Option<String>), ConsoleError> {
     let encryption = OauthEncryption::from_env().ok_or_else(config_failure)?;
     let stored = StoredSecrets {
-        client_secret: write
-            .incoming
-            .client_secret
-            .as_deref()
-            .map(|value| encryption.encrypt(value))
-            .transpose()
-            .map_err(ConsoleError::from)?
+        client_secret: encrypt_secret(&encryption, write.incoming.client_secret.as_deref())
+            .await?
             .or_else(|| write.stored.client_secret.clone()),
-        refresh_token: encrypt_secret(&encryption, write.incoming.refresh_token.as_deref())?
+        refresh_token: encrypt_secret(&encryption, write.incoming.refresh_token.as_deref())
+            .await?
             .or_else(|| write.stored.refresh_token.clone()),
-        username: encrypt_secret(&encryption, write.incoming.username.as_deref())?
+        username: encrypt_secret(&encryption, write.incoming.username.as_deref())
+            .await?
             .or_else(|| write.stored.username.clone()),
-        password: encrypt_secret(&encryption, write.incoming.password.as_deref())?
+        password: encrypt_secret(&encryption, write.incoming.password.as_deref())
+            .await?
             .or_else(|| write.stored.password.clone()),
-        api_key: encrypt_secret(&encryption, write.incoming.api_key.as_deref())?
+        api_key: encrypt_secret(&encryption, write.incoming.api_key.as_deref())
+            .await?
             .or_else(|| write.stored.api_key.clone()),
         private_key: if write.grant != "github_app" || write.incoming.clear_private_key {
             None
         } else {
-            encrypt_secret(&encryption, write.incoming.private_key.as_deref())?
+            encrypt_secret(&encryption, write.incoming.private_key.as_deref())
+                .await?
                 .or_else(|| write.stored.private_key.clone())
         },
         token_endpoint_headers: match headers {
@@ -764,7 +764,12 @@ fn write_values(
             HeadersValue::Object(headers) => {
                 let json = serde_json::to_string(&Value::Object(headers.clone()))
                     .map_err(ConsoleError::internal)?;
-                Some(encryption.encrypt(&json).map_err(ConsoleError::from)?)
+                Some(
+                    encryption
+                        .encrypt(&json)
+                        .await
+                        .map_err(ConsoleError::from)?,
+                )
             }
         },
     };
@@ -791,8 +796,9 @@ async fn save_credential(
     write.preqin_default();
     let headers = write
         .effective_headers(console)
+        .await
         .unwrap_or(HeadersValue::Clear);
-    if write.headers_changed(&headers) {
+    if write.headers_changed(&headers).await {
         write.reset_refresh_state = true;
     }
     let errors = write.validation_errors(&headers);
@@ -814,7 +820,7 @@ async fn save_credential(
             return Err(errors.into());
         }
     }
-    let (stored, headers_ciphertext) = write_values(&write, &headers)?;
+    let (stored, headers_ciphertext) = write_values(&write, &headers).await?;
     let row = BrokerCredentialWrite {
         id: write.id,
         foreign_id: write.foreign_id.clone(),
@@ -890,19 +896,18 @@ pub(super) async fn bearer_index(
 ) -> Result<Response, ConsoleError> {
     let params = ListParams::from_query(&query)?;
     let pool = pool(&state)?;
-    let body = list::<BrokerCredential, CredentialPayload, _, _>(
-        &pool,
-        &params,
-        CREDENTIAL_LIST,
-        |arguments| {
+    let (credentials, total) =
+        list_rows::<BrokerCredential, _>(&pool, &params, CREDENTIAL_LIST, |arguments| {
             bind(arguments, label_filter(&params))?;
             bind(arguments, Option::<String>::None)?;
             bind(arguments, Option::<i64>::None)
-        },
-        payload,
-    )
-    .await?;
-    Ok(Json(body).into_response())
+        })
+        .await?;
+    let mut data = Vec::with_capacity(credentials.len());
+    for credential in &credentials {
+        data.push(CredentialPayload::from_credential(credential).await);
+    }
+    Ok(Json(list_response(params.pagination, &data, total)).into_response())
 }
 
 async fn show(pool: &sqlx::PgPool, id: &str, console: bool) -> Result<Response, ConsoleError> {
@@ -910,7 +915,7 @@ async fn show(pool: &sqlx::PgPool, id: &str, console: bool) -> Result<Response, 
     if console {
         return Ok(document(console_credential_payload(pool, &credential).await?).into_response());
     }
-    Ok(document(CredentialPayload::from(&credential)).into_response())
+    Ok(document(CredentialPayload::from_credential(&credential).await).into_response())
 }
 
 pub(super) async fn console_show(
@@ -938,7 +943,7 @@ pub(super) async fn bearer_lookup(
         model::find_by_foreign_id::<BrokerCredentialModel, BrokerCredential, _>(&pool, &foreign_id)
             .await?
             .ok_or_else(BrokerCredentialModel::not_found)?;
-    Ok(document(CredentialPayload::from(&credential)).into_response())
+    Ok(document(CredentialPayload::from_credential(&credential).await).into_response())
 }
 
 pub(super) async fn console_create(
@@ -968,7 +973,7 @@ async fn create(
     if console {
         return Ok(created(console_credential_payload(&pool, &credential).await?).into_response());
     }
-    Ok(created(CredentialPayload::from(&credential)).into_response())
+    Ok(created(CredentialPayload::from_credential(&credential).await).into_response())
 }
 
 pub(super) async fn console_update(
@@ -1020,7 +1025,11 @@ async fn update(
         )
             .into_response());
     }
-    Ok((status, document(CredentialPayload::from(&credential))).into_response())
+    Ok((
+        status,
+        document(CredentialPayload::from_credential(&credential).await),
+    )
+        .into_response())
 }
 
 pub(super) async fn destroy(
@@ -1252,8 +1261,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn github_app_resets_refresh_state_when_app_id_or_endpoint_changes() {
+    #[tokio::test]
+    async fn github_app_resets_refresh_state_when_app_id_or_endpoint_changes() {
         let mut write = base_write();
         write.grant = "github_app".to_owned();
         write.client_id = Some("111".to_owned());
@@ -1303,9 +1312,13 @@ mod tests {
         assert!(write.reset_refresh_state);
 
         write.stored.token_endpoint_headers = Some("encrypted-headers".to_owned());
-        assert!(write.headers_changed(&HeadersValue::Clear));
-        assert!(!write.headers_changed(&HeadersValue::Stored(
-            write.stored.token_endpoint_headers.clone()
-        )));
+        assert!(write.headers_changed(&HeadersValue::Clear).await);
+        assert!(
+            !write
+                .headers_changed(&HeadersValue::Stored(
+                    write.stored.token_endpoint_headers.clone()
+                ))
+                .await
+        );
     }
 }

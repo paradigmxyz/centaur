@@ -70,7 +70,7 @@ pub async fn ssh_keys(
             serde_json::from_value(row.try_get("source")?).map_err(|error| {
                 crate::Error::InvalidData(format!("SSH key {id} has an invalid source: {error}"))
             })?;
-        let Some(private_key) = source_value(&source, values)? else {
+        let Some(private_key) = source_value(&source, values).await? else {
             continue;
         };
         let key_updated_at: String = row.try_get("key_updated_at")?;

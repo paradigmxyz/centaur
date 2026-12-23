@@ -141,7 +141,7 @@ async fn insert_app(
     scopes: &[String],
     provider_config: &serde_json::Map<String, Value>,
 ) -> i64 {
-    let secret = encryption().encrypt("client-secret").unwrap();
+    let secret = encryption().encrypt("client-secret").await.unwrap();
     sqlx::query_scalar(
         "INSERT INTO oauth_apps \
          (slug, description, labels, provider, client_id, client_secret, allowed_scopes, \
@@ -188,8 +188,8 @@ async fn insert_credential(
     .bind(subject)
     .bind(email)
     .bind(created_by)
-    .bind(encryption.encrypt("access-token").unwrap())
-    .bind(encryption.encrypt("refresh-token").unwrap())
+    .bind(encryption.encrypt("access-token").await.unwrap())
+    .bind(encryption.encrypt("refresh-token").await.unwrap())
     .fetch_one(pool)
     .await
     .unwrap()
@@ -340,7 +340,10 @@ async fn console_oauth_apps_crud_validates_and_guards_deletes() {
             .unwrap();
     assert_eq!(row.1, "google");
     assert_ne!(row.0, "created-secret");
-    assert_eq!(encryption().decrypt(&row.0).unwrap(), "created-secret");
+    assert_eq!(
+        encryption().decrypt(&row.0).await.unwrap(),
+        "created-secret"
+    );
 
     let duplicate = send(
         &app,
@@ -484,9 +487,9 @@ async fn broker_credentials_encrypt_write_only_values_and_merge_headers() {
     .await
     .unwrap();
     assert_ne!(row.0, "broker-secret");
-    assert_eq!(encryption().decrypt(&row.0).unwrap(), "broker-secret");
+    assert_eq!(encryption().decrypt(&row.0).await.unwrap(), "broker-secret");
     let stored_headers: Value =
-        serde_json::from_str(&encryption().decrypt(&row.1).unwrap()).unwrap();
+        serde_json::from_str(&encryption().decrypt(&row.1).await.unwrap()).unwrap();
     assert_eq!(stored_headers, json!({"X-A": "a-value"}));
 
     let patch = send(
@@ -519,7 +522,7 @@ async fn broker_credentials_encrypt_write_only_values_and_merge_headers() {
     .await
     .unwrap();
     let stored_headers: Value =
-        serde_json::from_str(&encryption().decrypt(&stored).unwrap()).unwrap();
+        serde_json::from_str(&encryption().decrypt(&stored).await.unwrap()).unwrap();
     assert_eq!(stored_headers, json!({"X-A": "a-value", "X-B": "b-value"}));
 
     let missing_grant = send(
@@ -801,6 +804,7 @@ async fn consent_flow_start_callback_provider_error_and_success() {
     assert_eq!(
         encryption()
             .decrypt(access_token.as_deref().unwrap())
+            .await
             .unwrap(),
         "flow-access"
     );

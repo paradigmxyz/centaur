@@ -63,6 +63,7 @@ impl From<crate::Error> for BotError {
         match error {
             crate::Error::Database(error) => Self::Database(error),
             crate::Error::Encryption(error) => Self::Encryption(error),
+            crate::Error::Crypto(error) => Self::Internal(error.to_string()),
             crate::Error::InvalidData(message) => Self::Internal(message),
             crate::Error::NotFound(message) => Self::NotFound(message),
         }
@@ -411,7 +412,7 @@ pub async fn resolve_bot_slack_token(pool: &PgPool, ident: &str) -> BotResult<St
             "bot {ident:?} does not have a Slack app configured"
         ))
     })?;
-    let token = encryption::decrypt(encrypted_token)?;
+    let token = encryption::decrypt(encrypted_token).await?;
     if token.trim().is_empty() {
         return Err(BotError::Internal(format!(
             "bot {ident:?} has an empty Slack bot token"
@@ -531,14 +532,14 @@ pub async fn create_bot(
         return Err(BotError::Validation(errors));
     }
 
-    let encrypted_token = slack_bot_token
-        .as_deref()
-        .map(encryption::encrypt)
-        .transpose()?;
-    let encrypted_secret = slack_signing_secret
-        .as_deref()
-        .map(encryption::encrypt)
-        .transpose()?;
+    let encrypted_token = match slack_bot_token.as_deref() {
+        Some(raw) => Some(encryption::encrypt(raw).await?),
+        None => None,
+    };
+    let encrypted_secret = match slack_signing_secret.as_deref() {
+        Some(raw) => Some(encryption::encrypt(raw).await?),
+        None => None,
+    };
 
     let now = timestamp::now();
     let mut tx = pool.begin().await?;
@@ -648,18 +649,16 @@ pub async fn update_bot(
     };
     // Distinguish explicit `null` (clear) from an empty/omitted secret string
     // (keep the stored encrypted value when staying connected).
-    let resolve_secret = |incoming: Option<Option<String>>,
-                          stored: &Option<String>|
-     -> BotResult<Option<String>> {
-        match incoming {
-            Some(None) => Ok(None),
-            Some(Some(raw)) if !raw.trim().is_empty() => Ok(Some(encryption::encrypt(raw.trim())?)),
-            _ => Ok(stored.clone()),
-        }
+    let slack_bot_token = match input.slack_bot_token {
+        Some(None) => None,
+        Some(Some(raw)) if !raw.trim().is_empty() => Some(encryption::encrypt(raw.trim()).await?),
+        _ => existing.slack_bot_token.clone(),
     };
-    let slack_bot_token = resolve_secret(input.slack_bot_token, &existing.slack_bot_token)?;
-    let slack_signing_secret =
-        resolve_secret(input.slack_signing_secret, &existing.slack_signing_secret)?;
+    let slack_signing_secret = match input.slack_signing_secret {
+        Some(None) => None,
+        Some(Some(raw)) if !raw.trim().is_empty() => Some(encryption::encrypt(raw.trim()).await?),
+        _ => existing.slack_signing_secret.clone(),
+    };
 
     let has_slack = slack_app_id.is_some()
         || slack_bot_user_id.is_some()
@@ -807,11 +806,27 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
         else {
             continue;
         };
-        let Ok(bot_token) = encryption::decrypt(&encrypted_token) else {
-            continue;
+        let bot_token = match encryption::decrypt(&encrypted_token).await {
+            Ok(token) => token,
+            Err(
+                error @ crate::Error::Crypto(
+                    centaur_crypto::CryptoError::KmsTransient(_)
+                    | centaur_crypto::CryptoError::KekUnavailable
+                    | centaur_crypto::CryptoError::LegacyKeyUnavailable,
+                ),
+            ) => return Err(error),
+            Err(_) => continue,
         };
-        let Ok(signing_secret) = encryption::decrypt(&encrypted_secret) else {
-            continue;
+        let signing_secret = match encryption::decrypt(&encrypted_secret).await {
+            Ok(secret) => secret,
+            Err(
+                error @ crate::Error::Crypto(
+                    centaur_crypto::CryptoError::KmsTransient(_)
+                    | centaur_crypto::CryptoError::KekUnavailable
+                    | centaur_crypto::CryptoError::LegacyKeyUnavailable,
+                ),
+            ) => return Err(error),
+            Err(_) => continue,
         };
         let principal_foreign_id =
             principal_foreign_id_for(&row.slug, principals.get(&principal_id));

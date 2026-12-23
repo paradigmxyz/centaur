@@ -833,13 +833,32 @@ async fn callback_inner(
 
     let code = query.code.clone().unwrap_or_default();
     let redirect_uri = super::oauth_callback_redirect_uri(&context.config, &app.slug);
-    let client_secret = app
+    let client_secret = match app
         .client_secret
         .as_deref()
         .filter(|ciphertext| !ciphertext.is_empty())
-        .and_then(|ciphertext| {
-            OauthEncryption::from_env().and_then(|encryption| encryption.decrypt(ciphertext).ok())
-        });
+    {
+        Some(ciphertext) => {
+            let encryption = OauthEncryption::from_env().ok_or_else(|| {
+                result_page(
+                    Some(&app),
+                    "error",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Encryption keys are not configured.",
+                )
+            })?;
+            let secret = encryption.decrypt(ciphertext).await.map_err(|_| {
+                result_page(
+                    Some(&app),
+                    "error",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to decrypt OAuth client secret.",
+                )
+            })?;
+            Some(secret)
+        }
+        None => None,
+    };
     let result = exchange_code(
         &provider,
         &app,

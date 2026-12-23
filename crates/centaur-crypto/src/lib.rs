@@ -1,0 +1,48 @@
+//! Self-contained envelope encryption for Centaur Console secrets.
+//!
+//! v2 ciphertexts carry their own KMS-wrapped DEK with zero database state:
+//! `v2.<kek_tag>.<base64url_nopad(wrapped_dek)>.<base64url_nopad(12B_nonce || ct || 16B_tag)>`
+//!
+//! Legacy Active Record JSON envelopes (`{...}`) remain transparently readable.
+
+pub mod cipher;
+
+pub use cipher::{PinnedDek, SecretCipher};
+
+use std::fmt;
+
+use async_trait::async_trait;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+pub const V2_PREFIX: &str = "v2.";
+
+#[async_trait]
+pub trait KekProvider: Send + Sync + fmt::Debug {
+    async fn wrap(&self, plaintext_dek: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError>;
+    async fn unwrap(
+        &self,
+        wrapped_dek: &[u8],
+        aad: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, CryptoError>;
+}
+
+#[derive(Debug, Error)]
+pub enum CryptoError {
+    #[error("encryption is not configured")]
+    NotConfigured,
+    #[error("KEK provider is not configured to decrypt v2 ciphertext")]
+    KekUnavailable,
+    #[error("legacy Active Record encryption key is not configured to decrypt legacy ciphertext")]
+    LegacyKeyUnavailable,
+    #[error("invalid envelope: {0}")]
+    InvalidEnvelope(String),
+    #[error("crypto operation failed: {0}")]
+    Crypto(String),
+    #[error("legacy encryption error: {0}")]
+    Legacy(#[from] active_record_encryption::Error),
+    #[error("transient KMS error: {0}")]
+    KmsTransient(String),
+    #[error("permanent KMS error: {0}")]
+    KmsPermanent(String),
+}

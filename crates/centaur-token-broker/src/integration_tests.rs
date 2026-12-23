@@ -11,13 +11,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     Router,
     extract::State,
     http::{HeaderMap, StatusCode, Uri},
     routing::post,
 };
+use centaur_crypto::SecretCipher;
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::{Value, json};
@@ -117,7 +117,7 @@ struct Stored {
 struct Fixture {
     pool: PgPool,
     broker: Broker,
-    encryption: Arc<ActiveRecordEncryption>,
+    encryption: Arc<SecretCipher>,
     endpoint: Arc<Endpoint>,
     url: String,
     admin: i64,
@@ -152,7 +152,7 @@ impl Fixture {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let encryption = Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT));
+        let encryption = Arc::new(SecretCipher::legacy_only(PRIMARY_KEY, SALT));
         let (url, endpoint) = Endpoint::start(responses).await;
         Some(Self {
             broker: Broker {
@@ -190,11 +190,12 @@ impl Fixture {
         .await
         .unwrap();
         for (column, value) in encrypted {
+            let ct = self.encryption.encrypt(value).await.unwrap();
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE broker_credentials SET {column} = $2 WHERE id = $1"
             )))
             .bind(id)
-            .bind(self.encryption.encrypt(value).unwrap())
+            .bind(ct)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -204,6 +205,7 @@ impl Fixture {
 
     /// Links `credential` to a new OAuth app for `provider`.
     async fn link_oauth_app(&self, credential: i64, provider: &str, client_id: &str, secret: &str) {
+        let encrypted = self.encryption.encrypt(secret).await.unwrap();
         let app: i64 = sqlx::query_scalar(
             "INSERT INTO oauth_apps (slug, provider, client_id, client_secret, created_by_id, \
                  created_at, updated_at) \
@@ -212,7 +214,7 @@ impl Fixture {
         .bind(self.name(provider))
         .bind(provider)
         .bind(client_id)
-        .bind(self.encryption.encrypt(secret).unwrap())
+        .bind(encrypted)
         .bind(self.admin)
         .fetch_one(&self.pool)
         .await
@@ -308,17 +310,21 @@ impl Fixture {
         .fetch_one(&self.pool)
         .await
         .unwrap();
-        let decrypt = |column: &str| {
-            row.get::<Option<String>, _>(column)
-                .map(|value| self.encryption.decrypt(&value).unwrap())
+        let access_token = match row.get::<Option<String>, _>("access_token") {
+            Some(value) => Some(self.encryption.decrypt(&value).await.unwrap()),
+            None => None,
+        };
+        let refresh_token = match row.get::<Option<String>, _>("refresh_token") {
+            Some(value) => Some(self.encryption.decrypt(&value).await.unwrap()),
+            None => None,
         };
         let seconds_from_now = |column: &str| {
             row.get::<Option<NaiveDateTime>, _>(column)
                 .map(|time| (time - Utc::now().naive_utc()).num_seconds())
         };
         Stored {
-            access_token: decrypt("access_token"),
-            refresh_token: decrypt("refresh_token"),
+            access_token,
+            refresh_token,
             expires_in: seconds_from_now("expires_at"),
             next_attempt_in: seconds_from_now("next_attempt_at"),
             failure_count: row.get("failure_count"),

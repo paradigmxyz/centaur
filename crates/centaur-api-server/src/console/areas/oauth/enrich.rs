@@ -58,6 +58,7 @@ pub(super) async fn enrich_after_connect(pool: &PgPool, credential_id: i64) -> R
         .ok_or_else(|| "console encryption keys are not configured".to_owned())?;
     let access_token = encryption
         .decrypt(ciphertext)
+        .await
         .map_err(|error| error.to_string())?;
 
     let profile = slack_profile(&access_token, subject, &credential.scopes).await;

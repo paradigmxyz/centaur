@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use active_record_encryption::ActiveRecordEncryption;
+use centaur_crypto::{PinnedDek, SecretCipher};
 use chrono::NaiveDateTime;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow, types::Json};
@@ -78,7 +78,7 @@ pub(crate) struct DueCredential {
 /// refresh token is never used by two refreshes at once.
 pub(crate) async fn lock_due_credential(
     connection: &mut PgConnection,
-    encryption: &ActiveRecordEncryption,
+    encryption: &SecretCipher,
     id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<DueCredential>, Error> {
@@ -109,22 +109,18 @@ pub(crate) async fn lock_due_credential(
     let Some(row) = row else {
         return Ok(None);
     };
-    let decrypt = |column: &str| -> Result<Option<String>, Error> {
-        row.try_get::<Option<String>, _>(column)?
-            .filter(|value| !value.is_empty())
-            .map(|value| encryption.decrypt(&value))
-            .transpose()
-            .map_err(|error| format!("decrypting {column}: {error}").into())
-    };
     // Flow-minted credentials use their app's client, so rotating the app's
     // secret applies to every credential it minted.
     let (client_id, client_secret) = if row.try_get("has_oauth_app")? {
         (
             row.try_get("oauth_app_client_id")?,
-            decrypt("oauth_app_client_secret")?,
+            decrypt_col(&row, encryption, "oauth_app_client_secret").await?,
         )
     } else {
-        (row.try_get("client_id")?, decrypt("client_secret")?)
+        (
+            row.try_get("client_id")?,
+            decrypt_col(&row, encryption, "client_secret").await?,
+        )
     };
     let refresh_timeout_seconds: i32 = row.try_get("refresh_timeout_seconds")?;
     Ok(Some(DueCredential {
@@ -135,12 +131,14 @@ pub(crate) async fn lock_due_credential(
             provider: row.try_get("provider")?,
             client_id,
             client_secret,
-            refresh_token: decrypt("refresh_token")?,
-            username: decrypt("username")?,
-            password: decrypt("password")?,
-            api_key: decrypt("api_key")?,
-            private_key: decrypt("private_key")?,
-            token_endpoint_headers: headers(decrypt("token_endpoint_headers")?)?,
+            refresh_token: decrypt_col(&row, encryption, "refresh_token").await?,
+            username: decrypt_col(&row, encryption, "username").await?,
+            password: decrypt_col(&row, encryption, "password").await?,
+            api_key: decrypt_col(&row, encryption, "api_key").await?,
+            private_key: decrypt_col(&row, encryption, "private_key").await?,
+            token_endpoint_headers: headers(
+                decrypt_col(&row, encryption, "token_endpoint_headers").await?,
+            )?,
             scopes: row.try_get::<Json<Vec<String>>, _>("scopes")?.0,
             resource: row.try_get("resource")?,
             timeout: Duration::from_secs(refresh_timeout_seconds.max(1) as u64)
@@ -149,6 +147,24 @@ pub(crate) async fn lock_due_credential(
         schedule: schedule(&row)?,
         failure_count: row.try_get("failure_count")?,
     }))
+}
+
+async fn decrypt_col(
+    row: &PgRow,
+    encryption: &SecretCipher,
+    column: &str,
+) -> Result<Option<String>, Error> {
+    let Some(value) = row
+        .try_get::<Option<String>, _>(column)?
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    encryption
+        .decrypt(&value)
+        .await
+        .map(Some)
+        .map_err(|error| format!("decrypting {column}: {error}").into())
 }
 
 fn schedule(row: &PgRow) -> Result<Schedule, sqlx::Error> {
@@ -190,7 +206,7 @@ pub(crate) struct Refreshed<'a> {
 
 pub(crate) async fn record_refresh(
     connection: &mut PgConnection,
-    encryption: &ActiveRecordEncryption,
+    encryption: &PinnedDek,
     id: i64,
     now: NaiveDateTime,
     refreshed: Refreshed<'_>,

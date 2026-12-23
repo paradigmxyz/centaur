@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use active_record_encryption::ActiveRecordEncryption;
+use centaur_crypto::SecretCipher;
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
@@ -19,7 +19,7 @@ use crate::{
 #[derive(Clone, Copy, Debug)]
 pub enum SecretValues<'a> {
     /// Decrypted: the configuration a proxy receives.
-    Live(&'a ActiveRecordEncryption),
+    Live(&'a SecretCipher),
     /// Every inline value replaced with `[redacted]`, decrypting nothing.
     Redacted,
 }
@@ -72,7 +72,7 @@ pub async fn build_config(
     for credential in loaded {
         let deliverable = if credential.kind == CredentialKind::Static {
             match credential.sources.first() {
-                Some(source) => source_value(source, values)?.is_some(),
+                Some(source) => source_value(source, values).await?.is_some(),
                 None => false,
             }
         } else {
@@ -105,7 +105,7 @@ pub async fn build_config(
         let CredentialData::Static(data) = &credential.data else {
             return Err(mismatched_data(credential));
         };
-        if let Some(source) = source_value(&credential.sources[0], values)? {
+        if let Some(source) = source_value(&credential.sources[0], values).await? {
             let mut entry = Map::new();
             entry.insert("source".to_owned(), source);
             entry.insert("rules".to_owned(), proxy_rules(&credential.rules));
@@ -125,24 +125,26 @@ pub async fn build_config(
             .iter()
             .filter(|credential| credential.kind == kind)
         {
-            config.transforms.push(transform(credential, values)?);
+            config.transforms.push(transform(credential, values).await?);
         }
     }
-    let oauth: Vec<Value> = credentials
+    let mut oauth = Vec::new();
+    for credential in credentials
         .iter()
         .filter(|credential| credential.kind == CredentialKind::OauthToken)
-        .map(|credential| oauth_entry(credential, values))
-        .collect::<Result<_>>()?;
+    {
+        oauth.push(oauth_entry(credential, values).await?);
+    }
     if !oauth.is_empty() {
         config
             .transforms
             .push(json!({ "name": "oauth_token", "config": { "tokens": oauth } }));
     }
-    append_postgres(subject, &credentials, values, &mut config)?;
+    append_postgres(subject, &credentials, values, &mut config).await?;
     Ok(config)
 }
 
-pub(crate) fn source_value(
+pub(crate) async fn source_value(
     source: &SecretSource,
     values: SecretValues<'_>,
 ) -> Result<Option<Value>> {
@@ -152,7 +154,7 @@ pub(crate) fn source_value(
             return Ok(None);
         };
         let value = match values {
-            SecretValues::Live(encryption) => encryption.decrypt(raw)?,
+            SecretValues::Live(encryption) => encryption.decrypt(raw).await?,
             // Without decrypting, any stored token counts as deliverable.
             SecretValues::Redacted => REDACTED.to_owned(),
         };
@@ -170,7 +172,7 @@ pub(crate) fn source_value(
             .as_deref()
             .ok_or_else(|| Error::InvalidData("control_plane source has no secret".to_owned()))?;
         let value = match values {
-            SecretValues::Live(encryption) => encryption.decrypt(raw)?,
+            SecretValues::Live(encryption) => encryption.decrypt(raw).await?,
             SecretValues::Redacted => REDACTED.to_owned(),
         };
         result.insert("value".to_owned(), Value::String(value));
@@ -194,13 +196,13 @@ fn proxy_rules(rules: &[RequestRule]) -> Value {
     )
 }
 
-fn transform(credential: &Credential, values: SecretValues<'_>) -> Result<Value> {
+async fn transform(credential: &Credential, values: SecretValues<'_>) -> Result<Value> {
     let rules = proxy_rules(&credential.rules);
     match &credential.data {
         CredentialData::GcpAuth(data) => {
             let mut config = Map::new();
             if let Some(source) = credential.sources.first()
-                && let Some(value) = source_value(source, values)?
+                && let Some(value) = source_value(source, values).await?
             {
                 config.insert("keyfile".to_owned(), value);
             }
@@ -222,7 +224,7 @@ fn transform(credential: &Credential, values: SecretValues<'_>) -> Result<Value>
             let mut config = Map::new();
             config.insert(
                 "keyfile".to_owned(),
-                source_value(source, values)?.ok_or_else(|| {
+                source_value(source, values).await?.ok_or_else(|| {
                     Error::InvalidData("gcp_id_token source unavailable".to_owned())
                 })?,
             );
@@ -235,7 +237,7 @@ fn transform(credential: &Credential, values: SecretValues<'_>) -> Result<Value>
             let mut config = Map::new();
             for source in &credential.sources {
                 if let Some(role) = source.role.as_deref()
-                    && let Some(value) = source_value(source, values)?
+                    && let Some(value) = source_value(source, values).await?
                 {
                     config.insert(role.to_owned(), value);
                 }
@@ -249,7 +251,7 @@ fn transform(credential: &Credential, values: SecretValues<'_>) -> Result<Value>
             let mut credentials = Map::new();
             for source in &credential.sources {
                 if let Some(role) = source.role.as_deref()
-                    && let Some(value) = source_value(source, values)?
+                    && let Some(value) = source_value(source, values).await?
                 {
                     credentials.insert(role.to_owned(), value);
                 }
@@ -275,7 +277,7 @@ fn transform(credential: &Credential, values: SecretValues<'_>) -> Result<Value>
     }
 }
 
-fn oauth_entry(credential: &Credential, values: SecretValues<'_>) -> Result<Value> {
+async fn oauth_entry(credential: &Credential, values: SecretValues<'_>) -> Result<Value> {
     let CredentialData::OauthToken(data) = &credential.data else {
         return Err(mismatched_data(credential));
     };
@@ -290,7 +292,7 @@ fn oauth_entry(credential: &Credential, values: SecretValues<'_>) -> Result<Valu
         let Some(role) = source.role.as_deref() else {
             continue;
         };
-        let Some(value) = source_value(source, values)? else {
+        let Some(value) = source_value(source, values).await? else {
             continue;
         };
         if source.role_kind.as_deref() == Some("endpoint_header") {
@@ -310,7 +312,7 @@ fn oauth_entry(credential: &Credential, values: SecretValues<'_>) -> Result<Valu
     Ok(Value::Object(entry))
 }
 
-fn append_postgres(
+async fn append_postgres(
     subject: &Subject<'_>,
     credentials: &[Credential],
     values: SecretValues<'_>,
@@ -327,7 +329,7 @@ fn append_postgres(
         let Some(source) = credential.sources.first() else {
             continue;
         };
-        let Some(dsn) = source_value(source, values)? else {
+        let Some(dsn) = source_value(source, values).await? else {
             continue;
         };
         let mut entry = Map::new();
