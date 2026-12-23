@@ -6,8 +6,10 @@
 //! Legacy Active Record JSON envelopes (`{...}`) remain transparently readable.
 
 pub mod cipher;
+pub mod gcp_kms;
 
 pub use cipher::{PinnedDek, SecretCipher};
+pub use gcp_kms::{GcpKmsKekProvider, validate_gcp_kms_key_name};
 
 use std::fmt;
 

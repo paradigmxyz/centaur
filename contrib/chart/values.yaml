@@ -8,6 +8,21 @@ secretManager:
   envPrefix: ""
   existingSecretName: centaur-infra-env
 
+# Database column encryption (Google Cloud KMS / Cloud HSM envelope encryption).
+# Two-phase rollout:
+#   1. Set kms.enabled=true, kms.keyName=..., kms.writeV2=false so all 4
+#      services can read v2.kms.* envelopes.
+#   2. Set kms.writeV2=true to write v2.kms.* envelopes.
+#   3. After legacy rows are backfilled, set legacyEnvFallback=false.
+encryption:
+  kms:
+    enabled: false
+    # Immutable GCP Cloud KMS CryptoKey resource path (non-secret):
+    # projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>
+    keyName: ""
+    writeV2: false
+  legacyEnvFallback: true
+
 firewall:
   # Name fields select Kubernetes Secrets (they may be the same Secret); Key
   # fields select the PEM entries inside them.
@@ -540,6 +555,9 @@ agentSandbox:
 # for POST /api/v1/proxy/sync while all operator/admin traffic continues to use
 # Console. The service reads Console's database directly.
 proxySync:
+  # Optional Kubernetes ServiceAccount name (e.g. GKE Workload Identity with
+  # Cloud KMS decrypt permissions).
+  serviceAccountName: ""
   # Deployment-owned WSS destinations that granted SSH keys may reach.
   # Example: [{host: "*.dev.example.com", path: /events/events, username: dev}]
   # Empty denies dynamic targets. Exact paths and TLS verification are mandatory.
@@ -677,6 +695,9 @@ apiClients:
 # the `centaur.companyContextValues` helper), and wins for keys set under both.
 companyContext:
   enabled: false
+  # Optional Kubernetes ServiceAccount name (e.g. GKE Workload Identity with
+  # Cloud KMS decrypt permissions).
+  serviceAccountName: ""
   replicaCount: 1
   nodeSelector: {}
   affinity: {}
@@ -771,6 +792,9 @@ companyContext:
 apiRs:
   enabled: true
   replicaCount: 1
+  # Optional annotations for api-rs's ServiceAccount (e.g. GKE Workload Identity
+  # `iam.gke.io/gcp-service-account`).
+  serviceAccountAnnotations: {}
   # Node steering for api-rs pods. Use tolerations with a matching nodeSelector
   # to schedule onto a dedicated tainted node pool. Empty values leave
   # placement to the default scheduler.

@@ -45,6 +45,9 @@ spec:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "proxy-sync") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
+      {{- with .Values.proxySync.serviceAccountName }}
+      serviceAccountName: {{ . | quote }}
+      {{- end }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
 {{ toYaml . | nindent 8 }}
@@ -75,6 +78,8 @@ spec:
                   key: {{ printf "%sIRON_CONTROL_DATABASE_URL" $prefix }}
             - name: IRON_CONTROL_DATABASE_NAME
               value: {{ $console.database.name | quote }}
+{{- include "centaur.kmsEnv" . | nindent 12 }}
+{{- if or (not .Values.encryption.kms.enabled) .Values.encryption.legacyEnvFallback }}
             - name: IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY
               valueFrom:
                 secretKeyRef:
@@ -85,6 +90,7 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sIRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT" $prefix }}
+{{- end }}
             - name: CENTAUR_JWT_SIGNING_SECRET
               valueFrom:
                 secretKeyRef:
@@ -182,3 +188,10 @@ spec:
           port: {{ .Values.proxySync.port }}
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
+{{- if .Values.encryption.kms.enabled }}
+    # HTTPS to Cloud KMS and GKE Workload Identity metadata server.
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+{{- end }}
