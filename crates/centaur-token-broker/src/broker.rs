@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
-use active_record_encryption::ActiveRecordEncryption;
+use centaur_crypto::SecretCipher;
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
@@ -22,7 +22,7 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct Broker {
     pub pool: PgPool,
-    pub encryption: Arc<ActiveRecordEncryption>,
+    pub encryption: Arc<SecretCipher>,
     pub client: TokenClient,
     pub concurrency: usize,
 }
@@ -77,6 +77,9 @@ impl Broker {
     /// database and decryption failures, which leave the row unchanged.
     async fn try_refresh(&self, id: i64) -> Result<Option<(String, String, &'static str)>, Error> {
         let now = Utc::now().naive_utc();
+        // Pin the 1-hour write DEK before opening the row-locking transaction
+        // so KMS wrap I/O never runs under a DB row lock.
+        let pinned = self.encryption.pin_write_dek().await?;
         let mut transaction = self.pool.begin().await?;
         let Some(due) =
             store::lock_due_credential(&mut transaction, &self.encryption, id, now).await?
@@ -98,7 +101,7 @@ impl Broker {
                 };
                 store::record_refresh(
                     &mut transaction,
-                    &self.encryption,
+                    &pinned,
                     id,
                     now,
                     Refreshed {

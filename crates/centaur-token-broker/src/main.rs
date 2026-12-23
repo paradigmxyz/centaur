@@ -8,11 +8,11 @@ mod schedule;
 mod store;
 mod telemetry;
 
-use std::{net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, str::FromStr, time::Duration};
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
 use broker::Broker;
+use centaur_crypto::SecretCipher;
 use clap::Parser;
 use client::{DEFAULT_GCP_WORKLOAD_IDENTITY_TOKEN_PATH, GcpWorkloadIdentityConfig, TokenClient};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -29,18 +29,6 @@ struct Config {
     database_url: String,
     #[arg(long, env = "IRON_CONTROL_DATABASE_NAME")]
     database_name: Option<String>,
-    #[arg(
-        long,
-        env = "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
-        hide_env_values = true
-    )]
-    active_record_primary_key: String,
-    #[arg(
-        long,
-        env = "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
-        hide_env_values = true
-    )]
-    active_record_key_derivation_salt: String,
     /// Seconds between checks for credentials due for refresh.
     #[arg(long, env = "TOKEN_BROKER_POLL_INTERVAL_SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
     poll_interval_seconds: u64,
@@ -88,15 +76,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         connect_options = connect_options.database(name);
     }
+    let pool = PgPoolOptions::new()
+        .max_connections(config.database_max_connections)
+        .connect_with(connect_options)
+        .await?;
+    let encryption = std::sync::Arc::new(SecretCipher::from_env(
+        "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
+        "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+    )?);
     let broker = Broker {
-        pool: PgPoolOptions::new()
-            .max_connections(config.database_max_connections)
-            .connect_with(connect_options)
-            .await?,
-        encryption: Arc::new(ActiveRecordEncryption::new(
-            &config.active_record_primary_key,
-            &config.active_record_key_derivation_salt,
-        )),
+        pool,
+        encryption,
         client: TokenClient::with_gcp_workload_identity(GcpWorkloadIdentityConfig {
             audience: config.gcp_workload_identity_audience,
             token_path: config.gcp_workload_identity_token_path,

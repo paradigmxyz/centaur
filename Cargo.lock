@@ -539,7 +539,6 @@ dependencies = [
 name = "centaur-api-server"
 version = "0.1.0"
 dependencies = [
- "active-record-encryption",
  "aes-gcm",
  "async-trait",
  "axum",
@@ -548,6 +547,7 @@ dependencies = [
  "centaur-activity-summary",
  "centaur-codemode-protocol",
  "centaur-console-db",
+ "centaur-crypto",
  "centaur-hands",
  "centaur-iron-control",
  "centaur-iron-proxy",
@@ -679,9 +679,9 @@ name = "centaur-company-context"
 version = "0.1.0"
 dependencies = [
  "absurd-sdk",
- "active-record-encryption",
  "anyhow",
  "axum",
+ "centaur-crypto",
  "chrono",
  "clap",
  "futures-util",
@@ -713,6 +713,7 @@ dependencies = [
  "active-record-encryption",
  "base64 0.23.1",
  "bcrypt",
+ "centaur-crypto",
  "chrono",
  "chrono-tz",
  "garde",
@@ -730,6 +731,21 @@ dependencies = [
  "time",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "centaur-crypto"
+version = "0.1.0"
+dependencies = [
+ "active-record-encryption",
+ "aes-gcm",
+ "async-trait",
+ "base64 0.23.1",
+ "getrandom 0.4.4",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -828,10 +844,10 @@ dependencies = [
 name = "centaur-proxy-sync"
 version = "0.1.0"
 dependencies = [
- "active-record-encryption",
  "axum",
  "centaur-codemode-protocol",
  "centaur-console-db",
+ "centaur-crypto",
  "chrono",
  "crc32fast",
  "hex",
@@ -997,9 +1013,9 @@ dependencies = [
 name = "centaur-token-broker"
 version = "0.1.0"
 dependencies = [
- "active-record-encryption",
  "axum",
  "base64 0.23.1",
+ "centaur-crypto",
  "chrono",
  "clap",
  "futures-util",

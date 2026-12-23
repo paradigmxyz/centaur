@@ -85,6 +85,7 @@ impl From<crate::Error> for PrincipalError {
         match error {
             crate::Error::Database(error) => Self::Database(error),
             crate::Error::Encryption(error) => Self::Encryption(error),
+            crate::Error::Crypto(error) => Self::Internal(error.to_string()),
             crate::Error::InvalidData(message) => Self::Internal(message),
             crate::Error::NotFound(message) => Self::NotFound(message),
         }

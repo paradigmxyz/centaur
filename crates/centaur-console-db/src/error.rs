@@ -5,6 +5,7 @@ use std::fmt;
 pub enum Error {
     Database(sqlx::Error),
     Encryption(active_record_encryption::Error),
+    Crypto(centaur_crypto::CryptoError),
     /// A row whose stored data does not have the shape Console writes.
     InvalidData(String),
     /// A row a route named that does not exist. The message is Console's plain
@@ -17,6 +18,7 @@ impl fmt::Display for Error {
         match self {
             Self::Database(error) => write!(formatter, "database operation failed: {error}"),
             Self::Encryption(error) => error.fmt(formatter),
+            Self::Crypto(error) => error.fmt(formatter),
             Self::InvalidData(message) => formatter.write_str(message),
             Self::NotFound(message) => formatter.write_str(message),
         }
@@ -50,6 +52,12 @@ impl From<sqlx::Error> for Error {
 impl From<active_record_encryption::Error> for Error {
     fn from(error: active_record_encryption::Error) -> Self {
         Self::Encryption(error)
+    }
+}
+
+impl From<centaur_crypto::CryptoError> for Error {
+    fn from(error: centaur_crypto::CryptoError) -> Self {
+        Self::Crypto(error)
     }
 }
 

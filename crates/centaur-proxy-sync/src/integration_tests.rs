@@ -6,7 +6,6 @@
 
 use std::{env, sync::Arc};
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
@@ -14,6 +13,7 @@ use axum::{
 use centaur_codemode_protocol::token::{
     TTL_SECS, ToolPolicy, TurnGrant, TurnTokenSigner, TurnTokenVerifier, testing,
 };
+use centaur_crypto::SecretCipher;
 use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -79,7 +79,7 @@ impl Fixture {
         let state = AppState {
             ssh_targets: vec![],
             pool: pool.clone(),
-            encryption: Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT)),
+            encryption: Arc::new(SecretCipher::legacy_only(PRIMARY_KEY, SALT)),
             jwt_secret: enabled.then(|| JWT_SECRET.to_owned()),
             centaur_id_token_key: None,
             centaur_id_token_targets: vec![],

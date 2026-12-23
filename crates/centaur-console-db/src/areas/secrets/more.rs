@@ -303,7 +303,7 @@ pub async fn write_secret(
     let pending = Pending {
         document,
         errors,
-        existing_plain: stored_plaintexts(existing.as_ref())?,
+        existing_plain: stored_plaintexts(existing.as_ref()).await?,
     };
     run_write(
         pool,
@@ -1535,6 +1535,7 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
                     .as_deref()
                     .expect("stored value")
             )
+            .await
             .expect("decrypt"),
             PRIVATE_KEY,
             "the inline value is normalized and encrypted at rest"

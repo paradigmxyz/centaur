@@ -21,9 +21,10 @@ pub use flow::{
 
 use std::collections::HashMap;
 
-use active_record_encryption::ActiveRecordEncryption;
+use centaur_crypto::SecretCipher;
 use serde_json::{Map, Value};
 use sqlx::{PgPool, types::Json};
+use std::sync::Arc;
 use time::{Duration, PrimitiveDateTime};
 
 use crate::Result;
@@ -112,8 +113,9 @@ pub fn url_safe(value: &str) -> bool {
 
 /// Active Record encryption for the write-only attributes in this area, keyed
 /// from the same `CENTAUR_CONSOLE_AR_ENCRYPTION_*` settings.
+#[derive(Clone)]
 pub struct OauthEncryption {
-    inner: ActiveRecordEncryption,
+    inner: Arc<SecretCipher>,
 }
 
 impl std::fmt::Debug for OauthEncryption {
@@ -127,25 +129,21 @@ impl std::fmt::Debug for OauthEncryption {
 impl OauthEncryption {
     pub fn new(primary_key: &str, salt: &str) -> Self {
         Self {
-            inner: ActiveRecordEncryption::new(primary_key, salt),
+            inner: Arc::new(SecretCipher::legacy_only(primary_key, salt)),
         }
     }
 
-    /// The deployment's keys. Absent keys mean encrypted attributes cannot be
-    /// read or written; handlers treat that as a configuration failure rather
-    /// than silently storing plaintext. The environment is read in
-    /// `areas::encryption` only.
     pub fn from_env() -> Option<Self> {
-        let (primary_key, salt) = super::encryption::keys().ok()?;
-        Some(Self::new(&primary_key, &salt))
+        let inner = super::encryption::global_cipher().ok()?;
+        Some(Self { inner })
     }
 
-    pub fn encrypt(&self, plaintext: &str) -> Result<String> {
-        Ok(self.inner.encrypt(plaintext)?)
+    pub async fn encrypt(&self, plaintext: &str) -> Result<String> {
+        Ok(self.inner.encrypt(plaintext).await?)
     }
 
-    pub fn decrypt(&self, ciphertext: &str) -> Result<String> {
-        Ok(self.inner.decrypt(ciphertext)?)
+    pub async fn decrypt(&self, ciphertext: &str) -> Result<String> {
+        Ok(self.inner.decrypt(ciphertext).await?)
     }
 }
 
@@ -436,14 +434,14 @@ impl BrokerCredential {
 
     /// The decrypted `token_endpoint_headers` object. A malformed value is an
     /// invalid row, not a credential that can be refreshed with.
-    pub fn token_endpoint_headers(
+    pub async fn token_endpoint_headers(
         &self,
         encryption: &OauthEncryption,
     ) -> Result<Map<String, Value>> {
         let Some(ciphertext) = &self.token_endpoint_headers else {
             return Ok(Map::new());
         };
-        let json = encryption.decrypt(ciphertext)?;
+        let json = encryption.decrypt(ciphertext).await?;
         match serde_json::from_str::<Value>(&json) {
             Ok(Value::Object(map)) => Ok(map),
             Ok(Value::Null) => Ok(Map::new()),
@@ -453,9 +451,13 @@ impl BrokerCredential {
         }
     }
 
-    pub fn token_endpoint_header_names(&self, encryption: &OauthEncryption) -> Result<Vec<String>> {
+    pub async fn token_endpoint_header_names(
+        &self,
+        encryption: &OauthEncryption,
+    ) -> Result<Vec<String>> {
         Ok(self
-            .token_endpoint_headers(encryption)?
+            .token_endpoint_headers(encryption)
+            .await?
             .keys()
             .cloned()
             .collect())
@@ -771,14 +773,15 @@ pub async fn disconnect_broker_credential(
         tx.rollback().await?;
         return Ok(None);
     };
-    let decrypt = |value: Option<String>| -> Result<Option<String>> {
-        value
-            .map(|ciphertext| encryption.decrypt(&ciphertext))
-            .transpose()
-    };
     let tokens = DisconnectedTokens {
-        refresh_token: decrypt(refresh_token)?,
-        access_token: decrypt(access_token)?,
+        refresh_token: match refresh_token {
+            Some(ciphertext) => Some(encryption.decrypt(&ciphertext).await?),
+            None => None,
+        },
+        access_token: match access_token {
+            Some(ciphertext) => Some(encryption.decrypt(&ciphertext).await?),
+            None => None,
+        },
     };
     let sql = write::update_sql(
         BrokerCredentialModel::TABLE,

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use active_record_encryption::ActiveRecordEncryption;
 use centaur_codemode_protocol::token::TurnTokenVerifier;
+use centaur_crypto::SecretCipher;
 use chrono::{DateTime, Utc};
 use jsonwebtoken::EncodingKey;
 use metrics_exporter_prometheus::PrometheusHandle;
@@ -15,7 +15,7 @@ use crate::tokens::CentaurIdTokenTarget;
 pub(crate) struct AppState {
     pub(crate) ssh_targets: Vec<crate::ssh::TargetPolicy>,
     pub(crate) pool: PgPool,
-    pub(crate) encryption: Arc<ActiveRecordEncryption>,
+    pub(crate) encryption: Arc<SecretCipher>,
     pub(crate) jwt_secret: Option<String>,
     /// Ed25519 signing key (`CENTAUR_ID_TOKEN_SIGNING_KEY`) used to sign
     /// `X-Centaur-Id-Token` assertions. `None` leaves signing disabled while

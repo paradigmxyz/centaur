@@ -6,7 +6,6 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-active-record-encryption = { path = "../active-record-encryption" }
 aes-gcm = "0.11"
 async-trait.workspace = true
 axum.workspace = true
@@ -15,6 +14,7 @@ bcrypt = "0.19"
 centaur-activity-summary.workspace = true
 centaur-codemode-protocol.workspace = true
 centaur-console-db.workspace = true
+centaur-crypto.workspace = true
 centaur-hands.workspace = true
 centaur-iron-control.workspace = true
 centaur-iron-proxy.workspace = true

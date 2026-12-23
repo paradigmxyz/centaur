@@ -8,7 +8,6 @@
 // A fallible handler's error type is the same `Response` as its success type.
 #![allow(clippy::result_large_err)]
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     Json,
     extract::{Path, State},
@@ -32,10 +31,12 @@ use centaur_console_db::{
     ssh_key::{derive_public_key, fingerprint},
     validation::ValidateFields,
 };
+use centaur_crypto::SecretCipher;
 use centaur_workflows::CreateWorkflowRunRequest;
 use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::{
     ApiError, AppState,
@@ -2732,8 +2733,8 @@ async fn sandbox_change_reader(
 /// The Active Record encryption keys Console stores secrets with. The Console
 /// database crate owns the single environment read; both the secrets area and
 /// this personal-key write share it.
-fn record_encryption() -> Result<&'static ActiveRecordEncryption, ApiError> {
-    centaur_console_db::areas::encryption::active_record_encryption()
+fn record_encryption() -> Result<Arc<SecretCipher>, ApiError> {
+    centaur_console_db::areas::encryption::global_cipher()
         .map_err(|_| ApiError::Internal("Console encryption keys are not configured".to_owned()))
 }
 
@@ -2862,7 +2863,7 @@ async fn ssh_key_update(
     let encryption = record_encryption()?;
     match db::save_personal_ssh_key(
         &pool,
-        encryption,
+        &encryption,
         user.id,
         name.as_deref(),
         submitted.as_deref(),

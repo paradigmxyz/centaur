@@ -84,14 +84,14 @@ pub struct Config {
         value_parser = nonempty,
         hide_env_values = true
     )]
-    pub active_record_primary_key: String,
+    pub active_record_primary_key: Option<String>,
     #[arg(
         long,
         env = "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
         value_parser = nonempty,
         hide_env_values = true
     )]
-    pub active_record_key_derivation_salt: String,
+    pub active_record_key_derivation_salt: Option<String>,
     #[arg(
         long,
         env = "COMPANY_CONTEXT_GOOGLE_OAUTH_APP_SLUG",
