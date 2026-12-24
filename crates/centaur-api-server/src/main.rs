@@ -45,6 +45,22 @@ async fn main() -> Result<(), ServerError> {
         "starting centaur api-rs server"
     );
 
+    if std::env::var("CENTAUR_KMS_KEY_NAME")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+    {
+        let cipher = centaur_console_db::areas::encryption::global_cipher().map_err(|error| {
+            ServerError::Io(std::io::Error::other(format!(
+                "invalid Console KMS encryption configuration: {error}"
+            )))
+        })?;
+        cipher.verify_kms_auth().await.map_err(|error| {
+            ServerError::Io(std::io::Error::other(format!(
+                "failed to verify Cloud KMS workload identity authentication: {error}"
+            )))
+        })?;
+    }
+
     let mut app_state = AppState::unready(api_auth).with_hands_enabled(args.hands_enabled());
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);

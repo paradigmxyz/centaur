@@ -11,13 +11,15 @@ aes-gcm = { version = "0.11", features = ["zeroize"] }
 async-trait.workspace = true
 base64.workspace = true
 getrandom = "0.4"
+reqwest.workspace = true
+serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 zeroize = "1.9"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 
 [lints]
 workspace = true

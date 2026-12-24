@@ -1,6 +1,7 @@
 //! Console's database column encryption.
 //!
-//! Built once from `CENTAUR_CONSOLE_AR_ENCRYPTION_*` environment variables.
+//! Built once from `CENTAUR_KMS_KEY_NAME`, `CENTAUR_ENVELOPE_WRITE_V2`, and
+//! `CENTAUR_CONSOLE_AR_ENCRYPTION_*` environment variables.
 
 use std::sync::{Arc, OnceLock};
 

@@ -411,3 +411,38 @@ sync-token).
       name: {{ required "codemode.executor.existingSecretName is required when brain.enabled=true" .root.Values.codemode.executor.existingSecretName | quote }}
       key: {{ .key }}
 {{- end -}}
+
+{{- /*
+Cloud KMS / HSM envelope encryption env vars (shared by api-rs, proxy-sync,
+token-broker, and company-context).
+*/ -}}
+{{- define "centaur.kmsEnv" -}}
+{{- if .Values.encryption.kms.enabled }}
+{{- if and (not .Values.encryption.kms.writeV2) (not .Values.encryption.legacyEnvFallback) }}
+{{- fail "encryption.legacyEnvFallback cannot be false while encryption.kms.writeV2 is false" }}
+{{- end }}
+- name: CENTAUR_KMS_KEY_NAME
+  value: {{ required "encryption.kms.keyName is required when encryption.kms.enabled is true" .Values.encryption.kms.keyName | quote }}
+- name: CENTAUR_ENVELOPE_WRITE_V2
+  value: {{ .Values.encryption.kms.writeV2 | quote }}
+{{- end }}
+{{- end -}}
+
+{{- /*
+GKE Workload Identity metadata server egress rules (169.254.169.252:988 is
+required on GKE Dataplane V2).
+*/ -}}
+{{- define "centaur.gcpMetadataEgress" -}}
+- to:
+    - ipBlock:
+        cidr: 169.254.169.254/32
+  ports:
+    - protocol: TCP
+      port: 80
+- to:
+    - ipBlock:
+        cidr: 169.254.169.252/32
+  ports:
+    - protocol: TCP
+      port: 988
+{{- end -}}

@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{CryptoError, KekProvider, V2_PREFIX};
+use crate::{CryptoError, GcpKmsKekProvider, KekProvider, V2_PREFIX};
 
 const DEK_WRAP_AAD: &[u8] = b"centaur-dek:v2";
 const WRITE_DEK_SOFT_TTL: Duration = Duration::from_secs(60 * 60);
@@ -144,18 +144,55 @@ impl SecretCipher {
         })
     }
 
-    /// Builds a cipher from the legacy Active Record environment variables.
-    /// (PR 2 wires `CENTAUR_KMS_KEY_NAME` and `CENTAUR_ENVELOPE_WRITE_V2` here.)
+    /// Builds a cipher from standard environment variables:
+    /// - `CENTAUR_KMS_KEY_NAME` (optional): enables GCP Cloud KMS / Cloud HSM
+    ///   decryption of `v2.kms.*` envelopes (and encryption when
+    ///   `CENTAUR_ENVELOPE_WRITE_V2=true`).
+    /// - `CENTAUR_ENVELOPE_WRITE_V2` (optional, default `false`): strict boolean
+    ///   (`true`/`1`/`false`/`0`) activating `v2.kms.*` writes.
+    /// - `primary_key_env` & `salt_env`: legacy Active Record key material.
     pub fn from_env(primary_key_env: &str, salt_env: &str) -> Result<Self, CryptoError> {
         let primary_key = std::env::var(primary_key_env)
             .ok()
             .filter(|v| !v.is_empty());
         let salt = std::env::var(salt_env).ok().filter(|v| !v.is_empty());
-        let legacy = match (primary_key, salt) {
-            (Some(pk), Some(s)) => Some(ActiveRecordEncryption::new(&pk, &s)),
+        Self::from_env_with_legacy(primary_key.as_deref(), salt.as_deref())
+    }
+
+    /// Like [`Self::from_env`], accepting already-parsed legacy Active Record
+    /// key material (used by services that expose those values as CLI flags)
+    /// while still honoring `CENTAUR_KMS_KEY_NAME` and `CENTAUR_ENVELOPE_WRITE_V2`.
+    pub fn from_env_with_legacy(
+        legacy_primary_key: Option<&str>,
+        legacy_salt: Option<&str>,
+    ) -> Result<Self, CryptoError> {
+        let kms_key = std::env::var("CENTAUR_KMS_KEY_NAME")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let write_v2 = parse_bool_env("CENTAUR_ENVELOPE_WRITE_V2")?;
+
+        let kms_kek: Option<Arc<dyn KekProvider>> = match kms_key {
+            Some(key_name) => Some(Arc::new(GcpKmsKekProvider::new(key_name)?)),
+            None => None,
+        };
+        let legacy = match (
+            legacy_primary_key.filter(|v| !v.is_empty()),
+            legacy_salt.filter(|v| !v.is_empty()),
+        ) {
+            (Some(pk), Some(s)) => Some(ActiveRecordEncryption::new(pk, s)),
             _ => None,
         };
-        Self::new(None, legacy, false)
+        Self::new(kms_kek, legacy, write_v2)
+    }
+
+    /// Verifies that the configured KMS provider can obtain credentials at
+    /// startup (no-op when KMS is not configured).
+    pub async fn verify_kms_auth(&self) -> Result<(), CryptoError> {
+        if let Some(kek) = &self.kms_kek {
+            kek.verify_auth().await?;
+        }
+        Ok(())
     }
 
     /// Pins the current 1-hour process-local write DEK (or legacy cipher).
@@ -309,6 +346,20 @@ impl SecretCipher {
         Err(CryptoError::InvalidEnvelope(
             "unrecognized ciphertext format".to_owned(),
         ))
+    }
+}
+
+fn parse_bool_env(name: &str) -> Result<bool, CryptoError> {
+    match std::env::var(name).ok().map(|v| v.trim().to_owned()) {
+        None => Ok(false),
+        Some(v) if v.is_empty() => Ok(false),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "1" | "true" => Ok(true),
+            "0" | "false" => Ok(false),
+            other => Err(CryptoError::KmsPermanent(format!(
+                "invalid boolean for {name}: {other:?}"
+            ))),
+        },
     }
 }
 
@@ -508,5 +559,119 @@ mod tests {
 
         assert!(cipher.decrypt("v2.kms.").await.is_err());
         assert!(cipher.decrypt("not-an-envelope").await.is_err());
+    }
+
+    #[derive(Debug)]
+    struct FlakyKek {
+        inner: TestKek,
+        mode: std::sync::Mutex<FlakyMode>,
+        wrap_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum FlakyMode {
+        Ok,
+        TransientWrapFail,
+        PermanentWrapFail,
+        CorruptWrap,
+    }
+
+    #[async_trait]
+    impl KekProvider for FlakyKek {
+        async fn wrap(&self, plaintext_dek: &[u8], aad: &[u8]) -> Result<Vec<u8>, CryptoError> {
+            self.wrap_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mode = *self.mode.lock().unwrap();
+            match mode {
+                FlakyMode::Ok => self.inner.wrap(plaintext_dek, aad).await,
+                FlakyMode::TransientWrapFail => {
+                    Err(CryptoError::KmsTransient("simulated 503".to_owned()))
+                }
+                FlakyMode::PermanentWrapFail => {
+                    Err(CryptoError::KmsPermanent("simulated 403".to_owned()))
+                }
+                FlakyMode::CorruptWrap => Ok(vec![0u8; 4]),
+            }
+        }
+
+        async fn unwrap(
+            &self,
+            wrapped_dek: &[u8],
+            aad: &[u8],
+        ) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+            if wrapped_dek.len() < 12 + 16 {
+                return Err(CryptoError::KmsPermanent("corrupt wrap".to_owned()));
+            }
+            self.inner.unwrap(wrapped_dek, aad).await
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_dek_grace_applies_only_to_transient_errors_with_backoff() {
+        let kek = Arc::new(FlakyKek {
+            inner: TestKek([5u8; 32]),
+            mode: std::sync::Mutex::new(FlakyMode::Ok),
+            wrap_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cipher = SecretCipher::new(Some(kek.clone()), None, true).unwrap();
+
+        let first = cipher.encrypt("hello").await.unwrap();
+        assert_eq!(kek.wrap_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Force soft expiry and simulate a transient KMS 503.
+        {
+            let mut guard = cipher.write_dek.lock().await;
+            guard.as_mut().unwrap().soft_expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        *kek.mode.lock().unwrap() = FlakyMode::TransientWrapFail;
+
+        // First call attempts refresh (wrap_calls -> 2), falls back to stale DEK.
+        let stale1 = cipher.encrypt("during-outage-1").await.unwrap();
+        assert_eq!(kek.wrap_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // Immediate second call respects 30s backoff (wrap_calls stays 2).
+        let stale2 = cipher.encrypt("during-outage-2").await.unwrap();
+        assert_eq!(kek.wrap_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(first.split('.').nth(2), stale1.split('.').nth(2));
+        assert_eq!(stale1.split('.').nth(2), stale2.split('.').nth(2));
+        assert_eq!(cipher.decrypt(&stale1).await.unwrap(), "during-outage-1");
+
+        // Clear backoff and simulate permanent 403: must NOT serve stale DEK.
+        {
+            let mut guard = cipher.write_dek.lock().await;
+            guard.as_mut().unwrap().next_refresh_attempt = None;
+        }
+        *kek.mode.lock().unwrap() = FlakyMode::PermanentWrapFail;
+        assert!(matches!(
+            cipher.encrypt("should-fail").await,
+            Err(CryptoError::KmsPermanent(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn corrupt_wrap_is_rejected_by_round_trip_verification() {
+        let kek = Arc::new(FlakyKek {
+            inner: TestKek([8u8; 32]),
+            mode: std::sync::Mutex::new(FlakyMode::CorruptWrap),
+            wrap_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let cipher = SecretCipher::new(Some(kek), None, true).unwrap();
+        assert!(matches!(
+            cipher.encrypt("secret").await,
+            Err(CryptoError::KmsPermanent(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn swapping_wrapped_dek_prefix_fails_aad_verification() {
+        let kek = Arc::new(TestKek([11u8; 32]));
+        let c1 = SecretCipher::new(Some(kek.clone()), None, true).unwrap();
+        let c2 = SecretCipher::new(Some(kek.clone()), None, true).unwrap();
+
+        let env1 = c1.encrypt("one").await.unwrap();
+        let env2 = c2.encrypt("two").await.unwrap();
+        let p1: Vec<&str> = env1.splitn(4, '.').collect();
+        let p2: Vec<&str> = env2.splitn(4, '.').collect();
+        let swapped = format!("v2.kms.{}.{}", p1[2], p2[3]);
+        assert!(c1.decrypt(&swapped).await.is_err());
     }
 }
