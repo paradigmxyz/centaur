@@ -1,0 +1,208 @@
+{{- if .Values.brain.enabled }}
+{{- $name := include "centaur.componentName" (dict "root" . "component" "brain") }}
+{{- $brain := .Values.brain }}
+{{- $databaseUrl := $brain.databaseUrl }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "brain") | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "brain") | nindent 4 }}
+spec:
+  selector:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $brain.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "brain") | nindent 4 }}
+spec:
+  replicas: {{ $brain.replicaCount }}
+  # nanocode state and the attached output socket are per replica, so replace
+  # the pod instead of running two against the same logical sandboxes.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/infra-secrets: {{ include "centaur.infraSecretsChecksum" . }}
+      labels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "brain") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+{{ toYaml . | nindent 8 }}
+      {{- end }}
+{{- include "centaur.podScheduling" (dict "values" $brain "indent" 6) }}
+{{- if $databaseUrl.existingSecretName }}
+      initContainers:
+        # The brain owns its schema: apply its migrations (the nanocode schema
+        # and the centaur_brain role) with the database owner's credentials,
+        # which only this init container receives, and set the role's login
+        # password from brain.databaseUrl. The service runs as centaur_brain.
+        - name: migrate
+          image: {{ printf "%s:%s" $brain.image.repository $brain.image.tag | quote }}
+          imagePullPolicy: {{ $brain.image.pullPolicy }}
+          args:
+            - migrate
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: {{ printf "%sDATABASE_URL" .Values.secretManager.envPrefix }}
+            - name: BRAIN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $databaseUrl.existingSecretName }}
+                  key: {{ required "brain.databaseUrl.secretKey is required when existingSecretName is set" $databaseUrl.secretKey }}
+          securityContext:
+{{ toYaml .Values.containerSecurityContext | nindent 12 }}
+{{- end }}
+      containers:
+        - name: brain
+          image: {{ printf "%s:%s" $brain.image.repository $brain.image.tag | quote }}
+          imagePullPolicy: {{ $brain.image.pullPolicy }}
+          args:
+            - serve
+            - --listen
+            - {{ printf "0.0.0.0:%v" $brain.port | quote }}
+          env:
+            - name: BRAIN_DEFAULT_MODEL
+              value: {{ $brain.defaultModel | quote }}
+            - name: BRAIN_DEFAULT_THINKING
+              value: {{ $brain.defaultThinking | quote }}
+{{- if $databaseUrl.existingSecretName }}
+            - name: BRAIN_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $databaseUrl.existingSecretName }}
+                  key: {{ required "brain.databaseUrl.secretKey is required when existingSecretName is set" $databaseUrl.secretKey }}
+{{- end }}
+{{- if and $brain.openaiBaseUrl (not (hasKey $brain.extraEnv "OPENAI_BASE_URL")) }}
+            - name: OPENAI_BASE_URL
+              value: {{ $brain.openaiBaseUrl | quote }}
+{{- end }}
+            # Placeholders: a proxy substitutes real credentials on the wire, and
+            # extraEnv overrides these where a direct key is configured.
+{{- if not (hasKey $brain.extraEnv "OPENAI_API_KEY") }}
+            - name: OPENAI_API_KEY
+              value: OPENAI_API_KEY
+{{- end }}
+{{- if not (hasKey $brain.extraEnv "ANTHROPIC_API_KEY") }}
+            - name: ANTHROPIC_API_KEY
+              value: ANTHROPIC_API_KEY
+{{- end }}
+{{- if $brain.trustReleaseCa }}
+            # nanocode replaces its default roots with the paths in SSL_CERT_FILE
+            # and SSL_CERT_DIR, so keep the image's public bundle and add the
+            # release CA directory. See services/brain/README.md.
+{{- if not (hasKey $brain.extraEnv "SSL_CERT_FILE") }}
+            - name: SSL_CERT_FILE
+              value: /etc/ssl/certs/ca-certificates.crt
+{{- end }}
+{{- if not (hasKey $brain.extraEnv "SSL_CERT_DIR") }}
+            - name: SSL_CERT_DIR
+              value: /etc/centaur-ca
+{{- end }}
+{{- end }}
+            # Code Mode tools for nanocode turns: exec, search, and load go to
+            # the executor with the turn token. The brain verifies turn tokens
+            # with the public key; it cannot mint them.
+            - name: CENTAUR_CODEMODE_EXECUTOR_URL
+              value: {{ printf "http://%s:8790" (include "centaur.codemodeExecutorName" .) | quote }}
+{{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
+{{- if .Values.hands.enabled }}
+            # Hands: the thread's hand is checked out and kept alive through
+            # api-rs's lease API.
+            - name: CENTAUR_HANDS_URL
+              value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "api-rs")) .Values.apiRs.port | quote }}
+{{- end }}
+            - name: SESSION_ACTIVITY_SUMMARY_ENABLED
+              value: {{ .Values.apiRs.activitySummary.enabled | quote }}
+{{- if .Values.apiRs.activitySummary.enabled }}
+            - name: SESSION_ACTIVITY_SUMMARY_MODEL
+              value: {{ .Values.apiRs.activitySummary.model | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL
+              value: {{ .Values.apiRs.activitySummary.openaiBaseUrl | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS
+              value: {{ .Values.apiRs.activitySummary.minIntervalSecs | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_TIMEOUT_SECS
+              value: {{ .Values.apiRs.activitySummary.timeoutSecs | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_MAX_FACTS
+              value: {{ .Values.apiRs.activitySummary.maxFacts | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_MAX_OUTPUT_TOKENS
+              value: {{ .Values.apiRs.activitySummary.maxOutputTokens | quote }}
+            - name: SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT
+              value: {{ .Values.apiRs.activitySummary.reasoningEffort | default "" | quote }}
+{{- end }}
+            - name: RUST_LOG
+              value: info
+{{- if not (hasKey $brain.extraEnv "CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS") }}
+            - name: CENTAUR_TELEMETRY_CAPTURE_TRANSCRIPTS
+              value: {{ .Values.sandbox.telemetry.captureTranscripts | toString | quote }}
+{{- end }}
+{{- if not (hasKey $brain.extraEnv "CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES") }}
+            - name: CENTAUR_TELEMETRY_CAPTURE_TOOL_TRACES
+              value: {{ .Values.sandbox.telemetry.captureToolTraces | toString | quote }}
+{{- end }}
+{{- range $name, $value := $brain.extraEnv }}
+            - name: {{ $name }}
+{{- if kindIs "map" $value }}
+{{ toYaml $value | nindent 14 }}
+{{- else }}
+              value: {{ $value | quote }}
+{{- end }}
+{{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $brain.port }}
+{{- if $brain.trustReleaseCa }}
+          volumeMounts:
+            # Only the certificate is projected; the CA private key never leaves
+            # $firewall.existingCaKeySecretName.
+            - name: release-ca
+              mountPath: /etc/centaur-ca
+              readOnly: true
+{{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+{{ toYaml $brain.resources | nindent 12 }}
+          securityContext:
+{{ toYaml .Values.containerSecurityContext | nindent 12 }}
+{{- if $brain.trustReleaseCa }}
+      volumes:
+        - name: release-ca
+          secret:
+            secretName: {{ include "centaur.trustedCaSecretName" . }}
+            items:
+              - key: {{ .Values.firewall.existingCaSecretKey | default "ca-cert.pem" | quote }}
+                path: ca-cert.pem
+{{- end }}
+{{- end }}

@@ -205,7 +205,7 @@ class WorkflowContext:
     async def slack_buttons(
         self, name: str, *, channel: str, text: str, workflow: str,
         buttons: dict[str, str | Button], input: dict[str, Any] | None = None,
-        thread_ts: str | None = None,
+        thread_ts: str | None = None, bot_id: str | None = None,
     ) -> dict[str, Any]:
         """Post workflow buttons to a Slack channel ID (buttons are signed against the ID)."""
         normalized = {action: Button(button) if isinstance(button, str) else button
@@ -241,24 +241,35 @@ class WorkflowContext:
         ]
         return await self.step(f"{name}.post", lambda: self.post_to_slack(
             channel, text, blocks=blocks, client_msg_id=group_id, thread_ts=thread_ts,
+            bot_id=bot_id,
         ))
 
-    async def update_slack(self, channel: str, message_ts: str, text: str, **kwargs: Any) -> Any:
-        return await self._rpc.request({
+    async def update_slack(
+        self, channel: str, message_ts: str, text: str, *, bot_id: str | None = None, **kwargs: Any
+    ) -> Any:
+        request: dict[str, Any] = {
             "type": "ctx.update_slack",
             "message": {**kwargs, "channel": channel, "ts": message_ts, "text": text},
-        })
+        }
+        if bot_id is not None:
+            request["bot_id"] = bot_id
+        return await self._rpc.request(request)
 
     async def call_tool(self, tool: str, method: str, args: dict[str, Any] | None = None) -> Any:
         return await WorkflowToolManager(self._rpc).call_tool_raw(tool, method, args or {})
 
-    async def post_to_slack(self, channel: str, text: str, **kwargs: Any) -> Any:
+    async def post_to_slack(
+        self, channel: str, text: str, *, bot_id: str | None = None, **kwargs: Any
+    ) -> Any:
+        args = dict(kwargs)
+        if bot_id is not None:
+            args["bot_id"] = bot_id
         return await self._rpc.request(
             {
                 "type": "ctx.post_to_slack",
                 "channel": channel,
                 "text": text,
-                "args": kwargs,
+                "args": args,
             }
         )
 

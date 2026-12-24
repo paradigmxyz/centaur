@@ -1,4 +1,11 @@
-import { createSlackbotV2, type SlackbotV2Options } from './index'
+import pg from 'pg'
+import {
+  createSlackbotV2,
+  MAX_SLACK_WEBHOOK_BODY_BYTES,
+  type ProactivityPolicy,
+  type SlackbotV2Options
+} from './index'
+import { createBotRegistry } from './bot-registry'
 import { parseChannelDefaults } from './channel-defaults'
 import { isHarnessEnabled, parseEnabledHarnesses } from './overrides'
 import { resolveSlackHomeTeamId } from './session-api'
@@ -73,23 +80,29 @@ const options: SlackbotV2Options = {
     enabled: booleanEnv('SLACKBOTV2_GENERATIVE_UI_ENABLED', false),
     limits: parseGenerativeUiLimits(optionalEnv('SLACKBOTV2_GENERATIVE_UI_LIMITS'))
   },
-  // Same env vars deployers use to override the sandbox harness model
-  // (sandbox.extraEnv); the chart mirrors them here so displayed defaults
-  // track the deployment instead of the baked harness config.
+  // Same env vars deployers use to override the sandbox/brain harness model;
+  // the chart mirrors them here so displayed defaults track the deployment
+  // instead of the baked harness config.
   harnessDefaultModels: {
     ...(optionalEnv('CLAUDE_MODEL') ? { claudecode: optionalEnv('CLAUDE_MODEL')! } : {}),
-    ...(optionalEnv('CODEX_MODEL')
-      ? { codex: optionalEnv('CODEX_MODEL')!, nanocodex: optionalEnv('CODEX_MODEL')! }
+    ...(optionalEnv('CODEX_MODEL') ? { codex: optionalEnv('CODEX_MODEL')! } : {}),
+    ...((optionalEnv('BRAIN_DEFAULT_MODEL') ?? optionalEnv('CODEX_MODEL'))
+      ? { nanocode: (optionalEnv('BRAIN_DEFAULT_MODEL') ?? optionalEnv('CODEX_MODEL'))! }
       : {}),
     ...(optionalEnv('CENTAUR_PI_MODEL') ? { pi: optionalEnv('CENTAUR_PI_MODEL')! } : {}),
     ...(optionalEnv('CENTAUR_OMP_MODEL') ? { omp: optionalEnv('CENTAUR_OMP_MODEL')! } : {})
   },
-  harnessDefaultReasoning: optionalEnv('CODEX_MODEL_REASONING_EFFORT')
-    ? {
-        codex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!,
-        nanocodex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')!
-      }
-    : {},
+  harnessDefaultReasoning: {
+    ...(optionalEnv('CODEX_MODEL_REASONING_EFFORT')
+      ? { codex: optionalEnv('CODEX_MODEL_REASONING_EFFORT')! }
+      : {}),
+    ...((optionalEnv('BRAIN_DEFAULT_THINKING') ?? optionalEnv('CODEX_MODEL_REASONING_EFFORT'))
+      ? {
+          nanocode: (optionalEnv('BRAIN_DEFAULT_THINKING') ??
+            optionalEnv('CODEX_MODEL_REASONING_EFFORT'))!
+        }
+      : {})
+  },
   idleTimeoutMs: optionalNumberEnv('SESSION_IDLE_TIMEOUT_MS'),
   maxDurationMs: optionalNumberEnv('SESSION_MAX_DURATION_MS'),
   messageOverridesStrategy: createMessageOverridesStrategy(),
@@ -117,11 +130,24 @@ const options: SlackbotV2Options = {
   logger: consoleLogger
 }
 options.slackHomeTeamId = await resolveSlackHomeTeamId(options)
+if (options.postgresUrl && !options.postgresPool) {
+  const sharedPool = new pg.Pool({ connectionString: options.postgresUrl })
+  sharedPool.on('error', error => {
+    consoleLogger.warn('postgres pool error', { error: String(error) })
+  })
+  options.postgresPool = sharedPool
+}
 
 const { app, drain } = createSlackbotV2(options)
+const botRegistry = createBotRegistry({ baseOptions: options })
+botRegistry.start()
+app.post('/api/webhooks/slack/bots/:slug', c =>
+  botRegistry.handleWebhook(c.req.param('slug'), c.req.raw)
+)
 const server = Bun.serve({
   port,
-  fetch: app.fetch
+  fetch: app.fetch,
+  maxRequestBodySize: MAX_SLACK_WEBHOOK_BODY_BYTES
 })
 
 console.log(
@@ -137,6 +163,7 @@ console.log(
     enabled_harnesses: enabledHarnesses,
     generative_ui_enabled: options.generativeUi?.enabled === true,
     generative_ui_limits: options.generativeUi?.limits,
+    proactivity_policy: options.proactivity?.policy ?? 'when_mentioned',
     proactivity_classifier: options.proactivity ? proactivityClassifierBackend() : undefined,
     proactivity_debounce_ms: options.proactivity?.debounceMs,
     proactivity_default_rules: options.proactivity ? options.proactivity.rules?.default?.length ?? 0 : undefined,
@@ -169,7 +196,11 @@ const shutdown = async (signal: string): Promise<void> => {
   shuttingDown = true
   log('info', 'slackbotv2_shutdown_started', { signal, drain_ms: shutdownDrainMs })
   await new Promise(resolve => setTimeout(resolve, SHUTDOWN_LINGER_MS))
-  const unfinished = await drain(shutdownDrainMs)
+  const [defaultUnfinished, botsUnfinished] = await Promise.all([
+    drain(shutdownDrainMs),
+    botRegistry.drain(shutdownDrainMs)
+  ])
+  const unfinished = defaultUnfinished + botsUnfinished
   // Lets requests still in progress send their responses.
   await server.stop()
   log('info', 'slackbotv2_shutdown_complete', { signal, unfinished })
@@ -240,11 +271,23 @@ function proactivityClassifierBackend(): string {
   return stringEnv('SLACKBOTV2_PROACTIVITY_CLASSIFIER', 'openai').toLowerCase()
 }
 
+function proactivityPolicy(): ProactivityPolicy {
+  const value = stringEnv('SLACKBOTV2_PROACTIVITY_POLICY', 'when_mentioned').toLowerCase()
+  if (value === 'when_mentioned' || value === 'always' || value === 'single_player') {
+    return value
+  }
+  throw new Error(
+    `SLACKBOTV2_PROACTIVITY_POLICY must be "when_mentioned", "always", or "single_player" (got "${value}")`
+  )
+}
+
 function createProactivityOptions(): SlackbotV2Options['proactivity'] {
-  if (!booleanEnv('SLACKBOTV2_PROACTIVITY_ENABLED', false)) return undefined
+  const policy = proactivityPolicy()
+  if (policy === 'when_mentioned') return undefined
   return {
     classifier: createProactiveClassifier(proactivityClassifierBackend()),
     debounceMs: optionalNumberEnv('SLACKBOTV2_PROACTIVITY_DEBOUNCE_MS'),
+    policy,
     rules: proactivityRules(),
     timeoutMs: optionalNumberEnv('SLACKBOTV2_PROACTIVITY_TIMEOUT_MS')
   }

@@ -17,9 +17,13 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ApiError,
-    api_jwt::{bearer_token, verify_console_jwt},
+    console::sandbox::{SandboxJwtConfig, bearer_token, verify_sandbox_token},
     routes::{AppState, non_empty_env, positive_env_u64},
 };
+
+mod catalog;
+
+pub use catalog::spawn_slack_channel_catalog_refresh;
 
 const DEFAULT_SLACK_API_URL: &str = "https://slack.com/api";
 const DEFAULT_MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024;
@@ -87,6 +91,10 @@ pub(crate) fn slack_proxy_router() -> Router<AppState> {
         )
         .route("/api/slack/users", get(get_slack_users))
         .route("/api/slack/users/{user_id}", get(get_slack_user))
+        .route(
+            "/api/slack/users/{user_id}/profile",
+            get(get_slack_user_profile),
+        )
         .route(
             "/api/slack/users/{user_id}/email",
             get(get_slack_user_email),
@@ -176,6 +184,12 @@ struct SlackUsersQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct SlackUserProfileQuery {
+    #[serde(default)]
+    include_labels: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 struct SlackFileProxyClaims {
     slack: SlackProxyClaims,
 }
@@ -249,6 +263,12 @@ struct SlackMessagesResponse {
 struct SlackUserResponse {
     ok: bool,
     user: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct SlackUserProfileResponse {
+    ok: bool,
+    profile: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -419,6 +439,11 @@ async fn download_slack_file(
         .or_else(|| file.get("url_private"))
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::BadRequest("Slack file has no download URL".to_owned()))?;
+    if !is_slack_file_url(download_url) {
+        return Err(ApiError::BadRequest(
+            "Slack file is not hosted by Slack and cannot be downloaded".to_owned(),
+        ));
+    }
 
     let upstream = client
         .get(download_url)
@@ -468,6 +493,16 @@ async fn download_slack_file(
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
     Ok(response)
+}
+
+// Where Slack serves private file downloads. A file's URL comes from file
+// metadata, so it must not decide where the bot token goes. Only the first URL
+// needs checking: reqwest drops Authorization when a redirect leaves the host.
+const SLACK_FILE_ORIGINS: [&str; 2] = ["https://files.slack.com", "https://files.slack-gov.com"];
+
+fn is_slack_file_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .is_ok_and(|url| SLACK_FILE_ORIGINS.contains(&url.origin().ascii_serialization().as_str()))
 }
 
 async fn get_slack_files(
@@ -997,6 +1032,44 @@ async fn slack_user_info(
         .map(Value::take)
         .filter(Value::is_object)
         .ok_or_else(|| ApiError::Internal("Slack users.info response missing user".to_owned()))
+}
+
+async fn get_slack_user_profile(
+    headers: HeaderMap,
+    Path(user_id): Path<String>,
+    Query(query): Query<SlackUserProfileQuery>,
+) -> Result<Json<SlackUserProfileResponse>, ApiError> {
+    authorize_slack_file_proxy(&headers)?;
+    validate_slack_user_id(&user_id)?;
+
+    let profile = slack_user_profile(
+        http_client(),
+        slack_proxy_config()?,
+        &user_id,
+        query.include_labels.unwrap_or(true),
+    )
+    .await?;
+    Ok(Json(SlackUserProfileResponse { ok: true, profile }))
+}
+
+async fn slack_user_profile(
+    client: &reqwest::Client,
+    config: &SlackFileProxyConfig,
+    user_id: &str,
+    include_labels: bool,
+) -> Result<Value, ApiError> {
+    let mut form = vec![("user", user_id.to_owned())];
+    if include_labels {
+        form.push(("include_labels", "true".to_owned()));
+    }
+    let mut value = slack_api_post_form(client, config, "users.profile.get", &form).await?;
+    value
+        .get_mut("profile")
+        .map(Value::take)
+        .filter(Value::is_object)
+        .ok_or_else(|| {
+            ApiError::Internal("Slack users.profile.get response missing profile".to_owned())
+        })
 }
 
 async fn get_slack_user_email(
@@ -1739,8 +1812,22 @@ fn slack_rate_limit_retry_delay(retry_count: u32, retry_after: Option<u64>) -> D
 }
 
 fn authorize_slack_file_proxy(headers: &HeaderMap) -> Result<SlackFileProxyClaims, ApiError> {
-    let token = bearer_token(headers)?;
-    verify_console_jwt(token)
+    // The unified guard has already authenticated and live-checked the sandbox
+    // token; this only re-reads the Slack channel lists the handlers scope to.
+    let token = bearer_token(headers)
+        .ok_or_else(|| ApiError::Unauthorized("missing bearer token".to_owned()))?;
+    let config = SandboxJwtConfig::from_env().ok_or_else(|| {
+        ApiError::ServiceUnavailable("CENTAUR_JWT_SIGNING_SECRET is not configured".to_owned())
+    })?;
+    let claims = verify_sandbox_token(token, &config)
+        .ok_or_else(|| ApiError::Unauthorized("invalid JWT".to_owned()))?;
+    Ok(SlackFileProxyClaims {
+        slack: SlackProxyClaims {
+            upload_channels: claims.slack.upload_channels,
+            download_channels: claims.slack.download_channels,
+            history_channels: claims.slack.history_channels,
+        },
+    })
 }
 
 enum SlackChannelPermission {
@@ -2152,7 +2239,7 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret),
+            &EncodingKey::from_secret(secret).unwrap(),
         )
         .unwrap()
     }
@@ -2193,9 +2280,9 @@ mod tests {
         let token = test_jwt(
             b"secret",
             json!({
-                "iss": "centaur-console",
-                "sub": "user_123",
-                "aud": "centaur-api",
+                "iss": crate::auth::SANDBOX_TOKEN_ISSUER,
+                "sub": "prn_123",
+                "aud": crate::auth::SANDBOX_TOKEN_AUDIENCE,
                 "iat": 1_700_000_000i64,
                 "exp": 4_102_444_800i64,
                 "slack": {
@@ -2205,13 +2292,13 @@ mod tests {
                 }
             }),
         );
-        let claims = crate::api_jwt::verify_hs256_jwt::<SlackFileProxyClaims>(
-            &token,
-            b"secret",
-            "centaur-api",
-            "centaur-console",
+        let config = SandboxJwtConfig::new(
+            "secret",
+            crate::auth::SANDBOX_TOKEN_AUDIENCE,
+            crate::auth::SANDBOX_TOKEN_ISSUER,
         )
         .unwrap();
+        let claims = verify_sandbox_token(&token, &config).unwrap();
         assert_eq!(claims.slack.upload_channels, ["C123456789"]);
         assert_eq!(claims.slack.download_channels, ["C987654321"]);
         assert_eq!(claims.slack.history_channels, ["C111111111"]);
@@ -2821,6 +2908,44 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn user_profile_reads_users_profile_get_with_labels() {
+        let app = axum::Router::new().route(
+            "/users.profile.get",
+            axum::routing::post(
+                |axum::Form(form): axum::Form<HashMap<String, String>>| async move {
+                    let include_labels = form.get("include_labels").map(String::as_str);
+                    let fields = if include_labels == Some("true") {
+                        json!({"Xf01": {"value": "Lead Name", "alt": "", "label": "Manager"}})
+                    } else {
+                        json!({"Xf01": {"value": "Lead Name", "alt": ""}})
+                    };
+                    axum::Json(json!({
+                        "ok": true,
+                        "profile": {
+                            "email": "person@example.com",
+                            "fields": fields,
+                        }
+                    }))
+                },
+            ),
+        );
+        let (config, server) = spawn_slack_api(app).await;
+
+        let with_labels = slack_user_profile(http_client(), &config, "U123456789", true)
+            .await
+            .unwrap();
+        assert_eq!(with_labels["fields"]["Xf01"]["label"], "Manager");
+        assert_eq!(with_labels["fields"]["Xf01"]["value"], "Lead Name");
+
+        let without_labels = slack_user_profile(http_client(), &config, "U123456789", false)
+            .await
+            .unwrap();
+        assert!(without_labels["fields"]["Xf01"].get("label").is_none());
+
+        server.abort();
+    }
+
     async fn spawn_slack_api(
         app: axum::Router,
     ) -> (SlackFileProxyConfig, tokio::task::JoinHandle<()>) {
@@ -3168,6 +3293,17 @@ mod tests {
             get_slack_user(HeaderMap::new(), Path("U123456789".to_owned())).await,
             Err(ApiError::Unauthorized(_))
         ));
+        assert!(matches!(
+            get_slack_user_profile(
+                HeaderMap::new(),
+                Path("U123456789".to_owned()),
+                Query(SlackUserProfileQuery {
+                    include_labels: None,
+                }),
+            )
+            .await,
+            Err(ApiError::Unauthorized(_))
+        ));
         let query = Query(SlackUsersQuery {
             limit: None,
             cursor: None,
@@ -3211,9 +3347,9 @@ mod tests {
         let token = test_jwt(
             b"secret",
             json!({
-                "iss": "centaur-console",
-                "sub": "user_123",
-                "aud": "centaur-api",
+                "iss": crate::auth::SANDBOX_TOKEN_ISSUER,
+                "sub": "prn_123",
+                "aud": crate::auth::SANDBOX_TOKEN_AUDIENCE,
                 "iat": 1_700_000_000i64,
                 "exp": 4_102_444_800i64,
                 "slack": {
@@ -3239,9 +3375,9 @@ mod tests {
         let token = test_jwt(
             b"secret",
             json!({
-                "iss": "centaur-console",
-                "sub": "user_123",
-                "aud": "centaur-api",
+                "iss": crate::auth::SANDBOX_TOKEN_ISSUER,
+                "sub": "prn_123",
+                "aud": crate::auth::SANDBOX_TOKEN_AUDIENCE,
                 "iat": 1i64,
                 "exp": 1i64,
                 "slack": {
@@ -3297,7 +3433,7 @@ mod tests {
             json!({
                 "iss": "centaur-console",
                 "sub": "user_123",
-                "aud": ["other-api", "centaur-api"],
+                "aud": ["other-api", crate::auth::SANDBOX_TOKEN_AUDIENCE],
                 "iat": 1_700_000_000i64,
                 "exp": 4_102_444_800i64,
                 "slack": {
@@ -3306,13 +3442,13 @@ mod tests {
                 }
             }),
         );
-        let claims = crate::api_jwt::verify_hs256_jwt::<SlackFileProxyClaims>(
-            &token,
-            b"secret",
-            "centaur-api",
-            "centaur-console",
+        let config = SandboxJwtConfig::new(
+            "secret",
+            crate::auth::SANDBOX_TOKEN_AUDIENCE,
+            crate::auth::SANDBOX_TOKEN_ISSUER,
         )
         .unwrap();
+        let claims = verify_sandbox_token(&token, &config).unwrap();
         assert_eq!(claims.slack.upload_channels, ["C123456789"]);
         assert_eq!(claims.slack.download_channels, ["C123456789"]);
     }
@@ -3404,6 +3540,30 @@ mod tests {
             .unwrap_err(),
             ApiError::Unauthorized(_)
         ));
+    }
+
+    #[test]
+    fn only_slack_file_urls_get_the_bot_token() {
+        for url in [
+            "https://files.slack.com/files-pri/T1-F1/download/report.pdf",
+            "https://files.slack.com:443/files-pri/T1-F1/report.pdf",
+            "https://files.slack-gov.com/files-pri/T1-F1/download/report.pdf",
+        ] {
+            assert!(is_slack_file_url(url), "{url}");
+        }
+        for url in [
+            "https://example.com/files-pri/T1-F1/report.pdf",
+            "http://files.slack.com/files-pri/T1-F1/report.pdf",
+            "https://files.slack.com:8443/files-pri/T1-F1/report.pdf",
+            "https://files.slack.com.example.com/report.pdf",
+            "https://files.slack.com@example.com/report.pdf",
+            "https://slack.com/api/auth.test",
+            "https://other.files.slack.com/report.pdf",
+            "files.slack.com/report.pdf",
+            "",
+        ] {
+            assert!(!is_slack_file_url(url), "{url}");
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use std::{str::FromStr, sync::Arc};
 
-use active_record_encryption::ActiveRecordEncryption;
 use anyhow::{Context, Result, bail};
+use centaur_crypto::SecretCipher;
 use chrono::{NaiveDateTime, Utc};
 use sqlx::{
     PgPool, Row,
@@ -49,8 +49,8 @@ impl GoogleProduct {
     }
 }
 
-/// The credential ID the Slack app's bot token syncs under. Rails assigns
-/// broker credentials positive IDs, so it cannot collide with one.
+/// The credential ID the Slack app's bot token syncs under. Broker credentials
+/// get positive IDs, so it cannot collide with one.
 pub const SLACK_BOT_CREDENTIAL_ID: i64 = 0;
 /// Conversation types the bot token syncs. Direct messages with the bot are
 /// left out: no principal is the bot, so none could see them.
@@ -59,7 +59,7 @@ const SLACK_BOT_CONVERSATION_TYPES: [&str; 2] = ["public_channel", "private_chan
 #[derive(Clone)]
 pub struct ConsoleCredentials {
     pool: PgPool,
-    encryption: Arc<ActiveRecordEncryption>,
+    encryption: Arc<SecretCipher>,
     /// Whether Drive sync is scheduled; readiness requires a Drive credential
     /// only then.
     drive_enabled: bool,
@@ -140,13 +140,23 @@ impl ConsoleCredentials {
             .max_connections(5)
             .connect_with(options)
             .await
-            .context("connect to Rails Console database")?;
+            .context("connect to Console database")?;
+        let encryption = Arc::new(
+            match (
+                config.active_record_primary_key.as_deref(),
+                config.active_record_key_derivation_salt.as_deref(),
+            ) {
+                (Some(pk), Some(salt)) => SecretCipher::legacy_only(pk, salt),
+                _ => SecretCipher::from_env(
+                    "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
+                    "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+                )
+                .context("configure Console database encryption")?,
+            },
+        );
         let credentials = Self {
             pool,
-            encryption: Arc::new(ActiveRecordEncryption::new(
-                &config.active_record_primary_key,
-                &config.active_record_key_derivation_salt,
-            )),
+            encryption,
             drive_enabled: config.drive_enabled,
             google_oauth_app_slug: config.google_oauth_app_slug.clone(),
             granola_oauth_app_slug: config.granola_oauth_app_slug.clone(),
@@ -199,7 +209,7 @@ impl ConsoleCredentials {
         .bind(self.google_user_emails(product))
         .fetch_all(&self.pool)
         .await
-        .context("list Google broker credentials from Rails Console")?;
+        .context("list Google broker credentials from Console")?;
 
         let mut ids = Vec::new();
         for row in rows {
@@ -236,7 +246,7 @@ impl ConsoleCredentials {
         .bind(self.google_user_emails(product))
         .fetch_all(&self.pool)
         .await
-        .context("list retained Google broker credentials from Rails Console")
+        .context("list retained Google broker credentials from Console")
     }
 
     pub async fn google_credential(
@@ -271,7 +281,7 @@ impl ConsoleCredentials {
         .bind(self.google_user_emails(product))
         .fetch_optional(&self.pool)
         .await
-        .context("load Google broker credential from Rails Console")?
+        .context("load Google broker credential from Console")?
         .with_context(|| format!("Google broker credential {credential_id} is not syncable"))?;
 
         let expires_at: Option<NaiveDateTime> = row.try_get("expires_at")?;
@@ -288,7 +298,8 @@ impl ConsoleCredentials {
         Ok(GoogleCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Google broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Google broker access token")
+                .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
                 .unwrap_or_default(),
@@ -328,7 +339,7 @@ impl ConsoleCredentials {
         .bind(&self.granola_user_emails)
         .fetch_all(&self.pool)
         .await
-        .context("list Granola broker credentials from Rails Console")
+        .context("list Granola broker credentials from Console")
     }
 
     pub async fn retained_granola_credential_ids(&self) -> Result<Vec<i64>> {
@@ -351,7 +362,7 @@ impl ConsoleCredentials {
         .bind(&self.granola_user_emails)
         .fetch_all(&self.pool)
         .await
-        .context("list retained Granola broker credentials from Rails Console")
+        .context("list retained Granola broker credentials from Console")
     }
 
     pub async fn granola_credential(&self, credential_id: i64) -> Result<GranolaCredential> {
@@ -379,7 +390,7 @@ impl ConsoleCredentials {
         .bind(&self.granola_user_emails)
         .fetch_optional(&self.pool)
         .await
-        .context("load Granola broker credential from Rails Console")?
+        .context("load Granola broker credential from Console")?
         .with_context(|| format!("Granola broker credential {credential_id} is not syncable"))?;
 
         let expires_at: Option<NaiveDateTime> = row.try_get("expires_at")?;
@@ -389,7 +400,8 @@ impl ConsoleCredentials {
         Ok(GranolaCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Granola broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Granola broker access token")
+                .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
                 .unwrap_or_default(),
@@ -399,9 +411,8 @@ impl ConsoleCredentials {
         })
     }
 
-    /// Lists the bot token, then the credentials the Console Slack DM sync
-    /// selects, narrowed to those whose scopes cover an ingested conversation
-    /// type.
+    /// Lists the bot token, then the configured Slack OAuth app's credentials,
+    /// narrowed to those whose scopes cover an ingested conversation type.
     pub async fn slack_credential_ids(&self) -> Result<Vec<i64>> {
         let rows = sqlx::query(
             r#"
@@ -428,7 +439,7 @@ impl ConsoleCredentials {
         .bind(&self.slack_user_ids)
         .fetch_all(&self.pool)
         .await
-        .context("list Slack broker credentials from Rails Console")?;
+        .context("list Slack broker credentials from Console")?;
 
         let mut ids = Vec::new();
         if self.slack_bot_syncs().await? {
@@ -468,7 +479,7 @@ impl ConsoleCredentials {
         .bind(&self.slack_user_ids)
         .fetch_all(&self.pool)
         .await
-        .context("list retained Slack broker credentials from Rails Console")?;
+        .context("list retained Slack broker credentials from Console")?;
         if self.slack_bot_syncs().await? {
             ids.insert(0, SLACK_BOT_CREDENTIAL_ID);
         }
@@ -550,7 +561,7 @@ impl ConsoleCredentials {
         .bind(&self.slack_user_ids)
         .fetch_optional(&self.pool)
         .await
-        .context("load Slack broker credential from Rails Console")?
+        .context("load Slack broker credential from Console")?
         .with_context(|| format!("Slack broker credential {credential_id} is not syncable"))?;
 
         let expires_at: Option<NaiveDateTime> = row.try_get("expires_at")?;
@@ -561,7 +572,8 @@ impl ConsoleCredentials {
         Ok(SlackCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Slack broker access token")?,
+                .decrypt_required(row.try_get("access_token")?, "Slack broker access token")
+                .await?,
             conversation_types: conversation_types(&scopes, &self.slack_conversation_types),
             can_read_files: scopes.iter().any(|scope| scope == "files:read"),
         })
@@ -599,8 +611,26 @@ impl ConsoleCredentials {
                    CASE WHEN EXISTS (
                        SELECT 1 FROM oauth_apps app
                        WHERE app.provider = 'slack' AND app.slug = $4 AND app.enabled = TRUE
-                   ) THEN NULLIF(BTRIM(p.slack_user_id), '') END AS slack_user_id,
-                   NULLIF(BTRIM(p.slack_team_id), '') AS slack_team_id,
+                   ) THEN COALESCE(
+                       NULLIF(BTRIM(p.slack_user_id), ''),
+                       (
+                           SELECT NULLIF(BTRIM(ui.subject), '')
+                           FROM user_identities ui
+                           WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack'
+                           ORDER BY ui.email_verified DESC, ui.id ASC
+                           LIMIT 1
+                       )
+                   ) END AS slack_user_id,
+                   COALESCE(
+                       NULLIF(BTRIM(p.slack_team_id), ''),
+                       (
+                           SELECT NULLIF(BTRIM(ui.team_id), '')
+                           FROM user_identities ui
+                           WHERE ui.user_id = p.console_user_id AND ui.provider = 'slack'
+                           ORDER BY ui.email_verified DESC, ui.id ASC
+                           LIMIT 1
+                       )
+                   ) AS slack_team_id,
                    CASE WHEN EXISTS (
                        SELECT 1 FROM oauth_apps app
                        WHERE app.provider = 'slack' AND app.slug = $4 AND app.enabled = TRUE
@@ -635,7 +665,7 @@ impl ConsoleCredentials {
         .bind(&self.slack_oauth_app_slug)
         .fetch_optional(&self.pool)
         .await
-        .context("load principal from Rails Console")
+        .context("load principal from Console")
     }
 
     pub async fn ready(&self) -> bool {
@@ -660,11 +690,16 @@ impl ConsoleCredentials {
         self.pool.close().await;
     }
 
-    fn decrypt_required(&self, encrypted: Option<String>, description: &str) -> Result<String> {
+    async fn decrypt_required(
+        &self,
+        encrypted: Option<String>,
+        description: &str,
+    ) -> Result<String> {
         let encrypted = encrypted.with_context(|| format!("{description} is absent"))?;
         let value = self
             .encryption
             .decrypt(&encrypted)
+            .await
             .with_context(|| format!("decrypt {description}"))?;
         if value.trim().is_empty() {
             bail!("{description} is empty");
@@ -708,7 +743,7 @@ mod tests {
         .unwrap();
         ConsoleCredentials {
             pool: pool.clone(),
-            encryption: Arc::new(ActiveRecordEncryption::new("primary", "salt")),
+            encryption: Arc::new(SecretCipher::legacy_only("primary", "salt")),
             drive_enabled: true,
             google_oauth_app_slug: "google".to_owned(),
             granola_oauth_app_slug: "granola".to_owned(),
@@ -741,7 +776,11 @@ mod tests {
             r#"
             CREATE TABLE principals (
                 id bigint PRIMARY KEY, labels jsonb NOT NULL DEFAULT '{}', slack_user_id text,
-                slack_team_id text, foreign_id text
+                slack_team_id text, foreign_id text, console_user_id bigint
+            );
+            CREATE TABLE user_identities (
+                id bigint PRIMARY KEY, user_id bigint NOT NULL, provider text NOT NULL,
+                subject text NOT NULL, team_id text, email_verified boolean NOT NULL DEFAULT false
             );
             CREATE TABLE roles (id bigint PRIMARY KEY, foreign_id text);
             CREATE TABLE principal_roles (principal_id bigint, role_id bigint);
@@ -760,7 +799,7 @@ mod tests {
                 history_enabled boolean NOT NULL DEFAULT false
             );
 
-            INSERT INTO principals VALUES
+            INSERT INTO principals (id, labels, slack_user_id, slack_team_id, foreign_id) VALUES
                 (1, '{}', 'U-ADA', 'T1', 'ada'),
                 (2, '{"google_subject": "G-BOB"}', NULL, NULL, NULL);
             INSERT INTO roles VALUES (1, 'eng'), (2, NULL);
@@ -930,7 +969,7 @@ mod tests {
         assert!(credentials.ready().await);
 
         // A live Drive credential makes a deployment that syncs Drive ready.
-        let access_token = credentials.encryption.encrypt("token").unwrap();
+        let access_token = credentials.encryption.encrypt("token").await.unwrap();
         sqlx::query(
             r#"
             INSERT INTO broker_credentials (id, oauth_app_id, access_token, scopes)

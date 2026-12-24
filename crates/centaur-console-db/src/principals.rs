@@ -1,18 +1,15 @@
 use serde_json::Value;
-use sqlx::{PgPool, Row, postgres::PgRow};
+use sqlx::{PgPool, Row};
 
 use crate::{
     Result,
+    areas::principals::PRINCIPAL_COLUMNS,
     config::{SecretValues, Subject, build_config},
     models::Config,
 };
 
-const PRINCIPAL_COLUMNS: &str = "id, foreign_id, name, kind, labels, slack_user_id, \
-     slack_channel_id, slack_team_id, slack_email, console_user_id, sandbox_repo_cache, \
-     sandbox_observability_enabled";
-
 /// A principal row, with the attributes callers compare and report.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
 pub struct Principal {
     pub id: i64,
     pub foreign_id: Option<String>,
@@ -28,66 +25,25 @@ pub struct Principal {
     pub sandbox_observability_enabled: bool,
 }
 
-/// A Slack channel permission granted directly to a principal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SlackChannelPermission {
-    pub upload_enabled: bool,
-    pub download_enabled: bool,
-    pub history_enabled: bool,
-}
-
 pub async fn find_principal(pool: &PgPool, id: i64) -> Result<Option<Principal>> {
-    let row = sqlx::query(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE id = $1"
-    ))
+    )))
     .bind(id)
     .fetch_optional(pool)
-    .await?;
-    row.as_ref().map(principal).transpose()
+    .await?)
 }
 
 pub async fn find_principal_by_foreign_id(
     pool: &PgPool,
     foreign_id: &str,
 ) -> Result<Option<Principal>> {
-    let row = sqlx::query(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT {PRINCIPAL_COLUMNS} FROM principals WHERE foreign_id = $1"
-    ))
+    )))
     .bind(foreign_id)
     .fetch_optional(pool)
-    .await?;
-    row.as_ref().map(principal).transpose()
-}
-
-/// The Console user whose email is exactly `email`.
-pub async fn find_user_id_by_email(pool: &PgPool, email: &str) -> Result<Option<i64>> {
-    Ok(sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-        .bind(email)
-        .fetch_optional(pool)
-        .await?)
-}
-
-pub async fn find_direct_slack_channel_permission(
-    pool: &PgPool,
-    principal_id: i64,
-    channel_id: &str,
-) -> Result<Option<SlackChannelPermission>> {
-    let row = sqlx::query(
-        "SELECT upload_enabled, download_enabled, history_enabled \
-         FROM slack_channel_permissions WHERE principal_id = $1 AND channel_id = $2",
-    )
-    .bind(principal_id)
-    .bind(channel_id)
-    .fetch_optional(pool)
-    .await?;
-    row.map(|row| {
-        Ok(SlackChannelPermission {
-            upload_enabled: row.try_get("upload_enabled")?,
-            download_enabled: row.try_get("download_enabled")?,
-            history_enabled: row.try_get("history_enabled")?,
-        })
-    })
-    .transpose()
+    .await?)
 }
 
 /// The principal's own configuration with every secret value redacted: what
@@ -95,7 +51,22 @@ pub async fn find_direct_slack_channel_permission(
 /// `None` when the principal does not exist.
 pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option<Config>> {
     let Some(row) = sqlx::query(
-        "SELECT to_jsonb(pr) AS principal, u.id AS console_user_id, u.email AS console_user_email, \
+        "SELECT CASE WHEN pr.kind = 'user' THEN \
+                    to_jsonb(pr) || jsonb_build_object( \
+                        'slack_user_id', ( \
+                            SELECT NULLIF(btrim(ui.subject), '') FROM user_identities ui \
+                            WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                            ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                        ), \
+                        'slack_team_id', ( \
+                            SELECT NULLIF(btrim(ui.team_id), '') FROM user_identities ui \
+                            WHERE ui.user_id = pr.console_user_id AND ui.provider = 'slack' \
+                            ORDER BY ui.email_verified DESC, ui.id ASC LIMIT 1 \
+                        ), \
+                        'slack_email', u.email \
+                    ) \
+                ELSE to_jsonb(pr) END AS principal, \
+                u.id AS console_user_id, u.email AS console_user_email, \
                 COALESCE(( \
                     SELECT jsonb_agg(effective.channel_id ORDER BY effective.channel_id) \
                     FROM ( \
@@ -128,24 +99,7 @@ pub async fn effective_config(pool: &PgPool, principal_id: i64) -> Result<Option
         slack_history_channel_ids: &slack_history_channel_ids,
         proxy_labels: &Value::Object(Default::default()),
     };
-    build_config(pool, SecretValues::Redacted, &subject, None)
+    build_config(pool, SecretValues::Redacted, &subject, None, None)
         .await
         .map(Some)
-}
-
-fn principal(row: &PgRow) -> Result<Principal> {
-    Ok(Principal {
-        id: row.try_get("id")?,
-        foreign_id: row.try_get("foreign_id")?,
-        name: row.try_get("name")?,
-        kind: row.try_get("kind")?,
-        labels: row.try_get("labels")?,
-        slack_user_id: row.try_get("slack_user_id")?,
-        slack_channel_id: row.try_get("slack_channel_id")?,
-        slack_team_id: row.try_get("slack_team_id")?,
-        slack_email: row.try_get("slack_email")?,
-        console_user_id: row.try_get("console_user_id")?,
-        sandbox_repo_cache: row.try_get("sandbox_repo_cache")?,
-        sandbox_observability_enabled: row.try_get("sandbox_observability_enabled")?,
-    })
 }

@@ -5,6 +5,8 @@ import { api, type DataEnvelope, type ListEnvelope } from "@/lib/api";
 import { createQueryKeys, sharedKeys } from "@/lib/query-keys";
 import { grantKey, type GrantableSummary, type SecretKind } from "@/lib/secret-kinds";
 
+import type { PrincipalKind } from "./principal-kinds";
+
 export const principalKeys = createQueryKeys("principals");
 
 /** Root of the shared secrets-list keys (grant picker, assignable count). */
@@ -34,6 +36,7 @@ export interface Principal {
   sandbox_sessions_read_enabled: boolean;
   sandbox_workflows_read_enabled: boolean;
   sandbox_workflows_write_enabled: boolean;
+  default_bot_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -65,11 +68,15 @@ export type SandboxAccess = Pick<
 
 const base = "/api/v1/console/principals";
 
-export function usePrincipalList(params: { q: string; page: number }) {
+export function usePrincipalList(params: { q: string; kinds: readonly PrincipalKind[]; page: number }) {
   return useQuery({
     queryKey: principalKeys.list(params),
     queryFn: ({ signal }) =>
-      api.get<ListEnvelope<Principal>>(base, { sort: "name", q: params.q, page: params.page }, signal),
+      api.get<ListEnvelope<Principal>>(
+        base,
+        { sort: "name", q: params.q, kind: params.kinds, page: params.page },
+        signal,
+      ),
     placeholderData: keepPreviousData,
   });
 }
@@ -137,10 +144,15 @@ export function useDirectGrants(id: string, page: number) {
   });
 }
 
-export function useEffectiveGrants(id: string, page: number) {
+export function useEffectiveGrants(id: string, params: { q: string; page: number }) {
   return useQuery({
-    queryKey: principalKeys.sub(id, "effective_grants", { page }),
-    queryFn: ({ signal }) => api.get<ListEnvelope<EffectiveGrant>>(`${base}/${id}/effective_grants`, { page }, signal),
+    queryKey: principalKeys.sub(id, "effective_grants", params),
+    queryFn: ({ signal }) =>
+      api.get<ListEnvelope<EffectiveGrant>>(
+        `${base}/${id}/effective_grants`,
+        { q: params.q, page: params.page },
+        signal,
+      ),
     placeholderData: keepPreviousData,
   });
 }
@@ -186,6 +198,15 @@ export async function createPrincipal(queryClient: QueryClient, data: NewPrincip
 
 export async function updateSandboxAccess(queryClient: QueryClient, id: string, access: SandboxAccess) {
   await api.patch(`${base}/${id}`, { data: access });
+  await refreshPrincipal(queryClient, id);
+}
+
+export async function updatePrincipalDefaultBot(
+  queryClient: QueryClient,
+  id: string,
+  defaultBotId: string | null,
+) {
+  await api.patch(`${base}/${id}`, { data: { default_bot_id: defaultBotId } });
   await refreshPrincipal(queryClient, id);
 }
 

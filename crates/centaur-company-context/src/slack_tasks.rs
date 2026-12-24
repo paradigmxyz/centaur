@@ -887,7 +887,7 @@ async fn claim_history(
     conversation_id: &str,
     task_id: &str,
 ) -> Result<Option<(Option<DateTime<Utc>>, Option<DateTime<Utc>>)>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         UPDATE company_context_system.slack_conversations
         SET history_sync_task_id = $2,
@@ -900,7 +900,7 @@ async fn claim_history(
           )
         RETURNING history_synced_from, history_synced_until
         "#
-    ))
+    )))
     .bind(conversation_id)
     .bind(task_id)
     .fetch_optional(pool)

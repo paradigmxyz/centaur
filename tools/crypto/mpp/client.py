@@ -35,7 +35,7 @@ TOKEN_NAME_MAP: dict[str, str] = {
     "OPTIMISM": "OP", "APTOS": "APT", "SUI": "SUI", "SEI": "SEI",
     "HYPERLIQUID": "HYPE", "JUPITER": "JUP", "JITO": "JTO", "RAYDIUM": "RAY",
     "PENDLE": "PENDLE", "EIGENLAYER": "EIGEN", "STARKNET": "STRK",
-    "MONAD": "MON", "NOBLE": "NOBLE",
+    "MONAD": "MON", "NOBLE": "NOBLE", "NANO": "XNO",
 }
 
 COINGECKO_ID_MAP: dict[str, str] = {
@@ -48,6 +48,7 @@ COINGECKO_ID_MAP: dict[str, str] = {
     "RAY": "raydium", "PENDLE": "pendle", "EIGEN": "eigenlayer", "STRK": "starknet",
     "NEAR": "near", "ATOM": "cosmos", "FIL": "filecoin", "INJ": "injective-protocol",
     "TRX": "tron", "PEPE": "pepe", "SHIB": "shiba-inu", "BONK": "bonk",
+    "XNO": "nano",
 }
 
 

@@ -142,8 +142,8 @@ fn build_context(
 /// failures until `budget` runs out. A 401 is transient: right after a claim
 /// the proxy may not have its new principal's token yet.
 ///
-/// Runs on its own thread because the blocking client cannot run inside the
-/// nanocodex server's async runtime.
+/// Runs on its own thread because the blocking client cannot run inside an
+/// async runtime.
 fn fetch_permissions(
     base_url: &str,
     budget: Duration,
@@ -200,7 +200,7 @@ fn fetch_once(client: &reqwest::blocking::Client, url: &str) -> Result<Value, (S
 
 /// Writes beside the target and renames into place, so a reader never sees a
 /// partial file.
-fn write_atomically(path: &Path, context: &Value) -> std::io::Result<()> {
+pub(crate) fn write_atomically(path: &Path, context: &Value) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let file_name = path

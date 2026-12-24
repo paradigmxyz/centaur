@@ -15,11 +15,18 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { ApiError, errorMessage, humanize } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-import { deliveryChannelLoader, type ScheduledTask, type ScheduledTaskInput, type SchedulePreset } from "../api";
+import {
+  deliveryChannelLoader,
+  type HarnessType,
+  type ReasoningLevel,
+  type ScheduledTask,
+  type ScheduledTaskInput,
+  type SchedulePreset,
+} from "../api";
 
-// ScheduledTask::SCHEDULE_PRESET_LABELS + Custom.
 export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[] = [
   { value: "manual", label: "Manual only" },
+  { value: "once", label: "Once" },
   { value: "daily", label: "Every day" },
   { value: "weekdays", label: "Every weekday" },
   { value: "mondays", label: "Mondays" },
@@ -27,7 +34,30 @@ export const SCHEDULE_PRESET_OPTIONS: { value: SchedulePreset; label: string }[]
   { value: "custom", label: "Custom" },
 ];
 
-// ScheduledTask::CUSTOM_SCHEDULE_DAYS (cron weekday values, Sunday last).
+// Select items cannot be empty, so the form keeps "default" for "no override".
+const DEFAULT_SELECT = "default";
+const HARNESS_TYPES: HarnessType[] = ["codex", "claudecode", "amp", "nanocode", "hermes", "pi", "omp"];
+const HARNESS_LABELS: Record<HarnessType, string> = {
+  codex: "Codex",
+  claudecode: "Claude Code",
+  amp: "Amp",
+  nanocode: "Nanocode",
+  hermes: "Hermes",
+  pi: "Pi",
+  omp: "OMP",
+};
+export const HARNESS_OPTIONS: { value: HarnessType | typeof DEFAULT_SELECT; label: string }[] = [
+  { value: DEFAULT_SELECT, label: "Default" },
+  ...HARNESS_TYPES.map((harness) => ({ value: harness, label: HARNESS_LABELS[harness] })),
+];
+
+const REASONING_LEVELS: ReasoningLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+export const REASONING_OPTIONS: { value: ReasoningLevel | typeof DEFAULT_SELECT; label: string }[] = [
+  { value: DEFAULT_SELECT, label: "Default" },
+  ...REASONING_LEVELS.map((level) => ({ value: level, label: level })),
+];
+
+// Cron weekday values, Sunday last.
 export const CUSTOM_DAYS: [string, string][] = [
   ["Mon", "1"],
   ["Tue", "2"],
@@ -40,35 +70,77 @@ export const CUSTOM_DAYS: [string, string][] = [
 
 // A delivery destination typed by hand must be a channel (the DM is its own mode).
 const CHANNEL_ID_PATTERN = /^[CDG][A-Z0-9]{8,}$/;
-const FIELDS = ["name", "prompt", "delivery_channel"] as const;
+const FIELDS = ["name", "prompt", "delivery_channel", "run_at", "harness", "model", "reasoning"] as const;
+// Mirrors the server, which accepts the model ID shape Slack's --model flag does.
+const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 
-const schema = z
-  .object({
-    name: z.string().trim().min(1, "can't be blank").max(100, "is too long (maximum is 100 characters)"),
-    prompt: z.string().trim().min(1, "can't be blank"),
-    delivery_mode: z.enum(["dm", "channel"]),
-    delivery_channel: z.string(),
-    schedule_preset: z.enum(["manual", "daily", "weekdays", "mondays", "fridays", "custom"]),
-    custom_days: z.array(z.string()),
-    custom_time: z.string(),
-    enabled: z.boolean(),
-  })
-  // Rules the API would otherwise only report as a generic cron/channel error.
-  .superRefine((values, ctx) => {
-    if (values.delivery_mode === "channel" && values.delivery_channel.trim() === "") {
-      ctx.addIssue({ code: "custom", path: ["delivery_channel"], message: "Choose a Slack channel." });
-    }
-    if (values.schedule_preset === "custom") {
-      if (values.custom_days.length === 0) {
-        ctx.addIssue({ code: "custom", path: ["custom_days"], message: "Choose at least one day." });
-      }
-      if (values.custom_time === "") {
-        ctx.addIssue({ code: "custom", path: ["custom_time"], message: "can't be blank" });
-      }
-    }
-  });
+function toDateTimeLocalValue(iso: string | null): string {
+  if (!iso) return "";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
-type Values = z.infer<typeof schema>;
+function fromDateTimeLocalValue(local: string): string | null {
+  const trimmed = local.trim();
+  if (!trimmed) return null;
+  const date = new Date(trimmed);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}
+
+function buildSchema(initialRunAt: string) {
+  return z
+    .object({
+      name: z.string().trim().min(1, "can't be blank").max(100, "is too long (maximum is 100 characters)"),
+      prompt: z.string().trim().min(1, "can't be blank"),
+      delivery_mode: z.enum(["dm", "channel"]),
+      delivery_channel: z.string(),
+      schedule_preset: z.enum(["manual", "once", "daily", "weekdays", "mondays", "fridays", "custom"]),
+      run_at: z.string(),
+      custom_days: z.array(z.string()),
+      custom_time: z.string(),
+      enabled: z.boolean(),
+      harness: z.enum([DEFAULT_SELECT, ...HARNESS_TYPES]),
+      model: z
+        .string()
+        .trim()
+        .refine(
+          (model) => model === "" || MODEL_PATTERN.test(model),
+          "must be one model ID without spaces or a leading -",
+        ),
+      reasoning: z.enum([DEFAULT_SELECT, ...REASONING_LEVELS]),
+    })
+    // Rules the API would otherwise only report as a generic cron/channel error.
+    .superRefine((values, ctx) => {
+      if (values.delivery_mode === "channel" && values.delivery_channel.trim() === "") {
+        ctx.addIssue({ code: "custom", path: ["delivery_channel"], message: "Choose a Slack channel." });
+      }
+      if (values.schedule_preset === "once") {
+        if (values.run_at.trim() === "") {
+          ctx.addIssue({ code: "custom", path: ["run_at"], message: "can't be blank" });
+        } else {
+          const parsed = new Date(values.run_at);
+          if (Number.isNaN(parsed.getTime())) {
+            ctx.addIssue({ code: "custom", path: ["run_at"], message: "must be a valid date and time" });
+          } else if (values.run_at !== initialRunAt && parsed.getTime() <= Date.now()) {
+            ctx.addIssue({ code: "custom", path: ["run_at"], message: "must be in the future" });
+          }
+        }
+      }
+      if (values.schedule_preset === "custom") {
+        if (values.custom_days.length === 0) {
+          ctx.addIssue({ code: "custom", path: ["custom_days"], message: "Choose at least one day." });
+        }
+        if (values.custom_time === "") {
+          ctx.addIssue({ code: "custom", path: ["custom_time"], message: "can't be blank" });
+        }
+      }
+    });
+}
+
+type Values = z.infer<ReturnType<typeof buildSchema>>;
 
 interface ScheduledTaskFormProps {
   task: ScheduledTask;
@@ -78,17 +150,22 @@ interface ScheduledTaskFormProps {
 
 export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTaskFormProps) {
   const dmUserId = task.direct_message_user_id;
+  const initialRunAt = toDateTimeLocalValue(task.run_at);
   const form = useForm<Values>({
-    resolver: zodResolver(schema),
+    resolver: zodResolver(buildSchema(initialRunAt)),
     defaultValues: {
       name: task.name ?? "",
       prompt: task.prompt ?? "",
       delivery_mode: task.delivery_mode === "dm" && !dmUserId ? "channel" : task.delivery_mode,
       delivery_channel: task.delivery_mode === "channel" ? (task.delivery_channel ?? "") : "",
       schedule_preset: task.schedule_preset,
+      run_at: initialRunAt,
       custom_days: task.custom_days,
       custom_time: task.custom_time,
       enabled: task.enabled,
+      harness: task.harness ?? DEFAULT_SELECT,
+      model: task.model ?? "",
+      reasoning: task.reasoning ?? DEFAULT_SELECT,
     },
   });
   const [channelValid, setChannelValid] = useState(true);
@@ -103,7 +180,15 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
       await onSubmit({
         ...values,
         delivery_channel: values.delivery_mode === "channel" ? values.delivery_channel : "",
+        run_at:
+          values.schedule_preset === "once"
+            ? values.run_at === initialRunAt && task.run_at
+              ? task.run_at
+              : fromDateTimeLocalValue(values.run_at)
+            : null,
         custom_days: values.schedule_preset === "custom" ? values.custom_days : [],
+        harness: values.harness === DEFAULT_SELECT ? "" : values.harness,
+        reasoning: values.reasoning === DEFAULT_SELECT ? "" : values.reasoning,
       });
     } catch (error) {
       setSaveError(error);
@@ -114,6 +199,8 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
   const messages = saveErrorMessages(saveError);
   const cronError = saveError instanceof ApiError && (saveError.fieldErrors.cron_expression?.length ?? 0) > 0;
   const customTimeError = form.formState.errors.custom_time;
+  const runAtError = form.formState.errors.run_at;
+  const oneShotCompleted = Boolean(task.run_at && !task.next_run_at && task.last_run_at);
 
   return (
     <form onSubmit={submit} className="max-w-3xl space-y-6 rounded-xl border bg-card p-6 shadow-xs" noValidate>
@@ -210,8 +297,34 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
           name="schedule_preset"
           label="Schedule"
           options={SCHEDULE_PRESET_OPTIONS}
-          hint="Choose Manual only for an ad-hoc task, or run a preset at 9:00 AM Pacific Time."
+          hint="Choose Manual only for an ad-hoc task, Once for a single future run, or a preset at 9:00 AM Pacific Time."
         />
+
+        {schedulePreset === "once" && (
+          <fieldset className="mt-4 rounded-lg border bg-muted/30 p-4">
+            <legend className="px-1 text-sm font-semibold">One-time schedule</legend>
+            <div className="max-w-xs">
+              <label htmlFor="scheduled-task-run-at" className="mb-2 block text-sm font-medium">
+                Run at
+              </label>
+              <Input
+                id="scheduled-task-run-at"
+                type="datetime-local"
+                required
+                aria-invalid={runAtError ? true : undefined}
+                {...form.register("run_at")}
+              />
+              {runAtError && (
+                <p className="mt-1.5 text-xs text-destructive">{runAtError.message}</p>
+              )}
+              <p className="mt-2 text-xs text-muted-foreground">
+                {oneShotCompleted
+                  ? "This one-time task has already run. Choose a new future time to schedule it again."
+                  : "Runs once at this time in your local timezone, then will not run again."}
+              </p>
+            </div>
+          </fieldset>
+        )}
 
         {schedulePreset === "custom" && (
           <fieldset className="mt-4 rounded-lg border bg-muted/30 p-4">
@@ -273,6 +386,31 @@ export function ScheduledTaskForm({ task, submitLabel, onSubmit }: ScheduledTask
           <p className="mt-2 text-xs text-destructive">Choose at least one day and a time.</p>
         )}
       </div>
+
+      <fieldset className="grid gap-4 sm:grid-cols-3">
+        <legend className="mb-3 block text-sm font-medium">Agent</legend>
+        <SelectField
+          control={form.control}
+          name="harness"
+          label="Harness"
+          options={HARNESS_OPTIONS}
+          hint="Leave on Default to use the deployment's default harness."
+        />
+        <TextField
+          control={form.control}
+          name="model"
+          label="Model"
+          placeholder="Harness default"
+          hint="A model ID the selected harness serves. Runs with a model it doesn't serve fail. Leave blank for the default."
+        />
+        <SelectField
+          control={form.control}
+          name="reasoning"
+          label="Reasoning"
+          options={REASONING_OPTIONS}
+          hint="Some harnesses fail a run on a level the model doesn't support; Amp and Nanocode ignore it."
+        />
+      </fieldset>
 
       <div className="rounded-lg border bg-muted/30 px-4 py-3">
         <CheckboxField

@@ -5,21 +5,29 @@ import { Link } from "react-router";
 import { z } from "zod";
 
 import { ErrorAlert } from "@/components/alerts";
-import { FieldShell, fieldId, TextField } from "@/components/form/fields";
+import { CheckboxField, FieldShell, fieldId, TextField } from "@/components/form/fields";
 import { applyApiErrors } from "@/components/form/form-errors";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { UserTypeahead, type UserOption } from "@/components/user-typeahead";
 import { ApiError, errorMessage } from "@/lib/api";
 
-import { useEditorCandidates, userLabel, type Skill, type SkillInput, type SkillUser } from "../api";
+import {
+  useEditorCandidates,
+  userLabel,
+  type Skill,
+  type SkillInput,
+  type SkillUser,
+} from "../api";
 import { validationMessages } from "./helpers";
 
 const schema = z.object({
   name: z.string().trim().min(1, "can't be blank").max(64, "is too long (maximum is 64 characters)"),
-  description: z.string().trim().min(1, "can't be blank"),
+  description: z.string().trim().min(1, "can't be blank").max(1024, "is too long (maximum is 1024 characters)"),
   instructions: z.string().trim().min(1, "can't be blank"),
+  listed_in_prompt: z.boolean(),
   editor_ids: z.array(z.string()),
+  reader_ids: z.array(z.string()),
 });
 
 type SkillFormValues = z.infer<typeof schema>;
@@ -32,14 +40,16 @@ function skillFormValues(skill: Skill): SkillFormValues {
     name: skill.name,
     description: skill.description,
     instructions: skill.instructions,
+    listed_in_prompt: skill.listed_in_prompt,
     editor_ids: skill.editors.map((editor) => editor.id),
+    reader_ids: (skill.readers ?? []).map((reader) => reader.id),
   };
 }
 
 interface SkillFormProps {
   /** The skill being edited; undefined for New. */
   skill?: Skill;
-  /** Whether the caller may manage editors (owner, or anyone creating a skill). */
+  /** Whether the caller may manage readers and editors (owner, or anyone creating a skill). */
   canManageEditors: boolean;
   /** Called with the request body; throw the ApiError to show it on the form. */
   onSubmit: (input: SkillInput) => Promise<void>;
@@ -51,7 +61,14 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
     resolver: zodResolver(schema),
     defaultValues: skill
       ? skillFormValues(skill)
-      : { name: "", description: "", instructions: NEW_SKILL_INSTRUCTIONS, editor_ids: [] },
+      : {
+          name: "",
+          description: "",
+          instructions: NEW_SKILL_INSTRUCTIONS,
+          listed_in_prompt: false,
+          editor_ids: [],
+          reader_ids: [],
+        },
   });
   const errors = form.formState.errors;
   const serverError = errors.root?.server?.message;
@@ -61,9 +78,13 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
       name: values.name,
       description: values.description,
       instructions: values.instructions,
+      listed_in_prompt: values.listed_in_prompt,
     };
     if (skill) input.lock_version = skill.lock_version;
-    if (canManageEditors) input.editor_ids = values.editor_ids;
+    if (canManageEditors) {
+      input.editor_ids = values.editor_ids;
+      input.reader_ids = values.reader_ids;
+    }
     try {
       await onSubmit(input);
     } catch (error) {
@@ -104,14 +125,40 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
         />
       </div>
 
+      <CheckboxField
+        control={form.control}
+        name="listed_in_prompt"
+        label="List in agent prompts"
+        hint="Agents see the name and description of listed skills up front. Unlisted skills can still be found by search."
+      />
+
       {canManageEditors ? (
-        <Controller
-          control={form.control}
-          name="editor_ids"
-          render={({ field }) => (
-            <EditorPicker value={field.value} onChange={field.onChange} current={skill?.editors ?? []} />
-          )}
-        />
+        <>
+          <Controller
+            control={form.control}
+            name="reader_ids"
+            render={({ field }) => (
+              <UserPicker
+                access="readers"
+                value={field.value}
+                onChange={field.onChange}
+                current={skill?.readers ?? []}
+              />
+            )}
+          />
+          <Controller
+            control={form.control}
+            name="editor_ids"
+            render={({ field }) => (
+              <UserPicker
+                access="editors"
+                value={field.value}
+                onChange={field.onChange}
+                current={skill?.editors ?? []}
+              />
+            )}
+          />
+        </>
       ) : (
         <div>
           <h2 className="mb-2 text-sm font-medium">Editors</h2>
@@ -160,15 +207,29 @@ export function SkillForm({ skill, canManageEditors, onSubmit, cancelTo }: Skill
   );
 }
 
-function EditorPicker({
+const PICKER_COPY = {
+  readers: {
+    title: "Readers",
+    hint: "Readers can find and read this skill but cannot edit it. Public skills stay visible to everyone. Only you can see or manage readers.",
+  },
+  editors: {
+    title: "Editors",
+    hint: "Editors can read and update this skill. Their names and emails are visible to anyone who can view the skill. Only you can manage editors, visibility, or archiving.",
+  },
+} as const;
+
+function UserPicker({
+  access,
   value,
   onChange,
   current,
 }: {
+  access: keyof typeof PICKER_COPY;
   value: string[];
   onChange: (ids: string[]) => void;
   current: SkillUser[];
 }) {
+  const copy = PICKER_COPY[access];
   const candidates = useEditorCandidates(true);
   const options = useMemo<UserOption[]>(() => {
     const byId = new Map<string, SkillUser>();
@@ -180,7 +241,7 @@ function EditorPicker({
 
   return (
     <div>
-      <p className="mb-2 block text-sm font-medium">Editors</p>
+      <p className="mb-2 block text-sm font-medium">{copy.title}</p>
       {candidates.isError && (
         <ErrorAlert className="mb-2 max-w-xl">Could not load console users: {errorMessage(candidates.error)}</ErrorAlert>
       )}
@@ -189,15 +250,12 @@ function EditorPicker({
           options={options}
           value={value}
           onChange={onChange}
-          label="Editors"
+          label={copy.title}
           placeholder="Search console users by name or email"
-          emptyText="No additional editors."
+          emptyText={`No additional ${copy.title.toLowerCase()}.`}
         />
       </div>
-      <p className="mt-2 text-xs text-muted-foreground">
-        Editors can read and update this skill. Their names and emails are visible to anyone who can view the skill.
-        Only you can manage editors, visibility, or archiving.
-      </p>
+      <p className="mt-2 text-xs text-muted-foreground">{copy.hint}</p>
     </div>
   );
 }

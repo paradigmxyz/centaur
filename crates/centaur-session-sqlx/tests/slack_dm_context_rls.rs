@@ -194,21 +194,29 @@ impl TestSchema {
     async fn create(conn: &mut PgConnection) -> Result<Self, Box<dyn Error>> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("slack_dm_rls_{}_{}", std::process::id(), nanos);
-        conn.execute(format!(r#"create schema "{}""#, name).as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"create schema "{name}""#)))
+            .execute(&mut *conn)
             .await?;
         Ok(Self { name })
     }
 
     async fn drop(self, conn: &mut PgConnection) -> Result<(), Box<dyn Error>> {
-        conn.execute(format!(r#"drop schema if exists "{}" cascade"#, self.name).as_str())
-            .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"drop schema if exists "{}" cascade"#,
+            self.name
+        )))
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 }
 
 async fn set_search_path(conn: &mut PgConnection, schema: &str) -> Result<(), sqlx::Error> {
-    conn.execute(format!(r#"set search_path to "{}", public"#, schema).as_str())
-        .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"set search_path to "{schema}", public"#
+    )))
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -233,19 +241,18 @@ async fn create_roles(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
 }
 
 async fn grant_schema_usage(conn: &mut PgConnection, schema: &str) -> Result<(), sqlx::Error> {
-    conn.execute(
-        format!(
-            r#"grant usage on schema "{}" to centaur_slack_reader"#,
-            schema
-        )
-        .as_str(),
-    )
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"grant usage on schema "{schema}" to centaur_slack_reader"#
+    )))
+    .execute(&mut *conn)
     .await?;
     Ok(())
 }
 
 async fn execute_migration(conn: &mut PgConnection, sql: &str) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(sql).execute(&mut *conn).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&mut *conn)
+        .await?;
     Ok(())
 }
 
@@ -490,9 +497,14 @@ async fn visible_rows(
     slack_user_id: Option<&str>,
 ) -> Result<VisibleDmRows, sqlx::Error> {
     let mut tx = conn.begin().await?;
-    tx.execute(format!(r#"set local search_path to "{}", public"#, schema).as_str())
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"set local search_path to "{schema}", public"#
+    )))
+    .execute(&mut *tx)
+    .await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("set role {role}")))
+        .execute(&mut *tx)
         .await?;
-    tx.execute(format!("set role {role}").as_str()).await?;
     if let Some(team_id) = slack_team_id {
         sqlx::query("select set_config('centaur.slack_team_id', $1, true)")
             .bind(team_id)
@@ -555,14 +567,16 @@ async fn text_array(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     query: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(query).fetch_one(&mut **tx).await
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_one(&mut **tx)
+        .await
 }
 
 async fn count(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table: &str,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(format!("select count(*) from {table}").as_str())
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
         .fetch_one(&mut **tx)
         .await
 }

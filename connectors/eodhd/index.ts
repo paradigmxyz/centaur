@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfDate, clampDate, dayBefore, rejectLiveEndpoint } from "../_lib/as_of";
 import { query, readJson } from "../_lib/http";
 
 // Results are EODHD's own objects, passed through. Field names are EODHD's
@@ -74,6 +75,7 @@ async function request(
  * other exchanges (`VOD.LSE`). Delayed by the exchange's quote delay, not real-time for all plans.
  */
 export async function get_quote(args: { symbol: string }, ctx: Ctx): Promise<Quote> {
+  rejectLiveEndpoint(ctx, "eodhd.get_quote");
   return request(ctx, `/real-time/${encodeURIComponent(symbol(args.symbol))}`);
 }
 
@@ -86,8 +88,16 @@ export async function get_eod_prices(
   args: { symbol: string; from_date?: string; to_date?: string },
   ctx: Ctx,
 ): Promise<{ prices: EodPrice[] }> {
+  const cutoffDate = asOfDate(ctx);
   const params: Record<string, string | undefined> = {};
   if (args.from_date) params.from = args.from_date;
-  if (args.to_date) params.to = args.to_date;
-  return { prices: await request(ctx, `/eod/${encodeURIComponent(symbol(args.symbol))}`, params) };
+  if (cutoffDate) {
+    params.to = clampDate(args.to_date, dayBefore(cutoffDate));
+  } else if (args.to_date) {
+    params.to = args.to_date;
+  }
+  const prices = (await request(ctx, `/eod/${encodeURIComponent(symbol(args.symbol))}`, params)) as EodPrice[];
+  return {
+    prices: cutoffDate ? prices.filter((bar) => Boolean(bar.date && bar.date < cutoffDate)) : prices,
+  };
 }

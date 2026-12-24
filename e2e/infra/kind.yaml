@@ -5,6 +5,18 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
   - role: control-plane
+    # Every thread keeps a sandbox and an iron-proxy pod until it idles out
+    # (hours), so a full run holds about two pods per scenario. The kubelet's
+    # default cap of 110 pods leaves the suite no headroom.
+    kubeadmConfigPatches:
+      - |
+        kind: KubeletConfiguration
+        maxPods: 250
+        # Send pod DNS directly to CoreDNS on a node-local dummy IP (set up by
+        # e2e/stack.sh with NOTRACK) instead of kube-dns's ClusterIP, avoiding
+        # the Linux netfilter UDP conntrack race on concurrent A+AAAA lookups.
+        clusterDNS:
+          - 169.254.20.10
     extraPortMappings:
       - containerPort: 30443 # fake Slack API (fake-slack.yaml)
         hostPort: 30443
@@ -18,6 +30,6 @@ nodes:
       - containerPort: 30081 # release api-rs (test-access.yaml)
         hostPort: 30081
         listenAddress: 127.0.0.1
-      - containerPort: 30082 # release console API (test-access.yaml)
+      - containerPort: 30082 # release Console host and operator API, served by api-rs (test-access.yaml)
         hostPort: 30082
         listenAddress: 127.0.0.1

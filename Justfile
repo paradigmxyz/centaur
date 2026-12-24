@@ -19,6 +19,11 @@ registry := env_var_or_default("CENTAUR_LOCAL_REGISTRY", "localhost:5000")
 agent_dockerfile := env_var_or_default("CENTAUR_AGENT_DOCKERFILE", "services/sandbox/Dockerfile")
 agent_build_target := env_var_or_default("CENTAUR_AGENT_BUILD_TARGET", "sandbox")
 agent_image := env_var_or_default("CENTAUR_AGENT_IMAGE", "centaur-agent:latest")
+# Optional HTTP proxy for plain-HTTP downloads during image builds, such as
+# an apt-cacher-ng instance (CENTAUR_BUILD_HTTP_PROXY=http://172.17.0.1:3142).
+# HTTPS downloads still go direct.
+build_http_proxy := env_var_or_default("CENTAUR_BUILD_HTTP_PROXY", "")
+docker_build := if build_http_proxy == "" { "docker build" } else { "docker build --build-arg http_proxy=" + build_http_proxy }
 
 default:
     just --list
@@ -30,7 +35,7 @@ build:
       just _build-all-sequential
     else
       pids=()
-      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-token-broker _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-agent _build-console; do
+      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-hand _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-agent; do
         just "$recipe" &
         pids+=("$!")
       done
@@ -45,7 +50,10 @@ _build-all-sequential:
     just _build-api-rs
     just _build-company-context
     just _build-proxy-sync
+    just _build-codemode
+    just _build-hand
     just _build-token-broker
+    just _build-brain
     just _build-iron-proxy
     just _build-slackbotv2
     just _build-linearbot
@@ -53,7 +61,6 @@ _build-all-sequential:
     just _build-githubbot
     just _build-teamsbot
     just _build-agent
-    just _build-console
 
 build-one service:
     #!/usr/bin/env bash
@@ -62,7 +69,11 @@ build-one service:
       api-rs) just _build-api-rs ;;
       company-context) just _build-company-context ;;
       proxy-sync) just _build-proxy-sync ;;
+      codemode) just _build-codemode ;;
+      hand) just _build-hand ;;
+      chart-renderer) just _build-chart-renderer ;;
       token-broker) just _build-token-broker ;;
+      brain) just _build-brain ;;
       iron-proxy) just _build-iron-proxy ;;
       slackbotv2) just _build-slackbotv2 ;;
       linearbot) just _build-linearbot ;;
@@ -71,52 +82,57 @@ build-one service:
       teamsbot) just _build-teamsbot ;;
       agent|sandbox) just _build-agent ;;
       workflow-python) just _build-workflow-python ;;
-      console) just _build-console ;;
       *) echo "unknown service: {{service}}" >&2; exit 2 ;;
     esac
 
 _build-api-rs:
-    docker build -t centaur-api-rs:latest -f services/api-rs/Dockerfile .
+    {{docker_build}} --target api-rs -t centaur-api-rs:latest -f Dockerfile.rust .
 
 _build-company-context:
-    docker build -t centaur-company-context:latest -f services/company-context/Dockerfile .
+    {{docker_build}} --target company-context -t centaur-company-context:latest -f Dockerfile.rust .
 
 _build-proxy-sync:
-    docker build -t centaur-proxy-sync:latest -f services/proxy-sync/Dockerfile .
+    {{docker_build}} --target proxy-sync -t centaur-proxy-sync:latest -f Dockerfile.rust .
+
+_build-codemode:
+    {{docker_build}} --target codemode -t centaur-codemode:latest -f Dockerfile.rust .
+
+_build-hand:
+    {{docker_build}} --target hand -t centaur-hand:latest -f Dockerfile.rust .
+
+_build-chart-renderer:
+    {{docker_build}} -t centaur-chart-renderer:latest -f services/chart-renderer/Dockerfile .
 
 _build-token-broker:
-    docker build -t centaur-token-broker:latest -f services/token-broker/Dockerfile .
+    {{docker_build}} --target token-broker -t centaur-token-broker:latest -f Dockerfile.rust .
+
+_build-brain:
+    {{docker_build}} --target brain -t centaur-brain:latest -f Dockerfile.rust .
 
 _build-iron-proxy:
-    docker build -t centaur-iron-proxy:latest -f services/iron-proxy/Dockerfile .
+    {{docker_build}} -t centaur-iron-proxy:latest -f services/iron-proxy/Dockerfile .
 
 _build-slackbotv2:
-    docker build -t centaur-slackbotv2:latest -f services/slackbotv2/Dockerfile .
+    {{docker_build}} -t centaur-slackbotv2:latest -f services/slackbotv2/Dockerfile .
 
 _build-linearbot:
-    docker build -t centaur-linearbot:latest -f services/linearbot/Dockerfile .
+    {{docker_build}} -t centaur-linearbot:latest -f services/linearbot/Dockerfile .
 
 _build-discordbot:
-    docker build -t centaur-discordbot:latest -f services/discordbot/Dockerfile .
+    {{docker_build}} -t centaur-discordbot:latest -f services/discordbot/Dockerfile .
 
 _build-githubbot:
-    docker build -t centaur-githubbot:latest -f services/githubbot/Dockerfile .
+    {{docker_build}} -t centaur-githubbot:latest -f services/githubbot/Dockerfile .
 
 _build-teamsbot:
-    docker build -t centaur-teamsbot:latest -f services/teamsbot/Dockerfile .
+    {{docker_build}} -t centaur-teamsbot:latest -f services/teamsbot/Dockerfile .
 
 _build-agent:
-    docker build --target "{{agent_build_target}}" -t "{{agent_image}}" -f "{{agent_dockerfile}}" .
+    {{docker_build}} --target "{{agent_build_target}}" -t "{{agent_image}}" -f "{{agent_dockerfile}}" .
 
-# The Python workflow host is embedded in both consumer images.
+# The Python workflow host ships in the agent image, where workflows run.
 _build-workflow-python:
-    just _build-api-rs
     just _build-agent
-
-# The console builds from the repo root so its SPA can use the pnpm workspace
-# lockfile; services/console/Dockerfile.dockerignore limits the context.
-_build-console:
-    docker build -t centaur-console:latest -f services/console/Dockerfile .
 
 # Push locally-built images to the local registry under library/ so k3s pulls
 # them via its docker.io mirror. Used by `just up k3s`. Only changed layers are
@@ -124,7 +140,7 @@ _build-console:
 _push-registry:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-token-broker centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent centaur-console; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent; do
       target="{{registry}}/library/${img}:latest"
       echo "pushing ${img}:latest -> ${target}..."
       docker tag "${img}:latest" "${target}"
@@ -137,13 +153,33 @@ _push-registry:
 _import-k3s:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-token-broker centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent centaur-console; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent; do
       echo "importing ${img}:latest into k3s containerd..."
       docker save "${img}:latest" | {{k3s_ctr}} images import -
     done
 
 bootstrap-secrets *args:
     contrib/scripts/bootstrap-k8s-secrets.sh --namespace {{namespace}} {{args}}
+
+# Create the Code Mode Secret (turn-token keypair and the iron-proxy/proxy-sync
+# sync token) if missing; see the Code Mode executor values in contrib/chart/values.yaml.
+bootstrap-codemode-secret name="centaur-codemode":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if kubectl -n {{namespace}} get secret {{name}} >/dev/null 2>&1; then
+      echo "secret {{name}} already exists"; exit 0
+    fi
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    openssl genpkey -algorithm ed25519 -out "$work/signing.pem" 2>/dev/null
+    openssl pkey -in "$work/signing.pem" -pubout -out "$work/public.pem"
+    (umask 077; openssl rand -hex 32 | tr -d '\n' > "$work/sync-token")
+    kubectl create namespace {{namespace}} --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+    kubectl -n {{namespace}} create secret generic {{name}} \
+      --from-file=token-signing-key="$work/signing.pem" \
+      --from-file=token-public-key="$work/public.pem" \
+      --from-file=sync-token="$work/sync-token" >/dev/null
+    echo "created secret {{name}}"
 
 deploy:
     #!/usr/bin/env bash
@@ -155,9 +191,12 @@ deploy:
       ghcr)
         extra_args+=(
           --set apiRs.image.repository=ghcr.io/paradigmxyz/centaur/centaur-api-rs
-          --set experimentalCompanyContext.image.repository=ghcr.io/paradigmxyz/centaur/centaur-company-context
+          --set companyContext.image.repository=ghcr.io/paradigmxyz/centaur/centaur-company-context
           --set proxySync.image.repository=ghcr.io/paradigmxyz/centaur/centaur-proxy-sync
+          --set codemode.image.repository=ghcr.io/paradigmxyz/centaur/centaur-codemode
           --set tokenBroker.image.repository=ghcr.io/paradigmxyz/centaur/centaur-token-broker
+          --set brain.image.repository=ghcr.io/paradigmxyz/centaur/centaur-brain
+          --set chartRenderer.image.repository=ghcr.io/paradigmxyz/centaur/centaur-chart-renderer
           --set ironProxy.image.repository=ghcr.io/paradigmxyz/centaur/centaur-iron-proxy
           --set slackbotv2.image.repository=ghcr.io/paradigmxyz/centaur/centaur-slackbotv2
           --set linearbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-linearbot
@@ -165,7 +204,6 @@ deploy:
           --set githubbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-githubbot
           --set teamsbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-teamsbot
           --set sandbox.image.repository=ghcr.io/paradigmxyz/centaur/centaur-agent
-          --set console.image.repository=ghcr.io/paradigmxyz/centaur/centaur-console
         )
         ;;
       *) echo "unknown source: {{source}} (expected local or ghcr)" >&2; exit 2 ;;

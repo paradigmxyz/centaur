@@ -1,0 +1,31 @@
+[test-groups]
+# centaur-session-sqlx migrations create and drop cluster-global PostgreSQL
+# roles, and DB tests across these crates either run those migrations or share
+# mutable tables in their test databases.
+session-sqlx-cluster = { max-threads = 1 }
+# absurd-sdk tests share a single database.
+absurd-db = { max-threads = 1 }
+# centaur-console-db integration tests that clean and assert on shared tables.
+console-db-provisioning = { max-threads = 1 }
+console-db-scheduled-tasks = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = """
+  package(centaur-session-sqlx)
+  | (package(centaur-session-runtime) & test(/^(adoption_tests|retention)::/))
+  | (package(centaur-hands) & test(/^store::tests::/))
+  | (package(centaur-sandbox-manager) & test(/^warm_pool::tests::/))
+"""
+test-group = 'session-sqlx-cluster'
+
+[[profile.default.overrides]]
+filter = 'package(absurd-sdk)'
+test-group = 'absurd-db'
+
+[[profile.default.overrides]]
+filter = 'package(centaur-console-db) & binary(principal_provisioning)'
+test-group = 'console-db-provisioning'
+
+[[profile.default.overrides]]
+filter = 'package(centaur-console-db) & binary(scheduled_tasks)'
+test-group = 'console-db-scheduled-tasks'

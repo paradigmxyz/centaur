@@ -23,13 +23,25 @@ Grants:
 - `preqin`: like `password`, with Preqin's username and API key, as multipart
   forms. Refresh tokens go to the token endpoint's sibling `refresh_token`
   endpoint.
+- `github_app`: signs an RS256 JWT with `client_id` (the GitHub App ID or
+  Client ID) and the encrypted RSA PEM `private_key`, and posts to
+  `token_endpoint` (e.g.
+  `https://api.github.com/app/installations/<installation_id>/access_tokens`) to
+  mint a short-lived installation access token.
+- `gcp_workload_identity`: mints short-lived GCP OAuth2 access tokens by
+  impersonating the required target GCP service account email in `client_id`
+  (`*.gserviceaccount.com`) via IAM Credentials `:generateAccessToken`, using
+  the broker's Workload Identity (via GKE metadata server or Workload Identity
+  Federation STS token exchange when `GCP_WORKLOAD_IDENTITY_AUDIENCE` is set).
+  The broker's base Workload Identity token is never returned directly. Defaults
+  to the `https://www.googleapis.com/auth/cloud-platform` scope when `scopes`
+  is empty.
 
 Credentials minted by Console's OAuth flows use their OAuth app's client
 credentials and the provider's rules in
 [`providers.json`](../../crates/centaur-token-broker/providers.json): whether
 the refresh re-requests the granted scopes, and whether the client
-authenticates in the form or with HTTP Basic authentication. A Console test fails until every
-Console provider is listed there. A credential whose provider is not listed is
+authenticates in the form or with HTTP Basic authentication. A credential whose provider is not listed is
 retried with backoff.
 
 Each token request times out after the credential's `refresh_timeout_seconds`,
@@ -113,8 +125,6 @@ local token endpoint. Load the schema into an empty database, then point the
 tests at it:
 
 ```bash
-cd services/console
-RAILS_ENV=test CENTAUR_CONSOLE_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/token_broker_test bin/rails db:prepare
-cd ../..
+cargo run -p centaur-console-db --example migrate -- postgresql://postgres:postgres@127.0.0.1:55432/token_broker_test
 TOKEN_BROKER_TEST_DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:55432/token_broker_test cargo test -p centaur-token-broker
 ```

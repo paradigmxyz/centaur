@@ -45,6 +45,23 @@ ironProxy:
   secretTtl: 10m
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
+  # Extra environment variables for all iron-proxy containers (per-sandbox,
+  # hand sidecar, and Code Mode tenancy): strings or Kubernetes valueFrom
+  # objects (same shape as apiRs.extraEnv). Use valueFrom.secretKeyRef to
+  # mount specific secret keys without exposing the entire infra Secret.
+  # extraEnv:
+  #   MY_API_KEY:
+  #     valueFrom:
+  #       secretKeyRef:
+  #         name: my-proxy-secrets
+  #         key: MY_API_KEY
+  extraEnv: {}
+  # Standard Kubernetes EnvFromSource list for all iron-proxy containers.
+  # Empty by default so centaur-infra-env is never mounted wholesale.
+  # envFrom:
+  #   - secretRef:
+  #       name: my-dedicated-proxy-secret
+  envFrom: []
 
 # Base tools delivery for api-rs sandboxes. When enabled, repo-cache keeps `repo`
 # fresh on each node and a tools-bootstrap init container copies `subdir` into
@@ -86,13 +103,15 @@ toolServer:
     existingSecretName: ""
     secretKey: token
 
-# console — Rails control plane (formerly "iron-control") for authenticated API
-# access + encrypted secret storage. The console is a required chart component.
-# Uses a dedicated `iron_control_production` database on the bundled Postgres
-# (its own logical DB so its Rails schema_migrations table never collides with
-# the API's migration table); an init container creates the DB idempotently.
-# DATABASE_URL, bootstrap user/API-key, and the three ActiveRecord encryption
-# keys are injected from the shared infra Secret. Point IRON_CONTROL_DATABASE_URL
+# console — control plane (formerly "iron-control") for authenticated API
+# access + encrypted secret storage, served by api-rs. The console is a required
+# chart component. Uses a dedicated `iron_control_production` database on the
+# bundled Postgres (its own logical DB, with its own migration history). The
+# bundled server creates it on first boot; on an external server, create it
+# before installing. api-rs migrates it and bootstraps the initial admin on
+# every start.
+# DATABASE_URL, the bootstrap login, and the Active Record encryption keys are
+# injected from the shared infra Secret. Point IRON_CONTROL_DATABASE_URL
 # elsewhere to use an external DB.
 #
 # Backwards compatibility: this block used to be named `ironControl`. That key is
@@ -100,53 +119,44 @@ toolServer:
 # on top of these `console` defaults (see the `centaur.consoleValues` helper), so
 # existing values files keep working. Prefer `console` for new configuration.
 console:
-  replicaCount: 1
-  # Node steering for the Console web pods. Use tolerations with a matching
-  # nodeSelector to schedule onto a dedicated tainted node pool. Empty values
-  # leave placement to the default scheduler.
-  nodeSelector: {}
-  #   workload: centaur-control-plane
-  affinity: {}
-  tolerations: []
-  # - key: centaur.ai/control-plane
-  #   operator: Exists
-  #   effect: NoSchedule
-  # Public URL users reach in a browser (e.g. https://console.example.com), used
-  # as CENTAUR_CONSOLE_PUBLIC_URL. Set this when console is exposed behind
-  # Tailscale/Ingress so MCP OAuth issuer metadata and JWT validation agree.
-  publicUrl: ""
-  # Additional exact Host headers accepted by Rails Host Authorization. Use for
-  # service DNS names that differ from the chart's short in-cluster URL;
-  # publicUrl and the short service host are already included.
-  allowedHosts: []
-  # Optional Sentry DSN for Console web requests and background jobs. Empty by
-  # default, so the Sentry SDK remains disabled unless explicitly configured.
-  sentryDsn: ""
+  # The Console is served by api-rs. The `console` Service is only a
+  # compatibility alias (same name and port, forwarding to api-rs) for
+  # in-cluster clients that default to `centaur-console:3000`. api-rs owns the
+  # Console schema, the initial-admin bootstrap, and the Slack channel catalog
+  # refresh.
+  #
+  # api-rs reads the existing IRON_CONTROL_* Console keys from the shared infra
+  # Secret; its session-cookie key is derived from IRON_CONTROL_SECRET_KEY_BASE.
+  #
+  # The origin users and MCP clients reach the Console at, rendered as
+  # CENTAUR_CONSOLE_PUBLIC_URL. It is the origin the session cookie and
+  # unsafe-request Origin checks use, and the host that selects the Console
+  # router on api-rs, so it must match the browser URL exactly (scheme, host, and
+  # port when non-default). Required whenever apiRs.enabled=true: rendering fails
+  # with a clear message if it is empty. The default is the local port-forward
+  # the docs use (`kubectl port-forward -n centaur
+  # service/centaur-centaur-console 3000:3000`); set your real origin in every
+  # deployed environment (for example https://console.example.com).
+  publicUrl: "http://localhost:3000"
   # Break-glass email/password login. Disable when console is reachable from
   # the public internet and SSO is configured.
   passwordLoginEnabled: true
   # Optional SSO admission policy. When non-empty, only identities whose email
   # domain matches this list can sign in through Google, Slack, or Okta.
   ssoEmailDomains: []
-  image:
-    repository: centaur-console
-    tag: latest
-    # Default Always: the image is published under the mutable `latest` tag, so
-    # IfNotPresent would pin pods to whatever digest a node already cached.
-    pullPolicy: Always
-  railsEnv: production
   database:
-    # Logical DB created on the bundled Postgres by the create-db init
-    # container. Must match the primary connection's `database:` in the image's
-    # database.yml — the connection URL carries no database path, so Rails
-    # resolves the name from there.
+    # Logical DB the Console handlers use. The bundled Postgres creates it when
+    # it initializes an empty data directory; changing the name later does not
+    # create the new one. The connection URL carries no database path, so each
+    # process resolves the name from here.
     name: iron_control_production
   # Google as an OAuth identity provider for console sign-in (and the
   # broker-credential refresh loop). Off by default — not every deployment uses
   # Google to log in. When enabled, the IRON_CONTROL_GOOGLE_CLIENT_ID and
   # IRON_CONTROL_GOOGLE_CLIENT_SECRET env vars are sourced from the shared infra
   # Secret (keys <secretManager.envPrefix>IRON_CONTROL_GOOGLE_CLIENT_ID /
-  # _SECRET), which must exist or the console pods CreateContainerConfigError.
+  # _SECRET), which must exist or the api-rs Console container fails with
+  # CreateContainerConfigError.
   googleOauth:
     enabled: false
   # Slack as an OIDC identity provider for console sign-in. Off by default —
@@ -154,10 +164,11 @@ console:
   # CENTAUR_CONSOLE_SLACK_CLIENT_ID and CENTAUR_CONSOLE_SLACK_CLIENT_SECRET
   # env vars are sourced from the shared infra Secret (keys
   # <secretManager.envPrefix>CENTAUR_CONSOLE_SLACK_CLIENT_ID / _SECRET), which
-  # must exist or the console pods CreateContainerConfigError. This is the
-  # Sign-in-with-Slack OIDC app (scopes openid/email/profile, redirect URL
+  # must exist or the api-rs Console container fails with
+  # CreateContainerConfigError. This is the Sign-in-with-Slack OIDC app (scopes
+  # openid/email/profile, redirect URL
   # <publicUrl>/auth/slack/callback) — not the DB-managed Slack OAuth app the
-  # bot and DM sync use.
+  # bot and company-context service use.
   slackOauth:
     enabled: false
   # Okta as an OIDC identity provider for console sign-in. Set issuer to the
@@ -171,19 +182,11 @@ console:
     issuer: ""
     # Must match token_endpoint_auth_method on the Okta client application.
     tokenEndpointAuthMethod: client_secret_basic
-  # OAuth app slug whose user-level Slack credentials are used by the DM sync
-  # worker. Keep this aligned with the Console OAuth app users authorize.
+  # OAuth app slug whose user-level Slack credentials the company-context
+  # service indexes. Keep this aligned with the Console OAuth app users
+  # authorize.
   slackDmSync:
     oauthAppSlug: slack
-  # Google Docs metadata and document-content ETL. Enable this to run the
-  # recurring poller and queued Google Docs sync jobs. Disabled jobs exit
-  # without work.
-  # This does not disable Google OAuth or remove previously indexed content.
-  googleDocsSync:
-    enabled: false
-    # Index credentials from this OAuth app. A dedicated app can limit ingestion
-    # to one shared account without syncing other connected users.
-    oauthAppSlug: google
   service:
     httpPort: 3000
   # Optional Ingress for the console. Bring your own controller — Tailscale
@@ -191,8 +194,8 @@ console:
   # tls. Mirrors the top-level `ingress` block (which is wired to the
   # Slackbot). Add the controller's namespace to
   # networkPolicy.ingressControllerNamespaces so its pods can reach the
-  # console; the console NetworkPolicy admits those namespaces when
-  # this is enabled.
+  # Console; the api-rs NetworkPolicy admits those namespaces on the api-rs port
+  # when this is enabled.
   #
   # Tailscale operator example (serves https://console.<tailnet>.ts.net):
   #   className: tailscale
@@ -209,20 +212,6 @@ console:
     # host.
     host: ""
     tls: []
-  resources: {}
-  # Solid Queue worker (`bin/jobs`) that runs the console's background jobs —
-  # most importantly the broker-credential OAuth refresh loop that mints and
-  # refreshes the access tokens delivered inline via `token_broker` sources
-  # (e.g. the `openai-codex` brokered token). The web Puma pod runs no worker, so
-  # without this those jobs never execute.
-  worker:
-    replicaCount: 1
-    # Node steering for Console background worker pods. Configure separately
-    # from the web pods when workers run on a different node pool.
-    nodeSelector: {}
-    affinity: {}
-    tolerations: []
-    resources: {}
 
 # Values for the upstream 1Password Connect subchart
 # (https://github.com/1Password/connect-helm-charts/tree/main/charts/connect).
@@ -250,10 +239,11 @@ overlay:
 # toolServer.extraSources are mapped into this shape for compatibility.
 #
 # Subdirs default to the conventional layout — toolsSubdir: tools,
-# workflowsSubdir: workflows, skillsSubdir: .agents/skills — so most sources
-# only need `repo`; set `ref` to a branch, tag, or commit when you do not want
-# the repo's default branch. Directories missing from a repo are skipped at
-# runtime. Set a subdir to "" to explicitly disable that surface for a source.
+# workflowsSubdir: workflows, skillsSubdir: .agents/skills,
+# connectorsSubdir: connectors — so most sources only need `repo`; set `ref` to
+# a branch, tag, or commit when you do not want the repo's default branch.
+# Directories missing from a repo are skipped at runtime. Set a subdir to ""
+# to explicitly disable that surface for a source.
 # Repo visibility defaults to private; set visibility: public only for repos
 # safe to expose to principals with sandbox_repo_cache=public.
 overlays:
@@ -269,6 +259,7 @@ overlays:
   #   visibility: private
   #   toolsSubdir: ""
   #   skillsSubdir: ""
+  #   connectorsSubdir: ""
 
 codex:
   # Operator-defined OpenAI-compatible Responses providers. Each provider is
@@ -298,6 +289,94 @@ codex:
   #           defaultReasoning: high
   #           reasoningAliases: {max: high}
   customProviders: {}
+
+# Code Mode runtime image. api-rs builds one sandbox per principal from this
+# slim image when `apiRs.mcpEnabled` is true. Pull policy and pull secrets
+# reuse `sandbox.image.pullPolicy` and `global.imagePullSecrets`. Rendered as
+# CENTAUR_CODEMODE_IMAGE.
+codemode:
+  image:
+    repository: centaur-codemode
+    tag: latest
+  # Code Mode tools for nanocode turns (crates/centaur-codemode/README.md): a
+  # shared executor (`centaur-codemode serve-executor`) runs cells and
+  # connector functions for the brain, and a shared tenancy iron-proxy
+  # (ironProxy.image with IRON_TENANCY_ENABLED) injects each turn principal's
+  # credentials into its connector requests. The turn token api-rs mints is the
+  # only credential on the path. Rendered when brain.enabled is true. The
+  # per-principal Code Mode sandboxes above keep serving /mcp.
+  executor:
+    # Existing Secret with three keys: token-signing-key (Ed25519, PKCS#8 PEM;
+    # api-rs only), token-public-key (its SPKI PEM; brain, executor, tenancy
+    # iron-proxy, proxy-sync), and sync-token (the tenancy iron-proxy's
+    # credential to proxy-sync). `just bootstrap-codemode-secret` creates one.
+    # Restart the four Deployments after rotating it.
+    existingSecretName: ""
+    replicaCount: 1
+    nodeSelector: {}
+    affinity: {}
+    tolerations: []
+    resources: {}
+    extraEnv: {}
+    ironProxy:
+      replicaCount: 1
+      nodeSelector: {}
+      affinity: {}
+      tolerations: []
+      resources: {}
+
+# Hands: Linux boxes nanocode conversations check out and drive from Code Mode
+# cells. Off by default. See services/hand/README.md.
+hands:
+  enabled: false
+  image:
+    repository: centaur-hand
+    tag: latest
+  # Ready hands kept warm. A cold checkout creates one and waits for it.
+  poolSize: 2
+  # Kubernetes ResourceRequirements for the hand container and for its
+  # iron-proxy sidecar.
+  resources:
+    hand:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+    proxy:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: "1"
+        memory: 512Mi
+  # Environment for the hand container; the daemon's and proxy's own variables
+  # are refused. Placeholders only, never secrets: for GitHub, set
+  #   GITHUB_TOKEN: "GITHUB_TOKEN"
+  # and the sidecar swaps it for the principal's credential on the wire.
+  extraEnv: {}
+  # How long a thread's hand lives without use.
+  leaseSeconds: 259200
+  # Cap on warming + ready + leased hands. 0 leaves the pool unbounded.
+  maxHands: 20
+
+# Stateless Vega-Lite chart rendering service backing the `chart` Code Mode
+# connector. Off by default.
+chartRenderer:
+  enabled: false
+  replicaCount: 1
+  image:
+    repository: centaur-chart-renderer
+    tag: latest
+    pullPolicy: Always
+  port: 8080
+  maxConcurrency: 4
+  timeoutSeconds: 30
+  nodeSelector: {}
+  affinity: {}
+  tolerations: []
+  resources: {}
 
 sandbox:
   image:
@@ -372,13 +451,14 @@ sandbox:
   # model/thinking footer aligned with the policy the sandbox actually runs.
   extraEnv: {}
   telemetry:
-    # Include user prompts and assistant responses on harness LLM spans.
-    # Token usage, cost, status, session, and tool telemetry remain available
-    # when this is disabled.
+    # Include user prompts and assistant responses on harness and brain
+    # LLM/turn spans. Token usage, cost, status, session, and tool telemetry
+    # remain available when this is disabled.
     captureTranscripts: false
     # Include bounded shell commands and workspace-relative working directories
-    # on harness tool spans, independently of captureTranscripts. Tool names,
-    # executables, and status remain available when this is disabled.
+    # on harness tool spans, and bounded tool arguments on Code Mode and brain
+    # tool spans, independently of captureTranscripts. Tool names, executables,
+    # and status remain available when this is disabled.
     captureToolTraces: false
   # New agent-k8s sandboxes get a ReadWriteOnce PVC at /home/agent/state. The
   # entrypoint keeps the session's workspace clone, uploads, branches, and native
@@ -464,6 +544,8 @@ proxySync:
   # Example: [{host: "*.dev.example.com", path: /events/events, username: dev}]
   # Empty denies dynamic targets. Exact paths and TLS verification are mandatory.
   sshTargets: []
+  # Bare https://<hostname> origins that receive signed X-Centaur-Id-Token assertions.
+  idTokenAudiences: []
   # Two replicas keep sync available during pod restarts and rolling updates.
   replicaCount: 2
   nodeSelector: {}
@@ -513,15 +595,68 @@ tokenBroker:
     scrapeAnnotations: true
     path: /metrics
     annotations: {}
+  # Kubernetes ServiceAccount for GCP Workload Identity (GKE Workload Identity
+  # or Workload Identity Federation). Only token-broker holds this identity;
+  # sandboxes and iron-proxy never access the metadata server or base identity.
+  serviceAccountName: ""
+  workloadIdentity:
+    # Workload Identity Federation audience (e.g. //iam.googleapis.com/projects/...).
+    # When set, mounts a projected ServiceAccount token volume and exchanges it
+    # via sts.googleapis.com. When empty and serviceAccountName is set, uses the
+    # GKE metadata server (169.254.169.254:80).
+    audience: ""
   resources: {}
 
-# v1 company-context ingestion: the api-rs Slack workflows (slack_sync,
-# slack_backfill, slack_retention) and the Console Slack DM, Google Docs, and
-# Granola sync jobs. Set false to stop all of them, for example to roll out
-# experimentalCompanyContext in isolation. Already-synced data is kept, and
-# Slack retention does not run while this is false.
-companyContextV1:
-  enabled: true
+# Rust nanocode harness service (`centaur-brain`). Runs `nanocode` turns outside
+# any sandbox and owns their durable turn log; api-rs submits turns and proxies
+# the event stream to it. Off by default, which makes creating a nanocode
+# session fail. See services/brain/README.md.
+#
+# Model traffic is direct HTTPS. Production model egress should go through a
+# dedicated iron-proxy with a model-only principal (follow-up).
+brain:
+  # Also runs the Code Mode executor (codemode.executor), which gives nanocode
+  # turns their tools; set codemode.executor.existingSecretName.
+  enabled: false
+  replicaCount: 1
+  nodeSelector: {}
+  #   workload: centaur-control-plane
+  affinity: {}
+  tolerations: []
+  image:
+    repository: centaur-brain
+    tag: latest
+    pullPolicy: Always
+  port: 8790
+  # Fallbacks for turns that name no model or reasoning effort. Accepts
+  # OpenAI/Codex models, Claude models, or Gemini models via nanocode's
+  # Antigravity harness (e.g. `neon`, `gemini-4-neon`, `hydrogen`,
+  # `gemini-4-hydrogen`, `antigravity/<model>`).
+  # For Gemini models, supply Google credentials (e.g. `GEMINI_API_KEY`,
+  # `GOOGLE_GENAI_USE_VERTEXAI`, or `AGY_LLM_GATEWAY_URL`) via `brain.extraEnv`.
+  defaultModel: luna
+  defaultThinking: low
+  # Optional OpenAI-compatible API base URL (the Responses API over HTTPS/SSE).
+  # Empty uses the provider default, https://api.openai.com/v1. Useful with an
+  # internal model gateway or a test model server.
+  openaiBaseUrl: ""
+  # Trust the release's internal CA in addition to the image's public roots. The
+  # brain projects only the certificate ($firewall.existingCaSecretName at
+  # $firewall.existingCaSecretKey, never the private key) and loads it through
+  # SSL_CERT_DIR, so provider hostnames that resolve to a service signed by that
+  # CA verify. Off by default; e2e turns it on for its fake model server.
+  trustReleaseCa: false
+  # Optional Postgres DSN for nanocode durability, from an existing Secret. It
+  # must connect as centaur_brain, with a password you choose, to the same
+  # database as api-rs. When set, an init container runs the brain's own
+  # migrations with the shared DATABASE_URL (the nanocode schema and the
+  # centaur_brain role) and sets the role's login password from this DSN on
+  # every start. Empty keeps state in memory, which is local/development only.
+  databaseUrl:
+    existingSecretName: ""
+    secretKey: DATABASE_URL
+  extraEnv: {}
+  resources: {}
 
 # API clients: machine callers, such as eval runners, that exchange a client
 # secret for a session API token at api-rs /oauth/token. Off hides them in the
@@ -531,9 +666,16 @@ apiClients:
 
 # Standalone company-context ingestion service. It indexes Google Docs and PDFs
 # from Google Drive, Google Calendar events, and Granola meeting notes into its
-# private system and data schemas. Disabled while the corpus is validated
-# alongside the legacy Python workflows.
-experimentalCompanyContext:
+# private system and data schemas. Off by default. Enabling it requires
+# OPENAI_API_KEY, SLACK_BOT_TOKEN, and CENTAUR_JWT_SIGNING_SECRET in the shared
+# Secret; the pod does not start without them. Review the indexers and
+# syncLimits below before enabling. See docs/pages/operate/company-context.mdx.
+#
+# Backwards compatibility: this block used to be named
+# `experimentalCompanyContext`. That key is still honored as a deprecated alias:
+# anything set under it is merged on top of these `companyContext` values (see
+# the `centaur.companyContextValues` helper), and wins for keys set under both.
+companyContext:
   enabled: false
   replicaCount: 1
   nodeSelector: {}
@@ -559,12 +701,12 @@ experimentalCompanyContext:
     # Projects rows written to company_context_system.custom_documents.
     custom:
       enabled: true
-  # Rails Console OAuth app whose live per-user Google broker credentials are
+  # Console OAuth app whose live per-user Google broker credentials are
   # synchronized: those with drive.readonly for Drive and those with
   # calendar.readonly for Calendar. The embeddings API key comes from
   # OPENAI_API_KEY in the shared Kubernetes Secret.
   googleOauthAppSlug: google
-  # Rails Console OAuth app whose live per-user Granola MCP credentials are
+  # Console OAuth app whose live per-user Granola MCP credentials are
   # synchronized.
   granolaOauthAppSlug: granola
   scanIntervalSeconds: 300
@@ -647,6 +789,8 @@ apiRs:
   # Public/local MCP endpoint advertised through OAuth protected-resource
   # metadata. Empty falls back to slackbotv2.mcpPublicUrl.
   mcpPublicUrl: ""
+  # Apply the session database migrations at startup. (The Console database
+  # always migrates at startup, whatever this is set to.)
   runMigrations: true
   # Controls whether a missing automatically derived session principal may be
   # created. "preapproved" admits only principals already present in the
@@ -655,8 +799,15 @@ apiRs:
   # incompatible with preapproved mode. Internal workflow/MCP sessions use
   # separate principal-provisioning paths.
   sessionPrincipalAdmission: automatic
-  # Expose the experimental centaur MCP dispatcher (currently action=list).
-  mcpV2Enabled: false
+  # Serve /mcp through Code Mode: a centaur-codemode sandbox per principal,
+  # with api-rs forwarding catalog search/load and centaur_execute over HTTP.
+  # A principal normally has one sandbox; with several api-rs replicas (or
+  # during a rolling deploy) it may briefly have more, which is harmless.
+  # Readiness is the sandbox pod's own readiness probe; api-rs neither polls the
+  # sandbox nor waits for one shared instance. false turns off /mcp and its
+  # OAuth protected-resource metadata, and api-rs starts no Code Mode sandboxes.
+  # Rendered as CENTAUR_MCP_ENABLED.
+  mcpEnabled: true
   sandboxReadyTimeoutSecs: 90
   # Warm pool of default-harness sandboxes with full repo-cache access.
   # Ignored when sandboxWarmPools is set.
@@ -693,65 +844,10 @@ apiRs:
   # Workflow enablement policy. Production defaults to all workflows enabled.
   # Set workflowEnableMode: allowlist in staging and list allowed workflow names
   # in workflowAllowedNames as a comma/whitespace-separated string.
-  workflowHostSandbox: true
   workflowEnableMode: all
   workflowAllowedNames: ""
   # Requests/limits for the workflow-host sandbox pod (k8s resources map).
   workflowHostResources: {}
-  # Scheduled ETL workflow configuration. The chart renders these into api-rs
-  # env so workflow discovery sees the right schedules, then derives the
-  # workflow-host passthrough list from the same non-secret config.
-  etl:
-    slack:
-      enabled: false
-      syncIntervalSeconds: 3600
-      syncBackfillLookbackDays: 30
-      syncThreadLookbackDays: 3
-      indexPrivateChannels: false
-      excludedChannelPatterns: ""
-      attachments:
-        enabled: true
-        maxBytes: 10485760
-      backfill:
-        enabled: true
-        intervalSeconds: 600
-        channelBatchLimit: 50
-        channelPagesPerJob: 5
-      retention:
-        enabled: true
-        intervalMinutes: 60
-        etlDays: 0
-        dmDays: 0
-    linear:
-      enabled: false
-      syncIntervalSeconds: 14400
-    googleDrive:
-      enabled: false
-      syncIntervalSeconds: 14400
-    googleCalendar:
-      enabled: false
-      syncIntervalSeconds: 14400
-    companyContextDocuments:
-      enabled: true
-      intervalSeconds: 14400
-      maxWindowSeconds: 21600
-      batchSize: 50
-    companyContextEmbeddings:
-      # Enables the embedding workflow and hybrid search in agent sandboxes.
-      enabled: false
-      # Delay between scheduled scans for missing or stale embeddings.
-      intervalSeconds: 300
-      # Maximum documents claimed by each workflow run.
-      batchSize: 250
-      # Maximum characters sent per document. Inputs are capped at 8192.
-      maxInputChars: 8192
-      # Shared by the embedding workflow and company-context searches in agent sandboxes.
-      model: text-embedding-3-small
-      # Vector width requested from the model by both the write and query sides.
-      # This must match the database column width. Changing it requires a schema
-      # migration, index rebuild, and re-embedding existing rows. pgvector will
-      # not build an HNSW or IVFFlat index above 2000.
-      dimensions: 1536
   # Reaper: stop sandboxes older than the max lifetime, whether running or
   # suspended. Warm-pool sandboxes age from when a session claims them, and a
   # sandbox with a queued or running turn waits for a later sweep unless that
@@ -782,7 +878,7 @@ apiRs:
     model: gpt-5.4-nano
     # Deprecated compatibility fallback. Prefer OPENAI_BASE_URL in apiRs.extraEnv.
     openaiBaseUrl: https://api.openai.com/v1
-    minIntervalSecs: 20
+    minIntervalSecs: 5
     timeoutSecs: 5
     maxFacts: 12
     maxOutputTokens: 128
@@ -791,13 +887,6 @@ apiRs:
     # the whole budget reasoning and returns no message. Empty omits the
     # parameter, for a server that rejects it outright.
     reasoningEffort: low
-    # Post a model-written progress message to the chat thread once an
-    # execution has run afterSecs, then at most every intervalSecs while new
-    # activity arrives. Requires activitySummary.enabled.
-    progressUpdates:
-      enabled: false
-      afterSecs: 60
-      intervalSecs: 120
   metrics:
     # The Rust API always serves Prometheus text metrics at /metrics. This flag
     # only controls scrape annotations for Prometheus/VictoriaMetrics-style
@@ -822,6 +911,14 @@ apiRs:
     periodSeconds: 10
     timeoutSeconds: 5
   terminationGracePeriodSeconds: 35
+  # Extra environment variables: strings or Kubernetes valueFrom objects.
+  # extraEnv:
+  #   LOG_LEVEL: "info"
+  #   EXAMPLE_TOKEN:
+  #     valueFrom:
+  #       secretKeyRef:
+  #         name: example-secret
+  #         key: example-key
   extraEnv: {}
   resources: {}
   # PriorityClass for the api-rs control plane pod itself. Pair with
@@ -832,6 +929,10 @@ apiRs:
 # Chat SDK Slackbot v2. Forwards Slack events to the api-rs control plane
 # (:8080) and streams responses back. Listens on :3001.
 slackbotv2:
+  # Optional public PEM CA bundle trusted in addition to the runtime's default
+  # roots (for example, a database CA). Stored in a ConfigMap, never private keys.
+  # A change updates the pod checksum so the runtime reloads its trust at startup.
+  extraCaCertificates: ""
   enabled: true
   replicaCount: 1
   image:
@@ -894,7 +995,7 @@ slackbotv2:
   # Per-channel default persona / harness / model / provider / reasoning, keyed
   # by Slack conversation id (the C…/G…/D… id). Each value is an object of
   # optional persona / harness / model / provider / reasoning fields, using the same vocabulary as
-  # the inline Slack flags (harness: claude|codex|nanocodex|amp, provider: bedrock|meta,
+  # the inline Slack flags (harness: claude|codex|amp|hermes|pi|omp, provider: bedrock|meta,
   # model accepts Claude aliases like opus). A model is only meaningful within a
   # harness, so name the harness alongside it. Applied when a message in that
   # channel carries no explicit/sticky per-thread flag, below such a flag and
@@ -919,18 +1020,22 @@ slackbotv2:
     model: gpt-6-luna
     openaiBaseUrl: https://api.openai.com/v1
     timeoutMs: 1500
-  # Proactive replies without a mention. Once mentioned in a thread, the bot
-  # replies to later unmentioned messages there that its built-in rules
-  # accept. Operator rules remove the need for a mention: the bot replies to
-  # any unmentioned message in the channel that meets a rule's `when`,
-  # starting a thread under a top-level message. Rules are checked in order and
-  # the first match wins; its optional `context` tells the agent how to
-  # respond, once per rule per thread. A stop command silences proactive
-  # replies in its thread until the next mention. The openai classifier reads
-  # OPENAI_API_KEY from the shared secret, or
+  # Proactive replies without a mention. Controlled by `policy`:
+  #   - when_mentioned (default): only reply when explicitly mentioned.
+  #   - single_player: reply proactively only in single-participant threads
+  #     (at most one non-bot user has spoken), avoiding multiplayer threads.
+  #   - always: reply proactively in all eligible threads, including multiplayer.
+  # Once mentioned in an eligible thread, the bot replies to later unmentioned
+  # messages there that its built-in rules accept. Operator rules remove the
+  # need for a mention: the bot replies to any unmentioned message in the
+  # channel that meets a rule's `when`, starting a thread under a top-level
+  # message. Rules are checked in order and the first match wins; its optional
+  # `context` tells the agent how to respond, once per rule per thread. A stop
+  # command silences proactive replies in its thread until the next mention.
+  # The openai classifier reads OPENAI_API_KEY from the shared secret, or
   # SLACKBOTV2_PROACTIVITY_OPENAI_API_KEY via extraEnv.
   proactivity:
-    enabled: false
+    policy: when_mentioned
     classifier: openai
     model: gpt-6-luna
     openaiBaseUrl: https://api.openai.com/v1
@@ -976,6 +1081,10 @@ slackbotv2:
 # Disabled by default: requires the LINEAR_ACCESS_TOKEN / LINEARBOT_WEBHOOK_SECRET
 # secrets from the Linear OAuth app install (see contrib/scripts/bootstrap-k8s-secrets.sh).
 linearbot:
+  # Optional public PEM CA bundle trusted in addition to the runtime's default
+  # roots (for example, a database CA). Stored in a ConfigMap, never private keys.
+  # A change updates the pod checksum so the runtime reloads its trust at startup.
+  extraCaCertificates: ""
   enabled: false
   replicaCount: 1
   image:
@@ -1002,6 +1111,10 @@ linearbot:
 # (see contrib/scripts/bootstrap-k8s-secrets.sh). userName must be the bot
 # account's GitHub login so @-mention and review-request matching work.
 githubbot:
+  # Optional public PEM CA bundle trusted in addition to the runtime's default
+  # roots (for example, a database CA). Stored in a ConfigMap, never private keys.
+  # A change updates the pod checksum so the runtime reloads its trust at startup.
+  extraCaCertificates: ""
   enabled: false
   replicaCount: 1
   image:
@@ -1050,6 +1163,9 @@ discordbot:
   userName: centaur
   # Comma/space-separated Discord guild IDs. The bot is INERT (ignores all messages) until set.
   guildAllowlist: ""
+  # Comma/space-separated Discord channel IDs the bot answers in; threads count as their
+  # parent channel. Empty means every channel in an allowlisted guild.
+  channelAllowlist: ""
   # Comma/space-separated role IDs whose mentions also trigger the bot.
   mentionRoleIds: ""
   # Rename auto-created threads to the triggering message; set false to keep generic names.
@@ -1126,14 +1242,15 @@ externalDatabase:
   # per-sandbox iron-proxies may reach only these ranges on port. NetworkPolicy
   # cannot match hostnames: use the RDS DB subnet group's CIDRs (the endpoint IP
   # moves on failover) or the Cloud SQL private IP as a /32. Required when
-  # networkPolicy.enabled=true; must be empty while postgres.enabled=true.
+  # postgres.enabled=false (unless podSelector is set); must be empty while
+  # postgres.enabled=true.
   cidrs: []
   #   - 10.0.32.0/20
   # Labels of the database's pods, for a database running in the cluster such
   # as a CloudNativePG cluster. Control-plane pods and per-sandbox iron-proxies
   # may reach these pods on port. Use this instead of cidrs for an in-cluster
   # database: NetworkPolicy ipBlock rules may not match pod traffic. One of
-  # cidrs or podSelector is required when networkPolicy.enabled=true; both
+  # cidrs or podSelector is required when postgres.enabled=false; both
   # must be empty while postgres.enabled=true.
   podSelector: {}
   #   cnpg.io/cluster: core-db
@@ -1141,7 +1258,8 @@ externalDatabase:
   # namespace.
   namespace: ""
   port: 5432
-  # Keyword search backend for company context. "postgres" (used when empty)
+  # Keyword search backend for company context, in api-rs and the
+  # company-context service. "postgres" (used when empty)
   # uses built-in full-text search and works on RDS and Cloud SQL; "paradedb"
   # uses BM25 and requires the pg_search extension. Must be empty while
   # postgres.enabled=true: the bundled Postgres always uses "paradedb". A
@@ -1162,8 +1280,21 @@ ingress:
 
 httpRoutes: []
 
+# Workflow discovery service (`workflow-host serve` from the agent image). api-rs
+# calls it to discover workflows, so workflow module code never runs in api-rs.
+# Rendered with api-rs. It uses sandbox.image, the same workflow sources, and the
+# same placement and isolation (sandbox.nodeSelector, tolerations,
+# runtimeClassName, priorityClassName, hostUsers, podAnnotations, and
+# containerSecurityContext) as sandbox pods.
+workflowDiscovery:
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
+
 networkPolicy:
-  enabled: true
   ingressSourceNamespaces: []
   apiIngressSourceNamespaces: []
   ingressControllerNamespaces:
@@ -1175,15 +1306,19 @@ networkPolicy:
   # on clusters whose API server endpoint already listens on 443.
   apiServerPort: 6443
   # Egress to an in-cluster OTLP trace collector (e.g. Laminar) in another
-  # namespace. The policy selects only pods labeled
-  # centaur.ai/observability-enabled=true, matching observabilityEgress. api-rs
-  # always receives that label; sandboxes and proxy pods receive it only when
-  # their principal has observability enabled. The collector's own namespace
-  # must also admit ingress from this namespace's pods.
+  # namespace. The shared policy selects pods labeled
+  # centaur.ai/observability-enabled=true (api-rs, plus sandboxes/proxies when
+  # their principal has observability enabled); brain and codemode-executor
+  # receive OTLP-only egress on their own NetworkPolicies without broader
+  # observabilityEgress. The collector's own namespace must also admit ingress
+  # from this namespace's pods.
   otlpEgress:
     enabled: false
     # kubernetes.io/metadata.name of the collector's namespace, e.g. "laminar".
     namespace: ""
+    # Optional Kubernetes podSelector (e.g. matchLabels) within the collector
+    # namespace to restrict egress to the collector pods.
+    podSelector: {}
     port: 8000
   # Egress to observability backends such as VictoriaLogs or VictoriaMetrics.
   # This policy selects only pods labeled centaur.ai/observability-enabled=true.

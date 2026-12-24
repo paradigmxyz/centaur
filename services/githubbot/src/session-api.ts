@@ -387,14 +387,16 @@ async function createSession(
   harnessType?: string,
   conversationName?: string,
 ): Promise<CreateSessionOutcome> {
-  const requested =
-    harnessType ?? options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE;
-  // An explicit --claude/--amp/--codex restarts a thread pinned to another
-  // harness; the implicit default never forces a switch.
+  const defaultHarness = options.defaultHarnessType ?? DEFAULT_HARNESS_TYPE;
+  const requested = harnessType ?? defaultHarness;
+  // An explicit --claude/--amp/--codex overrides persona defaults and restarts
+  // a thread pinned to another harness; omitting harness_type lets the API keep
+  // an existing session's harness or apply the persona/default harness.
   const response = await postCreateSession(
     options,
     threadId,
-    requested,
+    harnessType,
+    defaultHarness,
     harnessType ? "restart" : undefined,
     conversationName,
   );
@@ -420,6 +422,7 @@ async function createSession(
       threadId,
       existing,
       undefined,
+      undefined,
       conversationName,
     );
     await ensureApiOk(retry, "create session", options);
@@ -438,14 +441,15 @@ async function createSession(
 async function postCreateSession(
   options: GithubbotOptions,
   threadId: string,
-  harnessType: string,
+  harnessType: string | undefined,
+  defaultHarnessType: string | undefined,
   onHarnessConflict?: "reject" | "restart",
   conversationName?: string,
 ): Promise<Response> {
   const fetchFn = options.fetch ?? fetch;
   const name = conversationName?.trim();
   const body: GithubbotCreateSessionRequest = {
-    harness_type: harnessType,
+    ...(harnessType ? { harness_type: harnessType } : { default_harness_type: defaultHarnessType }),
     metadata: {
       source: "githubbot",
       platform: "github",

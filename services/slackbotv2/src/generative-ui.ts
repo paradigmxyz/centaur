@@ -76,7 +76,7 @@ function limitsRule(limits: GenerativeUiLimits): string {
   const entries = Object.entries(limits).filter(([, value]) => typeof value === 'number')
   if (entries.length === 0) return 'Keep every component within the Slack limits for one message.'
   const described = entries.map(([key, value]) => `${key}: ${value}`).join(', ')
-  return `Per-message limits (a spec beyond them is rejected and shown as code): ${described}.`
+  return `Per-message limits (a spec beyond them is rejected and no card is posted): ${described}.`
 }
 
 const COMPONENTS_HEADING = /^AVAILABLE COMPONENTS \(\d+\):$/m
@@ -129,7 +129,7 @@ function buildGenerativeUiTurnNote(limits: GenerativeUiLimits): string {
     'Use it only when the data has a shape a component serves better than prose: row data (Table), a trend or a share of a whole (Chart), or a few key figures (Fields). Plain answers, questions and code need no card.',
     'Do not use a card when the user asked for plain text only, no interactive blocks or no dashboards.',
     'To add a card, put ONE fenced code block tagged json-render anywhere in your final answer. Its body is a single JSON object: {"root": "<key>", "elements": {"<key>": {"type": "<Component>", "props": {...}, "children": ["<key>", ...]}, ...}}. The block is removed from the message and the card is posted right after your prose. Everything outside the fence stays markdown.',
-    `An invalid spec is shown as code instead of a card. ${limitsRule(limits)} Buttons that trigger actions are not available; use LinkButton with a URL.`,
+    `An invalid spec is dropped and no card is posted, so validate the JSON before answering. ${limitsRule(limits)} Buttons that trigger actions are not available; use LinkButton with a URL.`,
     '',
     generativeUiComponentList(),
     '',
@@ -178,7 +178,7 @@ export function parseGenerativeUiLimits(raw: string | undefined): GenerativeUiLi
 }
 
 export type GenerativeUiExtraction = {
-  /** The answer with the block removed when exactly one block was found; otherwise unchanged. */
+  /** The answer with every json-render block removed. */
   markdown: string
   /** Body of the first json-render block, when exactly one was found. */
   block?: string
@@ -190,9 +190,9 @@ const OPEN_FENCE = /^```[ \t]*json-render[ \t]*$/m
 const CLOSE_FENCE = /^```[ \t]*$/m
 
 /**
- * Finds fenced `json-render` blocks in a complete markdown answer. Only an
- * answer with exactly one block has it removed from the markdown; with more
- * than one, every block stays in place so Slack renders them as code.
+ * Finds fenced `json-render` blocks in a complete markdown answer and removes
+ * all of them from the markdown, so a raw spec never reaches Slack. Only an
+ * answer with exactly one block yields a `block` to turn into a card.
  */
 export function extractGenerativeUiBlocks(markdown: string): GenerativeUiExtraction {
   const blocks: Array<{ body: string; end: number; start: number }> = []
@@ -213,14 +213,16 @@ export function extractGenerativeUiBlocks(markdown: string): GenerativeUiExtract
     })
     cursor = fenceEnd
   }
-  if (blocks.length !== 1) return { markdown, blockCount: blocks.length }
-  const [block] = blocks
-  const before = markdown.slice(0, block!.start)
-  const after = markdown.slice(block!.end)
+  if (blocks.length === 0) return { markdown, blockCount: 0 }
+  let stripped = markdown.slice(blocks.at(-1)!.end)
+  for (let index = blocks.length - 1; index >= 0; index--) {
+    const previousEnd = index === 0 ? 0 : blocks[index - 1]!.end
+    stripped = joinAroundBlock(markdown.slice(previousEnd, blocks[index]!.start), stripped)
+  }
   return {
-    block: block!.body,
-    blockCount: 1,
-    markdown: joinAroundBlock(before, after)
+    ...(blocks.length === 1 ? { block: blocks[0]!.body } : {}),
+    blockCount: blocks.length,
+    markdown: stripped
   }
 }
 
@@ -331,14 +333,18 @@ export function buildGenerativeUiCard(block: string, limits: GenerativeUiLimits 
   }
 }
 
-/** The block as plain markdown code so a rejected card loses nothing. */
-export function generativeUiBlockAsCode(block: string): string {
-  return `\`\`\`json\n${block.replace(/\n$/, '')}\n\`\`\``
-}
+/**
+ * Posted in place of a card that could not be rendered when the answer had no
+ * prose of its own, so the thread never ends on an empty reply. The raw spec
+ * is never shown: it is noise to the reader and is already in the logs.
+ */
+export const GENERATIVE_UI_FAILED_NOTE = '_The card for this answer could not be rendered._'
 
 export type GenerativeUiCapture = {
   /** Bodies of the json-render blocks seen in the stream, in order. */
   blocks: string[]
+  /** Whether any non-blank prose streamed besides the blocks. */
+  proseEmitted?: boolean
 }
 
 const OPEN_FENCE_LINE = /^```[ \t]*json-render[ \t]*\n/
@@ -346,13 +352,11 @@ const OPEN_FENCE_PREFIX = '```json-render'
 const CLOSE_FENCE_LINE = /^```[ \t]*(\n|$)/m
 
 /**
- * Removes the first `json-render` block from a live markdown chunk stream
- * while it streams, recording its body in `capture`. Text is held back only
- * while it could still be the start of a fence line or while a block is open,
- * so prose keeps streaming and the block never reaches Slack as text. A block
- * left open when the stream ends is flushed verbatim. Later blocks pass
- * through untouched (they render as code) and are recorded so the caller can
- * report them.
+ * Removes every `json-render` block from a live markdown chunk stream while it
+ * streams, recording each body in `capture`. Text is held back only while it
+ * could still be the start of a fence line or while a block is open, so prose
+ * keeps streaming and no block reaches Slack as text. A block left open when
+ * the stream ends is flushed verbatim.
  */
 export async function* stripGenerativeUiBlocks(
   stream: AsyncIterable<ChatSDKStreamChunk>,
@@ -361,7 +365,6 @@ export async function* stripGenerativeUiBlocks(
   let pending = ''
   let atLineStart = true
   let inBlock = false
-  let stripping = false
   // Last two characters sent downstream, to drop the blank line a removed
   // block would otherwise leave between the paragraphs around it.
   let emittedTail = ''
@@ -370,6 +373,7 @@ export async function* stripGenerativeUiBlocks(
   const emit = function (text: string): ChatSDKStreamChunk {
     emittedTail = (emittedTail + text).slice(-2)
     afterStrippedBlock = false
+    if (text.trim()) capture.proseEmitted = true
     return { type: 'markdown_text', text }
   }
 
@@ -386,13 +390,10 @@ export async function* stripGenerativeUiBlocks(
         // merely starts with three backticks is not taken for one.
         if (!close || (close[1] === '' && !final)) break
         const body = pending.slice(0, close.index).replace(/\n$/, '')
-        const raw = pending.slice(0, close.index + close[0].length)
         pending = pending.slice(close.index + close[0].length)
         inBlock = false
         capture.blocks.push(body)
-        if (stripping) afterStrippedBlock = true
-        else yield emit(`${OPEN_FENCE_PREFIX}\n${raw}`)
-        stripping = false
+        afterStrippedBlock = true
         atLineStart = true
         continue
       }
@@ -401,7 +402,6 @@ export async function* stripGenerativeUiBlocks(
         if (open) {
           pending = pending.slice(open[0].length)
           inBlock = true
-          stripping = capture.blocks.length === 0
           continue
         }
       }
@@ -432,7 +432,6 @@ export async function* stripGenerativeUiBlocks(
   if (inBlock) {
     // The stream ended inside a block: deliver it as text so nothing is lost.
     inBlock = false
-    stripping = false
     const text = `${OPEN_FENCE_PREFIX}\n${pending}`
     pending = ''
     yield emit(text)

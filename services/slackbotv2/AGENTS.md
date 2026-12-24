@@ -34,7 +34,9 @@ lifecycle, harness formatting, and durable execution state belong in `api-rs`.
   initial thread context, and mention-gated subscribed-message semantics when
   refactoring the main callback flow. Unmentioned replies must not be appended
   to or interrupt an active execution; collect them when the next mention
-  refreshes the Slack thread context. The only exception is proactivity: an
+  refreshes the Slack thread context. The only exception is proactivity
+  (`when_mentioned` disables it, `single_player` restricts it to threads with at
+  most one non-bot participant, `always` allows all eligible threads): an
   unmentioned message the classifier accepts, in a thread a mention or
   proactive reply made eligible or anywhere in a channel with proactivity
   rules, is handled like a mentioned follow-up: it starts an execution or

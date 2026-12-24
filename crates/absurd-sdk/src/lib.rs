@@ -1799,17 +1799,17 @@ async fn complete_task_run(
 
 async fn wait_for_run_cancellation(pool: PgPool, queue_name: String, run_id: String) -> Result<()> {
     let queue_name = validate_queue_name(&queue_name)?;
-    let run_table = format!("r_{queue_name}");
+    let run_table = quote_pg_ident(&format!("r_{queue_name}"))?;
 
     loop {
         sleep(CANCELLATION_POLL_INTERVAL).await;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             r#"
             SELECT state
             FROM absurd.{run_table}
             WHERE run_id = $1::uuid
             "#
-        ))
+        )))
         .bind(&run_id)
         .fetch_optional(&pool)
         .await?;
@@ -1832,8 +1832,8 @@ async fn terminal_outcome_for_run(
     task_id: &str,
     run_id: &str,
 ) -> Result<Option<TaskResultState>> {
-    let task_table = format!("t_{}", validate_queue_name(queue_name)?);
-    let row = sqlx::query(&format!(
+    let task_table = quote_pg_ident(&format!("t_{}", validate_queue_name(queue_name)?))?;
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT state
         FROM absurd.{task_table}
@@ -1841,7 +1841,7 @@ async fn terminal_outcome_for_run(
           AND last_attempt_run = $2::uuid
           AND state IN ('completed', 'failed', 'cancelled')
         "#,
-    ))
+    )))
     .bind(task_id)
     .bind(run_id)
     .fetch_optional(pool)
@@ -1885,6 +1885,15 @@ fn validate_queue_name(queue_name: &str) -> Result<String> {
         });
     }
     Ok(queue_name.to_string())
+}
+
+fn quote_pg_ident(ident: &str) -> Result<String> {
+    if ident.contains('\0') {
+        return Err(Error::InvalidOptions(
+            "SQL identifier must not contain NUL bytes".to_string(),
+        ));
+    }
+    Ok(format!("\"{}\"", ident.replace('"', "\"\"")))
 }
 
 fn resolve_database_url(explicit: Option<&str>) -> String {
@@ -2164,6 +2173,16 @@ mod tests {
         assert!(matches!(
             validate_queue_name(&"a".repeat(MAX_QUEUE_NAME_LENGTH + 1)),
             Err(Error::QueueNameTooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn quote_pg_ident_escapes_double_quotes_and_rejects_nul() {
+        assert_eq!(quote_pg_ident("t_default").unwrap(), "\"t_default\"");
+        assert_eq!(quote_pg_ident(r#"t_a"b"#).unwrap(), r#""t_a""b""#);
+        assert!(matches!(
+            quote_pg_ident("t_bad\0name"),
+            Err(Error::InvalidOptions(_))
         ));
     }
 

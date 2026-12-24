@@ -1,4 +1,5 @@
 mod cache;
+mod codemode;
 mod config;
 mod database;
 #[cfg(test)]
@@ -10,7 +11,6 @@ mod tokens;
 
 use std::{env, net::SocketAddr, str::FromStr, sync::Arc, time::Instant};
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     Json, Router,
     body::Body,
@@ -21,7 +21,8 @@ use axum::{
     routing::{get, post},
 };
 use cache::SyncCache;
-use centaur_console_db::{models::Config, oid};
+use centaur_console_db::oid;
+use centaur_crypto::SecretCipher;
 use chrono::Utc;
 use config::{build_config, config_hash};
 use database::load_proxy;
@@ -71,6 +72,27 @@ impl ApiError {
             message: "invalid or missing proxy token".to_owned(),
         }
     }
+
+    fn codemode_unauthorized() -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: "invalid or missing sync token".to_owned(),
+        }
+    }
+
+    fn codemode_forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            message: message.into(),
+        }
+    }
+
+    fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            message: message.into(),
+        }
+    }
 }
 
 impl From<centaur_console_db::Error> for ApiError {
@@ -109,8 +131,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database_name = env::var("IRON_CONTROL_DATABASE_NAME")
         .ok()
         .filter(|value| !value.trim().is_empty());
-    let primary_key = required_env("IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY")?;
-    let salt = required_env("IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT")?;
     let connect_options = database_connect_options(&database_url, database_name.as_deref())?;
     let pool = PgPoolOptions::new()
         .max_connections(
@@ -121,19 +141,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .connect_with(connect_options)
         .await?;
-    let api_hosts = configured_hosts("CENTAUR_API_SERVER_PROXY_HOSTS", "CENTAUR_API_URL");
-    let console_host = env::var("CENTAUR_CONSOLE_URL")
+    let encryption = std::sync::Arc::new(SecretCipher::from_env(
+        "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
+        "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+    )?);
+    let mut api_hosts = configured_hosts("CENTAUR_API_SERVER_PROXY_HOSTS", "CENTAUR_API_URL");
+    // The Console host is an api-rs host: both surfaces share one listener and
+    // one sandbox token, injected once per host.
+    if let Some(console_host) = env::var("CENTAUR_CONSOLE_URL")
         .ok()
-        .and_then(|url| host_from_url(&url));
+        .and_then(|url| host_from_url(&url))
+        && !api_hosts.contains(&console_host)
+    {
+        api_hosts.push(console_host);
+    }
+    let centaur_id_token_targets = tokens::parse_centaur_id_token_audiences(
+        env::var(tokens::CENTAUR_ID_TOKEN_AUDIENCES_ENV)
+            .ok()
+            .as_deref(),
+        &api_hosts,
+    )
+    .map_err(|error| {
+        format!(
+            "invalid {}: {error}",
+            tokens::CENTAUR_ID_TOKEN_AUDIENCES_ENV
+        )
+    })?;
+    let centaur_id_token_key = tokens::centaur_id_token_signing_key(
+        env::var(tokens::CENTAUR_ID_TOKEN_SIGNING_KEY_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map_err(|error| format!("invalid centaur id token signing key: {error}"))?;
+    if !centaur_id_token_targets.is_empty() && centaur_id_token_key.is_none() {
+        return Err(format!(
+            "{} is set but {} is not configured",
+            tokens::CENTAUR_ID_TOKEN_AUDIENCES_ENV,
+            tokens::CENTAUR_ID_TOKEN_SIGNING_KEY_ENV
+        )
+        .into());
+    }
     let state = AppState {
         ssh_targets: ssh::target_policies(env::var("CENTAUR_SSH_TARGETS").ok().as_deref())?,
         pool,
-        encryption: Arc::new(ActiveRecordEncryption::new(&primary_key, &salt)),
+        encryption,
         jwt_secret: env::var("CENTAUR_JWT_SIGNING_SECRET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
+        centaur_id_token_key,
+        centaur_id_token_targets,
+        codemode_sync_token: env::var("CENTAUR_CODEMODE_SYNC_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+        codemode_token_verifier: codemode::token_verifier(
+            env::var(centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .map_err(|error| format!("invalid turn token public key: {error}"))?,
         api_hosts,
-        console_host,
         sync_cache: Arc::new(SyncCache::default()),
         metrics: metrics_handle,
     };
@@ -154,6 +220,7 @@ fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/metrics", get(metrics))
         .route("/api/v1/proxy/sync", post(sync))
+        .route("/api/v1/proxy/tenant_config", post(codemode::tenant_config))
         .route("/api/v1/proxy/ssh/authorize", post(ssh::authorize))
         .layer(middleware::from_fn(log_request))
         .with_state(state)
@@ -224,7 +291,7 @@ async fn sync(
         if let Some(config_hash) =
             state
                 .sync_cache
-                .matching_hash(&proxy, token_windows, client_hash)
+                .matching_hash(&proxy, token_windows, client_hash, now)
         {
             record_cache_lookup("hit");
             return Ok(Json(json!({ "config_hash": config_hash })));
@@ -232,20 +299,19 @@ async fn sync(
         record_cache_lookup("miss");
     }
 
-    let config = if let Some(principal_id) = proxy.principal_id {
-        build_config(&state, &proxy, principal_id, now).await?
-    } else {
-        Config::default()
-    };
+    let config = build_config(&state, &proxy, now).await?;
     let config_value = json!({
         "secrets": config.secrets,
         "transforms": config.transforms,
         "postgres": config.postgres,
     });
     let config_hash = config_hash(&proxy, &config_value)?;
-    state
-        .sync_cache
-        .store(&proxy, token_windows, config_hash.clone());
+    state.sync_cache.store(
+        &proxy,
+        token_windows,
+        config_hash.clone(),
+        config.earliest_broker_expiry,
+    );
     if request
         .config_hash
         .as_deref()

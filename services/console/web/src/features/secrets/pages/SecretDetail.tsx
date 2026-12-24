@@ -12,7 +12,7 @@ import { Button } from "@/components/ui/button";
 import { errorMessage } from "@/lib/api";
 import { secretKindLabel } from "@/lib/secret-kinds";
 
-import { deleteSecret, isFormKind, secretTitle, useSecretDetail, type FormKind, type SecretDetail as Detail } from "../api";
+import { deleteSecret, isDeletableKind, isFormKind, secretTitle, useSecretDetail, type SecretDetail as Detail } from "../api";
 import { ConfigurationSection, RequestRulesSection, SignedHeadersSection, SourcesSection } from "../sections/DetailSections";
 import { QueryErrorAlert } from "../query-error";
 import { RoleGrantsSection } from "../sections/RoleGrantsSection";
@@ -33,6 +33,8 @@ function SecretDetail() {
   const secret = query.data;
   const title = secretTitle(secret);
   useDocumentTitle(title);
+  const canEdit = secret.editable && isFormKind(secret.kind);
+  const canDelete = isDeletableKind(secret.kind);
 
   return (
     <>
@@ -42,7 +44,7 @@ function SecretDetail() {
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
           <ResourceBadge>{secretKindLabel(secret.kind)}</ResourceBadge>
-          {secret.editable && isFormKind(secret.kind) && <EditActions kind={secret.kind} secret={secret} />}
+          {(canEdit || canDelete) && <SecretActions secret={secret} canEdit={canEdit} canDelete={canDelete} />}
         </div>
         <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
           <span className="rounded-md border bg-muted/50 px-1.5 py-0.5 font-mono text-xs text-foreground">{secret.id}</span>
@@ -94,12 +96,13 @@ function SecretDetail() {
   );
 }
 
-function EditActions({ kind, secret }: { kind: FormKind; secret: Detail }) {
+function SecretActions({ secret, canEdit, canDelete }: { secret: Detail; canEdit: boolean; canDelete: boolean }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const onDelete = async () => {
+    if (!isDeletableKind(secret.kind)) return;
     try {
-      await deleteSecret(queryClient, kind, secret.id);
+      await deleteSecret(queryClient, secret.kind, secret.id);
       toast.success("Secret deleted.");
       navigate("/console/secrets");
     } catch (error) {
@@ -108,20 +111,24 @@ function EditActions({ kind, secret }: { kind: FormKind; secret: Detail }) {
   };
   return (
     <div className="ml-auto flex items-center gap-2">
-      <Button asChild variant="secondary" size="sm">
-        <Link to={`/console/secrets/${kind}/${secret.id}/edit`}>Edit</Link>
-      </Button>
-      <ConfirmDialog
-        title="Delete this secret?"
-        description="Any grants of it are removed too. This cannot be undone."
-        confirmLabel="Delete"
-        onConfirm={onDelete}
-        trigger={
-          <Button variant="destructive" size="sm">
-            Delete
-          </Button>
-        }
-      />
+      {canEdit && (
+        <Button asChild variant="secondary" size="sm">
+          <Link to={`/console/secrets/${secret.kind}/${secret.id}/edit`}>Edit</Link>
+        </Button>
+      )}
+      {canDelete && (
+        <ConfirmDialog
+          title="Delete this secret?"
+          description="Any grants of it are removed too. This cannot be undone."
+          confirmLabel="Delete"
+          onConfirm={onDelete}
+          trigger={
+            <Button variant="destructive" size="sm">
+              Delete
+            </Button>
+          }
+        />
+      )}
     </div>
   );
 }

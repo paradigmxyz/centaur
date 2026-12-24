@@ -1,6 +1,8 @@
+import { createHmac } from 'node:crypto'
 import { describe, expect, test } from 'bun:test'
+import type { Logger } from 'chat'
 import { createMemoryState } from '@chat-adapter/state-memory'
-import { createSlackbotV2 } from '../src/index'
+import { createSlackbotV2, MAX_SLACK_WEBHOOK_BODY_BYTES } from '../src/index'
 import { resetSlackbotMetricsForTests, slackbotMetrics } from '../src/metrics'
 
 describe('slackbotv2 metrics', () => {
@@ -75,7 +77,108 @@ describe('slackbotv2 metrics', () => {
       'centaur_session_delivery_total{delivery_status="streamed"} 1'
     )
   })
+
+  test('keeps webhook telemetry bounded on rejected and verified requests', async () => {
+    resetSlackbotMetricsForTests()
+    const { bot, logs } = createTestBot()
+    const nowTs = String(Math.floor(Date.now() / 1000))
+
+    // Invalid signature: 401, no received log, constant event_type
+    const rejected = await bot.app.request('/api/webhooks/slack', {
+      body: JSON.stringify({ event: { type: 'custom_event' }, event_id: 'Ev-1', type: 'event_callback' }),
+      headers: {
+        'content-type': 'application/json',
+        'x-slack-request-timestamp': nowTs,
+        'x-slack-retry-num': 'bad',
+        'x-slack-retry-reason': 'bad reason!',
+        'x-slack-signature': 'v0=00'
+      },
+      method: 'POST'
+    })
+    expect(rejected.status).toBe(401)
+    expect(logs.some(e => e.message === 'slackbotv2_webhook_received')).toBe(false)
+    expect(JSON.stringify(logs)).not.toContain('custom_event')
+
+    // Signed challenge with invalid retry headers: drops invalid retry headers
+    const challenge = JSON.stringify({ challenge: 'ok', type: 'url_verification' })
+    const signed = await bot.app.request('/api/webhooks/slack', {
+      body: challenge,
+      headers: {
+        'content-type': 'application/json',
+        'x-slack-request-timestamp': nowTs,
+        'x-slack-retry-num': 'bad',
+        'x-slack-retry-reason': 'bad reason!',
+        'x-slack-signature': signSlackBody('secret', nowTs, challenge)
+      },
+      method: 'POST'
+    })
+    expect(signed.status).toBe(200)
+    expect(logs.find(e => e.message === 'slackbotv2_webhook_received')?.data).toMatchObject({
+      slack_event_type: 'url_verification',
+      slack_retry_num: undefined,
+      slack_retry_reason: undefined
+    })
+
+    // Signed unknown event type: mapped to "other" in metrics
+    const unknown = JSON.stringify({ event: { type: 'unrecognized_evt' }, type: 'event_callback' })
+    expect(
+      (await bot.app.request('/api/webhooks/slack', {
+        body: unknown,
+        headers: {
+          'content-type': 'application/json',
+          'x-slack-request-timestamp': nowTs,
+          'x-slack-signature': signSlackBody('secret', nowTs, unknown)
+        },
+        method: 'POST'
+      })).status
+    ).toBe(200)
+
+    const metrics = await (await bot.app.request('/metrics')).text()
+    expect(metrics).not.toContain('custom_event')
+    expect(metrics).not.toContain('unrecognized_evt')
+    expect(metrics).toContain(
+      'slackbotv2_slack_webhook_requests_total{route="/api/webhooks/slack",event_type="unverified",outcome="error"} 1'
+    )
+    expect(metrics).toContain(
+      'slackbotv2_slack_webhook_requests_total{route="/api/webhooks/slack",event_type="other",outcome="success"} 1'
+    )
+  })
+
+  test('rejects oversized webhook bodies with 413', async () => {
+    resetSlackbotMetricsForTests()
+    const { bot } = createTestBot()
+    const oversized = await bot.app.request('/api/webhooks/slack', {
+      body: 'x'.repeat(MAX_SLACK_WEBHOOK_BODY_BYTES + 1),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST'
+    })
+    expect(oversized.status).toBe(413)
+  })
 })
+
+function createTestBot() {
+  const logs: Array<{ data?: unknown; level: string; message: string }> = []
+  const logger: Logger = {
+    debug: (message, data) => { logs.push({ data, level: 'debug', message }) },
+    info: (message, data) => { logs.push({ data, level: 'info', message }) },
+    warn: (message, data) => { logs.push({ data, level: 'warn', message }) },
+    error: (message, data) => { logs.push({ data, level: 'error', message }) },
+    child: () => logger
+  }
+  const bot = createSlackbotV2({
+    apiUrl: 'http://api.test',
+    botToken: 'xoxb-test',
+    logger,
+    recoverRenderObligationsOnStart: false,
+    signingSecret: 'secret',
+    state: createMemoryState()
+  })
+  return { bot, logs }
+}
+
+function signSlackBody(secret: string, timestamp: string, rawBody: string): string {
+  return `v0=${createHmac('sha256', secret).update(`v0:${timestamp}:${rawBody}`).digest('hex')}`
+}
 
 async function waitForHealthy(bot: ReturnType<typeof createSlackbotV2>): Promise<Response> {
   for (let attempt = 0; attempt < 20; attempt++) {

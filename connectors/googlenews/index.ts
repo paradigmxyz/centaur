@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfDate, asOfMs, isBeforeCutoff, rejectLiveEndpoint } from "../_lib/as_of";
 import { readFeed, type FeedItem } from "../_lib/feed";
 
 // Google News' public RSS endpoints. They need no credentials and no query for
@@ -69,9 +70,19 @@ export async function search(
   args: { query: string; limit?: number },
   ctx: Ctx,
 ): Promise<{ articles: Article[] }> {
-  const url = `${BASE_URL}/search?q=${quotePlus(args.query)}`;
+  const cutoffDate = asOfDate(ctx);
+  const cutoffMs = asOfMs(ctx);
+  // Strip any caller-supplied before:/when: operator when a cutoff is active so
+  // the query cannot widen past ctx.asOf.
+  const q = cutoffDate
+    ? `${args.query.replace(/\b(?:before|when):\S+/gi, "").trim()} before:${cutoffDate}`.trim()
+    : args.query;
+  const url = `${BASE_URL}/search?q=${quotePlus(q)}`;
   const items = await articles(ctx, url);
-  return { articles: items.slice(0, limitOf(args.limit)) };
+  const filtered = cutoffMs !== null
+    ? items.filter((item) => isBeforeCutoff(item.published, cutoffMs))
+    : items;
+  return { articles: filtered.slice(0, limitOf(args.limit)) };
 }
 
 /**
@@ -83,6 +94,7 @@ export async function headlines(
   args: { country?: string; limit?: number },
   ctx: Ctx,
 ): Promise<{ articles: Article[] }> {
+  rejectLiveEndpoint(ctx, "googlenews.headlines");
   const url = `${BASE_URL}?${locale(args.country ?? "US")}`;
   const items = await articles(ctx, url);
   return { articles: items.slice(0, limitOf(args.limit)) };
@@ -97,6 +109,7 @@ export async function topic(
   args: { topic: string; country?: string; limit?: number },
   ctx: Ctx,
 ): Promise<{ articles: Article[] }> {
+  rejectLiveEndpoint(ctx, "googlenews.topic");
   const name = args.topic.toUpperCase();
   const url = `${BASE_URL}/headlines/section/topic/${encodeURIComponent(name)}?${locale(args.country ?? "US")}`;
   const items = await articles(ctx, url);

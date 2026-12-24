@@ -101,7 +101,7 @@ mod tests {
         };
         let admin = PgPool::connect(&database_url).await?;
         let database = format!("retention_test_{}", Uuid::new_v4().simple());
-        sqlx::query(&format!("create database {database}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("create database {database}")))
             .execute(&admin)
             .await?;
         let options = PgConnectOptions::from_str(&database_url)?.database(&database);
@@ -109,9 +109,11 @@ mod tests {
         let store = PgSessionStore::new(pool.clone());
         let result = check_index_recovery(store).await;
         pool.close().await;
-        sqlx::query(&format!("drop database {database}"))
-            .execute(&admin)
-            .await?;
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "drop database if exists {database} with (force)"
+        )))
+        .execute(&admin)
+        .await?;
         admin.close().await;
         result
     }

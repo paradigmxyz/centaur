@@ -33,6 +33,7 @@ impl CredentialKind {
 pub struct Credential {
     pub kind: CredentialKind,
     pub id: i64,
+    pub tier: i32,
     pub priority: i32,
     pub data: CredentialData,
     pub sources: Vec<SecretSource>,
@@ -130,6 +131,8 @@ pub struct SecretSource {
     pub config: Map<String, Value>,
     pub secret: Option<String>,
     pub broker_access_token: Option<String>,
+    #[serde(default)]
+    pub broker_expires_at: Option<i64>,
     pub role: Option<String>,
     pub role_kind: Option<String>,
 }
@@ -148,4 +151,7 @@ pub struct Config {
     pub secrets: Vec<Value>,
     pub transforms: Vec<Value>,
     pub postgres: Vec<Value>,
+    /// Earliest UTC epoch-second expiry among delivered `token_broker` sources,
+    /// used by `proxy-sync` to bound its hash-cache entry lifetime.
+    pub earliest_broker_expiry: Option<i64>,
 }

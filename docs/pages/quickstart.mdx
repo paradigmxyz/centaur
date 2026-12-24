@@ -101,8 +101,9 @@ Check the namespace:
 just status
 ```
 
-The local bootstrap also creates the Console admin, API key, and encryption
-secrets. Before inviting more users or granting tools, review default roles and
+The local bootstrap also creates the Console admin login and encryption
+secrets. Sign in as that admin to create API keys on the Console's **API Keys**
+page. Before inviting more users or granting tools, review default roles and
 sandbox capabilities in
 [Advanced Permissioning](/secrets/advanced-permissioning#configure-the-console).
 
@@ -176,6 +177,10 @@ the app also needs Bot Token Scopes that let it read mentions and write replies,
 for example `app_mentions:read` and `chat:write`. If you enable DM events such
 as `message.im`, Slack will also require direct-message scopes such as
 `im:history`. Scheduled task delivery to a user's DM requires `im:write`.
+The Slack channel catalog lists public channels with `channels:read`, private
+channels with `groups:read`, and group DMs the bot is in with `mpim:read`.
+Without `mpim:read`, group DMs are left out of the catalog, so scheduled tasks
+cannot deliver to them.
 
 Save changes and reinstall the app.
 

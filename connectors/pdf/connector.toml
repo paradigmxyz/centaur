@@ -1,0 +1,3 @@
+description = "Inspect metadata and extract plain text from PDF files"
+
+# No secrets: runs poppler-utils (`pdfinfo`, `pdftotext`) locally on files in the files directory.

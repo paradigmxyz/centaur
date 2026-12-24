@@ -17,6 +17,8 @@ use crate::WorkflowRuntimeError;
 pub struct ButtonFeedback {
     original: Value,
     processing: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bot_id: Option<String>,
     #[serde(skip)]
     attempt: Option<Arc<FeedbackAttempt>>,
 }
@@ -68,10 +70,24 @@ impl ButtonFeedback {
         let text = message["text"].as_str().unwrap_or_default();
         Some(Self {
             original: json!({"channel": channel, "ts": ts, "text": text, "blocks": blocks}),
+            bot_id: None,
             attempt: None,
             processing: json!({"channel": channel, "ts": ts,
                 "text": format!("{text}\n{status}"), "blocks": processing_blocks}),
         })
+    }
+
+    pub fn with_bot_id(mut self, bot_id: Option<String>) -> Self {
+        self.bot_id = bot_id;
+        self
+    }
+
+    pub fn bot_id(&self) -> Option<&str> {
+        self.bot_id.as_deref()
+    }
+
+    pub(crate) fn matches_message(&self, message: &Value) -> bool {
+        message["channel"] == self.original["channel"] && message["ts"] == self.original["ts"]
     }
 }
 
@@ -108,8 +124,7 @@ pub(crate) async fn update(
 ) -> Result<Value, String> {
     let value = response.await.map_err(|error| error.to_string())?;
     if let Some(feedback) = feedback
-        && message["channel"] == feedback.original["channel"]
-        && message["ts"] == feedback.original["ts"]
+        && feedback.matches_message(message)
         && let Some(attempt) = &feedback.attempt
     {
         // Slack already changed. A checkpoint error must never let cleanup

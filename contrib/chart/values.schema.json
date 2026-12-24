@@ -25,18 +25,9 @@
       }
     },
     "consoleConfig": {
-      "allOf": [{ "$ref": "#/definitions/podScheduling" }],
       "type": "object",
       "properties": {
-        "replicaCount": { "type": "integer" },
         "publicUrl": { "type": "string" },
-        "allowedHosts": {
-          "type": "array",
-          "items": { "type": "string" },
-          "uniqueItems": true
-        },
-        "sentryDsn": { "type": "string" },
-        "railsEnv": { "type": "string" },
         "oktaOauth": {
           "type": "object",
           "properties": {
@@ -54,14 +45,6 @@
             "enabled": { "type": "boolean" }
           }
         },
-        "image": {
-          "type": "object",
-          "properties": {
-            "repository": { "type": "string" },
-            "tag": { "type": "string" },
-            "pullPolicy": { "type": "string" }
-          }
-        },
         "database": {
           "type": "object",
           "properties": {
@@ -71,13 +54,6 @@
         "slackDmSync": {
           "type": "object",
           "properties": {
-            "oauthAppSlug": { "type": "string" }
-          }
-        },
-        "googleDocsSync": {
-          "type": "object",
-          "properties": {
-            "enabled": { "type": "boolean" },
             "oauthAppSlug": { "type": "string" }
           }
         },
@@ -97,16 +73,7 @@
             "host": { "type": "string" },
             "tls": { "type": "array" }
           }
-        },
-        "worker": {
-          "allOf": [{ "$ref": "#/definitions/podScheduling" }],
-          "type": "object",
-          "properties": {
-            "replicaCount": { "type": "integer" },
-            "resources": { "type": "object" }
-          }
-        },
-        "resources": { "type": "object" }
+        }
       }
     }
   },
@@ -153,7 +120,12 @@
           "type": "array",
           "items": { "type": "string" }
         },
-        "resources": { "type": "object" }
+        "resources": { "type": "object" },
+        "extraEnv": { "type": "object" },
+        "envFrom": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
       }
     },
     "toolServer": {
@@ -177,12 +149,6 @@
             "required": ["repo"]
           }
         }
-      }
-    },
-    "companyContextV1": {
-      "type": "object",
-      "properties": {
-        "enabled": { "type": "boolean" }
       }
     },
     "console": { "$ref": "#/definitions/consoleConfig" },
@@ -214,6 +180,7 @@
               "toolsSubdir": { "type": "string" },
               "workflowsSubdir": { "type": "string" },
               "skillsSubdir": { "type": "string" },
+              "connectorsSubdir": { "type": "string" },
               "promptPath": { "type": "string" },
               "personasSubdir": { "type": "string" }
             },
@@ -296,6 +263,35 @@
           "properties": {
             "captureTranscripts": { "type": "boolean" },
             "captureToolTraces": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "codemode": {
+      "type": "object",
+      "properties": {
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" }
+          }
+        },
+        "executor": {
+          "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+          "type": "object",
+          "properties": {
+            "existingSecretName": { "type": "string" },
+            "replicaCount": { "type": "integer", "minimum": 0 },
+            "resources": { "type": "object" },
+            "ironProxy": {
+              "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+              "type": "object",
+              "properties": {
+                "replicaCount": { "type": "integer", "minimum": 0 },
+                "resources": { "type": "object" }
+              }
+            }
           }
         }
       }
@@ -450,12 +446,69 @@
         }
       }
     },
+    "hands": {
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" }
+          }
+        },
+        "poolSize": { "type": "integer", "minimum": 0 },
+        "resources": {
+          "type": "object",
+          "properties": {
+            "hand": { "type": "object" },
+            "proxy": { "type": "object" }
+          }
+        },
+        "extraEnv": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "leaseSeconds": { "type": "integer", "minimum": 1 },
+        "maxHands": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "brain": {
+      "allOf": [{ "$ref": "#/definitions/podScheduling" }],
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "replicaCount": { "type": "integer", "minimum": 1 },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "defaultModel": { "type": "string" },
+        "defaultThinking": { "type": "string" },
+        "openaiBaseUrl": { "type": "string" },
+        "trustReleaseCa": { "type": "boolean" },
+        "databaseUrl": {
+          "type": "object",
+          "properties": {
+            "existingSecretName": { "type": "string" },
+            "secretKey": { "type": "string" }
+          }
+        },
+        "extraEnv": { "type": "object" },
+        "resources": { "type": "object" },
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "pullPolicy": { "type": "string" }
+          }
+        }
+      }
+    },
     "apiRs": {
       "allOf": [{ "$ref": "#/definitions/podScheduling" }],
       "type": "object",
       "properties": {
         "syncInfraSecrets": { "type": "boolean" },
-        "mcpV2Enabled": { "type": "boolean" },
+        "mcpEnabled": { "type": "boolean" },
         "mcpPublicUrl": { "type": "string" },
         "sessionPrincipalAdmission": {
           "type": "string",
@@ -471,7 +524,7 @@
             "properties": {
               "harness": {
                 "type": "string",
-                "enum": ["codex", "amp", "claudecode", "nanocodex", "hermes", "pi", "omp"]
+                "enum": ["codex", "amp", "claudecode", "hermes", "pi", "omp"]
               },
               "repoCache": { "type": "string", "enum": ["all", "public", "none"] },
               "persona": { "type": "string", "minLength": 1 },
@@ -482,94 +535,7 @@
         "sessionEventsRetentionDays": { "type": "integer", "minimum": 0, "maximum": 3650 },
         "sessionEventsRetentionSweepIntervalSecs": { "type": "integer", "minimum": 1 },
         "sandboxOrphanSweepGraceSecs": { "type": "integer", "minimum": 1 },
-        "workflowHostSandbox": { "type": "boolean" },
         "workflowHostResources": { "type": "object" },
-        "etl": {
-          "type": "object",
-          "properties": {
-            "slack": {
-              "type": "object",
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "syncIntervalSeconds": { "type": "integer" },
-                "syncBackfillLookbackDays": { "type": "integer" },
-                "syncThreadLookbackDays": { "type": "integer" },
-                "indexPrivateChannels": { "type": "boolean" },
-                "excludedChannelPatterns": { "type": "string" },
-                "attachments": {
-                  "type": "object",
-                  "properties": {
-                    "enabled": { "type": "boolean" },
-                    "maxBytes": { "type": "integer" }
-                  }
-                },
-                "backfill": {
-                  "type": "object",
-                  "properties": {
-                    "enabled": { "type": "boolean" },
-                    "intervalSeconds": { "type": "integer" },
-                    "channelBatchLimit": { "type": "integer" },
-                    "channelPagesPerJob": { "type": "integer" }
-                  }
-                },
-                "retention": {
-                  "type": "object",
-                  "properties": {
-                    "enabled": { "type": "boolean" },
-                    "intervalMinutes": { "type": "integer" },
-                    "etlDays": { "type": "integer" },
-                    "dmDays": { "type": "integer" }
-                  }
-                }
-              }
-            },
-            "linear": {
-              "type": "object",
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "syncIntervalSeconds": { "type": "integer" }
-              }
-            },
-            "googleDrive": {
-              "type": "object",
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "syncIntervalSeconds": { "type": "integer" }
-              }
-            },
-            "googleCalendar": {
-              "type": "object",
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "syncIntervalSeconds": { "type": "integer" }
-              }
-            },
-            "companyContextDocuments": {
-              "type": "object",
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "intervalSeconds": { "type": "integer" },
-                "maxWindowSeconds": { "type": "integer" },
-                "batchSize": { "type": "integer", "minimum": 1 }
-              }
-            },
-            "companyContextEmbeddings": {
-              "type": "object",
-              "properties": {
-                "enabled": { "type": "boolean" },
-                "intervalSeconds": { "type": "integer", "minimum": 1 },
-                "batchSize": { "type": "integer", "minimum": 1 },
-                "maxInputChars": {
-                  "type": "integer",
-                  "minimum": 1,
-                  "maximum": 8192
-                },
-                "model": { "type": "string", "minLength": 1 },
-                "dimensions": { "type": "integer", "minimum": 1, "maximum": 2000 }
-              }
-            }
-          }
-        },
         "metrics": {
           "type": "object",
           "properties": {
@@ -583,13 +549,24 @@
         },
         "extraEnv": {
           "type": "object",
-          "additionalProperties": { "type": "string" }
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "required": ["valueFrom"],
+                "additionalProperties": false,
+                "properties": { "valueFrom": { "type": "object", "minProperties": 1 } }
+              }
+            ]
+          }
         }
       }
     },
     "slackbotv2": {
       "type": "object",
       "properties": {
+        "extraCaCertificates": { "type": "string" },
         "agentViewEnabled": { "type": "boolean" },
         "mcpPublicUrl": { "type": "string" },
         "responseMetadataMode": {
@@ -622,7 +599,7 @@
         "proactivity": {
           "type": "object",
           "properties": {
-            "enabled": { "type": "boolean" },
+            "policy": { "type": "string", "enum": ["when_mentioned", "always", "single_player"] },
             "classifier": { "type": "string", "minLength": 1 },
             "model": { "type": "string", "minLength": 1 },
             "openaiBaseUrl": { "type": "string" },
@@ -634,8 +611,7 @@
               "propertyNames": { "pattern": "^[A-Z0-9]+$" },
               "additionalProperties": { "$ref": "#/definitions/slackbotv2ProactivityRules" }
             }
-          },
-          "additionalProperties": false
+          }
         },
         "metrics": {
           "type": "object",
@@ -692,10 +668,15 @@
         }
       }
     },
+    "workflowDiscovery": {
+      "type": "object",
+      "properties": {
+        "resources": { "type": "object" }
+      }
+    },
     "networkPolicy": {
       "type": "object",
       "properties": {
-        "enabled": { "type": "boolean" },
         "ingressSourceNamespaces": {
           "type": "array",
           "items": { "type": "string" }
@@ -714,6 +695,7 @@
           "properties": {
             "enabled": { "type": "boolean" },
             "namespace": { "type": "string" },
+            "podSelector": { "type": "object" },
             "port": { "type": "integer" }
           }
         },

@@ -23,8 +23,8 @@ updates:
       default-days: 7
     directories:
       - /services/api-rs
+      - /services/brain
       - /services/company-context
-      - /services/console
       - /services/discordbot
       - /services/githubbot
       - /services/iron-proxy
@@ -53,29 +53,6 @@ updates:
         patterns:
           - "*"
 
-  - package-ecosystem: bundler
-    cooldown:
-      default-days: 7
-    directory: /services/console
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:00"
-      timezone: America/Denver
-    commit-message:
-      prefix: chore
-      include: scope
-    open-pull-requests-limit: 5
-    ignore:
-      # Rails 8.1.4 is broken; see the exclusion in services/console/Gemfile.
-      - dependency-name: rails
-        versions:
-          - "8.1.4"
-    groups:
-      ruby-dependencies:
-        patterns:
-          - "*"
-
   - package-ecosystem: cargo
     directory: /
     cooldown:
@@ -92,6 +69,11 @@ updates:
       include: scope
     open-pull-requests-limit: 5
     ignore:
+      # centaur-sandbox-agent-k8s: k8s-openapi 0.29 exposes jiff 0.2 types, so jiff stays on 0.2
+      # until k8s-openapi moves to jiff 1.x.
+      - dependency-name: jiff
+        versions:
+          - "> 0.2.46"
       # harness-server: Starlark 0.13 uses hashbrown 0.14, which allocative 0.3.6+ no longer supports.
       - dependency-name: allocative
         versions:
@@ -107,6 +89,11 @@ updates:
       - dependency-name: rama-utils
         versions:
           - "> 0.3.0-alpha.4"
+      # sqlx 0.9 requires audited `SqlStr` queries and changes the migration API across the
+      # workspace's database crates; remove once that migration lands.
+      - dependency-name: sqlx
+        versions:
+          - "> 0.8.6"
     groups:
       rust-dependencies:
         patterns:
@@ -136,6 +123,11 @@ updates:
       # Chat SDK packages must stay aligned with the locally patched adapters.
       - dependency-name: "@chat-adapter/*"
       - dependency-name: chat
+      # Console web stays on TypeScript 6 because typescript-eslint 8.74 requires typescript <6.1.0.
+      # Remove once typescript-eslint supports TypeScript 7 and the Console moves to it.
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
     groups:
       typescript-dependencies:
         patterns:

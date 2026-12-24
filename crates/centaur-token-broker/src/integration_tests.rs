@@ -1,8 +1,8 @@
 //! Refreshes against a Postgres database holding Console's schema and a local
 //! token endpoint.
 //!
-//! Set `TOKEN_BROKER_TEST_DATABASE_URL` to a database prepared with Console's
-//! `bin/rails db:schema:load`. Each test refreshes only the rows it inserts,
+//! Set `TOKEN_BROKER_TEST_DATABASE_URL` to a database migrated with
+//! `cargo run -p centaur-console-db --example migrate -- <url>`. Each test refreshes only the rows it inserts,
 //! so tests can share one database and run in parallel.
 
 use std::{
@@ -11,13 +11,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use active_record_encryption::ActiveRecordEncryption;
 use axum::{
     Router,
     extract::State,
     http::{HeaderMap, StatusCode, Uri},
     routing::post,
 };
+use centaur_crypto::SecretCipher;
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::{Value, json};
@@ -117,7 +117,7 @@ struct Stored {
 struct Fixture {
     pool: PgPool,
     broker: Broker,
-    encryption: Arc<ActiveRecordEncryption>,
+    encryption: Arc<SecretCipher>,
     endpoint: Arc<Endpoint>,
     url: String,
     admin: i64,
@@ -152,7 +152,7 @@ impl Fixture {
         .fetch_one(&pool)
         .await
         .unwrap();
-        let encryption = Arc::new(ActiveRecordEncryption::new(PRIMARY_KEY, SALT));
+        let encryption = Arc::new(SecretCipher::legacy_only(PRIMARY_KEY, SALT));
         let (url, endpoint) = Endpoint::start(responses).await;
         Some(Self {
             broker: Broker {
@@ -190,11 +190,12 @@ impl Fixture {
         .await
         .unwrap();
         for (column, value) in encrypted {
-            sqlx::query(&format!(
+            let ct = self.encryption.encrypt(value).await.unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "UPDATE broker_credentials SET {column} = $2 WHERE id = $1"
-            ))
+            )))
             .bind(id)
-            .bind(self.encryption.encrypt(value).unwrap())
+            .bind(ct)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -204,6 +205,7 @@ impl Fixture {
 
     /// Links `credential` to a new OAuth app for `provider`.
     async fn link_oauth_app(&self, credential: i64, provider: &str, client_id: &str, secret: &str) {
+        let encrypted = self.encryption.encrypt(secret).await.unwrap();
         let app: i64 = sqlx::query_scalar(
             "INSERT INTO oauth_apps (slug, provider, client_id, client_secret, created_by_id, \
                  created_at, updated_at) \
@@ -212,7 +214,7 @@ impl Fixture {
         .bind(self.name(provider))
         .bind(provider)
         .bind(client_id)
-        .bind(self.encryption.encrypt(secret).unwrap())
+        .bind(encrypted)
         .bind(self.admin)
         .fetch_one(&self.pool)
         .await
@@ -222,9 +224,9 @@ impl Fixture {
     }
 
     async fn update(&self, credential: i64, assignments: &str) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE broker_credentials SET {assignments} WHERE id = $1"
-        ))
+        )))
         .bind(credential)
         .execute(&self.pool)
         .await
@@ -234,7 +236,7 @@ impl Fixture {
     async fn principal(&self) -> i64 {
         sqlx::query_scalar(
             "INSERT INTO principals (foreign_id, kind, created_by_id, created_at, updated_at) \
-             VALUES ($1, 'user', $2, now(), now()) RETURNING id",
+             VALUES ($1, 'unknown', $2, now(), now()) RETURNING id",
         )
         .bind(self.name("principal"))
         .bind(self.admin)
@@ -308,17 +310,21 @@ impl Fixture {
         .fetch_one(&self.pool)
         .await
         .unwrap();
-        let decrypt = |column: &str| {
-            row.get::<Option<String>, _>(column)
-                .map(|value| self.encryption.decrypt(&value).unwrap())
+        let access_token = match row.get::<Option<String>, _>("access_token") {
+            Some(value) => Some(self.encryption.decrypt(&value).await.unwrap()),
+            None => None,
+        };
+        let refresh_token = match row.get::<Option<String>, _>("refresh_token") {
+            Some(value) => Some(self.encryption.decrypt(&value).await.unwrap()),
+            None => None,
         };
         let seconds_from_now = |column: &str| {
             row.get::<Option<NaiveDateTime>, _>(column)
                 .map(|time| (time - Utc::now().naive_utc()).num_seconds())
         };
         Stored {
-            access_token: decrypt("access_token"),
-            refresh_token: decrypt("refresh_token"),
+            access_token,
+            refresh_token,
             expires_in: seconds_from_now("expires_at"),
             next_attempt_in: seconds_from_now("next_attempt_at"),
             failure_count: row.get("failure_count"),
@@ -362,6 +368,7 @@ async fn refresh_rotates_tokens_and_invalidates_grantee_proxy_configs() {
     let [direct, member] = fixture.grantees(id).await;
     let unrelated = fixture.principal().await;
 
+    let before = fixture.cache_versions(&[direct, member, unrelated]).await;
     let stored = fixture.refresh(id).await;
 
     let request = &fixture.requests()[0];
@@ -385,7 +392,7 @@ async fn refresh_rotates_tokens_and_invalidates_grantee_proxy_configs() {
     assert_eq!((stored.failure_count, stored.dead), (0, false));
     assert_eq!(
         fixture.cache_versions(&[direct, member, unrelated]).await,
-        [1, 1, 0]
+        [before[0] + 1, before[1] + 1, before[2]]
     );
 
     // The next refresh is not due yet.
@@ -414,21 +421,28 @@ async fn transient_failures_back_off_and_rejections_mark_the_credential_dead() {
         (400, json!({"error": "invalid_grant"}))
     ];
     let id = fixture
-        .credential("refresh_token", &[("refresh_token", "RT")])
+        .credential(
+            "refresh_token",
+            &[("refresh_token", "RT"), ("access_token", "AT-old")],
+        )
         .await;
     let [direct, _] = fixture.grantees(id).await;
+    let before = fixture.cache_versions(&[direct]).await[0];
 
     let stored = fixture.refresh(id).await;
     assert_eq!((stored.failure_count, stored.dead), (1, false));
+    assert_eq!(stored.access_token.as_deref(), Some("AT-old"));
     assert!(within(stored.next_attempt_in, 5));
-    assert_eq!(fixture.cache_versions(&[direct]).await, [0]);
+    assert_eq!(fixture.cache_versions(&[direct]).await, [before]);
 
     fixture.update(id, "next_attempt_at = now()").await;
     let stored = fixture.refresh(id).await;
     assert!(stored.dead);
     assert_eq!(stored.dead_reason.as_deref(), Some("invalid_grant"));
+    assert_eq!(stored.access_token, None);
+    assert_eq!(stored.expires_in, None);
     assert_eq!(stored.refresh_token.as_deref(), Some("RT"));
-    assert_eq!(fixture.cache_versions(&[direct]).await, [1]);
+    assert_eq!(fixture.cache_versions(&[direct]).await, [before + 1]);
 }
 
 #[tokio::test]

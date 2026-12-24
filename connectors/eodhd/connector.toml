@@ -1,3 +1,4 @@
 description = "EODHD: real-time and delayed equity quotes, historical end-of-day OHLCV prices"
+as_of = true
 
 secrets = [{ type = "http", name = "EODHD_API_KEY", mode = "inject", inject_query_param = "api_token", hosts = ["eodhd.com"] }]

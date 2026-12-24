@@ -378,14 +378,14 @@ async fn load_cursor(
     credential_id: i64,
     calendar_id: &str,
 ) -> Result<Option<Cursor>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT {CURSOR_COLUMNS}
         FROM company_context_system.google_calendars
         WHERE broker_credential_id = $1
           AND calendar_id = $2
         "#
-    ))
+    )))
     .bind(credential_id)
     .bind(calendar_id)
     .fetch_optional(pool)
@@ -397,7 +397,7 @@ async fn lock_cursor(
     credential_id: i64,
     calendar_id: &str,
 ) -> Result<Option<Cursor>> {
-    Ok(sqlx::query_as(&format!(
+    Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
         r#"
         SELECT {CURSOR_COLUMNS}
         FROM company_context_system.google_calendars
@@ -405,7 +405,7 @@ async fn lock_cursor(
           AND calendar_id = $2
         FOR UPDATE
         "#
-    ))
+    )))
     .bind(credential_id)
     .bind(calendar_id)
     .fetch_optional(&mut **tx)

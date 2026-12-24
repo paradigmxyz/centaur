@@ -1,0 +1,102 @@
+{{- if .Values.chartRenderer.enabled }}
+{{- $name := include "centaur.componentName" (dict "root" . "component" "chart-renderer") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "chart-renderer") | nindent 4 }}
+spec:
+  selector:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "chart-renderer") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.chartRenderer.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "chart-renderer") | nindent 4 }}
+spec:
+  replicas: {{ .Values.chartRenderer.replicaCount }}
+  selector:
+    matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "chart-renderer") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "chart-renderer") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+{{ toYaml . | nindent 8 }}
+      {{- end }}
+{{- include "centaur.podScheduling" (dict "values" .Values.chartRenderer "indent" 6) }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+      containers:
+        - name: chart-renderer
+          image: {{ printf "%s:%s" .Values.chartRenderer.image.repository .Values.chartRenderer.image.tag | quote }}
+          imagePullPolicy: {{ .Values.chartRenderer.image.pullPolicy }}
+          env:
+            - name: BIND_ADDR
+              value: {{ printf "0.0.0.0:%v" .Values.chartRenderer.port | quote }}
+            - name: CHART_RENDERER_MAX_CONCURRENCY
+              value: {{ .Values.chartRenderer.maxConcurrency | quote }}
+            - name: CHART_RENDERER_TIMEOUT_SECONDS
+              value: {{ .Values.chartRenderer.timeoutSeconds | quote }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.chartRenderer.port }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+{{ toYaml .Values.chartRenderer.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+---
+# Stateless renderer: accepts HTTP from proxies only and needs zero egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+{{ include "centaur.componentLabels" (dict "root" . "component" "chart-renderer") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "chart-renderer") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              centaur.ai/iron-proxy: "true"
+{{- if .Values.brain.enabled }}
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
+{{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.chartRenderer.port }}
+  egress: []
+{{- end }}

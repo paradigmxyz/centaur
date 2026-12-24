@@ -1,18 +1,18 @@
-WITH effective_grants AS (
-    SELECT g.*
+WITH candidate_grants AS (
+    SELECT g.*, 1 AS tier
     FROM grants AS g
     WHERE g.principal_id = $1
 
     UNION ALL
 
-    SELECT g.*
+    SELECT g.*, 1 AS tier
     FROM principal_roles AS pr
     JOIN grants AS g ON g.role_id = pr.role_id
     WHERE pr.principal_id = $1
 
     UNION ALL
 
-    SELECT g.*
+    SELECT g.*, 1 AS tier
     FROM grants AS g
     JOIN static_secrets AS ss ON ss.id = g.static_secret_id
     JOIN broker_credentials AS bc ON bc.id = ss.broker_credential_id
@@ -24,12 +24,66 @@ WITH effective_grants AS (
     WHERE $2::bigint IS NOT NULL
       AND g.principal_id = $2
       AND g.role_id IS NULL
+
+    UNION ALL
+
+    SELECT g.*, 0 AS tier
+    FROM grants AS g
+    WHERE $3::bigint IS NOT NULL
+      AND g.principal_id = $3
+
+    UNION ALL
+
+    SELECT g.*, 0 AS tier
+    FROM principal_roles AS pr
+    JOIN grants AS g ON g.role_id = pr.role_id
+    WHERE $3::bigint IS NOT NULL
+      AND pr.principal_id = $3
+),
+-- Gate all grants on active Console user status when the primary principal
+-- (or requester principal for requester-contributed grants) is linked to a
+-- Console user. An owner-only app's token serves only its active owner through
+-- the owner's own direct grant. Keep in step with
+-- `reconciliation::connection_owner_for`.
+effective_grants AS (
+    SELECT g.* FROM candidate_grants g
+    LEFT JOIN static_secrets ss ON ss.id = g.static_secret_id
+    LEFT JOIN broker_credentials bc ON bc.id = ss.broker_credential_id
+    LEFT JOIN oauth_apps oa ON oa.id = bc.oauth_app_id
+    LEFT JOIN principals primary_p ON primary_p.id = $1
+    LEFT JOIN users primary_u ON primary_u.id = primary_p.console_user_id
+    LEFT JOIN principals fallback_p ON fallback_p.id = $3
+    LEFT JOIN users fallback_u ON fallback_u.id = fallback_p.console_user_id
+    LEFT JOIN principals actor ON actor.id = COALESCE($2, $1)
+    LEFT JOIN users actor_u ON actor_u.id = actor.console_user_id
+    WHERE (primary_p.console_user_id IS NULL OR primary_u.status = 'active')
+      AND (
+          $3::bigint IS NULL
+          OR g.tier <> 0
+          OR fallback_p.console_user_id IS NULL
+          OR fallback_u.status = 'active'
+      )
+      AND (
+          $2::bigint IS NULL
+          OR g.principal_id IS DISTINCT FROM $2
+          OR actor.console_user_id IS NULL
+          OR actor_u.status = 'active'
+      )
+      AND (
+          oa.owner_only IS NOT TRUE OR (
+              NOT oa.shared AND g.role_id IS NULL AND g.principal_id = actor.id
+              AND actor.kind = 'user'
+              AND actor.console_user_id = bc.created_by_id
+              AND actor_u.status = 'active'
+          )
+      )
 ),
 credential_refs AS (
-    SELECT
+    SELECT DISTINCT ON (ref.kind, ref.credential_id)
         ref.kind,
         ref.credential_id,
-        MAX(g.priority) AS effective_priority
+        g.tier AS effective_tier,
+        g.priority AS effective_priority
     FROM effective_grants AS g
     CROSS JOIN LATERAL (
         VALUES
@@ -42,7 +96,7 @@ credential_refs AS (
             ('hmac',         g.hmac_secret_id)
     ) AS ref(kind, credential_id)
     WHERE ref.credential_id IS NOT NULL
-    GROUP BY ref.kind, ref.credential_id
+    ORDER BY ref.kind, ref.credential_id, g.tier DESC, g.priority DESC
 ),
 credentials AS (
     SELECT r.*, to_jsonb(s) AS credential
@@ -95,11 +149,30 @@ sources AS (
         sr.kind,
         sr.credential_id,
         jsonb_agg(
-            sr.source || jsonb_strip_nulls(jsonb_build_object('broker_access_token', bc.access_token))
+            sr.source || jsonb_strip_nulls(jsonb_build_object(
+                'broker_access_token',
+                -- A broker token is delivered only while live and unexpired;
+                -- owner-only tokens additionally require an enabled app, active
+                -- owner, and their own wrapper.
+                CASE WHEN bc.dead OR (bc.expires_at IS NOT NULL AND bc.expires_at <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) THEN NULL
+                     WHEN oa.owner_only IS NOT TRUE THEN bc.access_token
+                     WHEN oa.enabled AND credential_owner.status = 'active'
+                          AND sr.kind = 'static' AND EXISTS (
+                              SELECT 1 FROM static_secrets wrapper
+                              WHERE wrapper.id = sr.credential_id AND wrapper.broker_credential_id = bc.id
+                          )
+                     THEN bc.access_token END,
+                'broker_expires_at',
+                CASE WHEN bc.expires_at IS NOT NULL
+                          AND NOT bc.dead
+                          AND bc.expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+                     THEN FLOOR(EXTRACT(EPOCH FROM (bc.expires_at AT TIME ZONE 'UTC')))::bigint END))
             ORDER BY sr.source_id
         ) AS sources
     FROM source_rows AS sr
     LEFT JOIN broker_credentials AS bc ON bc.id = sr.broker_credential_id
+    LEFT JOIN oauth_apps AS oa ON oa.id = bc.oauth_app_id
+    LEFT JOIN users credential_owner ON credential_owner.id = bc.created_by_id
     GROUP BY sr.kind, sr.credential_id
 ),
 rule_rows AS (
@@ -128,6 +201,7 @@ rules AS (
 SELECT
     c.kind,
     c.credential_id,
+    c.effective_tier,
     c.effective_priority,
     c.credential,
     COALESCE(s.sources, '[]'::jsonb) AS sources,
@@ -135,4 +209,4 @@ SELECT
 FROM credentials AS c
 LEFT JOIN sources AS s ON s.kind = c.kind AND s.credential_id = c.credential_id
 LEFT JOIN rules AS r ON r.kind = c.kind AND r.credential_id = c.credential_id
-ORDER BY c.effective_priority, c.kind, c.credential_id
+ORDER BY c.effective_tier, c.effective_priority, c.kind, c.credential_id

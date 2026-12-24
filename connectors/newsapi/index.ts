@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfMs, isBeforeCutoff, rejectLiveEndpoint } from "../_lib/as_of";
 import { query, readJson, type Params } from "../_lib/http";
 
 // Responses are NewsAPI's own bodies: `status`, `totalResults`/`articles` or
@@ -77,6 +78,7 @@ export async function headlines(
   },
   ctx: Ctx,
 ): Promise<NewsResponse> {
+  rejectLiveEndpoint(ctx, "newsapi.headlines");
   const params: Params = { pageSize: args.page_size ?? 20, page: args.page ?? 1 };
   if (args.country) params.country = args.country;
   if (args.category) params.category = args.category;
@@ -114,10 +116,20 @@ export async function search(
   };
   if (args.sources) params.sources = args.sources;
   if (args.domains) params.domains = args.domains;
+  const cutoffMs = asOfMs(ctx);
   if (args.from) params.from = args.from;
-  if (args.to) params.to = args.to;
+  if (cutoffMs !== null && ctx.asOf) {
+    const requestedToMs = args.to ? Date.parse(args.to) : Number.NaN;
+    params.to = Number.isFinite(requestedToMs) && requestedToMs < cutoffMs ? args.to : ctx.asOf;
+  } else if (args.to) {
+    params.to = args.to;
+  }
   if (args.language) params.language = args.language;
-  return request(ctx, "/everything", params);
+  const body = (await request(ctx, "/everything", params)) as NewsResponse;
+  if (cutoffMs !== null && Array.isArray(body.articles)) {
+    body.articles = body.articles.filter((article) => isBeforeCutoff(article.publishedAt, cutoffMs));
+  }
+  return body;
 }
 
 /**

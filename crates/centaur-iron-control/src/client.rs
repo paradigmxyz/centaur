@@ -1,251 +1,222 @@
-//! HTTP client for the iron-control admin API.
+//! The iron-control client api-rs registers principals, roles, secrets,
+//! grants, and proxies with.
 //!
-//! The wire-touching surface is intentionally thin: request bodies are built by
-//! pure helpers ([`grant_body`], [`collection_path`], [`upsert_path`]) that are
-//! unit-tested without a server, and [`IronControlClient`] just authenticates,
-//! wraps the body in the ``{ "data": ... }`` envelope, sends, and unwraps the
-//! response ``data`` field.
+//! Every call runs directly against the Console database through the same
+//! `centaur_console_db` functions the Console handlers use, so validation,
+//! reconciliation, cache invalidation, and timestamps match the Console API.
+//! Writes are attributed to the Console system user
+//! (`centaur_console_db::SYSTEM_USER_EMAIL`), not to any operator.
 
-use reqwest::{Client as HttpClient, Method, Response};
+use std::collections::BTreeMap;
+
+use centaur_console_db::areas::admin::{
+    PROXY_LIST_FROM, PROXY_LIST_ORDER, PROXY_SELECT, ProxyChange, ProxyRow, admin_proxy,
+    create_proxy as db_create_proxy, delete_proxy as db_delete_proxy,
+    update_proxy as db_update_proxy,
+};
+use centaur_console_db::areas::principals::{
+    GrantWrite, Grantee as DbGrantee, PermissionWrite, PrincipalError, PrincipalRow,
+    PrincipalWrite, RoleWrite, assign_role as db_assign_role, create_grant as db_create_grant,
+    grant_payload, list_grants, upsert_principal as db_upsert_principal,
+    upsert_role as db_upsert_role,
+    upsert_slack_channel_permission as db_upsert_slack_channel_permission,
+};
+use centaur_console_db::areas::secrets::{
+    AwsAuthRequest, HmacRequest, OauthTokenRequest, SecretDocumentPayload, SecretKind, SecretRow,
+    WriteDocument, WriteOptions, WriteTarget, write_secret as db_write_secret,
+};
+use centaur_console_db::{
+    find_principal, find_principal_by_foreign_id, find_principal_by_natural_identity,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use crate::database;
 use crate::error::{IronControlError, Result};
 use crate::models::{
-    AwsAuthSecretInput, BrokerCredentialInput, BrokerCredentialRecord, DataEnvelope,
-    EffectiveConfig, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant, GrantSecret, Grantee,
-    HmacSecretInput, IdentityInput, OAuthTokenSecretInput, PgDsnSecretInput, Principal,
-    PrincipalInput, Proxy, ProxyInput, Role, SecretRecord, SlackChannelPermissionInput,
+    AwsAuthSecretInput, EffectiveConfig, GcpAuthSecretInput, GcpIdTokenSecretInput, Grant,
+    GrantSecret, Grantee, HmacSecretInput, IdentityInput, OAuthTokenSecretInput, PgDsnSecretInput,
+    Principal, PrincipalInput, Proxy, Role, SecretRecord, SlackChannelPermissionInput,
     StaticSecretInput,
 };
+use crate::registry::RoleSecretWriter;
 
-const API_PREFIX: &str = "/api/v1";
+const PRINCIPAL_OID_PREFIX: &str = "prn_";
+const ROLE_OID_PREFIX: &str = "role_";
+const PROXY_OID_PREFIX: &str = "prx_";
+const TOKEN_PREFIX: &str = "iprx_";
+const SANDBOX_REPO_CACHE_LABEL: &str = "centaur.sandbox_repo_cache";
+const USER_KIND: &str = "user";
 
-/// Admin client for iron-control, authenticated with an ``iak_`` API key.
+/// Registers Centaur's Console model directly through the Console database.
 #[derive(Clone, Debug)]
 pub struct IronControlClient {
-    http: HttpClient,
-    base_url: String,
-    api_key: String,
-    console_db: Option<PgPool>,
+    pool: PgPool,
 }
 
 impl IronControlClient {
-    /// Build a client with a fresh [`reqwest::Client`].
-    pub fn new(base_url: impl Into<String>, api_key: impl Into<String>) -> Self {
-        Self::with_client(HttpClient::new(), base_url, api_key)
+    /// A client writing through `pool`, a writable Console database pool.
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
     }
 
-    /// Build a client reusing an existing [`reqwest::Client`] (connection pool,
-    /// timeouts, proxy settings, …).
-    pub fn with_client(
-        http: HttpClient,
-        base_url: impl Into<String>,
-        api_key: impl Into<String>,
-    ) -> Self {
-        Self {
-            http,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
-            api_key: api_key.into(),
-            console_db: None,
-        }
-    }
-
-    /// Read principals and their effective config from Console's database
-    /// instead of the admin API. Writes still go through the admin API.
-    pub fn with_console_db(mut self, pool: PgPool) -> Self {
-        self.console_db = Some(pool);
-        self
+    async fn operator_id(&self) -> Result<i64> {
+        centaur_console_db::system_user_id(&self.pool)
+            .await
+            .map_err(IronControlError::ConsoleDb)
     }
 
     // ----- principals & roles ---------------------------------------------
 
-    /// Upsert a principal by ``foreign_id`` (create if absent, update if not).
+    /// Upsert a principal by ``foreign_id`` (create if absent, update if changed;
+    /// no-op when Console already stores identical fields).
     pub async fn upsert_principal(&self, input: &PrincipalInput) -> Result<Principal> {
-        self.write(
-            Method::PUT,
-            &upsert_path("principals", &input.foreign_id),
-            input,
-        )
-        .await
-    }
-
-    /// Upsert a principal unless Console already stores exactly `input` for
-    /// it. Without a Console database connection this always upserts.
-    pub async fn refresh_principal(&self, input: &PrincipalInput) -> Result<Principal> {
-        if let Some(pool) = &self.console_db
-            && let Some(principal) = database::unchanged_principal(pool, input).await?
-        {
-            return Ok(principal);
-        }
-        self.upsert_principal(input).await
+        let operator = self.operator_id().await?;
+        let write = principal_write(input);
+        let (view, _) = db_upsert_principal(&self.pool, &input.foreign_id, &write, operator)
+            .await
+            .map_err(|error| principal_error("upsert principal", error))?;
+        principal_from_row(view.row)
     }
 
     /// Upsert a role by ``foreign_id``.
     pub async fn upsert_role(&self, input: &IdentityInput) -> Result<Role> {
-        self.write(Method::PUT, &upsert_path("roles", &input.foreign_id), input)
-            .await
+        let operator = self.operator_id().await?;
+        let (view, _) = db_upsert_role(
+            &self.pool,
+            &input.foreign_id,
+            &RoleWrite {
+                foreign_id: Some(input.foreign_id.clone()),
+                name: Some(Some(input.name.clone())),
+                labels: (!input.labels.is_empty()).then(|| string_map(&input.labels)),
+                slack_channel_permissions: None,
+            },
+            operator,
+        )
+        .await
+        .map_err(|error| principal_error("upsert role", error))?;
+        Ok(Role {
+            id: centaur_console_db::oid("role", view.row.id),
+            foreign_id: view.row.foreign_id,
+            name: view.row.name.unwrap_or_default(),
+            labels: string_labels(view.row.labels)?,
+        })
     }
 
-    /// Fetch a role by OID (``role_…``) or globally unique ``foreign_id``.
-    pub async fn get_role(&self, role: &str) -> Result<Role> {
-        let path = resource_path("roles", "role_", role, "");
-        let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-        decode_data(resp, Method::GET, &path).await
+    /// The principal's effective config: the secrets and Postgres listeners
+    /// its proxy would sync. Accepts the principal OID (``prn_…``) or a
+    /// ``foreign_id``.
+    pub async fn effective_config(&self, ident: &str) -> Result<EffectiveConfig> {
+        let row = find_principal_ident(&self.pool, ident)
+            .await?
+            .ok_or_else(|| not_found("principal", ident))?;
+        let config = centaur_console_db::effective_config(&self.pool, row.id)
+            .await?
+            .ok_or_else(|| not_found("principal", ident))?;
+        serde_json::from_value(json!({ "secrets": config.secrets, "postgres": config.postgres }))
+            .map_err(|error| invalid_data(format!("effective config for {ident}: {error}")))
     }
 
-    /// List every principal, optionally filtered to those
-    /// carrying all of ``labels`` (JSONB containment). Pages are fetched
-    /// transparently, so the full set is returned.
-    pub async fn list_principals(&self, labels: &[(String, String)]) -> Result<Vec<Principal>> {
-        self.list_collection("principals", labels).await
+    /// Fetch a principal by OID (``prn_…``) or ``foreign_id``. Never creates it.
+    pub async fn get_principal(&self, ident: &str) -> Result<Principal> {
+        let row = find_principal_ident(&self.pool, ident)
+            .await?
+            .ok_or_else(|| not_found("principal", ident))?;
+        principal_from_db(row)
     }
 
-    /// List every role, optionally filtered by ``labels``.
-    pub async fn list_roles(&self, labels: &[(String, String)]) -> Result<Vec<Role>> {
-        self.list_collection("roles", labels).await
-    }
-
-    /// Paginate a collection to exhaustion.
-    async fn list_collection<R: DeserializeOwned>(
+    /// Look up an existing principal by natural identity (`(slack_team_id,
+    /// slack_user_id)`, `foreign_id`, or—when `allow_email_match` is true—an
+    /// unlinked home-team Console user principal). Never creates it.
+    ///
+    /// Preapproved-only admission passes `allow_email_match = false` so a Console
+    /// SSO login never implicitly preapproves a Slack DM without an explicit Slack
+    /// principal binding.
+    pub async fn find_principal_for_input(
         &self,
-        collection: &str,
-        labels: &[(String, String)],
-    ) -> Result<Vec<R>> {
-        let mut base = format!("{API_PREFIX}/{collection}");
-        for (key, value) in labels {
-            base.push_str(&format!(
-                "{}labels[{}]={}",
-                if base.contains('?') { "&" } else { "?" },
-                urlencoding::encode(key),
-                urlencoding::encode(value)
-            ));
-        }
-        self.paginate(&base).await
-    }
-
-    /// Fetch every page of a list endpoint, appending ``page``/``limit`` (with
-    /// the right separator depending on whether ``base_path`` already has a
-    /// query string) and reading until a short page signals the end.
-    async fn paginate<R: DeserializeOwned>(&self, base_path: &str) -> Result<Vec<R>> {
-        const LIMIT: usize = 100;
-        let sep = if base_path.contains('?') { '&' } else { '?' };
-        let mut out = Vec::new();
-        let mut page = 1usize;
-        loop {
-            let path = format!("{base_path}{sep}page={page}&limit={LIMIT}");
-            let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-            let items: Vec<R> = decode_data(resp, Method::GET, &path).await?;
-            let fetched = items.len();
-            out.extend(items);
-            if fetched < LIMIT {
-                break;
-            }
-            page += 1;
-        }
-        Ok(out)
-    }
-
-    /// The principal's effective config — the secrets/postgres its proxy would
-    /// sync. Accepts the principal OID (``prn_…``) or a ``foreign_id`` (resolved
-    /// through the canonical lookup endpoint). api-rs reads this to wire the sandbox's env for
-    /// operator-managed secrets.
-    pub async fn effective_config(&self, principal: &str) -> Result<EffectiveConfig> {
-        if let Some(pool) = &self.console_db {
-            return database::effective_config(pool, principal).await;
-        }
-        let path = resource_path("principals", "prn_", principal, "/effective_config");
-        let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-        decode_data(resp, Method::GET, &path).await
-    }
-
-    /// Fetch a principal by OID (``prn_…``) or ``foreign_id``. Read-only: unlike
-    /// [`Self::upsert_principal`] it never creates the principal. A ``foreign_id``
-    /// is resolved through the canonical lookup endpoint, since the bare
-    /// ``/:id`` route only matches OIDs.
-    pub async fn get_principal(&self, principal: &str) -> Result<Principal> {
-        if let Some(pool) = &self.console_db {
-            return database::principal(pool, principal).await;
-        }
-        let path = resource_path("principals", "prn_", principal, "");
-        let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-        decode_data(resp, Method::GET, &path).await
+        input: &PrincipalInput,
+        allow_email_match: bool,
+    ) -> Result<Option<Principal>> {
+        find_principal_by_natural_identity(
+            &self.pool,
+            Some(input.foreign_id.as_str()),
+            input.kind.as_deref(),
+            input.slack_team_id.as_deref(),
+            input.slack_user_id.as_deref(),
+            input.slack_email.as_deref(),
+            allow_email_match,
+        )
+        .await?
+        .map(principal_from_db)
+        .transpose()
     }
 
     /// Assign a role (by OID) to a principal (by OID).
     pub async fn assign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
-        let path = format!(
-            "{API_PREFIX}/principals/{}/roles",
-            urlencoding::encode(principal_id)
-        );
-        self.write_unit(Method::POST, &path, &json!({ "role_id": role_id }))
+        let id = decode_oid(PRINCIPAL_OID_PREFIX, principal_id)
+            .ok_or_else(|| not_found("principal", principal_id))?;
+        if !role_id.starts_with(ROLE_OID_PREFIX) {
+            return Err(not_found("role", role_id));
+        }
+        db_assign_role(&self.pool, id, role_id)
             .await
+            .map(|_| ())
+            .map_err(|error| principal_error("assign role", error))
     }
 
     /// Create or update one Slack channel permission row on a principal without
-    /// replacing that principal's other Slack permissions.
+    /// replacing that principal's other Slack permissions (no-op when unchanged).
     pub async fn upsert_slack_channel_permission(
         &self,
         principal_id: &str,
         input: &SlackChannelPermissionInput,
     ) -> Result<()> {
-        let path = format!(
-            "{API_PREFIX}/principals/{}/slack_channel_permissions",
-            urlencoding::encode(principal_id)
-        );
-        self.write_unit(Method::POST, &path, input).await
-    }
-
-    /// Upsert a Slack channel permission unless the principal already holds
-    /// exactly `input` directly. Without a Console database connection this
-    /// always upserts.
-    pub async fn refresh_slack_channel_permission(
-        &self,
-        principal_id: &str,
-        input: &SlackChannelPermissionInput,
-    ) -> Result<()> {
-        if let Some(pool) = &self.console_db
-            && database::slack_channel_permission_is_current(pool, principal_id, input).await?
-        {
-            return Ok(());
-        }
-        self.upsert_slack_channel_permission(principal_id, input)
+        let id = decode_oid(PRINCIPAL_OID_PREFIX, principal_id)
+            .ok_or_else(|| not_found("principal", principal_id))?;
+        let write = PermissionWrite {
+            channel_id: Some(input.channel_id.clone()),
+            upload_enabled: Some(input.upload_enabled),
+            download_enabled: Some(input.download_enabled),
+            history_enabled: Some(input.history_enabled),
+        };
+        db_upsert_slack_channel_permission(&self.pool, DbGrantee::Principal(id), &write)
             .await
+            .map(|_| ())
+            .map_err(|error| principal_error("upsert slack channel permission", error))
     }
 
-    /// List the roles assigned to a principal (by OID; this sub-resource route
-    /// does not resolve ``foreign_id``s — pass the OID from [`Self::get_principal`]).
-    pub async fn list_principal_roles(&self, principal: &str) -> Result<Vec<Role>> {
-        let path = format!(
-            "{API_PREFIX}/principals/{}/roles",
-            urlencoding::encode(principal)
-        );
-        let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-        decode_data(resp, Method::GET, &path).await
-    }
+    // ----- secrets and grants ---------------------------------------------
 
-    /// Unassign a role (by OID) from a principal (by OID).
-    pub async fn unassign_role(&self, principal_id: &str, role_id: &str) -> Result<()> {
-        let path = format!(
-            "{API_PREFIX}/principals/{}/roles/{}",
-            urlencoding::encode(principal_id),
-            urlencoding::encode(role_id)
-        );
-        let resp = self.send(Method::DELETE, &path, None::<&Value>).await?;
-        expect_success(resp, Method::DELETE, &path).await
+    async fn write_secret(
+        &self,
+        kind: SecretKind,
+        target: WriteTarget,
+        document: WriteDocument,
+        operation: &'static str,
+    ) -> Result<SecretRecord> {
+        let operator = self.operator_id().await?;
+        let result = db_write_secret(
+            &self.pool,
+            kind,
+            target,
+            document,
+            Some(operator),
+            WriteOptions::default(),
+        )
+        .await
+        .map_err(|error| write_error(operation, error))?;
+        Ok(secret_record(result.row))
     }
-
-    // ----- secrets ---------------------------------------------------------
 
     /// Upsert a static secret by ``foreign_id``.
     pub async fn upsert_static_secret(&self, input: &StaticSecretInput) -> Result<SecretRecord> {
-        self.write(
-            Method::PUT,
-            &upsert_path("static_secrets", &input.foreign_id),
-            input,
+        self.write_secret(
+            SecretKind::Static,
+            WriteTarget::ForeignId(input.foreign_id.clone()),
+            document(input, "static secret")?,
+            "static secret",
         )
         .await
     }
@@ -255,31 +226,28 @@ impl IronControlClient {
         &self,
         input: &OAuthTokenSecretInput,
     ) -> Result<SecretRecord> {
-        self.write(
-            Method::PUT,
-            &upsert_path("oauth_token_secrets", &input.foreign_id),
-            input,
+        self.write_secret(
+            SecretKind::OauthToken,
+            WriteTarget::ForeignId(input.foreign_id.clone()),
+            deserialize_request::<OauthTokenRequest>(input, "oauth token secret")?.into(),
+            "oauth token secret",
         )
         .await
     }
 
-    /// Upsert a GCP auth secret. Upserts by ``foreign_id`` when one is set;
-    /// otherwise creates a new secret (workload-identity secrets need no ref).
+    /// Upsert a GCP auth secret by ``foreign_id``, or create one without.
     pub async fn upsert_gcp_auth_secret(&self, input: &GcpAuthSecretInput) -> Result<SecretRecord> {
-        match &input.foreign_id {
-            Some(foreign_id) => {
-                self.write(
-                    Method::PUT,
-                    &upsert_path("gcp_auth_secrets", foreign_id),
-                    input,
-                )
-                .await
-            }
-            None => {
-                self.write(Method::POST, &collection_path("gcp_auth_secrets"), input)
-                    .await
-            }
-        }
+        let target = match &input.foreign_id {
+            Some(foreign_id) => WriteTarget::ForeignId(foreign_id.clone()),
+            None => WriteTarget::New,
+        };
+        self.write_secret(
+            SecretKind::GcpAuth,
+            target,
+            document(input, "GCP auth secret")?,
+            "GCP auth secret",
+        )
+        .await
     }
 
     /// Upsert a GCP ID token secret by ``foreign_id``.
@@ -287,160 +255,73 @@ impl IronControlClient {
         &self,
         input: &GcpIdTokenSecretInput,
     ) -> Result<SecretRecord> {
-        self.write(
-            Method::PUT,
-            &upsert_path("gcp_id_token_secrets", &input.foreign_id),
-            input,
+        self.write_secret(
+            SecretKind::GcpIdToken,
+            WriteTarget::ForeignId(input.foreign_id.clone()),
+            document(input, "GCP ID token secret")?,
+            "GCP ID token secret",
         )
         .await
     }
 
     /// Upsert a Postgres DSN secret by ``foreign_id``.
     pub async fn upsert_pg_dsn_secret(&self, input: &PgDsnSecretInput) -> Result<SecretRecord> {
-        self.write(
-            Method::PUT,
-            &upsert_path("pg_dsn_secrets", &input.foreign_id),
-            input,
+        self.write_secret(
+            SecretKind::PgDsn,
+            WriteTarget::ForeignId(input.foreign_id.clone()),
+            document(input, "Postgres DSN secret")?,
+            "Postgres DSN secret",
         )
         .await
     }
 
     /// Upsert an HMAC signing secret by ``foreign_id``.
     pub async fn upsert_hmac_secret(&self, input: &HmacSecretInput) -> Result<SecretRecord> {
-        self.write(
-            Method::PUT,
-            &upsert_path("hmac_secrets", &input.foreign_id),
-            input,
+        self.write_secret(
+            SecretKind::Hmac,
+            WriteTarget::ForeignId(input.foreign_id.clone()),
+            deserialize_request::<HmacRequest>(input, "HMAC secret")?.into(),
+            "HMAC secret",
         )
         .await
     }
 
     /// Upsert an AWS auth secret by ``foreign_id``.
     pub async fn upsert_aws_auth_secret(&self, input: &AwsAuthSecretInput) -> Result<SecretRecord> {
-        self.write(
-            Method::PUT,
-            &upsert_path("aws_auth_secrets", &input.foreign_id),
-            input,
+        self.write_secret(
+            SecretKind::AwsAuth,
+            WriteTarget::ForeignId(input.foreign_id.clone()),
+            deserialize_request::<AwsAuthRequest>(input, "AWS auth secret")?.into(),
+            "AWS auth secret",
         )
         .await
     }
-
-    /// Fetch a secret's identity (id, ``foreign_id``, ``name``) by OID. The
-    /// ``collection`` is the resource path segment for the secret's type
-    /// (``static_secrets``, ``oauth_token_secrets``, ``gcp_auth_secrets``,
-    /// ``gcp_id_token_secrets``, ``pg_dsn_secrets``, ``hmac_secrets``,
-    /// ``aws_auth_secrets``) — see
-    /// [`Grant::secret_target`].
-    pub async fn get_secret(&self, collection: &str, oid: &str) -> Result<SecretRecord> {
-        let path = format!("{API_PREFIX}/{collection}/{}", urlencoding::encode(oid));
-        let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-        decode_data(resp, Method::GET, &path).await
-    }
-
-    /// List every secret of ``collection`` (a ``*_secrets`` path segment),
-    /// optionally filtered by ``labels``. Pages are fetched
-    /// transparently. See [`crate::SECRET_TYPES`] for the collection segments.
-    pub async fn list_secrets(
-        &self,
-        collection: &str,
-        labels: &[(String, String)],
-    ) -> Result<Vec<SecretRecord>> {
-        self.list_collection(collection, labels).await
-    }
-
-    /// Fetch a secret's full resource object (every field iron-control returns,
-    /// including type-specific config; credential values are never echoed) by
-    /// OID or ``foreign_id``. ``collection``/``oid_prefix`` select the type and
-    /// route an OID to the bare ``/:id`` endpoint, a ``foreign_id`` to the
-    /// lookup route. Returned as a raw [`Value`] so callers can render
-    /// arbitrary type-specific fields without modeling each type.
-    pub async fn get_secret_detail(
-        &self,
-        collection: &str,
-        oid_prefix: &str,
-        ident: &str,
-    ) -> Result<Value> {
-        let path = resource_path(collection, oid_prefix, ident, "");
-        let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-        decode_data(resp, Method::GET, &path).await
-    }
-
-    // ----- broker credentials ---------------------------------------------
-
-    /// Upsert a broker credential by ``foreign_id`` (create if absent, update
-    /// if not). Re-supplying ``refresh_token`` re-bootstraps the credential.
-    pub async fn upsert_broker_credential(
-        &self,
-        input: &BrokerCredentialInput,
-    ) -> Result<BrokerCredentialRecord> {
-        self.write(
-            Method::PUT,
-            &upsert_path("broker_credentials", &input.foreign_id),
-            input,
-        )
-        .await
-    }
-
-    /// List every broker credential, optionally filtered by
-    /// ``labels``. Pages are fetched transparently.
-    pub async fn list_broker_credentials(
-        &self,
-        labels: &[(String, String)],
-    ) -> Result<Vec<BrokerCredentialRecord>> {
-        self.list_collection("broker_credentials", labels).await
-    }
-
-    /// Fetch a broker credential's full resource object (every field
-    /// iron-control returns; secret material is never echoed) by OID (``bcr_``)
-    /// or ``foreign_id``. Returned as a raw [`Value`] so callers can render the
-    /// read-only health fields without modeling them all.
-    pub async fn get_broker_credential_detail(&self, ident: &str) -> Result<Value> {
-        let path = resource_path("broker_credentials", "bcr_", ident, "");
-        let resp = self.send(Method::GET, &path, None::<&Value>).await?;
-        decode_data(resp, Method::GET, &path).await
-    }
-
-    /// Delete a broker credential by OID (``bcr_``) or ``foreign_id``.
-    pub async fn delete_broker_credential(&self, ident: &str) -> Result<()> {
-        let path = resource_path("broker_credentials", "bcr_", ident, "");
-        let resp = self.send(Method::DELETE, &path, None::<&Value>).await?;
-        expect_success(resp, Method::DELETE, &path).await
-    }
-
-    // ----- grants ----------------------------------------------------------
 
     /// Attach a secret to a grantee (principal or role).
     pub async fn create_grant(&self, grantee: &Grantee, secret: &GrantSecret) -> Result<Grant> {
-        self.write(
-            Method::POST,
-            &collection_path("grants"),
-            &grant_body(grantee, secret),
-        )
-        .await
+        let operator = self.operator_id().await?;
+        let write = grant_write(grantee, secret);
+        let (row, _) = db_create_grant(&self.pool, &write, operator)
+            .await
+            .map_err(|error| principal_error("create grant", error))?;
+        let payload =
+            grant_payload(&row).map_err(|error| principal_error("create grant", error))?;
+        Ok(grant_from_payload(payload))
     }
 
-    /// List the grants made directly to a principal (by OID; this sub-resource
-    /// route does not resolve ``foreign_id``s).
-    pub async fn list_principal_grants(&self, principal: &str) -> Result<Vec<Grant>> {
-        let base = format!(
-            "{API_PREFIX}/principals/{}/grants",
-            urlencoding::encode(principal)
-        );
-        self.paginate(&base).await
-    }
-
-    /// List the grants attached to a role (by OID; this sub-resource route does
-    /// not resolve ``foreign_id``s — pass the OID from [`Self::get_role`]).
+    /// The grants attached to a role (by OID).
     pub async fn list_role_grants(&self, role: &str) -> Result<Vec<Grant>> {
-        let base = format!("{API_PREFIX}/roles/{}/grants", urlencoding::encode(role));
-        self.paginate(&base).await
-    }
-
-    /// Revoke a grant by OID.
-    pub async fn delete_grant(&self, id: &str) -> Result<()> {
-        let path = format!("{API_PREFIX}/grants/{}", urlencoding::encode(id));
-        let resp = self.send(Method::DELETE, &path, None::<&Value>).await?;
-        expect_success(resp, Method::DELETE, &path).await
+        let id = decode_oid(ROLE_OID_PREFIX, role).ok_or_else(|| not_found("role", role))?;
+        let rows = list_grants(&self.pool, DbGrantee::Role(id))
+            .await
+            .map_err(|error| principal_error("list role grants", error))?;
+        rows.iter()
+            .map(|row| {
+                grant_payload(row)
+                    .map(grant_from_payload)
+                    .map_err(|error| principal_error("list role grants", error))
+            })
+            .collect()
     }
 
     // ----- proxies ---------------------------------------------------------
@@ -454,444 +335,380 @@ impl IronControlClient {
         name: impl Into<String>,
         principal_id: impl Into<String>,
         requester_principal_id: Option<String>,
-        labels: std::collections::BTreeMap<String, String>,
+        labels: BTreeMap<String, String>,
     ) -> Result<Proxy> {
-        let input = ProxyInput {
-            name: name.into(),
-            principal_id: principal_id.into(),
+        let name = name.into();
+        let principal = principal_id.into();
+        if name.trim().is_empty() {
+            return Err(invalid_data("proxy name can't be blank".to_owned()));
+        }
+        let principal_id = resolve_principal(&self.pool, Some(&principal))
+            .await?
+            .ok_or_else(|| not_found("principal", &principal))?;
+        let requester_principal_id =
+            resolve_principal(&self.pool, requester_principal_id.as_deref()).await?;
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|error| IronControlError::InProcess {
+            operation: "create proxy",
+            message: format!("could not generate a proxy token: {error}"),
+        })?;
+        let token = format!("{TOKEN_PREFIX}{}", hex::encode(bytes));
+        let token_hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let row = db_create_proxy(
+            &self.pool,
+            &name,
+            &string_map_value(&labels),
+            &token_hash,
+            Some(principal_id),
             requester_principal_id,
-            labels,
-        };
-        self.write(Method::POST, &collection_path("proxies"), &input)
-            .await
+        )
+        .await
+        .map_err(IronControlError::ConsoleDb)?;
+        proxy_from_row(row, Some(token))
     }
 
     /// Reassign a proxy to a different principal. The ``iprx_`` token is
     /// unchanged; the proxy picks up the new principal's grants on its next
-    /// sync from proxy-sync (the config hash changes). This is how a warm-pool proxy,
-    /// booted under a bootstrap principal, is bound to a session's principal at
-    /// checkout without a restart or token swap. The requester principal is
-    /// re-bound (or cleared) on every assignment.
+    /// sync from proxy-sync. The requester principal is re-bound (or cleared)
+    /// on every assignment.
     pub async fn assign_proxy_principal(
         &self,
         id: &str,
         principal_id: &str,
         requester_principal_id: Option<&str>,
-        labels: &std::collections::BTreeMap<String, String>,
+        labels: &BTreeMap<String, String>,
     ) -> Result<Proxy> {
-        let path = format!("{API_PREFIX}/proxies/{}", urlencoding::encode(id));
-        let body = proxy_assignment_payload(principal_id, requester_principal_id, labels);
-        self.write(Method::PATCH, &path, &body).await
+        let proxy_id = decode_oid(PROXY_OID_PREFIX, id).ok_or_else(|| not_found("proxy", id))?;
+        let principal_id = resolve_principal(&self.pool, Some(principal_id))
+            .await?
+            .ok_or_else(|| not_found("principal", principal_id))?;
+        let requester_principal_id = resolve_principal(&self.pool, requester_principal_id).await?;
+        let change = ProxyChange {
+            name: None,
+            labels: (!labels.is_empty()).then(|| string_map_value(labels)),
+            principal_id: Some(Some(principal_id)),
+            // Always re-bind: an omitted requester is an explicit clear on a turn
+            // with no requester.
+            requester_principal_id: Some(requester_principal_id),
+        };
+        let row = db_update_proxy(&self.pool, proxy_id, &change)
+            .await
+            .map_err(IronControlError::ConsoleDb)?
+            .ok_or_else(|| not_found("proxy", id))?;
+        proxy_from_row(row, None)
     }
 
     /// Deregister a proxy by OID.
     pub async fn delete_proxy(&self, id: &str) -> Result<()> {
-        let path = format!("{API_PREFIX}/proxies/{}", urlencoding::encode(id));
-        let resp = self.send(Method::DELETE, &path, None::<&Value>).await?;
-        expect_success(resp, Method::DELETE, &path).await
-    }
-
-    // ----- transport -------------------------------------------------------
-
-    /// Wrap ``data`` in the ``{ "data": ... }`` envelope, send, and unwrap the
-    /// response ``data`` field into ``R``.
-    async fn write<B: Serialize, R: DeserializeOwned>(
-        &self,
-        method: Method,
-        path: &str,
-        data: &B,
-    ) -> Result<R> {
-        let body = DataEnvelope::new(data);
-        let resp = self.send(method.clone(), path, Some(&body)).await?;
-        decode_data(resp, method, path).await
-    }
-
-    /// Like [`Self::write`] but discards the response body (assignment POSTs).
-    async fn write_unit<B: Serialize>(&self, method: Method, path: &str, data: &B) -> Result<()> {
-        let body = DataEnvelope::new(data);
-        let resp = self.send(method.clone(), path, Some(&body)).await?;
-        expect_success(resp, method, path).await
-    }
-
-    async fn send<B: Serialize>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<&B>,
-    ) -> Result<Response> {
-        let url = format!("{}{path}", self.base_url);
-        let mut request = self
-            .http
-            .request(method, url.as_str())
-            .bearer_auth(&self.api_key);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        request
-            .send()
+        let proxy_id = decode_oid(PROXY_OID_PREFIX, id).ok_or_else(|| not_found("proxy", id))?;
+        admin_proxy(&self.pool, proxy_id)
             .await
-            .map_err(|source| IronControlError::Transport {
-                path: path.to_owned(),
-                source,
-            })
+            .map_err(IronControlError::ConsoleDb)?
+            .ok_or_else(|| not_found("proxy", id))?;
+        db_delete_proxy(&self.pool, proxy_id)
+            .await
+            .map_err(IronControlError::ConsoleDb)
+    }
+
+    /// List proxies whose labels contain every entry in `labels`. The tokens
+    /// are never returned: this is a sweep/reconciliation listing.
+    pub async fn list_proxies_by_labels(
+        &self,
+        labels: &BTreeMap<String, String>,
+    ) -> Result<Vec<Proxy>> {
+        let rows: Vec<ProxyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{PROXY_SELECT} {PROXY_LIST_FROM} {PROXY_LIST_ORDER}"
+        )))
+        .bind(None::<i64>)
+        .bind(string_map_value(labels))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(centaur_console_db::Error::from)?;
+        rows.into_iter()
+            .map(|row| proxy_from_row(row, None))
+            .collect()
     }
 }
 
-fn proxy_assignment_payload(
-    principal_id: &str,
-    requester_principal_id: Option<&str>,
-    labels: &std::collections::BTreeMap<String, String>,
-) -> Value {
-    // The requester key is always sent: the console treats an omitted key as
-    // "leave unchanged", so only an explicit null clears a previous requester
-    // binding on a turn with no requester.
-    let mut body = serde_json::Map::from_iter([
-        (
-            "principal_id".to_owned(),
-            Value::String(principal_id.to_owned()),
-        ),
-        (
-            "requester_principal_id".to_owned(),
-            requester_principal_id.map_or(Value::Null, |id| Value::String(id.to_owned())),
-        ),
-    ]);
-    if !labels.is_empty() {
-        body.insert("labels".to_owned(), json!(labels));
+impl RoleSecretWriter for IronControlClient {
+    type Error = crate::IronControlError;
+
+    async fn list_role_grants(&self, role: &str) -> Result<Vec<Grant>> {
+        IronControlClient::list_role_grants(self, role).await
     }
-    Value::Object(body)
+    async fn upsert_static_secret(&self, input: &StaticSecretInput) -> Result<SecretRecord> {
+        IronControlClient::upsert_static_secret(self, input).await
+    }
+    async fn upsert_oauth_token_secret(
+        &self,
+        input: &OAuthTokenSecretInput,
+    ) -> Result<SecretRecord> {
+        IronControlClient::upsert_oauth_token_secret(self, input).await
+    }
+    async fn upsert_gcp_auth_secret(&self, input: &GcpAuthSecretInput) -> Result<SecretRecord> {
+        IronControlClient::upsert_gcp_auth_secret(self, input).await
+    }
+    async fn upsert_gcp_id_token_secret(
+        &self,
+        input: &GcpIdTokenSecretInput,
+    ) -> Result<SecretRecord> {
+        IronControlClient::upsert_gcp_id_token_secret(self, input).await
+    }
+    async fn upsert_pg_dsn_secret(&self, input: &PgDsnSecretInput) -> Result<SecretRecord> {
+        IronControlClient::upsert_pg_dsn_secret(self, input).await
+    }
+    async fn upsert_hmac_secret(&self, input: &HmacSecretInput) -> Result<SecretRecord> {
+        IronControlClient::upsert_hmac_secret(self, input).await
+    }
+    async fn upsert_aws_auth_secret(&self, input: &AwsAuthSecretInput) -> Result<SecretRecord> {
+        IronControlClient::upsert_aws_auth_secret(self, input).await
+    }
+    async fn create_grant(&self, grantee: &Grantee, secret: &GrantSecret) -> Result<Grant> {
+        IronControlClient::create_grant(self, grantee, secret).await
+    }
 }
 
-fn grant_body(grantee: &Grantee, secret: &GrantSecret) -> Value {
-    let mut map = serde_json::Map::new();
-    match grantee {
-        Grantee::Principal(id) => map.insert("principal_id".to_owned(), json!(id)),
-        Grantee::Role(id) => map.insert("role_id".to_owned(), json!(id)),
+async fn find_principal_ident(
+    pool: &PgPool,
+    ident: &str,
+) -> Result<Option<centaur_console_db::Principal>> {
+    if ident.starts_with(PRINCIPAL_OID_PREFIX) {
+        return match decode_oid(PRINCIPAL_OID_PREFIX, ident) {
+            Some(id) => Ok(find_principal(pool, id).await?),
+            None => Ok(None),
+        };
+    }
+    Ok(find_principal_by_foreign_id(pool, ident).await?)
+}
+
+async fn resolve_principal(pool: &PgPool, reference: Option<&str>) -> Result<Option<i64>> {
+    let Some(reference) = reference.filter(|reference| !reference.trim().is_empty()) else {
+        return Ok(None);
     };
-    let (key, id) = match secret {
-        GrantSecret::Static(id) => ("static_secret_id", id),
-        GrantSecret::GcpAuth(id) => ("gcp_auth_secret_id", id),
-        GrantSecret::GcpIdToken(id) => ("gcp_id_token_secret_id", id),
-        GrantSecret::OAuthToken(id) => ("oauth_token_secret_id", id),
-        GrantSecret::PgDsn(id) => ("pg_dsn_secret_id", id),
-        GrantSecret::Hmac(id) => ("hmac_secret_id", id),
-        GrantSecret::AwsAuth(id) => ("aws_auth_secret_id", id),
-        GrantSecret::SshKey(id) => ("ssh_key_secret_id", id),
-    };
-    map.insert(key.to_owned(), json!(id));
-    Value::Object(map)
+    let id = decode_oid(PRINCIPAL_OID_PREFIX, reference)
+        .ok_or_else(|| not_found("principal", reference))?;
+    find_principal(pool, id)
+        .await
+        .map_err(IronControlError::ConsoleDb)?
+        .map(|principal| principal.id)
+        .map(Some)
+        .ok_or_else(|| not_found("principal", reference))
 }
 
-fn collection_path(collection: &str) -> String {
-    format!("{API_PREFIX}/{collection}")
+fn principal_write(input: &PrincipalInput) -> PrincipalWrite {
+    let is_user = input.kind.as_deref() == Some(USER_KIND);
+    PrincipalWrite {
+        foreign_id: (!is_user).then(|| input.foreign_id.clone()),
+        name: Some(Some(input.name.clone())),
+        kind: input.kind.clone().map(Some),
+        labels: (!input.labels.is_empty()).then(|| string_map(&input.labels)),
+        slack_user_id: input.slack_user_id.clone().map(Some),
+        slack_channel_id: input.slack_channel_id.clone().map(Some),
+        slack_team_id: input.slack_team_id.clone().map(Some),
+        slack_email: input.slack_email.clone().map(Some),
+        ..PrincipalWrite::default()
+    }
 }
 
-fn upsert_path(collection: &str, foreign_id: &str) -> String {
-    format!(
-        "{API_PREFIX}/{collection}/{}",
-        urlencoding::encode(foreign_id)
+fn principal_from_db(row: centaur_console_db::Principal) -> Result<Principal> {
+    principal_from_parts(
+        row.id,
+        row.foreign_id,
+        row.name,
+        row.labels,
+        row.sandbox_repo_cache,
+        row.sandbox_observability_enabled,
     )
 }
 
-/// Path to a resource (or sub-resource) addressed by ``ident``: the bare
-/// ``/:id`` route when ``ident`` is an OID (carries ``oid_prefix``), else the
-/// canonical ``/lookup/:foreign_id`` route, since the ``/:id`` form
-/// only matches OIDs. ``suffix`` is appended after the id segment for
-/// sub-resources (e.g. ``"/effective_config"``); pass ``""`` for the resource
-/// itself.
-fn resource_path(collection: &str, oid_prefix: &str, ident: &str, suffix: &str) -> String {
-    if ident.starts_with(oid_prefix) {
-        format!(
-            "{API_PREFIX}/{collection}/{}{suffix}",
-            urlencoding::encode(ident)
-        )
-    } else {
-        format!(
-            "{API_PREFIX}/{collection}/lookup/{}{suffix}",
-            urlencoding::encode(ident)
-        )
-    }
+fn principal_from_row(row: PrincipalRow) -> Result<Principal> {
+    principal_from_parts(
+        row.id,
+        row.foreign_id,
+        row.name,
+        row.labels,
+        row.sandbox_repo_cache,
+        row.sandbox_observability_enabled,
+    )
 }
 
-async fn decode_data<R: DeserializeOwned>(resp: Response, method: Method, path: &str) -> Result<R> {
-    let resp = ensure_success(resp, method, path).await?;
-    let envelope: DataEnvelope<R> =
-        resp.json()
-            .await
-            .map_err(|source| IronControlError::Decode {
-                path: path.to_owned(),
-                source,
-            })?;
-    Ok(envelope.data)
-}
-
-async fn expect_success(resp: Response, method: Method, path: &str) -> Result<()> {
-    ensure_success(resp, method, path).await.map(|_| ())
-}
-
-async fn ensure_success(resp: Response, method: Method, path: &str) -> Result<Response> {
-    let status = resp.status();
-    if status.is_success() {
-        return Ok(resp);
-    }
-    let body = resp.text().await.unwrap_or_default();
-    Err(IronControlError::Status {
-        method: method.to_string(),
-        path: path.to_owned(),
-        status: status.as_u16(),
-        body,
+fn principal_from_parts(
+    id: i64,
+    foreign_id: Option<String>,
+    name: Option<String>,
+    labels: Value,
+    sandbox_repo_cache: String,
+    sandbox_observability_enabled: bool,
+) -> Result<Principal> {
+    let mut labels = string_labels(labels)?;
+    labels.insert(SANDBOX_REPO_CACHE_LABEL.to_owned(), sandbox_repo_cache);
+    Ok(Principal {
+        id: centaur_console_db::oid("prn", id),
+        foreign_id,
+        name: name.unwrap_or_default(),
+        labels,
+        sandbox_observability_enabled,
     })
+}
+
+fn grant_write(grantee: &Grantee, secret: &GrantSecret) -> GrantWrite {
+    let mut write = GrantWrite::default();
+    match grantee {
+        Grantee::Principal(id) => write.principal_id = Some(id.clone()),
+        Grantee::Role(id) => write.role_id = Some(id.clone()),
+    }
+    let id = secret.oid().to_owned();
+    match secret {
+        GrantSecret::Static(_) => write.static_secret_id = Some(id),
+        GrantSecret::GcpAuth(_) => write.gcp_auth_secret_id = Some(id),
+        GrantSecret::GcpIdToken(_) => write.gcp_id_token_secret_id = Some(id),
+        GrantSecret::OAuthToken(_) => write.oauth_token_secret_id = Some(id),
+        GrantSecret::PgDsn(_) => write.pg_dsn_secret_id = Some(id),
+        GrantSecret::Hmac(_) => write.hmac_secret_id = Some(id),
+        GrantSecret::AwsAuth(_) => write.aws_auth_secret_id = Some(id),
+        GrantSecret::SshKey(_) => write.ssh_key_secret_id = Some(id),
+    }
+    write
+}
+
+fn grant_from_payload(payload: centaur_console_db::areas::principals::GrantPayload) -> Grant {
+    Grant {
+        id: payload.id,
+        principal_id: payload.principal_id,
+        role_id: payload.role_id,
+        static_secret_id: payload.static_secret_id,
+        oauth_token_secret_id: payload.oauth_token_secret_id,
+        gcp_auth_secret_id: payload.gcp_auth_secret_id,
+        gcp_id_token_secret_id: payload.gcp_id_token_secret_id,
+        pg_dsn_secret_id: payload.pg_dsn_secret_id,
+        hmac_secret_id: payload.hmac_secret_id,
+        aws_auth_secret_id: payload.aws_auth_secret_id,
+        ssh_key_secret_id: payload.ssh_key_secret_id,
+    }
+}
+
+fn secret_record(row: SecretRow) -> SecretRecord {
+    SecretRecord {
+        id: row.oid(),
+        foreign_id: row.foreign_id,
+        name: row.name,
+    }
+}
+
+fn proxy_from_row(row: ProxyRow, token: Option<String>) -> Result<Proxy> {
+    Ok(Proxy {
+        id: centaur_console_db::oid("prx", row.id),
+        name: row.name,
+        principal_id: row
+            .principal_id
+            .map(|id| centaur_console_db::oid("prn", id))
+            .unwrap_or_default(),
+        labels: string_labels(row.labels)?,
+        token,
+        created_at: Some(row.created_at),
+    })
+}
+
+fn document(input: &impl Serialize, operation: &'static str) -> Result<WriteDocument> {
+    let payload: SecretDocumentPayload = deserialize_request(input, operation)?;
+    Ok(payload.into())
+}
+
+fn deserialize_request<T: DeserializeOwned>(
+    input: &impl Serialize,
+    operation: &'static str,
+) -> Result<T> {
+    let value = serde_json::to_value(input).map_err(|error| IronControlError::InProcess {
+        operation,
+        message: format!("could not serialize the request: {error}"),
+    })?;
+    serde_json::from_value(value).map_err(|error| IronControlError::InProcess {
+        operation,
+        message: format!("request did not match Console's document: {error}"),
+    })
+}
+
+fn decode_oid(prefix: &str, oid: &str) -> Option<i64> {
+    centaur_console_db::decode_oid(prefix.trim_end_matches('_'), oid)
+}
+
+fn not_found(resource: &'static str, ident: &str) -> IronControlError {
+    IronControlError::NotFound {
+        resource,
+        ident: ident.to_owned(),
+    }
+}
+
+fn invalid_data(message: String) -> IronControlError {
+    IronControlError::ConsoleDb(centaur_console_db::Error::InvalidData(message))
+}
+
+fn principal_error(operation: &'static str, error: PrincipalError) -> IronControlError {
+    match error {
+        PrincipalError::NotFound(message) => IronControlError::InProcess { operation, message },
+        PrincipalError::Database(error) => IronControlError::ConsoleDb(error.into()),
+        PrincipalError::Encryption(error) => {
+            IronControlError::ConsoleDb(centaur_console_db::Error::Encryption(error))
+        }
+        PrincipalError::BadRequest(message) | PrincipalError::Internal(message) => {
+            IronControlError::InProcess { operation, message }
+        }
+        PrincipalError::Validation(errors) => IronControlError::InProcess {
+            operation,
+            message: errors.to_string(),
+        },
+    }
+}
+
+fn write_error(
+    operation: &'static str,
+    error: centaur_console_db::areas::secrets::WriteError,
+) -> IronControlError {
+    use centaur_console_db::areas::secrets::WriteError;
+    match error {
+        WriteError::NotFound(message) => IronControlError::InProcess { operation, message },
+        WriteError::Validation(details) => IronControlError::InProcess {
+            operation,
+            message: format!("validation failed: {details}"),
+        },
+        WriteError::BadRequest(message) => IronControlError::InProcess { operation, message },
+        WriteError::Internal(error) => IronControlError::ConsoleDb(error),
+    }
+}
+
+fn string_map(labels: &BTreeMap<String, String>) -> Map<String, Value> {
+    labels
+        .iter()
+        .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+        .collect()
+}
+
+fn string_map_value(labels: &BTreeMap<String, String>) -> Value {
+    Value::Object(string_map(labels))
+}
+
+fn string_labels(value: Value) -> Result<BTreeMap<String, String>> {
+    let Value::Object(stored) = value else {
+        return Err(invalid_data("labels are not an object".to_owned()));
+    };
+    let mut labels = BTreeMap::new();
+    for (key, value) in stored {
+        let Value::String(value) = value else {
+            return Err(invalid_data(format!("label {key:?} is not a string")));
+        };
+        labels.insert(key, value);
+    }
+    Ok(labels)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{InjectConfig, ReplaceConfig, RequestRule, SecretSource};
 
     #[test]
-    fn grant_body_keys_grantee_and_secret_by_type() {
-        assert_eq!(
-            grant_body(
-                &Grantee::Principal("prn_abc".to_owned()),
-                &GrantSecret::Static("ssr_xyz".to_owned()),
-            ),
-            json!({ "principal_id": "prn_abc", "static_secret_id": "ssr_xyz" })
-        );
-        assert_eq!(
-            grant_body(
-                &Grantee::Role("role_infra".to_owned()),
-                &GrantSecret::OAuthToken("ots_slack".to_owned()),
-            ),
-            json!({ "role_id": "role_infra", "oauth_token_secret_id": "ots_slack" })
-        );
-        assert_eq!(
-            grant_body(
-                &Grantee::Role("role_dev".to_owned()),
-                &GrantSecret::SshKey("sks_team".to_owned()),
-            ),
-            json!({ "role_id": "role_dev", "ssh_key_secret_id": "sks_team" })
-        );
-    }
-
-    #[test]
-    fn aws_auth_input_serializes_sources_and_scopes() {
-        let input = AwsAuthSecretInput {
-            foreign_id: "tool-cloudwatch-aws-cloudwatch".to_owned(),
-            name: Some("AWS Auth (tool-cloudwatch)".to_owned()),
-            description: None,
-            labels: std::collections::BTreeMap::new(),
-            access_key_id: SecretSource::env("AWS_ACCESS_KEY_ID"),
-            secret_access_key: SecretSource::env("AWS_SECRET_ACCESS_KEY"),
-            session_token: None,
-            allowed_regions: vec![],
-            allowed_services: vec!["logs".to_owned(), "monitoring".to_owned()],
-            rules: vec![RequestRule::host("logs.us-east-1.amazonaws.com")],
-        };
-        let body = serde_json::to_value(&input).unwrap();
-        assert_eq!(
-            body["access_key_id"],
-            json!({ "source_type": "env", "config": { "var": "AWS_ACCESS_KEY_ID" } })
-        );
-        assert_eq!(body["allowed_services"], json!(["logs", "monitoring"]));
-        // Omitted optionals don't serialize.
-        assert!(body.get("session_token").is_none());
-        assert!(body.get("allowed_regions").is_none());
-        assert!(body.get("description").is_none());
-    }
-
-    #[test]
-    fn upsert_path_encodes_foreign_id() {
-        assert_eq!(
-            upsert_path("static_secrets", "github/token"),
-            "/api/v1/static_secrets/github%2Ftoken"
-        );
-        assert_eq!(collection_path("grants"), "/api/v1/grants");
-    }
-
-    #[test]
-    fn resource_path_routes_oids_and_foreign_ids() {
-        // An OID hits the bare /:id route.
-        assert_eq!(
-            resource_path("principals", "prn_", "prn_abc", ""),
-            "/api/v1/principals/prn_abc"
-        );
-        // A foreign_id hits the canonical lookup route.
-        assert_eq!(
-            resource_path("principals", "prn_", "slack-channel-c9", ""),
-            "/api/v1/principals/lookup/slack-channel-c9"
-        );
-        assert_eq!(
-            resource_path("roles", "role_", "tool-github", ""),
-            "/api/v1/roles/lookup/tool-github"
-        );
-    }
-
-    #[test]
-    fn resource_path_appends_subresource_suffix() {
-        assert_eq!(
-            resource_path("principals", "prn_", "prn_abc", "/effective_config"),
-            "/api/v1/principals/prn_abc/effective_config"
-        );
-        assert_eq!(
-            resource_path(
-                "principals",
-                "prn_",
-                "slack-channel-c9",
-                "/effective_config"
-            ),
-            "/api/v1/principals/lookup/slack-channel-c9/effective_config"
-        );
-    }
-
-    #[test]
-    fn static_secret_serializes_with_envelope() {
-        let input = StaticSecretInput {
-            foreign_id: "github-token".to_owned(),
-            name: "GitHub Token".to_owned(),
-            description: None,
-            labels: Default::default(),
-            inject_config: None,
-            replace_config: Some(ReplaceConfig {
-                proxy_value: "GITHUB_TOKEN".to_owned(),
-                match_headers: vec!["Authorization".to_owned()],
-                match_body: false,
-                match_path: false,
-                match_query: false,
-                require: false,
-            }),
-            source: SecretSource::env("GITHUB_TOKEN"),
-            rules: vec![RequestRule::host("api.github.com")],
-        };
-        let body = serde_json::to_value(DataEnvelope::new(&input)).unwrap();
-        assert_eq!(
-            body,
-            json!({
-                "data": {
-                    "foreign_id": "github-token",
-                    "name": "GitHub Token",
-                    "replace_config": {
-                        "proxy_value": "GITHUB_TOKEN",
-                        "match_headers": ["Authorization"]
-                    },
-                    "source": { "source_type": "env", "config": { "var": "GITHUB_TOKEN" } },
-                    "rules": [{ "host": "api.github.com" }]
-                }
-            })
-        );
-    }
-
-    #[test]
-    fn inject_config_omits_unset_fields() {
-        let inject = InjectConfig {
-            header: Some("Authorization".to_owned()),
-            query_param: None,
-            formatter: Some("Bearer {{ .Value }}".to_owned()),
-        };
-        assert_eq!(
-            serde_json::to_value(inject).unwrap(),
-            json!({ "header": "Authorization", "formatter": "Bearer {{ .Value }}" })
-        );
-    }
-
-    #[test]
-    fn grant_secret_target_maps_type_and_collection() {
-        let grant: Grant = serde_json::from_value(json!({
-            "id": "grant_1",
-            "oauth_token_secret_id": "ots_slack"
-        }))
-        .unwrap();
-        assert_eq!(
-            grant.secret_target(),
-            Some(("oauth_token", "oauth_token_secrets", "ots_slack"))
-        );
-
-        let pg: Grant = serde_json::from_value(json!({
-            "id": "grant_2",
-            "pg_dsn_secret_id": "pgs_reshift"
-        }))
-        .unwrap();
-        assert_eq!(
-            pg.secret_target(),
-            Some(("pg_dsn", "pg_dsn_secrets", "pgs_reshift"))
-        );
-
-        let empty: Grant = serde_json::from_value(json!({ "id": "grant_3" })).unwrap();
-        assert_eq!(empty.secret_target(), None);
-    }
-
-    #[test]
-    fn proxy_input_serializes_labels() {
-        let input = ProxyInput {
-            name: "edge".to_owned(),
-            principal_id: "prn_1".to_owned(),
-            requester_principal_id: None,
-            labels: std::collections::BTreeMap::from([(
-                "centaur.slack_user_id".to_owned(),
-                "U1".to_owned(),
-            )]),
-        };
-
-        assert_eq!(
-            serde_json::to_value(input).unwrap(),
-            json!({
-                "name": "edge",
-                "principal_id": "prn_1",
-                "requester_principal_id": null,
-                "labels": { "centaur.slack_user_id": "U1" }
-            })
-        );
-    }
-
-    #[test]
-    fn proxy_input_serializes_requester() {
-        let input = ProxyInput {
-            name: "edge".to_owned(),
-            principal_id: "prn_1".to_owned(),
-            requester_principal_id: Some("prn_req".to_owned()),
-            labels: std::collections::BTreeMap::new(),
-        };
-
-        assert_eq!(
-            serde_json::to_value(input).unwrap(),
-            json!({
-                "name": "edge",
-                "principal_id": "prn_1",
-                "requester_principal_id": "prn_req"
-            })
-        );
-    }
-
-    // The requester key stays present and null: the console leaves a binding
-    // unchanged when the key is absent, so only an explicit null clears it.
-    #[test]
-    fn proxy_assignment_payload_omits_empty_labels_and_nulls_absent_requester() {
-        assert_eq!(
-            proxy_assignment_payload("prn_1", None, &std::collections::BTreeMap::new()),
-            json!({ "principal_id": "prn_1", "requester_principal_id": null })
-        );
-    }
-
-    #[test]
-    fn proxy_assignment_payload_includes_non_empty_labels() {
-        let labels = std::collections::BTreeMap::from([(
-            "centaur.slack_user_id".to_owned(),
-            "U1".to_owned(),
-        )]);
-
-        assert_eq!(
-            proxy_assignment_payload("prn_1", None, &labels),
-            json!({
-                "principal_id": "prn_1",
-                "requester_principal_id": null,
-                "labels": { "centaur.slack_user_id": "U1" }
-            })
-        );
-    }
-
-    #[test]
-    fn proxy_assignment_payload_includes_requester_oid() {
-        assert_eq!(
-            proxy_assignment_payload("prn_1", Some("prn_req"), &std::collections::BTreeMap::new()),
-            json!({ "principal_id": "prn_1", "requester_principal_id": "prn_req" })
-        );
+    fn oids_decode_with_the_console_prefix() {
+        let oid = centaur_console_db::oid("prn", 42);
+        assert_eq!(decode_oid(PRINCIPAL_OID_PREFIX, &oid), Some(42));
+        assert_eq!(decode_oid(PRINCIPAL_OID_PREFIX, "not-an-oid"), None);
     }
 }

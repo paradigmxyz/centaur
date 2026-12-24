@@ -4,7 +4,6 @@ import {
   buildGenerativeUiCard,
   DEFAULT_GENERATIVE_UI_LIMITS,
   extractGenerativeUiBlocks,
-  generativeUiBlockAsCode,
   generativeUiCatalog,
   generativeUiCatalogPrompt,
   GenerativeUiSpecError,
@@ -52,9 +51,9 @@ describe('extractGenerativeUiBlocks', () => {
     expect(result).toEqual({ markdown: '', block: TABLE_BLOCK, blockCount: 1 })
   })
 
-  test('keeps every block in place when there are two', () => {
-    const markdown = `${fenced('{"root":"a","elements":{}}')}\nand\n${fenced('{"root":"b","elements":{}}')}`
-    expect(extractGenerativeUiBlocks(markdown)).toEqual({ markdown, blockCount: 2 })
+  test('removes every block but yields none when there are two', () => {
+    const markdown = `Intro\n\n${fenced('{"root":"a","elements":{}}')}\nand\n${fenced('{"root":"b","elements":{}}')}\n\nEnd`
+    expect(extractGenerativeUiBlocks(markdown)).toEqual({ markdown: 'Intro\n\nand\n\nEnd', blockCount: 2 })
   })
 
   test('ignores an unterminated fence', () => {
@@ -164,12 +163,6 @@ describe('parseGenerativeUiLimits', () => {
   })
 })
 
-describe('generativeUiBlockAsCode', () => {
-  test('wraps the block as a json code block', () => {
-    expect(generativeUiBlockAsCode('{"a":1}\n')).toBe('```json\n{"a":1}\n```')
-  })
-})
-
 async function* chunks(parts: string[]): AsyncIterable<ChatSDKStreamChunk> {
   for (const part of parts) yield { type: 'markdown_text', text: part }
 }
@@ -224,14 +217,23 @@ describe('stripGenerativeUiBlocks', () => {
     expect(await collect(parts)).toEqual({ blocks: [], text: 'Intro\n```json-render\n{"root":"card"' })
   })
 
-  test('strips only the first block and records later ones verbatim', async () => {
+  test('strips every block and records each body', async () => {
     const first = '{"root":"a","elements":{}}'
     const second = '{"root":"b","elements":{}}'
     const parts = [`${fenced(first)}\nbetween\n${fenced(second)}\n`]
     expect(await collect(parts)).toEqual({
       blocks: [first, second],
-      text: `between\n${fenced(second)}\n`
+      text: 'between\n'
     })
+  })
+
+  test('records whether any prose streamed besides the blocks', async () => {
+    const onlyBlock = { blocks: [] as string[] } as { blocks: string[]; proseEmitted?: boolean }
+    await collect([`${fenced('{"root":"a","elements":{}}')}\n`], onlyBlock)
+    expect(onlyBlock.proseEmitted).toBeUndefined()
+    const withProse = { blocks: [] as string[] } as { blocks: string[]; proseEmitted?: boolean }
+    await collect([`Hi\n${fenced('{"root":"a","elements":{}}')}\n`], withProse)
+    expect(withProse.proseEmitted).toBe(true)
   })
 
   test('keeps task and plan chunks in order around the block', async () => {

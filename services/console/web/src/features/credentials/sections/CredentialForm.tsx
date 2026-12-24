@@ -17,7 +17,14 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 
-import { GRANTS, PREQIN_TOKEN_ENDPOINT, type BrokerCredential, type CredentialPayload, type Grant } from "../api";
+import {
+  GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT,
+  GRANTS,
+  PREQIN_TOKEN_ENDPOINT,
+  type BrokerCredential,
+  type CredentialPayload,
+  type Grant,
+} from "../api";
 import { grantLabel } from "./provider";
 
 const UNCHANGED = "•••••••• (unchanged)";
@@ -52,6 +59,7 @@ const schema = z
     password: z.string(),
     preqin_username: z.string(),
     api_key: z.string(),
+    private_key: z.string(),
     labels: z.array(z.object({ key: z.string(), value: z.string() })),
   })
   .superRefine((values, ctx) => {
@@ -84,11 +92,20 @@ const FIELDS = [
   "password",
   "preqin_username",
   "api_key",
+  "private_key",
 ] as const;
 
-const SECRET_FIELDS = ["client_secret", "refresh_token", "username", "password", "preqin_username", "api_key"] as const;
+const SECRET_FIELDS = [
+  "client_secret",
+  "refresh_token",
+  "username",
+  "password",
+  "preqin_username",
+  "api_key",
+  "private_key",
+] as const;
 
-function defaultValues(credential?: BrokerCredential): CredentialFormValues {
+export function defaultValues(credential?: BrokerCredential): CredentialFormValues {
   return {
     foreign_id: credential?.foreign_id ?? "",
     name: credential?.name ?? "",
@@ -98,7 +115,7 @@ function defaultValues(credential?: BrokerCredential): CredentialFormValues {
     client_secret: "",
     scopes: (credential?.scopes ?? []).join("\n"),
     headers: (credential?.token_endpoint_header_names ?? []).map((name) => ({ key: name, value: "", stored: name })),
-    // BrokerCredential column defaults for a new record.
+    // Broker credential column defaults for a new record.
     early_refresh_fraction: String(credential?.early_refresh_fraction ?? 0.2),
     early_refresh_slack_seconds: String(credential?.early_refresh_slack_seconds ?? 300),
     max_refresh_interval_seconds: String(credential?.max_refresh_interval_seconds ?? 86400),
@@ -109,6 +126,7 @@ function defaultValues(credential?: BrokerCredential): CredentialFormValues {
     password: "",
     preqin_username: "",
     api_key: "",
+    private_key: "",
     labels: recordToRows(credential?.labels),
   };
 }
@@ -124,10 +142,11 @@ export function toPayload(values: CredentialFormValues, credential?: BrokerCrede
 
   // Only the selected grant's write-only fields are sent; the Preqin panel's
   // username is stored as `username`.
-  const grantFields: Pick<CredentialPayload, "refresh_token" | "username" | "password" | "api_key"> = {};
+  const grantFields: Pick<CredentialPayload, "refresh_token" | "username" | "password" | "api_key" | "private_key"> = {};
   if (values.grant === "refresh_token") grantFields.refresh_token = values.refresh_token;
   if (values.grant === "password") Object.assign(grantFields, { username: values.username, password: values.password });
   if (values.grant === "preqin") Object.assign(grantFields, { username: values.preqin_username, api_key: values.api_key });
+  if (values.grant === "github_app") grantFields.private_key = values.private_key;
 
   const foreignIdLocked = Boolean(credential?.foreign_id);
   const payload: CredentialPayload = {
@@ -137,17 +156,38 @@ export function toPayload(values: CredentialFormValues, credential?: BrokerCrede
     grant: values.grant,
     token_endpoint: values.token_endpoint.trim(),
     client_id: values.client_id.trim() || null,
-    client_secret: values.client_secret,
-    scopes: values.scopes.split(/\s+/).filter(Boolean),
+    client_secret:
+      values.grant === "github_app" || values.grant === "gcp_workload_identity" ? "" : values.client_secret,
+    scopes: values.grant === "github_app" ? [] : values.scopes.split(/\s+/).filter(Boolean),
     token_endpoint_headers: Object.keys(headers).length > 0 ? headers : null,
-    early_refresh_fraction: values.early_refresh_fraction,
-    early_refresh_slack_seconds: values.early_refresh_slack_seconds,
-    max_refresh_interval_seconds: values.max_refresh_interval_seconds,
-    refresh_timeout_seconds: values.refresh_timeout_seconds,
+    early_refresh_fraction: numberField(values.early_refresh_fraction),
+    early_refresh_slack_seconds: numberField(values.early_refresh_slack_seconds),
+    max_refresh_interval_seconds: numberField(values.max_refresh_interval_seconds),
+    refresh_timeout_seconds: numberField(values.refresh_timeout_seconds),
     ...grantFields,
     labels: rowsToRecord(values.labels),
   };
-  return omitBlankSecrets(payload, ["client_secret", "refresh_token", "username", "password", "api_key"]) as CredentialPayload;
+  return omitBlankSecrets(payload, [
+    "client_secret",
+    "refresh_token",
+    "username",
+    "password",
+    "api_key",
+    "private_key",
+  ]) as CredentialPayload;
+}
+
+/**
+ * The refresh-policy inputs are text fields; the API takes JSON numbers. A blank
+ * field is omitted so the server default (on create) or current value (on edit)
+ * applies; text that isn't a number is sent as-is so the API's validation error
+ * shows under the field.
+ */
+function numberField(value: string): number | string | undefined {
+  const trimmed = value.trim();
+  if (trimmed === "") return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : trimmed;
 }
 
 interface CredentialFormProps {
@@ -165,16 +205,21 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
   });
   const grant = useWatch({ control: form.control, name: "grant" });
 
-  const submit = form.handleSubmit(async (values) => {
-    try {
-      await onSubmit(toPayload(values, credential));
-    } catch (caught) {
-      // The Preqin panel's username field reports the shared `username` error.
-      applyApiErrors(form.setError, caught, FIELDS, values.grant === "preqin" ? { username: "preqin_username" } : {});
-    } finally {
+  const submit = form.handleSubmit(
+    async (values) => {
+      try {
+        await onSubmit(toPayload(values, credential));
+      } catch (caught) {
+        // The Preqin panel's username field reports the shared `username` error.
+        applyApiErrors(form.setError, caught, FIELDS, values.grant === "preqin" ? { username: "preqin_username" } : {});
+      } finally {
+        clearSecretFields();
+      }
+    },
+    () => {
       clearSecretFields();
-    }
-  });
+    },
+  );
 
   // Write-only plaintext never outlives a submit, whether it succeeded or not:
   // the inputs are blanked (a stored header keeps its name and reverts to
@@ -209,31 +254,76 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
               <TextField
                 control={form.control}
                 name="token_endpoint"
-                label="Token endpoint *"
-                placeholder={grant === "preqin" ? PREQIN_TOKEN_ENDPOINT : "https://oauth2.googleapis.com/token"}
-                hint="The token endpoint control refreshes against. Preqin uses its fixed Operational API endpoint."
+                label={grant === "gcp_workload_identity" ? "Token endpoint" : "Token endpoint *"}
+                placeholder={
+                  grant === "preqin"
+                    ? PREQIN_TOKEN_ENDPOINT
+                    : grant === "github_app"
+                      ? "https://api.github.com/app/installations/<installation_id>/access_tokens"
+                      : grant === "gcp_workload_identity"
+                        ? GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT
+                        : "https://oauth2.googleapis.com/token"
+                }
+                hint={
+                  grant === "github_app"
+                    ? "GitHub installation access token URL (e.g. https://api.github.com/app/installations/12345678/access_tokens)."
+                    : grant === "gcp_workload_identity"
+                      ? "Pinned to Google IAM Credentials and derived from the target service account."
+                      : "The token endpoint control refreshes against. Preqin uses its fixed Operational API endpoint."
+                }
               />
               <TextField
                 control={form.control}
                 name="client_id"
-                label={grant === "preqin" ? "Client ID" : "Client ID *"}
-                hint="Not secret. Not used for Preqin."
+                label={
+                  grant === "gcp_workload_identity"
+                    ? "Target service account *"
+                    : grant === "preqin"
+                      ? "Client ID"
+                      : grant === "github_app"
+                        ? "App ID *"
+                        : "Client ID *"
+                }
+                placeholder={
+                  grant === "gcp_workload_identity" ? "my-sa@my-project.iam.gserviceaccount.com" : undefined
+                }
+                hint={
+                  grant === "github_app"
+                    ? "GitHub App ID (or Client ID) used as the JWT issuer (iss)."
+                    : grant === "gcp_workload_identity"
+                      ? "Required. GCP service account email (*.gserviceaccount.com) to impersonate via IAM Credentials."
+                      : "Not secret. Not used for Preqin."
+                }
               />
-              <SecretField
-                control={form.control}
-                name="client_secret"
-                label="Client secret"
-                hasStoredValue={Boolean(credential?.has_client_secret)}
-                hint={`Stored encrypted. Not used for Preqin.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
-              />
-              <TextareaField
-                control={form.control}
-                name="scopes"
-                label="Scopes"
-                rows={3}
-                placeholder="https://www.googleapis.com/auth/gmail.readonly"
-                hint="One scope per line. Not used for Preqin."
-              />
+              {grant !== "github_app" && (
+                <>
+                  {grant !== "gcp_workload_identity" && (
+                    <SecretField
+                      control={form.control}
+                      name="client_secret"
+                      label="Client secret"
+                      hasStoredValue={Boolean(credential?.has_client_secret)}
+                      hint={`Stored encrypted. Not used for Preqin.${credential?.has_client_secret ? " Leave blank to keep the current secret." : ""}`}
+                    />
+                  )}
+                  <TextareaField
+                    control={form.control}
+                    name="scopes"
+                    label="Scopes"
+                    rows={3}
+                    placeholder={
+                      grant === "gcp_workload_identity"
+                        ? "https://www.googleapis.com/auth/cloud-platform"
+                        : "https://www.googleapis.com/auth/gmail.readonly"
+                    }
+                    hint={
+                      grant === "gcp_workload_identity"
+                        ? "One scope per line. Defaults to cloud-platform when blank."
+                        : "One scope per line. Not used for Preqin."
+                    }
+                  />
+                </>
+              )}
             </div>
           </FormSection>
 
@@ -326,6 +416,28 @@ export function CredentialForm({ credential, submitLabel, error, onSubmit }: Cre
                   hint="Stored encrypted. Leave blank to keep the current API key."
                 />
               </div>
+            )}
+            {grant === "github_app" && (
+              <div className="space-y-3">
+                <p className="text-xs text-muted-foreground">
+                  Mints 1-hour installation access tokens with the full permissions and repositories configured on this GitHub App installation.
+                </p>
+                <SecretField
+                  control={form.control}
+                  name="private_key"
+                  label="Private key *"
+                  multiline
+                  hasStoredValue={Boolean(credential?.has_private_key)}
+                  placeholder="-----BEGIN RSA PRIVATE KEY-----"
+                  hint="GitHub App RSA private key in PEM format, stored encrypted. Leave blank to keep the current key; entering a new one reschedules the credential and clears any dead state."
+                />
+              </div>
+            )}
+            {grant === "gcp_workload_identity" && (
+              <p className="text-xs text-muted-foreground">
+                Mints short-lived GCP OAuth2 access tokens by impersonating the target service account above via IAM
+                Credentials using the token broker&apos;s Workload Identity. No static keyfile or secret is required.
+              </p>
             )}
           </FormSection>
 

@@ -1,14 +1,29 @@
 # iron-control API
 
-`iron-control` exposes a JSON API under `/api/v1` in three namespaces, each with exactly one credential type. No endpoint accepts more than one.
+`iron-control` exposes a JSON API under `/api/v1` in three namespaces. The console namespace accepts a session cookie or a sandbox-delegated user credential, never an API key; the other two accept exactly one credential type.
 
 | Namespace | Credential | Callers |
 |---|---|---|
 | `/api/v1/*` (this document's resource sections) | Bearer API key | Machine callers: CLIs, api-rs, provisioning scripts |
-| [`/api/v1/console/*`](#console-api) | Console session cookie (with CSRF on writes) | The operator console SPA |
+| [`/api/v1/console/*`](#console-api) | Console session cookie (writes need an exact same-origin `Origin`), or a sandbox entitlement JWT from an active admin's Slack DM; never an API key | The operator console SPA, and admin Slack DM sandboxes |
 | `/api/v1/sandbox/*` | Sandbox entitlement JWT injected by `iron-proxy` | Agents inside sandboxes |
 
 The [Console API](#console-api) is documented separately at the end. It reuses several bearer resources with console-only additions; the bearer contract never changes for it.
+
+### Contract notes
+
+api-rs serves this API (`crates/centaur-api-server/src/console/README.md`):
+
+- Unsafe cookie-authenticated requests need an exact Console `Origin`; there is
+  no CSRF token.
+- A server-rendered redirect error is `GET /login?error=<code>`.
+- Console updates use `PATCH`; `me/ssh_key` uses `PUT`; bearer resources use
+  `PUT`; proxies and sandbox resources use `PATCH`; Slack permission
+  replacements use `PUT`.
+- Skill detail returns raw `instructions`; the SPA renders and sanitizes the
+  markdown.
+- Health is api-rs `/healthz`. Foreign-id lookup is `/lookup/:foreign_id`.
+  Admin Slack DM sandboxes use the sandbox-delegated console credential.
 
 - [Authentication](#authentication)
 - [Conventions](#conventions)
@@ -34,7 +49,7 @@ The [Console API](#console-api) is documented separately at the end. It reuses s
 - [Skills](#skills)
 - [Proxies](#proxies)
 - [Proxy sync](#proxy-sync)
-- [Console API](#console-api) (session only)
+- [Console API](#console-api)
   - [Credentials and authorization](#credentials-and-authorization)
   - [Session endpoints](#session-endpoints)
   - [Console sign-in and OAuth pages](#console-sign-in-and-oauth-pages)
@@ -824,7 +839,7 @@ An SSH key secret is a private key that `iron-proxy` presents to a deployment-al
 
 The private key is one [secret source](#secret-sources). A `control_plane` key must be an unencrypted Ed25519, RSA, or ECDSA private key; its public key is derived on save. Other source types resolve on the proxy host, so `public_key` is required for them.
 
-A personal key (`personal: true`) belongs to a Console user, who manages it from **Integrations → SSH key**. Saving it grants it to that user's `console_user` principal and to the `slack_dm` principal of their single verified Slack identity. It reaches any other principal or role only through an explicit grant. The API can read and delete personal keys but cannot update them (`403`).
+A personal key (`personal: true`) belongs to a Console user, who manages it from **Integrations → SSH key**. Saving it grants it to that user's unified `user` principal. It reaches any other principal or role only through an explicit grant. The API can read and delete personal keys but cannot update them (`403`).
 
 ### Attributes
 
@@ -880,16 +895,17 @@ The token credentials it refreshes with are fields on the credential, resolved b
 | `foreign_id`                   | optional    | Globally unique. Immutable. |
 | `name`, `description`          | optional    | |
 | `labels`                       | optional    | |
-| `grant`                        | optional    | One of `refresh_token`, `client_credentials`, `password`, or `preqin`. Defaults to `refresh_token`. |
-| `token_endpoint`               | conditional | Token endpoint the refresh request is sent to. Required except `preqin`, which uses the fixed `https://api.preqin.com/connect/token` endpoint. |
-| `scopes`                       | optional    | Array of strings. |
-| `client_id`                    | conditional | OAuth client id. Required for standalone `refresh_token`, `client_credentials`, and `password` credentials. Returned in responses. Not used for `preqin`. |
-| `client_secret`                | conditional | OAuth client secret. Required for `client_credentials`, optional for `refresh_token` and `password`, and not used for `preqin`. Write-only and encrypted at rest; omit for public clients. Never returned. |
+| `grant`                        | optional    | One of `refresh_token`, `client_credentials`, `password`, `preqin`, `github_app`, or `gcp_workload_identity`. Defaults to `refresh_token`. |
+| `token_endpoint`               | conditional | Token endpoint the refresh request is sent to. Required except `preqin` (fixed `https://api.preqin.com/connect/token`) and `gcp_workload_identity` (pinned to Google IAM Credentials and derived from `client_id`, or `https://iamcredentials.googleapis.com` when blank). For `github_app`, must be `https://api.github.com/app/installations/<installation_id>/access_tokens`. |
+| `scopes`                       | optional    | Array of strings. Defaults to `["https://www.googleapis.com/auth/cloud-platform"]` for `gcp_workload_identity`. |
+| `client_id`                    | conditional | OAuth client id (or GitHub App ID / Client ID for `github_app`, or target GCP service account email `*.gserviceaccount.com` for `gcp_workload_identity`). Required for standalone `refresh_token`, `client_credentials`, `password`, `github_app`, and `gcp_workload_identity` credentials. Returned in responses. Not used for `preqin`. |
+| `client_secret`                | conditional | OAuth client secret. Required for `client_credentials`, optional for `refresh_token` and `password`, and not used for `preqin`, `github_app`, or `gcp_workload_identity`. Write-only and encrypted at rest; omit for public clients. Never returned. |
 | `token_endpoint_headers`       | optional    | Object mapping header name to a string value, sent on the refresh request. Values are write-only and encrypted; only the header names are returned (as `token_endpoint_header_names`). |
-| `refresh_token`                | optional    | Write-only initial value for `refresh_token` credentials. Also used by `password` credentials when the provider returns one. Not used by `client_credentials` credentials. Supplying a value schedules the credential immediately and clears dead state. Never returned. |
+| `refresh_token`                | optional    | Write-only initial value for `refresh_token` credentials. Also used by `password` credentials when the provider returns one. Not used by `client_credentials` or `github_app` credentials. Supplying a value schedules the credential immediately and clears dead state. Never returned. |
 | `username`                     | conditional | Required for `password` credentials. Write-only and encrypted at rest. Never returned. |
 | `password`                     | conditional | Required for `password` credentials. Write-only and encrypted at rest. Never returned. |
 | `api_key`                      | conditional | Required for `preqin` credentials. Write-only and encrypted at rest. Never returned. |
+| `private_key`                  | conditional | Required for `github_app` credentials. RSA private key in PEM format (PKCS#1 or PKCS#8). Write-only and encrypted at rest. Never returned. |
 | `early_refresh_slack_seconds`  | optional    | Refresh this many seconds before expiry. Defaults to `300`. |
 | `early_refresh_fraction`       | optional    | Refresh once this fraction of the token's lifetime remains, when that is larger than the slack. In `[0, 1)`. Defaults to `0.2`. |
 | `max_refresh_interval_seconds` | optional    | Refresh at least this often, even for long-lived tokens. Defaults to `86400`. |
@@ -1051,7 +1067,7 @@ To put the credential to use, reference it from a grantable secret's `token_brok
 
 ### Re-authenticating a dead credential
 
-When a refresh fails unrecoverably (for example the IdP returns `invalid_grant` because the refresh token was revoked), the credential's `status` becomes `dead` and it stops minting tokens. Supply a fresh `refresh_token` for a `refresh_token` credential, fresh `username` / `password` fields for a `password` credential, or fresh `username` / `api_key` fields for a `preqin` credential, via `PUT` / `PATCH` to clear the dead state and reschedule it:
+When a refresh fails unrecoverably (for example the IdP returns `invalid_grant` because the refresh token was revoked), the credential's `status` becomes `dead` and it stops minting tokens. Supply a fresh `refresh_token` for a `refresh_token` credential, fresh `username` / `password` fields for a `password` credential, fresh `username` / `api_key` fields for a `preqin` credential, or a fresh `private_key` for a `github_app` credential, via `PUT` / `PATCH` to clear the dead state and reschedule it:
 
 ```json
 { "data": { "refresh_token": "1//0gNEW..." } }
@@ -1083,15 +1099,16 @@ The `provider` field is validated against the [supported providers](#supported-p
 | `description`          | optional    | |
 | `labels`               | optional    | |
 | `provider`             | required    | The provider strategy. See [supported providers](#supported-providers). |
-| `provider_config`      | conditional | Required for `"custom"` and must be empty (`{}`) otherwise. An object with `authorization_endpoint`, `token_endpoint`, `resource`, and optionally `userinfo_endpoint`, each an `https` URL. |
+| `provider_config`      | conditional | Required for `"custom"` and must be empty (`{}`) otherwise. An object with `authorization_endpoint`, `token_endpoint`, `resource`, and optionally `userinfo_endpoint` and `revocation_endpoint` (RFC 7009, used by Disconnect), each an `https` URL. |
 | `client_id`            | required    | OAuth client id. Not secret; returned in responses. |
-| `client_secret`        | required on create | OAuth client secret. Write-only and encrypted at rest; on update it is only changed when supplied. Never returned. |
+| `client_secret`        | conditional | OAuth client secret. Optional for public clients using PKCE (`token_endpoint_auth_method: none`); required for providers using `client_secret_basic` (such as `zoom`). Write-only and encrypted at rest; omitted or blank values preserve the stored secret on update, and `null` clears it. Never returned. |
 | `allowed_scopes`       | required    | Non-empty array of scope strings the start endpoint requests. A flow's optional `scopes` param must be a subset; omitting it requests all of these. |
 | `enabled`              | optional    | Defaults to `true`. A disabled app rejects new consent flows; existing credentials keep refreshing. |
 | `shared`               | optional    | Defaults to `false`. One admin-connected account with role-granted access. Create-only; changes return `422`. Incompatible with `always_available`. |
 | `always_available`     | optional    | Defaults to `false`. Use the connecting user's credential automatically whenever they ask the bot, not only in their DMs. |
+| `owner_only`           | optional    | Defaults to `false`. Each Console user's connection is keyed by that user (no provider identity is resolved) and its token is delivered only to that user's own principals through a direct grant -- never roles, other principals, or email matching -- and only while live, the app enabled, and the user active. Create-only; changes return `422`. Incompatible with `shared`. |
 
-The `client_secret` is required and write-only: it is accepted on writes but never returned in any response.
+The `client_secret` is write-only: it is accepted on writes but never returned in any response. Omit it when registering a public client with PKCE (`S256`).
 
 ### Create
 
@@ -1143,7 +1160,7 @@ Returns `201`. The `client_secret` is never echoed back:
 
 `GET /api/v1/sandbox/oauth_apps`
 
-Returns enabled non-shared OAuth apps and the console URLs a sandbox user can open to start consent. Authenticate with the same sandbox entitlement JWT as `GET /api/v1/sandbox/permissions`. The token signature, issuer, audience, and expiry are verified. Proxy and principal claims are not checked because these URLs are not sensitive.
+Returns enabled non-shared OAuth apps and the console URLs a sandbox user can open to start consent. `resource` is the app's protected resource URL (for example an MCP URL) when it has one. Authenticate with the same sandbox entitlement JWT as `GET /api/v1/sandbox/permissions`. The token signature, issuer, audience, and expiry are verified. Proxy and principal claims are not checked because these URLs are not sensitive.
 
 ```json
 {
@@ -1155,6 +1172,8 @@ Returns enabled non-shared OAuth apps and the console URLs a sandbox user can op
       "labels": {},
       "provider": "google",
       "allowed_scopes": ["https://www.googleapis.com/auth/gmail.readonly"],
+      "owner_only": false,
+      "resource": null,
       "start_url": "https://<iron-control>/oauth/google/start"
     }
   ]
@@ -1187,33 +1206,11 @@ The sandbox permissions response includes an `oauth_credentials` array with non-
 }
 ```
 
-### Sandbox Admin Permission Management
+### Sandbox-delegated console access
 
-An active admin Console user's Slack DM sandbox may create Slack channel, Slack user, and workflow principals, create and edit static, Postgres DSN, and GCP ID token secrets whose sources reference an external store, grant secrets to roles, inspect a principal's effective grants, manage its roles, direct secret grants, Slack channel permissions, and sandbox capabilities, and edit the Slack Connect allowlist with its sandbox entitlement JWT. The sandbox principal must be a `slack_dm` principal linked to that admin whose Slack team is the bot's workspace, as recorded by the Slack channel catalog. Other sandboxes, including channel, Slack Connect, and Console-user sessions, receive `403`. Request and response shapes match the corresponding admin endpoints.
+An active admin Console user's default-bot 1:1 Slack DM sandbox may call the [Console API](#console-api) with its sandbox entitlement JWT instead of a session cookie. The sandbox principal must be a `user` principal linked to that active admin on a default-bot Slack DM turn. It acts as that Console user with the same admin/active/pending rules as a session: a request without a cookie has no `Origin` requirement, and every other `Authorization` value (including an API key) is still `403 session_required`.
 
-| Method | Path | Notes |
-| ------ | ---- | ----- |
-| `GET` | `/api/v1/sandbox/admin/principals` | List principals. `slack_channel_id=<id>` returns only principals bound to that channel. |
-| `GET` | `/api/v1/sandbox/admin/principals/:id` | Fetch one by OID. |
-| `POST` | `/api/v1/sandbox/admin/principals` | Create a Slack channel (`data: { kind: "slack_channel", slack_channel_id }`), Slack user (`data: { kind: "slack_dm", slack_user_id }`), or workflow (`data: { kind: "workflow", workflow_name }`) principal. The foreign ID, kind, and Slack fields match what api-rs derives: `slack-channel-<channel>`, `slack-user-<team>-<user>` in the admin's workspace, or `workflow-<slugged workflow_name>` for `WORKFLOW_PRINCIPAL = True`. A new channel principal gets full Slack access to its own channel. Other kinds and DM channel IDs return `400`; invalid IDs and existing principals return `422`. |
-| `GET` | `/api/v1/sandbox/admin/principals/lookup/:foreign_id` | Fetch one by foreign ID. |
-| `GET`/`POST` | `/api/v1/sandbox/admin/static_secrets[/:id]`, `/api/v1/sandbox/admin/pg_dsn_secrets[/:id]`, `/api/v1/sandbox/admin/gcp_id_token_secrets[/:id]` | Fetch a secret by OID or create one, as in the static, Postgres DSN, and GCP ID token secret APIs. Inline `control_plane` and OAuth `token_broker` sources return `403`. |
-| `PATCH`/`PUT` | `/api/v1/sandbox/admin/static_secrets/:id`, `/api/v1/sandbox/admin/pg_dsn_secrets/:id`, `/api/v1/sandbox/admin/gcp_id_token_secrets/:id` | Update an existing secret by OID. Omitted fields, including the source, keep their current values. Same source restrictions; secrets with a `token_broker` source return `403`. |
-| `GET`/`POST` | `/api/v1/sandbox/admin/principals/:principal_id/roles` | List or assign roles (`data: { role_id }`). |
-| `DELETE` | `/api/v1/sandbox/admin/principals/:principal_id/roles/:id` | Unassign a role. |
-| `GET` | `/api/v1/sandbox/admin/roles`, `/roles/:id`, `/roles/lookup/:foreign_id` | List or fetch roles. |
-| `GET` | `/api/v1/sandbox/admin/roles/:role_id/grants` | List a role's grants. |
-| `GET` | `/api/v1/sandbox/admin/principals/:principal_id/grants` | List a principal's direct grants. |
-| `GET` | `/api/v1/sandbox/admin/principals/:id/effective_grants` | List secrets the principal holds directly or through roles, paginated with `page` and `limit`. Each row has `id`, `grant_key`, `foreign_id`, `name`, `direct`, and `roles` (`id`, `foreign_id`, `name`) that grant it. |
-| `POST` | `/api/v1/sandbox/admin/grants` | Grant a secret to a principal (`data: { principal_id, <grant_key>: <secret oid> }`) or a role (`data: { role_id, <grant_key>: <secret oid> }`). A role grant reaches every holder of the role. |
-| `DELETE` | `/api/v1/sandbox/admin/grants/:id` | Revoke a principal or role grant. |
-| `GET` | `/api/v1/sandbox/admin/secrets` | List grantable secrets of every kind with `id`, `grant_key`, `foreign_id`, `name`, `description`, and `labels`. `q` filters by name or foreign ID. |
-| `POST` | `/api/v1/sandbox/admin/principals/:id/slack_channel_permissions` | Upsert one Slack channel permission (`data: { channel_id, upload_enabled, download_enabled, history_enabled }`). New permissions default omitted flags to `true`. |
-| `DELETE` | `/api/v1/sandbox/admin/principals/:id/slack_channel_permissions/:channel_id` | Remove the principal's own permission for a channel. |
-| `PATCH` | `/api/v1/sandbox/admin/principals/:id/sandbox_access` | Update only the supplied `sandbox_repo_cache` and `sandbox_*_enabled` fields. Flags must be JSON booleans; other values return `400`. |
-| `GET` | `/api/v1/sandbox/admin/slack_external_teams` | List allowed Slack Connect workspace (`T…`) and Enterprise Grid org (`E…`) ids as `data: [id, …]`. The list is stored by api-rs; if it is unreachable the request returns `503`. |
-| `POST` | `/api/v1/sandbox/admin/slack_external_teams` | Allow one id (`data: { team_id }`) and return the updated list. Adding an allowed id changes nothing. Invalid ids return `422`. |
-| `DELETE` | `/api/v1/sandbox/admin/slack_external_teams/:id` | Remove one id and return the updated list. Returns `404` if the id is not allowed. |
+The plain sandbox resources above (`permissions`, `oauth_apps`, `scheduled_tasks`, and `skills`) keep their entitlement-only behavior. There is no `/api/v1/sandbox/admin/*` namespace.
 
 ## OAuth consent flow
 
@@ -1268,7 +1265,7 @@ A tampered, expired, or missing flow state or cookie renders an error page with 
 | Slack     | `slack`          |
 | Zoom      | `zoom`           |
 
-The `custom` provider connects an authorization server that needs no provider-specific code, such as a remote MCP server whose client was registered in advance. It runs the authorization-code flow with PKCE (`S256`), authenticates to the token endpoint with `client_secret_post`, and sends `resource` as the RFC 8707 resource indicator on the authorization, token, and refresh requests. The account identity is the `sub` (plus `email` and `name`, when present) returned by `userinfo_endpoint`. Without a `userinfo_endpoint`, the access token must be a JWT, and the identity comes from its claims. The minted token is injected only for requests to the host and path of `resource`, and refreshes keep the granted scopes.
+The `custom` provider connects an authorization server that needs no provider-specific code, such as a remote MCP server whose client was registered in advance. It runs the authorization-code flow with PKCE (`S256`), authenticates to the token endpoint with `client_secret_post` (or `none` when no `client_secret` is set), and sends `resource` as the RFC 8707 resource indicator on the authorization, token, and refresh requests. The account identity is the `sub` (plus `email` and `name`, when present) returned by `userinfo_endpoint`. Without a `userinfo_endpoint`, the access token must be a JWT, and the identity comes from its claims. The minted token is injected only for requests to the host and path of `resource`, and refreshes keep the granted scopes.
 
 Slack OAuth apps may use token rotation or long-lived tokens. When token rotation is enabled, the callback stores the returned refresh token and the broker refresh loop keeps the access token fresh. When Slack returns a long-lived token without a refresh token or expiry, the credential is stored without scheduling broker refresh.
 Slack OAuth apps should use normal Slack API scopes such as `channels:history`, not Sign in with Slack scopes such as `openid`, `email`, or `profile`.
@@ -1294,14 +1291,14 @@ system-managed `infra` role.
 | `slack_channel_id` | optional | First-class Slack conversation identity. |
 | `slack_team_id` | optional | First-class Slack team or enterprise scope. |
 | `slack_email` | optional | First-class Slack email identity. |
-| `console_user_id` | optional | Database ID of the associated Console user. A `slack_dm` principal is linked automatically when an explicitly supplied `slack_email` matches a Console user's email. |
+| `console_user_id` | optional | Database ID of the associated Console user. Required for `user` principals (1:1 with `users`; Slack identities live in `user_identities`) and forbidden on all other kinds. |
 | `labels`     | optional    | Extensible metadata. Identity is read from the first-class fields, not from labels with matching names. |
 | `slack_channel_permissions` | optional | Direct permissions owned by the principal. Full replacement when present on create or update. |
 | `effective_slack_channel_permissions` | response only | Direct permissions merged with permissions inherited from assigned roles. |
 
-Known kinds are `unknown`, `user`, `console_user`, `workflow`,
-`slack_channel`, `slack_dm`, `discord_channel`, `linear_issue`, `teams_user`,
-and `teams_conversation`. Use one of these values for the `kind` field.
+Known kinds are `unknown`, `user`, `external_slack_user`, `workflow`,
+`slack_channel`, `discord_channel`, `linear_issue`, `github_user`, `teams_user`,
+`teams_conversation`, and `bot`. Use one of these values for the `kind` field.
 
 ### Operations
 
@@ -1560,50 +1557,57 @@ Returns `201`. The plaintext `token` is included **only** in this create respons
 
 ## Scheduled Tasks
 
-Tasks run one agent prompt and deliver the result to Slack. A task may have a five-field cron schedule in Pacific Time; omitting `cron_expression` or sending `null` or an empty string makes it manual-only. Task IDs use the `tsk_` prefix. The `delivery_channel` can be a Slack channel ID available to the task author, or the special value `dm`, which resolves to the linked user's Slack direct message when the task is created or updated.
+Tasks run one agent prompt and deliver the result to Slack. api-rs runs them, on schedule and on demand. A task may have a five-field cron schedule in Pacific Time: each field takes numbers, `*`, ranges (`1-5`), steps on `*` or a range (`*/15`, `9-17/2`), and comma-separated lists, and the month and weekday fields also take three-letter names (`jan`, `mon-fri`). Sunday is `0` or `7`. When both day fields are restricted, a day matching either runs. Seconds, `@daily`-style shortcuts, `L`, `#`, `?`, and wrapping ranges such as `fri-mon` are rejected with `422` on `cron_expression`. Omitting `cron_expression` or sending `null` or an empty string makes it manual-only. Task IDs use the `tsk_` prefix. The `delivery_channel` can be a Slack channel ID available to the task author, or the special value `dm`, which resolves to the linked user's Slack direct message when the task is created or updated.
+
+A task may also set `harness`, `model`, and `reasoning` for its agent turn. `harness` is one of the lowercase `HarnessType` values (`codex`, `amp`, `claudecode`, `nanocode`, `hermes`, `pi`, or `omp`), stored lowercased; when omitted, the task runs on the deployment's default harness. `model` must be a model ID that the selected harness serves, in the shape Slack's `--model` flag accepts: letters, digits, `.`, `_`, `/` and `-`, starting with a letter or digit (for example `provider/modelId` on OMP and Pi). `reasoning` is one of Slack's canonical `-rsn` levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `ultra`, and is stored lowercased. Claude Code, Pi, and OMP run a level they do not support at their default; Codex and Hermes pass the level to the model, which may reject it and fail the run; Amp and Nanocode ignore it. A new task without them runs the deployment defaults. On update, an omitted field keeps its stored value, and `null` or an empty string clears it back to the default. Console checks only the known harness names and the shape of `model`: an unconfigured harness or a model the harness rejects fails the run. The failure is not posted to Slack or recorded in `last_error`; admins can see it on the Workflows page. A persona that pins a harness or model overrides the task's; when the task asked for a different model, its `reasoning` is dropped too, while a task that sets only `reasoning` keeps it.
 
 These endpoints use the sandbox entitlement JWT injected by `iron-proxy`. For most sandboxes, every operation requires an active Console user linked to the sandbox principal and is scoped to tasks owned by that user. A task owned by another user returns `404`.
 
 When the sandbox principal is a Slack channel, the endpoints manage that channel's tasks instead. Any Slack user from a workspace the bot is installed in who requests the current turn may list, create, update, delete, or run them; no Console account is required. A turn without such a requester, such as a scheduled run, receives `403`. Channel tasks run with the channel principal's permissions and always deliver to the channel; omit `data.delivery_channel` or pass the channel's ID, since any other value returns `422`.
 
+To create a task for the requester instead, a Slack channel session sends `data.owner: "me"` on `POST`. The task is authored by the Console user linked to the Slack user who requested the current turn, runs with that user's permissions, and always delivers to their Slack DM: omit `data.delivery_channel` or pass `dm` or their Slack user ID, since any other value returns `422`. The owner comes only from the turn's requester, so no request can create a task for someone else. The requester must be from a workspace the bot is installed in and linked to an active Console user whose Slack DM is that requester, else `403`. Personal tasks are not visible from the channel; list and manage them from the user's DM. In other sessions `owner: "me"` keeps the linked user as owner and likewise restricts delivery to their DM. Any other `owner` value, or `owner` on any request other than `POST`, returns `422`.
+
 | Method | Path | Notes |
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/sandbox/scheduled_tasks` | List the linked user's tasks. |
 | `GET` | `/api/v1/sandbox/scheduled_tasks/:id` | Read one owned task by `tsk_...` OID. |
-| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, and `data.enabled`. |
-| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` to `null` or an empty string to make the task manual-only. |
+| `POST` | `/api/v1/sandbox/scheduled_tasks` | Create a task from `data.name`, `data.prompt`, and optional `data.delivery_channel` (default `dm`), `data.cron_expression`, `data.run_at` (future RFC 3339 timestamp with timezone for a one-shot task, mutually exclusive with `data.cron_expression`), `data.enabled`, `data.harness`, `data.model`, `data.reasoning`, and `data.owner` (`me`). |
+| `PUT`/`PATCH` | `/api/v1/sandbox/scheduled_tasks/:id` | Update any supplied task fields. Set `data.cron_expression` or `data.run_at` to `null` or an empty string to make the task manual-only, and `data.harness`, `data.model`, or `data.reasoning` to `null` or an empty string to use the default. |
 | `DELETE` | `/api/v1/sandbox/scheduled_tasks/:id` | Delete an owned task. Returns `204`. |
-| `POST` | `/api/v1/sandbox/scheduled_tasks/:id/run` | Queue an immediate run. Returns `202`; disabled tasks return `422`. |
+| `POST` | `/api/v1/sandbox/scheduled_tasks/:id/run` | Start an immediate run. Returns `202` with the task, `queued: true`, and the workflow `run_id`. Disabled tasks, and tasks whose owner can no longer deliver to the destination, return `422`; `503` means the run could not be started. |
 
 The admin API also exposes `GET /api/v1/scheduled_tasks/:id` for scheduled workflows to read the task's current ID, enabled state, and delivery channel. It requires an active admin API key, returns `404` for deleted tasks, and sets `Cache-Control: no-store`.
 
-Responses include the task's optional cron expression, fixed timezone, human-readable schedule, enabled state, next run time, and latest run metadata. The `centaur-console` CLI exposes the same operations through `tasks`, `task`, `create-task`, `update-task`, `delete-task`, and `run-task`. Omit `--cron` when creating a manual-only task, or pass `update-task --cron ""` to remove an existing recurring schedule.
+Responses include the task's optional cron expression, optional one-shot `run_at`, fixed timezone, human-readable schedule, enabled state, `harness`, `model`, and `reasoning` (`null` for the default), next run time, and latest run metadata. The `centaur_console` Code Mode connector exposes the same operations through `scheduled_tasks`, `scheduled_task`, `create_scheduled_task`, `update_scheduled_task`, `delete_scheduled_task`, and `run_scheduled_task`. Omit both `cron_expression` and `run_at` when creating a manual-only task, pass `run_at` for a one-shot task, or pass `cron_expression: ""` / `run_at: ""` to `update_scheduled_task` to remove an existing schedule.
 
 ## Skills
 
 Skills are mutable `SKILL.md` documents authored by signed-in users in Console. There is no revision or draft resource: updating a public skill changes the document returned to agents immediately. Skill IDs use the `skl_` prefix.
 
-Console stores and validates `name`, `description`, and Markdown `instructions` as separate fields, then generates `SKILL.md`. Active skill names are globally unique, use lowercase letters, numbers, and hyphens, and are limited to 64 characters. The name `search` is reserved for the catalog search route. Because names cannot contain underscores, they cannot conflict with `skl_` OIDs. Archived names may be reused. Generated documents are limited to 64 KiB.
+Console stores and validates `name`, `description`, and Markdown `instructions` as separate fields, then generates `SKILL.md`. `listed_in_prompt` (default `false`) controls whether agents see the skill's name and description in their system prompt; unlisted skills stay readable and searchable. Owners and editors set it with any create or update. Descriptions are limited to 1024 characters. Active skill names are globally unique, use lowercase letters, numbers, and hyphens, and are limited to 64 characters. The name `search` is reserved for the catalog search route. Because names cannot contain underscores, they cannot conflict with `skl_` OIDs. Archived names may be reused. Generated documents are limited to 64 KiB.
 
 ### Sandbox Operations
 
-These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as an editor, and every public skill. Other principals can see public skills only. Mutations require an active Console user linked to the sandbox principal. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, or archive the skill.
+These endpoints use the existing sandbox entitlement JWT injected by `iron-proxy`. Principals linked to an active Console user can see that user's private skills, private skills they have been added to as a reader or editor, and every public skill. Other principals (including `slack_channel` principals) can see public skills only. Mutations require an active Console user linked to the sandbox principal, or—for `slack_channel` principals—the turn's attested home-workspace Slack requester linked to an active Console user (via `proxies.requester_principal_id` or the `requester` claim on a Code Mode tool-host token). Channel turns can only read and mutate `shared` skills so private skills cannot be exposed in a shared channel. Owners can perform every mutation on their skills, while editors can update skill content but cannot share, unshare, archive, or manage access. Readers can list, search, and read the skill only.
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
 | `GET` | `/api/v1/sandbox/skills` | List visible skills. Optional `scope=private|shared` and `limit` up to 20. |
 | `GET` | `/api/v1/sandbox/skills/search?q=...` | Full-text search visible skills. |
 | `GET` | `/api/v1/sandbox/skills/:id` | Read a visible skill by its exact name or `skl_...` OID. |
-| `POST` | `/api/v1/sandbox/skills` | Create a skill from `data.name`, `data.description`, and `data.instructions`. Optional `data.visibility` (`private` or `shared`) defaults to `shared`. |
-| `PUT`/`PATCH` | `/api/v1/sandbox/skills/:id` | Update an owned or editable skill using name, description, and instructions (not visibility); optional `data.lock_version` detects concurrent edits. |
+| `POST` | `/api/v1/sandbox/skills` | Create a skill from `data.name`, `data.description`, and `data.instructions`. Optional `data.visibility` (`private` or `shared`) defaults to `shared`; optional `data.listed_in_prompt` defaults to `false`. |
+| `PUT`/`PATCH` | `/api/v1/sandbox/skills/:id` | Update an owned or editable skill using name, description, instructions, and `listed_in_prompt` (not visibility); optional `data.lock_version` detects concurrent edits. |
 | `DELETE` | `/api/v1/sandbox/skills/:id` | Archive an owned skill. |
 | `POST` | `/api/v1/sandbox/skills/:id/share` | Make an owned skill public. |
 | `POST` | `/api/v1/sandbox/skills/:id/unshare` | Make an owned skill private. |
 | `GET` | `/api/v1/sandbox/skills/:id/editors` | List editors for any visible skill by exact name or OID. |
 | `POST` | `/api/v1/sandbox/skills/:id/editors` | Add an editor to an owned skill OID using an exact email or `usr_...` OID in `data.user`. |
 | `DELETE` | `/api/v1/sandbox/skills/:id/editors` | Remove an editor from an owned skill OID using an exact email or `usr_...` OID in `data.user`. |
+| `GET` | `/api/v1/sandbox/skills/:id/readers` | List the read grants on an owned skill OID. Owner only. |
+| `POST` | `/api/v1/sandbox/skills/:id/readers` | Grant an active user read access to an owned skill OID using an exact email or `usr_...` OID in `data.user`. Idempotent; naming the owner returns `422`. |
+| `DELETE` | `/api/v1/sandbox/skills/:id/readers` | Revoke a read grant on an owned skill OID using `data.user`. Idempotent, and works for disabled users. |
 
-Editor responses include each editor's OID, email, name, and account status, plus the skill's current `lock_version`. The editor list follows skill visibility: every principal that can read a shared skill can also read its editor list, while a private skill's list remains visible only to its owner and editors. Adding an editor is idempotent. Catalog responses include the skill ID and a checksum over the generated document. Read responses set `Cache-Control: no-store`.
+Editor responses include each editor's OID, email, name, and account status, plus the skill's current `lock_version`. The editor list follows skill visibility: every principal that can read a shared skill can also read its editor list, while a private skill's list remains visible only to its owner, readers, and editors. Adding an editor is idempotent. Reader responses (`id`, `visibility`, `readers`, `lock_version`) use the same user shape and are visible only to the owner. Read grants take effect on the next catalog request. Catalog responses include the skill ID and a checksum over the generated document. Read responses set `Cache-Control: no-store`.
 
 ## Proxies
 
@@ -1787,22 +1791,24 @@ Notes on the proxy-sync payload, which differs from the REST representation:
 
 ## Console API
 
-Everything the operator console SPA calls lives under `/api/v1/console`
-(`Api::V1::Console` controllers). These endpoints take the console session
-only and are not for machine callers: use the bearer resources above, which
-the console API never changes. Responses use the same [conventions](#conventions)
-and [error envelope](#errors).
+Everything the operator console SPA calls lives under `/api/v1/console`. These endpoints take the console session
+cookie, or a sandbox-delegated user credential, and never an API key: use the
+bearer resources above for machine callers, which the console API never
+changes. Responses use the same [conventions](#conventions) and
+[error envelope](#errors).
 
 ### Credentials and authorization
 
-- **Session only.** A request with an `Authorization` header (any scheme, even
-  alongside a valid cookie) gets `403` with `details.reason = "session_required"`;
-  it never falls back to the cookie. No session gets `401` with
-  `details.reason = "session_required"`.
-- **CSRF.** Requests other than `GET`/`HEAD` must send the session's CSRF token
-  (from [`GET /api/v1/console/me`](#session-endpoints)) as `X-CSRF-Token`, from a
-  same-origin page. A missing or invalid token, or a cross-site `Origin`,
-  returns `403` with `details.reason = "csrf"`.
+- **No API keys.** A request with an `Authorization` header gets
+  `403` with `details.reason = "session_required"`, unless it is the
+  sandbox-delegated credential described below; it never falls back to the
+  cookie. No session gets `401` with `details.reason = "session_required"`.
+- **Sandbox delegation.** A sandbox entitlement JWT from an active admin's
+  Slack DM with the bot (see [Sandbox-delegated console access](#sandbox-delegated-console-access)) acts as that admin.
+  It has no cookie, so it needs no `Origin`.
+- **Origin.** Cookie-authenticated requests other than `GET`/`HEAD` must send
+  an `Origin` exactly equal to the Console public origin. A missing, `null`, or
+  cross-site `Origin` returns `403` with `details.reason = "csrf"`.
 - **Account status.** A disabled account's session is cleared: `401` with
   `details.reason = "account_disabled"`, and the next `/login` page shows
   "Your account is disabled." A pending account gets `403` with
@@ -1829,11 +1835,9 @@ and [error envelope](#errors).
     "user": { "id": "usr_…", "email": "ops@example.com", "name": null, "status": "active", "admin": true },
     "auth_method": "session",
     "acting_admin": true,
-    "csrf_token": "…",
     "features": { "api_clients": false, "password_login": true },
-    "flash": { "notice": "Signed in as ops@example.com." },
     "nav": {
-      "control": true, "principals": true, "roles": true, "secrets": true,
+      "control": true, "principals": true, "bots": true, "roles": true, "secrets": true,
       "credentials": true, "oauth_apps": true, "users": true, "api_clients": false,
       "settings": true, "workflows": true, "integrations": true, "skills": true,
       "scheduled_tasks": true
@@ -1842,54 +1846,52 @@ and [error envelope](#errors).
 }
 ```
 
-`auth_method` is always `"session"`. `flash` returns, once, any
-`notice`/`alert` left by a redirect-based flow such as SSO or an OAuth
-callback, and is `{}` otherwise.
+`auth_method` is `"session"` for a session cookie and `"sandbox"` for a sandbox-delegated caller; both name the same Console account.
 
 ### Console sign-in and OAuth pages
 
 The login and pending pages, the [MCP OAuth consent](#mcp-oauth-consent) page,
 and the broker OAuth result page ([consent flow](#oauth-consent-flow)) are
-server-rendered by Rails with plain CSS and no JavaScript, because sign-in is a
-step of the MCP OAuth flow. They are not API endpoints or SPA routes.
-Keep their form contract stable so pods on either side of a rolling deploy or
-rollback accept each other's forms.
+server-rendered with plain CSS and no JavaScript, because sign-in is a step of
+the MCP OAuth flow. They are not API endpoints or SPA routes. Keep their URLs
+and form contract stable for installed MCP clients and bookmarked links.
+
+Every form post must send an `Origin` exactly equal to the Console public
+origin; a missing, `null`, or cross-site `Origin` gets a `422` error page.
+There is no CSRF token.
 
 | Method | Path | Access | Description |
 |---|---|---|---|
-| `GET` | `/login` | public | Login page: SSO buttons, the password form, the one-shot flash |
-| `POST` | `/login` | public, authenticity token required | Password sign-in (form post) |
-| `DELETE` | `/logout` | session, authenticity token required | Sign out (form post with `_method=delete`) |
+| `GET` | `/login` | public | Login page: SSO buttons, the password form, and the message for `?error=<code>` |
+| `POST` | `/login` | public | Password sign-in (form post) |
+| `POST` | `/logout` | session | Sign out (form post) |
 | `GET` | `/pending` | pending session | Holding page for an account awaiting approval |
 
 - `GET /login` shows a "Continue with <Provider>" link to
   `/auth/<provider>/start` per configured SSO provider and, unless
-  `CENTAUR_CONSOLE_PASSWORD_LOGIN_ENABLED=false`, a form posting
-  `authenticity_token`, `email`, and `password` to `/login`. An active session
-  is redirected to `?return_to=` (when allowlisted) or its landing page.
+  `CENTAUR_CONSOLE_PASSWORD_LOGIN_ENABLED=false`, a form posting `email` and
+  `password` to `/login`. An active session is redirected to `?return_to=`
+  (when valid) or its landing page.
 - `?return_to=` (the SPA sends the current page on a `401`) is remembered for
-  the post-login redirect only when it is an allowlisted same-origin path: `/`,
-  `/console…`, `/mcp/oauth/authorize` (or `/mcp/oauth/authorize.html`),
-  `/oauth/<slug>/start`, or `/launch`, query kept, with no scheme, host, `//`,
-  backslashes, control characters, or dot segments. Other values are ignored.
-  Session-gated GET endpoints that bounce a signed-out browser to `/login`
-  remember their path the same way.
+  the post-login redirect only when it is a same-origin path, query kept, with
+  no scheme, host, `//`, backslashes, whitespace, or control characters; dot
+  segments are resolved. Other values are ignored. Session-gated GET endpoints
+  that bounce a signed-out browser to `/login` remember their path the same
+  way.
 - `POST /login` trims the email and matches it case-insensitively. Success
-  resets the session (fixation) and redirects (`302`) to the remembered path or
-  the landing page (`/console/principals` for admins, `/console/integrations`
-  otherwise) with the notice `"Signed in as <email>."`. A pending account is
-  signed in and redirected to `/pending` ("Your account is awaiting
-  approval."). Failures re-render the page: `404` "Email and password sign in
-  is disabled.", `422` "Invalid email or password.", `422` "Your account is
-  disabled.". A missing or invalid authenticity token, or a cross-site
-  `Origin`, is a `422`.
-- `DELETE /logout` (and `DELETE /api/v1/console/session`) clears the session; the
-  former redirects to `/login` and both leave the notice `"Signed out."`.
+  issues a new session and redirects (`302`) to the remembered path or the
+  landing page (`/console/principals` for admins, `/console/integrations`
+  otherwise). A pending account is signed in and redirected to `/pending`.
+  Failures re-render the page: `404` "Email and password sign in is
+  disabled.", `422` "Invalid email or password.", `422` "Your account is
+  disabled.".
+- `POST /logout` (and `DELETE /api/v1/console/session`) clears the session; the
+  former redirects to `/login`.
 - `GET /pending` shows the signed-in email and a sign-out button. Active
   sessions are redirected to their landing page, signed-out browsers to
   `/login`.
-- SSO failures (`/auth/<provider>/*`) and disabled accounts bounced by a
-  Rails-owned route redirect to `/login` with an alert.
+- SSO failures (`/auth/<provider>/*`) and disabled accounts redirect to
+  `/login?error=<code>`, which renders the matching message.
 
 #### MCP OAuth consent
 
@@ -1911,11 +1913,11 @@ resource. Invalid requests redirect to the registered `redirect_uri` with
 client or `redirect_uri` is not trusted. A valid request renders the consent
 page.
 
-The consent page posts a standard Rails form to `POST /mcp/oauth/authorize`
-with `authenticity_token`, the original `response_type`, `client_id`,
+The consent page posts a form to `POST /mcp/oauth/authorize` with the original
+`response_type`, `client_id`,
 `redirect_uri`, `scope`, `state`, `resource`, `code_challenge`,
 `code_challenge_method`, and `decision`. It needs an active console session and
-a valid authenticity token, and is validated again. `decision=approve` issues a
+the Console `Origin`, and is validated again. `decision=approve` issues a
 single-use code and redirects (`302`) to the `redirect_uri` with `code` and
 `state`; any other decision redirects with `error=access_denied`.
 
@@ -1928,6 +1930,7 @@ the additions listed here. The additions exist only under `/api/v1/console`.
 | Console endpoints | Bearer resource | Console additions |
 |---|---|---|
 | `GET`/`POST`/`PUT`/`PATCH`/`DELETE` `/api/v1/console/{static,pg_dsn,gcp_auth,gcp_id_token}_secrets[/:id]` (show, create, update, destroy) | [Static](#static-secrets), [PG DSN](#pg-dsn-secrets), [GCP auth](#gcp-auth-secrets), [GCP ID token](#gcp-id-token-secrets) secrets | [Secret write semantics](#console-secret-writes) |
+| `DELETE` `/api/v1/console/oauth_token_secrets/:id` (destroy) | [OAuth token secrets](#oauth-token-secrets) | Console destroy only (refused for sandbox-delegated callers) |
 | `/api/v1/console/broker_credentials[/:id]` (index, show, create, update, destroy) | [Broker credentials](#broker-credentials) | [Broker credential fields](#console-broker-credentials) |
 | `/api/v1/console/oauth_apps[/:id]` (index, show, create, update, destroy), plus `credentials`, `provider_details`, `presets/:provider` | [OAuth apps](#oauth-apps) | [OAuth app fields and actions](#console-oauth-apps) |
 | `/api/v1/console/principals[/:id]` (index, show, create, update, destroy), `…/roles`, `…/grants`, `…/effective_grants`, `…/slack_channel_permissions` | [Principals](#principals), [role assignments](#role-assignments) | [Principal views and actions](#console-principals) |
@@ -1997,7 +2000,7 @@ Console-only actions:
 | ------ | ---- | ----- |
 | `GET`  | `/api/v1/console/oauth_apps/:id/credentials` | The broker credentials the app minted, oldest first. `labels[k]=v` and pagination optional. Each row has `id`, `foreign_id`, `name`, `status`, `provider_email`, `external_user_key`, and `created_at`; token material is never included. `404` if the app is missing. |
 | `GET`  | `/api/v1/console/oauth_apps/:id/provider_details` | Provider-specific details for a shared app's connected account (its oldest credential). Returns `data: { provider, credential, details }`, where `credential` is `null` for personal apps or when nothing is connected, else `{ id, provider_subject, static_secret_id }` (`static_secret_id` is the wrapping static secret, or `null`). `details` is fetched live from the provider (2-second timeouts) only while the credential is live with an unexpired access token, which is never refreshed for this. Only `mercator` returns details (`{ claimed, ... }`); any provider failure yields `{}`. |
-| `POST` | `/api/v1/console/oauth_apps/presets/:provider` | Set up a provider preset. If no app has the preset's slug, registers an OAuth client with the provider (RFC 7591) and creates the app. Returns `200` with `data: { id, slug, start_url }`; send the admin to `start_url` to connect the account. `404` for providers without a preset, `409` when an existing app with the preset's slug has a different provider, shared mode, or is disabled, and `502` when registration fails (no app is created). |
+| `POST` | `/api/v1/console/oauth_apps/presets/:provider` | Set up a preset (a provider preset such as `mercator`, or the standalone `runlayer` preset). If no app has the preset's slug, registers an OAuth client with the provider (RFC 7591) and creates the app. A preset with `inputs` (see [Integrations](#integrations)) reads them from `data`; `runlayer` takes `data: { resource_url }`, the tenant's exact `https://…/mcp` URL, and creates an owner-only, always-available `custom` app with the tenant's `/api/v1/oauth/{authorize,token,revoke}` endpoints. Returns `200` with `data: { id, slug, start_url }`; send the admin to `start_url` to connect the account. `404` for an unknown preset, `422` when a required input is missing or invalid, `409` when an existing app with the preset's slug has a different provider, shared or owner-only mode, or is disabled, and `502` when registration fails (no app is created). |
 
 #### OAuth providers
 
@@ -2006,15 +2009,15 @@ Console-only actions:
 ```json
 {
   "data": [
-    { "key": "google", "display_name": "Google", "presettable": false, "config_keys": [], "optional_config_keys": [] },
-    { "key": "custom", "display_name": "Custom", "presettable": false,
-      "config_keys": ["authorization_endpoint", "token_endpoint", "userinfo_endpoint", "resource"],
-      "optional_config_keys": ["userinfo_endpoint"] }
+    { "key": "google", "display_name": "Google", "presettable": false, "client_secret_required": false, "config_keys": [], "optional_config_keys": [] },
+    { "key": "custom", "display_name": "Custom", "presettable": false, "client_secret_required": false,
+      "config_keys": ["authorization_endpoint", "token_endpoint", "userinfo_endpoint", "revocation_endpoint", "resource"],
+      "optional_config_keys": ["userinfo_endpoint", "revocation_endpoint"] }
   ]
 }
 ```
 
-`config_keys` lists the `provider_config` keys the provider takes. `presettable` is `true` when the provider can be set up with `POST /api/v1/console/oauth_apps/presets/:provider`.
+`config_keys` lists the `provider_config` keys the provider takes. `presettable` is `true` when the provider can be set up with `POST /api/v1/console/oauth_apps/presets/:provider`. `client_secret_required` is `true` for providers that require a client secret (such as `zoom` with `client_secret_basic`).
 
 #### Integrations
 
@@ -2026,12 +2029,16 @@ Console-only actions:
     "apps": [
       {
         "id": "oap_...", "slug": "google", "provider": "google", "description": "Gmail",
-        "shared": false, "always_available": false, "usage": "direct_messages",
+        "shared": false, "always_available": false, "owner_only": false, "usage": "direct_messages",
         "start_url": "https://<iron-control>/oauth/google/start",
-        "connection": { "status": "connected" }
+        "connection": { "id": "bcr_...", "status": "connected", "can_disconnect": true }
       }
     ],
-    "presets": [{ "provider": "mercator", "display_name": "Mercator", "description": "Shared with your agents." }],
+    "presets": [
+      { "provider": "mercator", "display_name": "Mercator", "description": "Shared with your agents.", "inputs": [] },
+      { "provider": "runlayer", "display_name": "Runlayer", "description": "Your Runlayer tools and permissions.",
+        "inputs": [{ "name": "resource_url", "label": "MCP URL", "type": "url", "placeholder": "https://<tenant>/mcp" }] }
+    ],
     "ssh_key": { "configured": false }
   }
 }
@@ -2039,20 +2046,23 @@ Console-only actions:
 
 - `apps` lists enabled apps ordered by slug. Shared apps appear only for admins. The client id, client secret, scopes, and labels are never included.
 - `usage` is `shared`, `always_available`, or `direct_messages` (the app is used only in the user's DMs with the bot).
-- `connection` is `null` when the caller has no credential for the app, otherwise `status` is `connected` or `needs_reconnect` (dead, or missing a scope the app requires). The caller's credentials are those they minted while signed in plus any whose provider email matches their console email; for a shared app, any credential counts. The most recently updated match wins.
-- `presets` lists providers with a preset but no app yet; empty for non-admins.
+- `connection` is `null` when the caller has no credential for the app, otherwise `status` is `connected` or `needs_reconnect` (dead, or missing a scope the app requires). The caller's credentials are those they minted while signed in plus any whose provider email matches their console email; for a shared app, any credential counts. A credential the caller disconnected does not count. The most recently updated match wins. `can_disconnect` is `true` only for a live connection to a personal app that the caller made while signed in.
+- `owner_only` apps give each user their own connection, which serves only that user (see the `owner_only` field of [OAuth apps](#oauth-apps)).
+- `presets` lists presets whose app does not exist yet (a provider preset is also hidden once any app uses its provider); empty for non-admins. `inputs` lists the values the admin enters to set one up.
+
+`DELETE /api/v1/console/integrations/connections/:id` (any active user) disconnects one of the caller's own connections to a personal app, by credential OID. The tokens are cleared and the credential marked dead first, so proxy sync and token-broker stop using it; then, when the provider has a revocation endpoint (a `custom` app's `revocation_endpoint`), both tokens are revoked there (RFC 7009). Returns `200` with `data: { id, outcome }`, where `outcome` is `revoked`, `local_only` (no revocation endpoint), or `failed` (revocation failed; access in Centaur is still removed). `404` for a credential the caller did not make or of a shared app. Connecting again revives it.
 - `ssh_key.configured` reports whether the caller saved a personal SSH key.
 
 #### Console principals
 
 | Method | Path | Notes |
 |---|---|---|
-| `GET` | `/api/v1/console/principals` | Paginated list of console principal payloads (below). `q` matches `name` or `foreign_id` case-insensitively; `sort=name` orders by `name` (unnamed last), then creation time (any other `sort` returns `400`). `labels[k]=v` optional. |
+| `GET` | `/api/v1/console/principals` | Paginated list of console principal payloads (below). `q` matches `name` or `foreign_id` case-insensitively; `kind` / `kind[]` filters to one or more principal kinds (any unknown kind returns `400`); `sort=name` orders by `name` (unnamed last), then creation time (any other `sort` returns `400`). `labels[k]=v` optional. |
 | `GET` | `/api/v1/console/principals/:id` | One console principal payload by OID. |
 | `POST` | `/api/v1/console/principals` | Create, as the bearer `POST`. |
 | `PUT`/`PATCH` | `/api/v1/console/principals/:id` | [Upsert](#upsert-put--patch), as the bearer endpoint (the SPA sends only the changed fields, e.g. sandbox access). |
 | `DELETE` | `/api/v1/console/principals/:id` | Delete by OID. Removes direct grants, role assignments, Slack channel permissions, scheduled tasks, MCP OAuth codes and refresh tokens, and sync snapshots; assigned proxies are unassigned. Returns `204`. |
-| `GET` | `/api/v1/console/principals/:id/effective_grants` | Paginated secrets the principal resolves to, directly or through roles (below). |
+| `GET` | `/api/v1/console/principals/:id/effective_grants` | Paginated secrets the principal resolves to, directly or through roles (below). `q` matches secret `name` or `foreign_id` case-insensitively. |
 | `GET`/`POST`/`DELETE` | `/api/v1/console/principals/:principal_id/roles[/:id]` | [Role assignments](#role-assignments). |
 | `GET` | `/api/v1/console/principals/:principal_id/grants` | [Direct grants](#list-by-grantee), with `grantable`. |
 | `PUT` | `/api/v1/console/principals/:id/slack_channel_permissions` | Replace the direct Slack channel permissions with `data.slack_channel_permissions`. DM rows (`D…`) are API-managed: stored DM rows are kept and submitted DM rows ignored. An unchanged submission writes nothing. Returns the stored rows. |
@@ -2269,7 +2279,8 @@ A `link_id` that belongs to another client returns `404`.
 
 ### System settings
 
-Deployment-wide defaults for new control-plane records. Admin-only.
+Deployment-wide defaults for new control-plane records and the custom system
+prompt for agent turns. Admin-only.
 
 `GET /api/v1/console/system_settings`:
 
@@ -2282,6 +2293,7 @@ Deployment-wide defaults for new control-plane records. Admin-only.
     "default_sandbox_workflows_read_enabled": false,
     "default_sandbox_workflows_write_enabled": false,
     "default_role_ids": ["role_…"],
+    "system_prompt": null,
     "roles": [{ "id": "role_…", "foreign_id": "infra", "name": "Infra", "assign_by_default": true }],
     "updated_at": "…"
   }
@@ -2291,11 +2303,17 @@ Deployment-wide defaults for new control-plane records. Admin-only.
 `roles` lists every role (by name, then foreign ID). New principals with no
 preassigned roles receive the roles in `default_role_ids`.
 
+`system_prompt` is the deployment's custom system prompt, or `null` when unset.
+Only `nanocode` threads apply it so far: the brain adds it after its built-in
+prompt. A thread keeps the prompt its first turn brought, so an edit applies to
+new threads.
+
 `PUT`/`PATCH /api/v1/console/system_settings` takes `{"data": {...}}` with any of the
 `default_sandbox_*` fields (`default_sandbox_repo_cache` is `none`, `public`,
 or `all`) and `default_role_ids`, a list of role oids that replaces the default
-set (`[]` clears it; omitted keeps it). Invalid values and unknown role oids
-return `422` and change nothing. The response matches `GET`.
+set (`[]` clears it; omitted keeps it), and `system_prompt`, stored trimmed
+(`null` or a blank string clears it; at most 32 KiB). Invalid values and
+unknown role oids return `422` and change nothing. The response matches `GET`.
 
 #### Slack Connect workspaces
 
@@ -2322,7 +2340,7 @@ returned. Responses set `Cache-Control: no-store`.
 | `POST` | `/api/v1/console/scheduled_tasks` | Create a task authored by the caller. Returns `201`. |
 | `PUT`/`PATCH` | `/api/v1/console/scheduled_tasks/:id` | Update the fields sent; keep the rest. |
 | `DELETE` | `/api/v1/console/scheduled_tasks/:id` | Returns `204`. |
-| `POST` | `/api/v1/console/scheduled_tasks/:id/run` | Queue an immediate run. Returns `202` with the task and `queued: true`. A disabled task returns `422` with `details.reason=task_disabled` and `Enable the task before running it.` |
+| `POST` | `/api/v1/console/scheduled_tasks/:id/run` | Start an immediate run. Returns `202` with the task, `queued: true`, and the workflow `run_id`. A disabled task returns `422` with `details.reason=task_disabled` and `Enable the task before running it.`; a destination the author can no longer deliver to returns `422` with the reason, and `503` means the run could not be started. |
 | `GET` | `/api/v1/console/scheduled_tasks/slack_channel_options` | Delivery channel search (`q`, at most 20): public channels plus private channels both the caller and the bot are in. `?task_id=` (when editing) must be one of the caller's tasks, else `404`. Same shape as `GET /api/v1/console/slack_channels`; `meta.catalog_error` can also be `Slack channel memberships are loading.` |
 
 Write bodies take `data` with:
@@ -2330,9 +2348,11 @@ Write bodies take `data` with:
 | Field | Notes |
 |---|---|
 | `name`, `prompt`, `enabled` | Same validation as the sandbox endpoints. |
-| `schedule_preset` | `manual`, `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim). Omitted keeps the stored schedule. |
+| `schedule_preset` | `manual`, `once` (uses `run_at`), `daily`, `weekdays`, `mondays`, `fridays` (all at 9:00 PT), `custom`, or `cron` (uses `cron_expression` verbatim, in the grammar above). Omitted keeps the stored schedule. |
+| `run_at` | For `once`: an RFC 3339 timestamp with timezone in the future (e.g. `"2026-06-01T16:00:00Z"`). Once the task runs, `next_run_at` clears to `null` and it does not run again. |
 | `custom_days`, `custom_time` | For `custom`: weekday values `"1"`..`"6"` and `"0"` (Sunday), plus `"HH:MM"`. Missing days or time returns `422` on `cron_expression`. |
 | `delivery_mode` | `dm` delivers to the author's linked Slack DM and ignores `delivery_channel`; `channel` uses `delivery_channel`. A destination the author's Slack permissions do not allow returns `422` on `delivery_channel`. |
+| `harness`, `model`, `reasoning` | Same validation as the sandbox endpoints. `null` or an empty string uses the default; omitted keeps the stored value. |
 
 ```json
 {
@@ -2341,10 +2361,11 @@ Write bodies take `data` with:
     "author_id": "usr_...", "principal_id": null,
     "delivery_channel": "C0123456789", "delivery_mode": "channel", "delivery_name": "#support",
     "direct_message_user_id": "U0123456789",
-    "cron_expression": "0 9 * * *", "timezone": "America/Los_Angeles",
+    "cron_expression": "0 9 * * *", "run_at": null, "timezone": "America/Los_Angeles",
     "schedule_preset": "daily", "schedule_label": "Daily at 9:00 PT",
     "custom_days": ["0", "1", "2", "3", "4", "5", "6"], "custom_time": "09:00",
-    "enabled": true, "next_run_at": "...", "last_enqueued_at": null,
+    "enabled": true, "harness": null, "model": null, "reasoning": "high",
+    "next_run_at": "...", "last_enqueued_at": null,
     "last_run_id": null, "last_run_at": null, "last_error": null,
     "created_at": "...", "updated_at": "..."
   }
@@ -2378,31 +2399,32 @@ admin-only.
 ### Console skills
 
 Any active user. Visibility matches the agent catalog:
-every public skill plus the caller's own and edited skills; any other skill is
-a `404`. Owners and editors can update content. Only the owner can manage
-editors, share, or archive; an admin can also make any public skill private
+every public skill plus the skills the caller owns, edits, or holds a read grant
+on; any other skill is a `404`. Owners and editors can update content. Only the
+owner can manage readers, editors, share, or archive; an admin can also make any public skill private
 (moderation).
 
 | Method | Path | Notes |
 | ------ | ---- | ----- |
-| `GET` | `/api/v1/console/skills` | List. `tab=directory` (default, active public skills) or `tab=mine` (skills the caller owns or edits). Optional `q` does a full-text search within the tab. Ordered by `updated_at` desc. No pagination. |
+| `GET` | `/api/v1/console/skills` | List. `tab=directory` (default, active public skills) or `tab=mine` (skills the caller owns or edits, plus private skills it may read). Optional `q` does a full-text search within the tab. Ordered by `updated_at` desc. No pagination. |
 | `GET` | `/api/v1/console/skills/:id` | Read a visible skill by `skl_...` OID. |
-| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, and optional `data.editor_ids` (user OIDs). New skills are public. Returns `201`. |
-| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill. Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. `data.editor_ids` replaces the editor list for owners (ignored for editors; omitted keeps it). |
+| `POST` | `/api/v1/console/skills` | Create from `data.name`, `data.description`, `data.instructions`, optional `data.listed_in_prompt` (default `false`), and optional `data.reader_ids` and `data.editor_ids` (user OIDs). New skills are public. Returns `201`. |
+| `PUT`/`PATCH` | `/api/v1/console/skills/:id` | Update an owned or editable skill, including `data.listed_in_prompt` (omitted keeps it). Send `data.lock_version` from the last read; a stale version returns `409` with `details.reason = "stale"`. For owners, `data.reader_ids` and `data.editor_ids` replace the reader and editor lists (ignored for editors; omitted keeps them). |
 | `DELETE` | `/api/v1/console/skills/:id` | Archive an owned skill. Returns `204`. The name becomes reusable. |
 | `POST` | `/api/v1/console/skills/:id/share` | Make an owned skill public. |
 | `POST` | `/api/v1/console/skills/:id/unshare` | Make an owned skill private. An admin can do this to any public skill. |
 | `GET` | `/api/v1/console/skills/editor_candidates` | Active users other than the caller, ordered by email: `{id, name, email}`. Optional `q` filters by name or email. |
 
-List rows contain `id`, `name`, `description`, `visibility` (`private` or `shared`), `author`, `owner` (`{id, name, email}`), `updated_at`, and `viewer.owner`. A single skill adds:
+List rows contain `id`, `name`, `description`, `visibility` (`private` or `shared`), `listed_in_prompt`, `author`, `owner` (`{id, name, email}`), `updated_at`, and `viewer.owner`. A single skill adds:
 
 - `instructions`: the raw Markdown.
 - `content_html`: the instructions rendered as a sanitized GitHub-flavoured subset. Every source character is HTML-escaped, only `http(s)` links are kept, and only the tags `a blockquote br code del div em h1-h4 li ol p pre strong table tbody td th thead tr ul` and the attributes `class href rel target` survive.
 - `lock_version`, `checksum`, and `created_at`.
 - `editors`: active editors, ordered by email.
+- `readers`: active readers, ordered by email; only in the owner's response.
 - `viewer`: `{owner, can_edit, can_manage, can_unshare}`.
 
-Validation failures return `422` with per-field `details` (`name`, `description`, `instructions`, `editors`), e.g. `editors: ["include an unavailable user"]` for an unknown, inactive, or owner OID.
+Validation failures return `422` with per-field `details` (`name`, `description`, `instructions`, `editors`, `readers`), e.g. `readers: ["include an unavailable user"]` for an unknown, inactive, or owner OID.
 
 ### Personal SSH key
 

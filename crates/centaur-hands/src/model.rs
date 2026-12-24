@@ -1,0 +1,128 @@
+use std::fmt;
+
+use serde::Serialize;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+/// One `hand_boxes` row.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct HandBox {
+    pub id: String,
+    pub state: String,
+    pub pod_ip: Option<String>,
+    pub iron_proxy_id: Option<String>,
+    pub lease_id: Option<String>,
+    pub thread_key: Option<String>,
+    pub principal: Option<String>,
+    pub lease_expires_at: Option<OffsetDateTime>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+impl HandBox {
+    /// Whether this lease belongs to `thread_key` and was bound to
+    /// `principal`. A hand's identity is fixed when it is bound.
+    #[must_use]
+    pub fn belongs_to(&self, thread_key: &str, principal: &str) -> bool {
+        self.thread_key.as_deref() == Some(thread_key)
+            && self.principal.as_deref() == Some(principal)
+    }
+}
+
+/// What a caller asks for when it checks out a hand. Identity always comes
+/// from the turn token, never from the request body. A hand belongs to a
+/// thread and the thread's principal; the requesting user is deliberately not
+/// part of it, so a hand never changes credentials while it lives.
+#[derive(Clone, Copy, Debug)]
+pub struct LeaseRequest<'a> {
+    pub thread_key: &'a str,
+    pub principal: &'a str,
+}
+
+/// The transition that turns a ready or freshly-created hand into a lease.
+#[derive(Clone, Debug)]
+pub struct LeaseClaim {
+    pub lease_id: String,
+    pub thread_key: String,
+    pub principal: String,
+}
+
+/// The lease API response.
+#[derive(Clone, Serialize)]
+pub struct HandLease {
+    pub lease_id: String,
+    pub hand_id: String,
+    pub principal: String,
+    pub url: String,
+    pub token: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+impl fmt::Debug for HandLease {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The token is the lease credential; never log it.
+        formatter
+            .debug_struct("HandLease")
+            .field("lease_id", &self.lease_id)
+            .field("hand_id", &self.hand_id)
+            .field("principal", &self.principal)
+            .field("url", &self.url)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// A new hand id (`hnd_...`). DNS-label safe once embedded in a pod name.
+#[must_use]
+pub fn new_hand_id() -> String {
+    let uuid = Uuid::new_v4().simple().to_string();
+    format!("hnd_{}", &uuid[..12])
+}
+
+/// The answer to a lease touch: the lease's new expiry.
+#[derive(Clone, Debug, Serialize)]
+pub struct LeaseExpiry {
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// A new lease id (`hls_<uuid simple>`).
+#[must_use]
+pub fn new_lease_id() -> String {
+    format!("hls_{}", Uuid::new_v4().simple())
+}
+
+/// The pod name for a hand. Hand ids use an underscore, which is legal in a
+/// label value but not in a DNS label, so the pod name replaces it.
+#[must_use]
+pub fn pod_name_for_hand(id: &str) -> String {
+    format!("hand-{}", id.replace('_', "-"))
+}
+
+/// The per-hand Secret name. It holds the hand token and the sidecar's proxy
+/// material, and is deleted with the hand.
+#[must_use]
+pub fn secret_name_for_hand(id: &str) -> String {
+    format!("{}-secret", pod_name_for_hand(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_debug_omits_the_token() {
+        let lease = HandLease {
+            lease_id: "hls_test".to_owned(),
+            hand_id: "hnd_test".to_owned(),
+            principal: "prn_test".to_owned(),
+            url: "http://127.0.0.1:7070".to_owned(),
+            token: "hand-secret-token".to_owned(),
+            expires_at: OffsetDateTime::now_utc(),
+        };
+        let debug = format!("{lease:?}");
+        assert!(debug.contains("hls_test"));
+        assert!(!debug.contains("hand-secret-token"));
+    }
+}

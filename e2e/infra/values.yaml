@@ -3,13 +3,34 @@
 # that needs real credentials.
 
 # Model keys are fixed test keys in centaur-infra-env instead of 1Password.
+# Only the explicit test keys and CA trust path are mounted into iron-proxy
+# pods; centaur-infra-env is never mounted wholesale.
 ironProxy:
   secretSource: env
-
-# With the env source, iron-proxy pods (and only they) also load this Secret.
-# e2e/stack.sh puts SSL_CERT_FILE in it so they trust the model server's cert.
-secrets:
-  bootstrapSecretName: centaur-e2e-iron-proxy-env
+  extraEnv:
+    # iron-proxy pods mount the release CA at this path; trusting it lets them
+    # verify the fake model server, whose certificate the same CA signs.
+    SSL_CERT_FILE: /etc/iron-proxy-ca/ca-cert.pem
+    OPENAI_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: OPENAI_API_KEY
+    ANTHROPIC_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: ANTHROPIC_API_KEY
+    E2E_CUSTOM_API_KEY:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: E2E_CUSTOM_API_KEY
+    OPENAI_CODEX_ACCOUNT_ID:
+      valueFrom:
+        secretKeyRef:
+          name: centaur-infra-env
+          key: OPENAI_CODEX_ACCOUNT_ID
 
 # Sandboxes run the tools baked into the image; nothing is cloned from GitHub.
 toolServer:
@@ -21,6 +42,11 @@ sandbox:
   extraEnv:
     TOOLS_PATH: /opt/centaur/tools
     TOOL_ALLOWLIST: ssh,demo
+    RES_OPTIONS: use-vc
+  # Sandboxes and the workflow discovery service mount this node directory
+  # read-only at /home/agent/github. e2e/stack.sh creates it, and tests install
+  # workflow files under centaur-e2e/workflows (see `workflows.install` in e2e/lib).
+  reposPath: /var/lib/centaur-e2e/repos
 repoCache:
   enabled: false
 
@@ -29,8 +55,11 @@ apiClients:
   enabled: true
 
 # Both Slack clients talk to the fake Slack.
+# RES_OPTIONS=use-vc routes glibc DNS over TCP to the node-local CoreDNS so
+# kindnet's NFQUEUE UDP/53 path cannot drop datagrams into 5s/10s glibc retries.
 apiRs:
   extraEnv:
+    RES_OPTIONS: use-vc
     SLACK_API_URL: http://fake-slack.centaur-e2e-slack.svc.cluster.local:443/api
     # Workflows the tests write or remove take effect within a second or two.
     WORKFLOW_RECONCILE_INTERVAL_SECS: "1"
@@ -38,8 +67,10 @@ apiRs:
     # Paired iron-proxies get an SSH listener; e2e/stack.sh puts
     # CENTAUR_SSH_SEED in centaur-infra-env. e2e/tests/ssh.test.ts uses it.
     KUBERNETES_IRON_PROXY_SSH_ENABLED: "true"
+    # Workflow discovery and workflow-host sandboxes load the image's workflows
+    # and the ones tests install in the mounted node directory (sandbox.reposPath).
+    KUBERNETES_WORKFLOW_DIRS: /opt/centaur/workflows:/home/agent/github/centaur-e2e/workflows
   sandboxWarmPoolSize: 0
-  workflowHostSandbox: false
 
 proxySync:
   replicaCount: 1
@@ -49,12 +80,55 @@ proxySync:
       path: /events/events
       username: dev
 
-# The test runner calls the console API through its NodePort (test-access.yaml).
+# centaur-brain runs nanocode turns. The stack enables it so the deployment is
+# exercised; nanocode state stays in memory because the e2e stack does not
+# provision the centaur_brain role's login. It trusts the release CA so provider
+# hostnames CoreDNS rewrites to the fake model server verify (the model server's
+# certificate is signed by that CA).
+brain:
+  enabled: true
+  trustReleaseCa: true
+  extraEnv:
+    RES_OPTIONS: use-vc
+
+# Hands: nanocode turns can check out a single-use Linux box from a warm pool.
+# e2e/stack.sh builds and loads centaur-hand and sets the image tag; the pool is
+# one default-size hand, and kind's default pod and service ranges stay denied
+# to hand egress. e2e/infra/model-server.yaml adds an e2e-only policy admitting
+# the in-cluster model server so a hand's proxy can reach the fake provider hosts.
+hands:
+  enabled: true
+  image:
+    repository: centaur-hand
+    tag: latest
+  poolSize: 1
+  maxHands: 4
+  # Short enough that a scenario can watch an unused hand expire.
+  leaseSeconds: 90
+  extraEnv:
+    RES_OPTIONS: use-vc
+
+# The Code Mode executor and its tenancy iron-proxy give nanocode turns the
+# Code Mode tools. e2e/stack.sh creates centaur-e2e-codemode (turn-token
+# keypair and sync token). Like per-sandbox proxies, the tenancy iron-proxy
+# gets ironProxy.extraEnv (including SSL_CERT_FILE), so it trusts the fakes'
+# certificates.
+codemode:
+  executor:
+    existingSecretName: centaur-e2e-codemode
+    extraEnv:
+      RES_OPTIONS: use-vc
+
+# The test runner reaches the Console (served by api-rs) through its NodePort
+# (test-access.yaml). console.publicUrl is the browser origin the session cookie
+# and unsafe-request Origin checks use, and the host that selects the Console
+# router on api-rs, so it must match the NodePort URL exactly.
 console:
-  allowedHosts: [127.0.0.1]
+  publicUrl: http://127.0.0.1:30082
 
 slackbotv2:
   extraEnv:
+    RES_OPTIONS: use-vc
     SLACK_API_URL: http://fake-slack.centaur-e2e-slack.svc.cluster.local:443/api/
   # DEFAULTS_CHANNEL in e2e/fakes/slack-fixture.ts; e2e/tests/selection.test.ts
   # expects these defaults.

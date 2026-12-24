@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfDate, asOfMs, dayBefore, isBeforeCutoff } from "../_lib/as_of";
 import { readJson } from "../_lib/http";
 
 // One call, one vendor, chosen with `backend` or `$WEBSEARCH_BACKEND` (then Parallel).
@@ -85,9 +86,25 @@ function backendName(ctx: Ctx, requested: string | undefined): SearchBackend {
   return name;
 }
 
-/** Lower bound of the recency window, computed at call time. Free Parallel ignores it. */
-function publishedAfter(hours: number | null): Date | null {
-  return hours ? new Date(Date.now() - hours * 3600_000) : null;
+/** Lower bound of the recency window, anchored to `cutoffMs` when set or call time otherwise. */
+function publishedAfter(hours: number | null, cutoffMs: number | null): Date | null {
+  if (!hours) return null;
+  const anchor = cutoffMs ?? Date.now();
+  return new Date(anchor - hours * 3600_000);
+}
+
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** True when a result's `published_date` is strictly before the cutoff (date-only values must precede the cutoff UTC day). */
+function publishedBeforeCutoff(
+  published: string | null,
+  cutoffDate: string,
+  cutoffMs: number,
+): boolean {
+  if (!published) return false;
+  const trimmed = published.trim();
+  if (DATE_ONLY_RE.test(trimmed)) return trimmed < cutoffDate;
+  return isBeforeCutoff(trimmed, cutoffMs);
 }
 
 const utcDate = (date: Date): string => date.toISOString().slice(0, 10);
@@ -135,13 +152,19 @@ function parallelResults(data: any): SearchResult[] {
   );
 }
 
-async function searchParallel(ctx: Ctx, q: Query): Promise<Page> {
+async function searchParallel(
+  ctx: Ctx,
+  q: Query,
+  cutoffDate: string | null,
+  cutoffMs: number | null,
+): Promise<Page> {
   const settings: Record<string, unknown> = { max_results: Math.min(q.numResults, PARALLEL_MAX_RESULTS) };
   const policy: Record<string, unknown> = {};
   if (q.includeDomains.length) policy.include_domains = q.includeDomains;
   if (q.excludeDomains.length) policy.exclude_domains = q.excludeDomains;
-  const after = publishedAfter(q.maxAgeHours);
+  const after = publishedAfter(q.maxAgeHours, cutoffMs);
   if (after) policy.after_date = utcDate(after);
+  if (cutoffDate) policy.before_date = dayBefore(cutoffDate);
   if (Object.keys(policy).length) settings.source_policy = policy;
   const body: Record<string, unknown> = {
     objective: q.text,
@@ -220,7 +243,11 @@ async function searchParallelFree(ctx: Ctx, q: Query): Promise<Page> {
   };
 }
 
-async function searchExa(ctx: Ctx, q: Query): Promise<Page> {
+async function searchExa(
+  ctx: Ctx,
+  q: Query,
+  cutoffMs: number | null,
+): Promise<Page> {
   const body: Record<string, unknown> = {
     query: q.text,
     numResults: Math.min(q.numResults, EXA_MAX_RESULTS),
@@ -229,8 +256,9 @@ async function searchExa(ctx: Ctx, q: Query): Promise<Page> {
   if (q.mode) body.type = EXA_TYPES[q.mode];
   if (q.includeDomains.length) body.includeDomains = q.includeDomains;
   if (q.excludeDomains.length) body.excludeDomains = q.excludeDomains;
-  const after = publishedAfter(q.maxAgeHours);
+  const after = publishedAfter(q.maxAgeHours, cutoffMs);
   if (after) body.startPublishedDate = isoSeconds(after);
+  if (cutoffMs !== null) body.endPublishedDate = isoSeconds(new Date(cutoffMs));
   const data = await postJson(ctx, EXA_API_URL, "EXA_API_KEY", "x-api-key", body);
   return {
     backend: "exa",
@@ -243,18 +271,28 @@ async function searchExa(ctx: Ctx, q: Query): Promise<Page> {
   };
 }
 
-async function searchTako(ctx: Ctx, q: Query): Promise<Page> {
+async function searchTako(
+  ctx: Ctx,
+  q: Query,
+  cutoffDate: string | null,
+  cutoffMs: number | null,
+): Promise<Page> {
   const web: Record<string, unknown> = {
     count: Math.min(q.numResults, TAKO_MAX_WEB_RESULTS),
     highlights: true,
   };
   if (q.includeDomains.length) web.include_domains = q.includeDomains;
   if (q.excludeDomains.length) web.exclude_domains = q.excludeDomains;
-  const after = publishedAfter(q.maxAgeHours);
+  const after = publishedAfter(q.maxAgeHours, cutoffMs);
   if (after) web.published_after = utcDate(after);
+  if (cutoffDate) web.published_before = dayBefore(cutoffDate);
+  // Data cards carry live chart series and are omitted under a point-in-time cutoff.
+  const sources: Record<string, unknown> = cutoffDate
+    ? { web }
+    : { data: { count: Math.min(q.numResults, TAKO_DATA_CARDS) }, web };
   const body: Record<string, unknown> = {
     query: q.text,
-    sources: { data: { count: Math.min(q.numResults, TAKO_DATA_CARDS) }, web },
+    sources,
   };
   if (q.mode) body.effort = TAKO_EFFORTS[q.mode];
   const data = await postJson(ctx, TAKO_API_URL, "TAKO_API_KEY", "X-API-Key", body);
@@ -339,13 +377,19 @@ export async function search(
     maxCharsTotal: args.max_chars_total ?? null,
     sessionId: args.session_id ?? null,
   };
+  const cutoffDate = asOfDate(ctx);
+  const cutoffMs = asOfMs(ctx);
   const page =
     backend === "parallel"
-      ? await searchParallel(ctx, q)
+      ? await searchParallel(ctx, q, cutoffDate, cutoffMs)
       : backend === "exa"
-        ? await searchExa(ctx, q)
-        : await searchTako(ctx, q);
+        ? await searchExa(ctx, q, cutoffMs)
+        : await searchTako(ctx, q, cutoffDate, cutoffMs);
+  const filtered =
+    cutoffDate !== null && cutoffMs !== null
+      ? page.results.filter((item) => publishedBeforeCutoff(item.published_date, cutoffDate, cutoffMs))
+      : page.results;
   const meta: SearchMeta = { backend: page.backend, request_id: page.requestId, warnings: page.warnings };
   if (page.attribution) meta.attribution = page.attribution;
-  return { query: text, results: dedupeAndTrim(page.results, numResults, q.maxCharsTotal), meta };
+  return { query: text, results: dedupeAndTrim(filtered, numResults, q.maxCharsTotal), meta };
 }

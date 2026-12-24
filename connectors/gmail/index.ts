@@ -435,6 +435,8 @@ export async function get_message_body(
  * its `path`, `bytes` and `attachment_id`. Gmail sends attachment bytes base64url-encoded in JSON,
  * so the runtime decodes and writes them without the bytes reaching the caller. Pass `path` with
  * the MIME type's extension (`attachment` in `get_message_body` has `filename` and `mimeType`).
+ *
+ * @requires files
  */
 export async function get_attachment(
   args: { message_id: string; attachment_id: string; path?: string },
@@ -485,7 +487,7 @@ export async function send_message(
   ctx: Ctx,
 ): Promise<{ message: GmailMessage }> {
   const raw = b64url(ctx, await buildMessage(ctx, args, "gmail.send_message"));
-  return { message: await gmail(ctx, "/messages", { body: { raw } }) };
+  return { message: await gmail(ctx, "/messages/send", { body: { raw } }) };
 }
 
 /**
@@ -528,7 +530,7 @@ export async function reply(
     ),
   );
   return {
-    message: await gmail(ctx, "/messages", {
+    message: await gmail(ctx, "/messages/send", {
       body: { raw, threadId: original.threadId },
     }),
   };

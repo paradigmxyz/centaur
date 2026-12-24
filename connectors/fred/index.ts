@@ -1,4 +1,5 @@
 import type { Ctx } from "../centaur";
+import { asOfDate, clampDate, dayBefore, rejectLiveEndpoint } from "../_lib/as_of";
 import { query, type Params } from "../_lib/http";
 
 // Results are the FRED API's own response objects, passed through; field names are
@@ -128,12 +129,27 @@ export interface TagPage extends FredEnvelope {
 // FRED API keys are 32-character lowercase alphanumeric strings; keep them out of messages.
 const KEY_LIKE = /\b[a-z0-9]{32}\b/g;
 
+const NO_REALTIME_PATHS = new Set(["/category", "/category/children"]);
+
 async function request(ctx: Ctx, path: string, params: Params): Promise<any> {
+  const cutoffDate = asOfDate(ctx);
+  const bounded: Params = { ...params };
+  if (cutoffDate && !NO_REALTIME_PATHS.has(path)) {
+    const maxDate = dayBefore(cutoffDate);
+    bounded.realtime_end = clampDate(
+      typeof bounded.realtime_end === "string" ? bounded.realtime_end : undefined,
+      maxDate,
+    );
+    bounded.realtime_start = clampDate(
+      typeof bounded.realtime_start === "string" ? bounded.realtime_start : undefined,
+      maxDate,
+    );
+  }
   const url =
     (ctx.env.FRED_API_URL || DEFAULT_BASE) +
     path +
     // Behind iron-proxy the key is injected on the wire; locally it comes from the env.
-    query({ ...params, api_key: ctx.env.FRED_API_KEY, file_type: "json" });
+    query({ ...bounded, api_key: ctx.env.FRED_API_KEY, file_type: "json" });
 
   const res = await ctx.fetch(url, { headers: { accept: "application/json" } });
   const text = await res.text();
@@ -211,10 +227,12 @@ export async function get_observations(
   },
   ctx: Ctx,
 ): Promise<ObservationPage> {
+  const cutoffDate = asOfDate(ctx);
+  const maxDate = cutoffDate ? dayBefore(cutoffDate) : undefined;
   return request(ctx, "/series/observations", {
     series_id: args.series_id,
     observation_start: args.start,
-    observation_end: args.end,
+    observation_end: maxDate ? clampDate(args.end, maxDate) : args.end,
     units: args.units,
     frequency: args.frequency,
     aggregation_method: args.aggregation_method,
@@ -249,6 +267,7 @@ export async function get_series_updates(
   args: { limit?: number; offset?: number },
   ctx: Ctx,
 ): Promise<SeriesPage> {
+  rejectLiveEndpoint(ctx, "fred.get_series_updates");
   return request(ctx, "/series/updates", { limit: args.limit ?? 20, offset: args.offset ?? 0 });
 }
 

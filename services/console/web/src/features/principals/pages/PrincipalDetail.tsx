@@ -12,6 +12,7 @@ import { errorMessage } from "@/lib/api";
 import { displayLabel } from "@/lib/format";
 
 import { deletePrincipal, usePrincipal } from "../api";
+import { DefaultBotSection } from "../sections/DefaultBotSection";
 import { DirectGrantsSection } from "../sections/DirectGrantsSection";
 import { EffectiveGrantsSection } from "../sections/EffectiveGrantsSection";
 import { RolesSection } from "../sections/RolesSection";
@@ -79,6 +80,7 @@ function PrincipalDetail() {
         </div>
       </div>
 
+      <DefaultBotSection key={principal.default_bot_id ?? "none"} principal={principal} />
       <SlackPermissionsSection principal={principal} />
       <SandboxAccessSection principal={principal} />
       <RolesSection principal={principal} />

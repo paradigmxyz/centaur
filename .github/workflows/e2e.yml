@@ -6,16 +6,13 @@ name: E2E
 # smoke test with ChatGPT/Claude.ai subscriptions, since harness upgrades can
 # break that path on its own. Both informational.
 #
-# Publish Images calls this after pushing images. Run it manually to re-test an
-# already-published tag without republishing; the scenarios come from the
-# dispatched ref.
+# Triggered after Publish Images succeeds on same-repo PRs and main pushes.
+# Run it manually to re-test an already-published tag without republishing; the
+# scenarios come from the dispatched ref.
 on:
-  workflow_call:
-    inputs:
-      image_tag:
-        description: Published image tag to test. Defaults to sha-<short head sha>.
-        type: string
-        default: ""
+  workflow_run:
+    workflows: ["Publish Images"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       image_tag:
@@ -23,12 +20,27 @@ on:
         type: string
         default: ""
 
+concurrency:
+  group: e2e-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: ${{ (github.event.workflow_run.head_branch || github.ref_name) != 'main' }}
+
 permissions:
   contents: read
+  statuses: write
 
 jobs:
   e2e:
     name: ${{ matrix.name }}
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (
+          github.event.workflow_run.event == 'pull_request' ||
+          (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main')
+        )
+      )
     runs-on: depot-ubuntu-24.04-16
     timeout-minutes: 45
     strategy:
@@ -42,22 +54,37 @@ jobs:
             auth-mode: access_token
             tests: e2e/tests/harnesses.test.ts
     env:
-      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
       IMAGE_TAG: ${{ inputs.image_tag }}
       CENTAUR_E2E_AUTH_MODE: ${{ matrix.auth-mode }}
       CENTAUR_E2E_LOG_DIR: ${{ github.workspace }}/e2e-logs
       E2E_TESTS: ${{ matrix.tests }}
     steps:
+      - name: Report pending status
+        if: ${{ github.event_name == 'workflow_run' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS_CONTEXT: E2E / ${{ matrix.name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=pending \
+            -f context="$STATUS_CONTEXT" \
+            -f description="Running e2e scenarios" \
+            -f target_url="$RUN_URL"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
 
-      - uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa # v1.15.1
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           install_only: true
           version: v0.30.0
 
-      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
 
@@ -79,3 +106,23 @@ jobs:
           path: e2e-logs/
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Report final status
+        if: ${{ always() && github.event_name == 'workflow_run' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_STATUS: ${{ job.status }}
+          STATUS_CONTEXT: E2E / ${{ matrix.name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          case "$JOB_STATUS" in
+            success) state=success; desc="Passed" ;;
+            cancelled) state=error; desc="Cancelled" ;;
+            *) state=failure; desc="Failed" ;;
+          esac
+          gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state="$state" \
+            -f context="$STATUS_CONTEXT" \
+            -f description="$desc" \
+            -f target_url="$RUN_URL"

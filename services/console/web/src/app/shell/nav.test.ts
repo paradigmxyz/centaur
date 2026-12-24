@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { isActivePath, visibleControlTabs, visibleNav } from "@/app/shell/nav";
 import type { FeatureModule } from "@/app/types";
+import botsFeature from "@/features/bots";
 import { adminMe, operatorMe } from "@/test/utils";
 
 const features: FeatureModule[] = [
@@ -43,5 +44,20 @@ describe("shell navigation", () => {
   it("matches nested paths but not sibling prefixes", () => {
     expect(isActivePath("/console/roles/role_1", ["/console/roles"])).toBe(true);
     expect(isActivePath("/console/rolesx", ["/console/roles"])).toBe(false);
+  });
+
+  it("shows Bots in Control tabs for admins and in sidebar only for non-admin bot editors", () => {
+    const withBots = [...features, botsFeature];
+
+    const admin = adminMe();
+    expect(visibleControlTabs(withBots, admin).map((tab) => tab.id)).toContain("bots");
+    expect(visibleNav(withBots, admin).map((entry) => entry.id)).not.toContain("bots");
+
+    const botEditor = operatorMe({ nav: { ...operatorMe().nav, integrations: true, bots: true } });
+    expect(visibleControlTabs(withBots, botEditor)).toEqual([]);
+    expect(visibleNav(withBots, botEditor).map((entry) => entry.id)).toEqual(["integrations", "bots"]);
+
+    const regularUser = operatorMe({ nav: { ...operatorMe().nav, integrations: true } });
+    expect(visibleNav(withBots, regularUser).map((entry) => entry.id)).toEqual(["integrations"]);
   });
 });

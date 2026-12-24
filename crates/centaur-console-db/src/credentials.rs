@@ -18,17 +18,22 @@ pub struct SlackChannels {
     pub history: Vec<String>,
 }
 
-/// Every credential granted to `principal_id`, plus the always-available
-/// OAuth wrappers granted directly to `requester_id`, each with its strongest
-/// grant priority. Ordered by kind, then ascending priority, then id.
+/// Every credential granted to `principal_id`, the always-available OAuth
+/// wrappers granted directly to `requester_id`, and (at a lower tier so
+/// primary always wins on conflict) every credential granted to
+/// `fallback_principal_id`. Ordered by ascending tier, ascending priority,
+/// kind, then id.
 pub async fn load_credentials(
     pool: &PgPool,
     principal_id: i64,
+    fallback_principal_id: Option<i64>,
     requester_id: Option<i64>,
 ) -> Result<Vec<Credential>> {
+    let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
     let rows = sqlx::query(CREDENTIALS_SQL)
         .bind(principal_id)
         .bind(requester_id)
+        .bind(fallback_principal_id)
         .fetch_all(pool)
         .await?;
     rows.into_iter()
@@ -42,6 +47,7 @@ pub async fn load_credentials(
             Ok(Credential {
                 kind,
                 id,
+                tier: row.try_get("effective_tier")?,
                 priority: row.try_get("effective_priority")?,
                 data: credential_data(kind, id, raw_data)?,
                 sources: deserialize_json(id, "sources", row.try_get("sources")?)?,
@@ -51,14 +57,25 @@ pub async fn load_credentials(
         .collect()
 }
 
-pub async fn slack_channels(pool: &PgPool, principal_id: i64) -> Result<SlackChannels> {
+pub async fn slack_channels(
+    pool: &PgPool,
+    principal_id: i64,
+    fallback_principal_id: Option<i64>,
+) -> Result<SlackChannels> {
+    let fallback_principal_id = fallback_principal_id.filter(|&id| id != principal_id);
     let rows = sqlx::query(
         "SELECT channel_id, bool_or(upload_enabled) AS upload, bool_or(download_enabled) AS download, bool_or(history_enabled) AS history \
          FROM slack_channel_permissions \
-         WHERE principal_id = $1 OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1) \
+         WHERE principal_id = $1 \
+            OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $1) \
+            OR ($2::bigint IS NOT NULL AND ( \
+                principal_id = $2 \
+                OR role_id IN (SELECT role_id FROM principal_roles WHERE principal_id = $2) \
+            )) \
          GROUP BY channel_id ORDER BY channel_id",
     )
     .bind(principal_id)
+    .bind(fallback_principal_id)
     .fetch_all(pool)
     .await?;
     let mut channels = SlackChannels::default();

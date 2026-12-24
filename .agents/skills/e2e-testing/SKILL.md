@@ -14,7 +14,7 @@ description: "Write, run, and debug Centaur's end-to-end tests under e2e/. Use w
 
 Tests in `e2e/tests/*.test.ts` run under `bun test` on the host and reach the fakes, Postgres, and api-rs through NodePorts. `e2e/lib/index.ts` is the test vocabulary: `slack`, `model`, `api`, `cluster`, `workflows`, `ironControl`, and `Thread`. Shared Slack identities live in `e2e/fakes/slack-fixture.ts`. Stack configuration lives in `e2e/infra/`.
 
-CI (`.github/workflows/e2e.yml`, called by `publish-images.yml` and runnable manually against any published tag) runs every scenario against the published images with API keys, and runs `harnesses.test.ts` alone in subscription (`access_token`) mode.
+CI (`.github/workflows/e2e.yml`, triggered by `workflow_run` after `Publish Images` succeeds and runnable manually against any published tag) runs every scenario against the published images with API keys, and runs `harnesses.test.ts` alone in subscription (`access_token`) mode.
 
 ## Running
 
@@ -35,6 +35,7 @@ The script uses a private kubeconfig, never the ambient context. Rerun `up` afte
 - Assert observable outcomes: `turn.reply`, `turn.execution.status`, `turn.sandbox`, and `turn.request` (what the harness actually sent the provider).
 - Use `test.concurrent` with a `turnTimeoutMs`-based timeout. Each test makes its own thread and script tokens, so tests must not share state.
 - Wait with `eventually(...)`, not fixed sleeps. Use `delayMs` plus `thread.inFlight()` to keep a turn running.
+- Call `releaseSandboxesAfterAll()` at the top level of every test file. A thread's sandbox and iron-proxy pod otherwise outlive the test by hours, and the single kind node runs out of pods.
 - Put a short comment at the top of each file stating the behavior it guarantees. Add a scenario to the existing file that covers that area before creating a new file.
 - Extend `e2e/lib` or a fake only when a scenario needs a new capability, and name helpers in user terms. When a test needs new stack configuration, add it to `e2e/infra/values.yaml`, and keep fixture values aligned with `stack.sh`.
 - E2E scenarios are slow. Cover cross-service behavior here and leave logic that a unit test can reach to unit tests.

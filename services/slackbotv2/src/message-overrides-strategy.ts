@@ -19,7 +19,7 @@ const INSTRUCTIONS = [
   'A selection is an explicit instruction to the bot about how to run, such as "use X", "switch to X", "run this on X", "retry with X", "with high effort", or a leading "using X:" prefix.',
   'A selection counts wherever it appears: at the start, mid-sentence, or at the end of a long request, after quoted text, or alongside other setup such as "Using the reviewer persona and claude fable...". Only the quoted or pasted material itself is excluded.',
   'Asking to use a feature of a specific harness, such as Codex\'s /goal, selects that harness.',
-  '"using claude:" or "use claude" with no other Claude model named selects the default Claude model, Opus 5.5.',
+  '"using claude:" or "use claude" with no other Claude model named selects the default Claude model, Opus 5.6.',
   'Only explicit requests count. Words in quoted text, pasted output, code, config values like reasoning=high, task requirements, questions about the bot, or ordinary discussion of model names are not selection requests.',
   'Words merely evoking speed or depth, such as "think deeply", "deep analysis", "quick question", or "a fast answer", select neither a model nor a reasoning effort. "Fast mode", "deep mode", "the fast model", and "the deep model" are explicit Amp model selections.',
   'Reasoning effort is selected only when the user explicitly sets reasoning, effort, or a thinking level, such as "high effort" or "xhigh thinking"; then map magnitude words to the nearest level. Asking the bot to think hard or use its best or strongest thinking does not select a reasoning effort.',
@@ -31,11 +31,11 @@ const INSTRUCTIONS = [
 // lookarounds keep version suffixes ("gpt5", "opus-4.7") and plurals matching
 // while ignoring longer words such as "solve" or "terraform".
 const SELECTOR_TERM_PATTERN =
-  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocodex|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
+  /(?<![a-z])(?:claude|claudecode|codex|amp|nanocode|omp|opus|sonnet|haiku|fable|gpt|astra|sol|luna|terra|gemini|hydrogen|neon|model|harness|provider|reasoning|effort|mode|bedrock|openrouter|think|thinking)(?:s|es)?(?![a-z])/i
 
 type Choice = { description?: string; value: string }
 
-const HARNESS_CHOICES: Choice[] = ['codex', 'claudecode', 'amp', 'nanocodex', 'pi', 'omp'].map(
+const HARNESS_CHOICES: Choice[] = ['codex', 'claudecode', 'amp', 'nanocode', 'pi', 'omp'].map(
   value => ({ value })
 )
 
@@ -64,12 +64,13 @@ const MODEL_CHOICES: Choice[] = [
   { value: 'claude-haiku-5-5', description: 'Haiku: plain "haiku" or "haiku 5.5".' },
   { value: 'claude-opus-4-7', description: 'Only when the user says "opus 4.7".' },
   { value: 'claude-opus-4-8', description: 'Only when the user says "opus 4.8".' },
-  { value: 'claude-opus-5', description: 'Only when the user says "opus 5" (not 5.5, not fast).' },
+  { value: 'claude-opus-5', description: 'Only when the user says "opus 5" (not 5.5, 5.6, or fast).' },
   { value: 'claude-opus-5-fast', description: 'Only when the user says "opus 5 fast".' },
+  { value: 'claude-opus-5-5', description: 'Only when the user says "opus 5.5".' },
   {
-    value: 'claude-opus-5-5',
+    value: 'claude-opus-5-6',
     description:
-      'Default Claude model: plain "opus", "opus 5.5", or "claude" / "using claude:" with no other Claude model named.'
+      'Default Claude model: plain "opus", "opus 5.6", or "claude" / "using claude:" with no other Claude model named.'
   },
   { value: 'claude-sonnet-4-6', description: 'Only when the user says "sonnet 4.6".' },
   { value: 'claude-sonnet-5', description: 'Only when the user says "sonnet 5" (not 5.5).' },
@@ -82,6 +83,14 @@ const MODEL_CHOICES: Choice[] = [
     value: 'fast',
     description: 'Amp fast model. Only when the user asks for "the fast model" or "fast mode"; naming Amp alone does not select it.'
   },
+  {
+    value: 'gemini-4-hydrogen',
+    description: 'Hydrogen: plain "hydrogen", "gemini hydrogen", or "gemini 4 hydrogen".'
+  },
+  {
+    value: 'gemini-4-neon',
+    description: 'Neon: plain "neon", "gemini neon", or "gemini 4 neon".'
+  },
   { value: 'gpt-5.4', description: 'Only when the user says "5.4", "gpt 5.4", or "codex 5.4" with no suffix.' },
   { value: 'gpt-5.4-mini', description: 'Only when the user says "5.4 mini".' },
   { value: 'gpt-5.4-nano', description: 'Only when the user says "5.4 nano".' },
@@ -91,10 +100,13 @@ const MODEL_CHOICES: Choice[] = [
   { value: 'gpt-5.6-luna', description: 'Only when the user says "5.6 luna".' },
   { value: 'gpt-5.6-sol', description: 'Only when the user says "5.6 sol".' },
   { value: 'gpt-5.6-terra', description: 'Only when the user says "5.6 terra".' },
-  { value: 'gpt-6-astra', description: 'Astra: plain "astra".' },
-  { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1).' },
-  { value: 'gpt-6.1-sol', description: 'Sol: plain "sol", "the sol model", or "6.1 sol".' },
+  { value: 'gpt-6-astra', description: 'Only when the user says "6 astra" (not 6.2 or 6.3).' },
+  { value: 'gpt-6-sol', description: 'Only when the user says "6 sol" (not 6.1 or 6.2).' },
+  { value: 'gpt-6.1-sol', description: 'Only when the user says "6.1 sol".' },
   { value: 'gpt-6.1-terra', description: 'Terra: plain "terra" or "6.1 terra".' },
+  { value: 'gpt-6.2-astra', description: 'Only when the user says "6.2 astra".' },
+  { value: 'gpt-6.2-sol', description: 'Sol: plain "sol", "the sol model", or "6.2 sol".' },
+  { value: 'gpt-6.3-astra', description: 'Astra: plain "astra" or "6.3 astra".' },
   { value: 'gpt-6-luna', description: 'Luna: plain "luna" or "6 luna".' }
 ]
 

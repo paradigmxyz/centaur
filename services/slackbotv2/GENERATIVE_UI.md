@@ -19,9 +19,10 @@ needed, and other chat surfaces never see the note.
   prompt below, or one complete flat spec object: `{"root": "...", "elements": {...}}`.
 - slackbotv2 removes the block from the streamed answer and posts the card as
   a second message in the same thread. If the spec is invalid, exceeds the
-  limits, or Slack rejects it, the block is posted as a `json` code block
-  instead, so nothing is lost, and the `slackbotv2_generative_ui_cards_total`
-  metric records why.
+  limits, or Slack rejects it, the block is dropped (the raw spec is never
+  shown) and the `slackbotv2_generative_ui_cards_total` metric and the
+  `slackbotv2_generative_ui_card_rejected` log record why. An answer that was
+  only a card gets a one-line note instead.
 - Components: Card, Section, Text, Fields, Field, Table, Chart, Divider, Image, Actions, LinkButton. Buttons that trigger actions are not available;
   use `LinkButton` for next steps.
 - Default limits per message: `{"tables":1,"charts":2}` (`SLACKBOTV2_GENERATIVE_UI_LIMITS`).
@@ -43,7 +44,7 @@ This Slack surface can render one native card next to your markdown answer.
 Use it only when the data has a shape a component serves better than prose: row data (Table), a trend or a share of a whole (Chart), or a few key figures (Fields). Plain answers, questions and code need no card.
 Do not use a card when the user asked for plain text only, no interactive blocks or no dashboards.
 To add a card, put ONE fenced code block tagged json-render anywhere in your final answer. Its body is a single JSON object: {"root": "<key>", "elements": {"<key>": {"type": "<Component>", "props": {...}, "children": ["<key>", ...]}, ...}}. The block is removed from the message and the card is posted right after your prose. Everything outside the fence stays markdown.
-An invalid spec is shown as code instead of a card. Per-message limits (a spec beyond them is rejected and shown as code): tables: 1, charts: 2. Buttons that trigger actions are not available; use LinkButton with a URL.
+An invalid spec is dropped and no card is posted, so validate the JSON before answering. Per-message limits (a spec beyond them is rejected and no card is posted): tables: 1, charts: 2. Buttons that trigger actions are not available; use LinkButton with a URL.
 
 AVAILABLE COMPONENTS (11):
 
@@ -207,5 +208,5 @@ RULES:
 17. Use at most one json-render block per answer. Only use a card when the data has a shape a component serves better than prose: row data, a trend, or a few key figures.
 18. Do not emit a card when the user asked for plain text only, no interactive blocks or no dashboards.
 19. Buttons that trigger actions are not available. For next steps, use LinkButton with a URL.
-20. Per-message limits (a spec beyond them is rejected and shown as code): tables: 1, charts: 2.
+20. Per-message limits (a spec beyond them is rejected and no card is posted): tables: 1, charts: 2.
 ```

@@ -10,14 +10,25 @@ const STOP_COMMAND_PATTERN = new RegExp(
   'i'
 )
 
-export function isSlackStopCommand(message: { text: string }): boolean {
-  const text = message.text.trim()
+function rawSlackText(raw: unknown): string | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  if (typeof record.text === 'string' && record.text.trim()) return record.text
+  if (record.message && typeof record.message === 'object' && !Array.isArray(record.message)) {
+    const nested = (record.message as Record<string, unknown>).text
+    if (typeof nested === 'string' && nested.trim()) return nested
+  }
+  return undefined
+}
+
+export function isSlackStopCommand(message: { text: string; raw?: unknown }): boolean {
+  // Prefer raw Slack event text when available: the Chat SDK rewrites
+  // `<@U123>` into `@<display name>` before handlers run, and a display name
+  // can contain spaces (e.g. `@mybot (dev)`). Raw text still has `<@U123>`
+  // tokens, so stripping them avoids both multi-word name parsing and any
+  // state/API lookup. Fall back to `message.text` when raw text is absent.
+  const text = (rawSlackText(message.raw) ?? message.text).trim()
   if (!text) return false
-  // The Chat SDK normalizes Slack mention tokens before handlers run:
-  // <@U123|name> becomes @name and the bot's own <@U123> becomes @U123, so
-  // message.text never contains raw <@...> tokens. Strip both raw tokens
-  // (defensive) and normalized standalone @mentions; mid-word @ (emails
-  // like user@example.com) is left alone.
   const withoutMentions = text
     .replace(/<@[A-Z0-9]+(?:\|[^>]+)?>/g, ' ')
     .replace(/(^|\s)@[A-Za-z0-9._-]+/g, '$1')

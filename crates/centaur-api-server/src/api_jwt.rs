@@ -82,8 +82,9 @@ where
     validation.set_audience(&[expected_audience]);
     validation.set_issuer(&[expected_issuer]);
     validation.set_required_spec_claims(&["exp", "iss", "sub", "aud"]);
-    let token_data =
-        decode::<T>(token, &DecodingKey::from_secret(secret), &validation).map_err(|error| {
+    let token_data = DecodingKey::from_secret(secret)
+        .and_then(|key| decode::<T>(token, &key, &validation))
+        .map_err(|error| {
             tracing::warn!(
                 jwt_validation_stage = "decode",
                 jwt_error = ?error.kind(),
@@ -168,7 +169,7 @@ mod tests {
         encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(secret),
+            &EncodingKey::from_secret(secret).unwrap(),
         )
         .unwrap()
     }

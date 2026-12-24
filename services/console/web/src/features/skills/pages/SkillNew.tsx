@@ -22,7 +22,7 @@ function SkillNew() {
 
   return (
     <>
-      <PageHeader title="New Skill" subtitle="Create a private skill. You can share it after it validates." />
+      <PageHeader title="New Skill" subtitle="New skills are public. You can make one private from its page after you create it." />
       <SkillForm
         canManageEditors
         cancelTo="/console/skills"

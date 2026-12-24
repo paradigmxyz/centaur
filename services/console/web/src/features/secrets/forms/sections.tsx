@@ -17,6 +17,7 @@ import {
   SOURCE_TYPE_OPTIONS,
   type SecretFormValues,
 } from "../form-model";
+import { BrokerCredentialField } from "./BrokerCredentialField";
 import { MethodChips, PathChips } from "./chips";
 
 export function SectionError({ messages }: { messages: string[] | undefined }) {
@@ -86,6 +87,12 @@ export function SourceFields({ heading = "Source", bare = false, hasStoredInline
             multiline
             hasStoredValue={hasStoredInline}
             placeholder="stored encrypted at rest"
+          />
+        ) : type === "token_broker" ? (
+          <BrokerCredentialField
+            control={control}
+            name="source.reference"
+            label={REFERENCE_LABELS[type] ?? "Credential"}
           />
         ) : (
           <TextField control={control} name="source.reference" label={REFERENCE_LABELS[type] ?? "Reference"} />

@@ -79,6 +79,7 @@ logs/
 !centaur_sdk/README.md
 !services/sandbox/SYSTEM_PROMPT.md
 !services/sandbox/codex-base-instructions.md
+!services/hand/AGENTS.md
 !.agents/skills/**
 
 # Environment (secrets)

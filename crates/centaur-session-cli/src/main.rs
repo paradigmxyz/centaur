@@ -109,13 +109,15 @@ async fn main() -> Result<()> {
         .create_session(
             &thread_key,
             CreateSessionRequest {
-                harness_type: args.harness_type.into(),
+                harness_type: Some(args.harness_type.into()),
+                default_harness_type: None,
                 persona_id: None,
                 metadata: Some(json!({
                     "source": "centaur-session-cli",
                 })),
                 on_harness_conflict: None,
                 principal: None,
+                as_of: None,
             },
         )
         .await
@@ -583,7 +585,7 @@ enum HarnessTypeArg {
     Amp,
     #[value(name = "claudecode")]
     ClaudeCode,
-    Nanocodex,
+    Nanocode,
     Hermes,
     Pi,
     Omp,
@@ -595,7 +597,7 @@ impl From<HarnessTypeArg> for HarnessType {
             HarnessTypeArg::Codex => Self::Codex,
             HarnessTypeArg::Amp => Self::Amp,
             HarnessTypeArg::ClaudeCode => Self::ClaudeCode,
-            HarnessTypeArg::Nanocodex => Self::Nanocodex,
+            HarnessTypeArg::Nanocode => Self::Nanocode,
             HarnessTypeArg::Hermes => Self::Hermes,
             HarnessTypeArg::Pi => Self::Pi,
             HarnessTypeArg::Omp => Self::Omp,

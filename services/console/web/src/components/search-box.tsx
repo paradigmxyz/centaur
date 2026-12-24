@@ -8,11 +8,13 @@ import { Input } from "@/components/ui/input";
 interface SearchBoxProps {
   placeholder: string;
   label: string;
-  /** Query param name (default "q"). Submitting resets `page`. */
+  /** Query param name (default "q"). Submitting resets `pageParam`. */
   param?: string;
+  /** Page query param name to reset on search/clear (default "page"). */
+  pageParam?: string;
 }
 
-export function SearchBox({ placeholder, label, param = "q" }: SearchBoxProps) {
+export function SearchBox({ placeholder, label, param = "q", pageParam = "page" }: SearchBoxProps) {
   const [params, setParams] = useSearchParams();
   const current = params.get(param) ?? "";
   const [value, setValue] = useState(current);
@@ -23,13 +25,16 @@ export function SearchBox({ placeholder, label, param = "q" }: SearchBoxProps) {
   }
 
   const apply = (next: string) =>
-    setParams((prev) => {
-      const copy = new URLSearchParams(prev);
-      copy.delete("page");
-      if (next.trim()) copy.set(param, next.trim());
-      else copy.delete(param);
-      return copy;
-    });
+    setParams(
+      (prev) => {
+        const copy = new URLSearchParams(prev);
+        copy.delete(pageParam);
+        if (next.trim()) copy.set(param, next.trim());
+        else copy.delete(param);
+        return copy;
+      },
+      { preventScrollReset: true },
+    );
 
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();

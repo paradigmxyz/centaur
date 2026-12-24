@@ -9,13 +9,24 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
-import time
+import threading
 
 REPOSITORY_VISIBILITIES = {"private", "public"}
 PUBLIC_REPOSITORY_VISIBILITY = "public"
 PRIVATE_REPOSITORY_VISIBILITY = "private"
+# Lock files git leaves in a repository's git dir when it is killed mid-write.
+GIT_LOCK_FILES = (
+    "index.lock",
+    "HEAD.lock",
+    "ORIG_HEAD.lock",
+    "FETCH_HEAD.lock",
+    "config.lock",
+    "packed-refs.lock",
+    "shallow.lock",
+)
 
 
 def _split_words(value: str) -> list[str]:
@@ -86,6 +97,7 @@ class RepoCacheSync:
         self.github_token_file = github_token_file
         self.git_env: dict[str, str] | None = None
         self.ready_file = self.cache_dir / ".repo-cache-ready"
+        self._stop = threading.Event()
 
     def repository_visibility(self, repo: str) -> str:
         return _normalize_repository_visibility(self.repository_visibilities.get(repo))
@@ -305,6 +317,7 @@ class RepoCacheSync:
         tmp = target.with_name(f"{target.name}.tmp")
         target.parent.mkdir(parents=True, exist_ok=True)
         self.migrate_existing_checkout(repo, target)
+        self.clear_stale_git_locks(target)
 
         if self._git_ok(target, "rev-parse", "--git-dir"):
             print(f"Updating {repo}", flush=True)
@@ -396,14 +409,40 @@ class RepoCacheSync:
                 return 1
         return 0
 
+    def clear_stale_git_locks(self, target: Path) -> None:
+        """Remove git lock files left behind in target by a killed sync.
+
+        Only one repo-cache-sync writes a cache at a time (the DaemonSet
+        replaces a node's pod without surge, the PVC Deployment uses Recreate,
+        and sandboxes mount the cache read-only) and sync_repo runs
+        sequentially. Any lock present in target when sync_repo begins belongs
+        to a git process that is gone—whether from a terminated pod or an
+        OOM-killed child git process.
+        """
+        git_dir = target / ".git"
+        if not git_dir.is_dir():
+            return
+        locks = [git_dir / name for name in GIT_LOCK_FILES]
+        refs = git_dir / "refs"
+        if refs.is_dir():
+            locks.extend(refs.rglob("*.lock"))
+        for lock in locks:
+            if lock.is_file():
+                lock.unlink(missing_ok=True)
+                print(f"Removed stale git lock {lock}", flush=True)
+
     def sync_once(self) -> bool:
         sync_ok = True
         for repo in self.repositories:
+            if self._stop.is_set():
+                return False
             try:
                 self.sync_repo(repo)
             except Exception as exc:
                 print(f"Failed to sync {repo}: {exc}", file=sys.stderr, flush=True)
                 sync_ok = False
+        if self._stop.is_set():
+            return False
         if sync_ok:
             self.write_ready()
         else:
@@ -418,9 +457,21 @@ class RepoCacheSync:
                 "No repositories configured for repo-cache", file=sys.stderr, flush=True
             )
             return 0
-        while True:
-            self.sync_once()
-            time.sleep(self.sync_interval_seconds)
+
+        def _handle_stop(_signum: int, _frame: object) -> None:
+            self._stop.set()
+
+        prev_term = signal.signal(signal.SIGTERM, _handle_stop)
+        prev_int = signal.signal(signal.SIGINT, _handle_stop)
+        try:
+            while not self._stop.is_set():
+                self.sync_once()
+                if self._stop.wait(self.sync_interval_seconds):
+                    break
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+            signal.signal(signal.SIGINT, prev_int)
+        return 0
 
 
 def main() -> int:

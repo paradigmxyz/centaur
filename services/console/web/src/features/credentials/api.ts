@@ -7,11 +7,20 @@ import { createQueryKeys } from "@/lib/query-keys";
 
 export const credentialKeys = createQueryKeys("credentials");
 
-export const GRANTS = ["refresh_token", "client_credentials", "password", "preqin"] as const;
+export const GRANTS = [
+  "refresh_token",
+  "client_credentials",
+  "password",
+  "preqin",
+  "github_app",
+  "gcp_workload_identity",
+] as const;
 export type Grant = (typeof GRANTS)[number];
 
-/** BrokerCredential::PREQIN_TOKEN_ENDPOINT */
+/** Preqin's token endpoint. */
 export const PREQIN_TOKEN_ENDPOINT = "https://api.preqin.com/connect/token";
+/** Default token endpoint for GCP Workload Identity credentials. */
+export const GCP_WORKLOAD_IDENTITY_TOKEN_ENDPOINT = "https://iamcredentials.googleapis.com";
 
 export type CredentialStatus = "live" | "dead" | "bootstrapping";
 
@@ -43,6 +52,7 @@ export interface BrokerCredential {
   has_username: boolean;
   has_password: boolean;
   has_api_key: boolean;
+  has_private_key: boolean;
   oauth_app_id: string | null;
   oauth_app: { id: string; slug: string; provider: string } | null;
   static_secret: { id: string; foreign_id: string | null; name: string | null } | null;
@@ -68,14 +78,15 @@ export type CredentialPayload = {
   client_secret?: string;
   scopes: string[];
   token_endpoint_headers: Record<string, string | null> | null;
-  early_refresh_fraction: string;
-  early_refresh_slack_seconds: string;
-  max_refresh_interval_seconds: string;
-  refresh_timeout_seconds: string;
+  early_refresh_fraction?: number | string;
+  early_refresh_slack_seconds?: number | string;
+  max_refresh_interval_seconds?: number | string;
+  refresh_timeout_seconds?: number | string;
   refresh_token?: string;
   username?: string;
   password?: string;
   api_key?: string;
+  private_key?: string;
   labels: Record<string, string>;
 };
 
@@ -85,10 +96,22 @@ export function credentialTitle(credential: Pick<BrokerCredential, "id" | "name"
   return credential.name || credential.foreign_id || credential.id;
 }
 
+const CREDENTIAL_PICKER_LIMIT = 200;
+
 export function useCredentialList(page: number) {
   return useQuery({
     queryKey: credentialKeys.list({ page }),
     queryFn: ({ signal }) => api.get<ListEnvelope<BrokerCredential>>(base, { page }, signal),
+    placeholderData: keepPreviousData,
+  });
+}
+
+export function useCredentialSearch(q: string, enabled: boolean) {
+  const params = { q: q || undefined, limit: CREDENTIAL_PICKER_LIMIT };
+  return useQuery({
+    queryKey: credentialKeys.list(params),
+    queryFn: ({ signal }) => api.get<ListEnvelope<BrokerCredential>>(base, params, signal),
+    enabled,
     placeholderData: keepPreviousData,
   });
 }

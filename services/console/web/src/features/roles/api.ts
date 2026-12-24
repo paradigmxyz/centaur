@@ -43,11 +43,12 @@ const base = "/api/v1/console/roles";
 /** Roles are few: one page of the API maximum. */
 export const ROLE_PAGE_LIMIT = 200;
 
-export function useRoleList(page: number) {
+export function useRoleList(page: number, enabled = true) {
   return useQuery({
     queryKey: roleKeys.list(page === 1 ? { limit: ROLE_PAGE_LIMIT } : { limit: ROLE_PAGE_LIMIT, page }),
     queryFn: ({ signal }) => api.get<ListEnvelope<Role>>(base, { limit: ROLE_PAGE_LIMIT, page }, signal),
     placeholderData: keepPreviousData,
+    enabled,
   });
 }
 

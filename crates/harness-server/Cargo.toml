@@ -9,9 +9,6 @@ name = "harness-server"
 path = "src/main.rs"
 
 [dependencies]
-# Starlark 0.13 uses hashbrown 0.14, which is no longer supported by
-# allocative 0.3.6's hashbrown integration.
-allocative = "=0.3.4"
 base64 = "0.23"
 clap = { version = "4.5", features = ["derive"] }
 # Decode + downscale oversized image attachments so they stay under the model
@@ -20,16 +17,20 @@ clap = { version = "4.5", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 # PID 1 shutdown: forward SIGTERM to the harness processes and reap them.
 libc = "0.2"
-nanocodex = { git = "https://github.com/gakonst/nanocodex", rev = "bf022728c6d36501bdb1c380c7092743db3d5dae" }
 opentelemetry = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
 opentelemetry_sdk = { version = "0.33.0", features = ["testing", "trace"] }
 # Fetches the sandbox's Console metadata once a session claims it.
 reqwest = { workspace = true, features = ["blocking"] }
+# Enables rustls `prefer-post-quantum` so reqwest/sqlx TLS leads with X25519MLKEM768.
+rustls.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 shell-words = "1.1"
 thiserror = "2.0"
-tokio = { version = "1.49", features = ["rt-multi-thread", "signal", "sync"] }
+tokio = { version = "1.49", features = ["rt", "signal"] }
 url = "2.5"
 uuid = { version = "1.19", features = ["v4"] }
+
+[lints]
+workspace = true

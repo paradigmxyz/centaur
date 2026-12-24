@@ -2,7 +2,6 @@
 //! before the backends split, and backend mismatches.
 
 use std::{
-    borrow::Cow,
     env,
     error::Error,
     future::Future,
@@ -15,7 +14,7 @@ use std::{
 use centaur_session_sqlx::{SessionStoreError, TextSearchBackend, migrate, migration_list};
 use futures_util::FutureExt;
 use sqlx::{
-    Connection, Executor, PgConnection,
+    Connection, PgConnection,
     error::BoxDynError,
     migrate::{Migration, MigrationSource, Migrator},
     postgres::PgConnectOptions,
@@ -206,9 +205,8 @@ async fn legacy_bm25_databases_refuse_postgres_until_indexes_are_dropped()
         // Once the operator drops the listed indexes, the database adopts
         // postgres with no BM25 index left behind.
         for index in indexes {
-            database
-                .conn
-                .execute(format!(r#"drop index "{index}""#).as_str())
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"drop index "{index}""#)))
+                .execute(&mut database.conn)
                 .await?;
         }
         migrate(&mut database.conn, TextSearchBackend::Postgres).await?;
@@ -240,7 +238,7 @@ fn legacy_migrations() -> Vec<Migration> {
                     migration.version,
                     migration.description,
                     migration.migration_type,
-                    Cow::Borrowed(sql),
+                    sqlx::SqlStr::from_static(sql),
                     migration.no_tx,
                 ),
                 None => migration,
@@ -500,8 +498,8 @@ impl TestServer {
     async fn create_database(&self) -> Result<TestDatabase, Box<dyn Error>> {
         let name = self.database_name()?;
         let mut admin = PgConnection::connect(&self.database_url).await?;
-        admin
-            .execute(format!(r#"create database "{name}""#).as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"create database "{name}""#)))
+            .execute(&mut admin)
             .await?;
         admin.close().await?;
         let options = PgConnectOptions::from_str(&self.database_url)?.database(&name);
@@ -511,9 +509,11 @@ impl TestServer {
 
     async fn drop_named(&self, name: &str) -> Result<(), Box<dyn Error>> {
         let mut admin = PgConnection::connect(&self.database_url).await?;
-        admin
-            .execute(format!(r#"drop database if exists "{name}""#).as_str())
-            .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"drop database if exists "{name}""#
+        )))
+        .execute(&mut admin)
+        .await?;
         admin.close().await?;
         Ok(())
     }

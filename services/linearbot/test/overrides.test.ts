@@ -31,9 +31,9 @@ describe("extractMessageOverrides", () => {
     expect(extractMessageOverrides("--codex review this").harnessType).toBe(
       "codex",
     );
-    expect(extractMessageOverrides("--nanocodex review this").harnessType).toBe(
-      "nanocodex",
-    );
+    expect(
+      extractMessageOverrides("--nanocodex review this").harnessType,
+    ).toBeUndefined();
   });
 
   test("parses harness flag anywhere in the message", () => {
@@ -69,7 +69,7 @@ describe("extractMessageOverrides", () => {
     expect(extractMessageOverrides("--opus fix it")).toEqual({
       cleanedText: "fix it",
       harnessType: "claudecode",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
     });
     expect(extractMessageOverrides("--sonnet fix it").model).toBe(
       "claude-sonnet-5-5",
@@ -126,7 +126,7 @@ describe("extractMessageOverrides", () => {
     expect(extractMessageOverrides("--claude --model opus go")).toEqual({
       cleanedText: "go",
       harnessType: "claudecode",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
     });
     expect(extractMessageOverrides("--model Sonnet go").model).toBe(
       "claude-sonnet-5-5",
@@ -174,7 +174,7 @@ describe("extractMessageOverrides", () => {
     expect(extractMessageOverrides("--codex --opus fix it")).toEqual({
       cleanedText: "fix it",
       harnessType: "codex",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
     });
     expect(
       extractMessageOverrides("--sonnet --model claude-opus-4-8 fix it").model,

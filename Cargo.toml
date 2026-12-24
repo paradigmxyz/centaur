@@ -1,7 +1,8 @@
 [workspace]
 members = ["crates/*"]
-# Its own workspace, so the Codex dependency tree stays out of this lockfile.
-exclude = ["crates/harness-server-conformance"]
+# Own workspaces, so heavy or pinned dependency trees (Codex, deno_runtime/V8)
+# stay out of the main lockfile.
+exclude = ["crates/harness-server-conformance", "crates/centaur-chart-renderer"]
 resolver = "3"
 
 [workspace.package]
@@ -23,8 +24,12 @@ async-trait = "0.1"
 absurd-sdk = { path = "crates/absurd-sdk" }
 axum = "0.8.9"
 bytes = { version = "1", features = ["serde"] }
+centaur-activity-summary = { path = "crates/centaur-activity-summary" }
 centaur-api-server = { path = "crates/centaur-api-server" }
+centaur-codemode-protocol = { path = "crates/centaur-codemode-protocol" }
 centaur-console-db = { path = "crates/centaur-console-db" }
+centaur-crypto = { path = "crates/centaur-crypto" }
+centaur-hands = { path = "crates/centaur-hands" }
 centaur-iron-control = { path = "crates/centaur-iron-control" }
 centaur-iron-proxy = { path = "crates/centaur-iron-proxy" }
 centaur-sandbox-core = { path = "crates/centaur-sandbox-core" }
@@ -45,31 +50,30 @@ eventsource-stream = "0.2.3"
 eyre = "0.6"
 base64 = "0.23"
 futures-util = { version = "0.3", features = ["sink"] }
+garde = { version = "0.23", features = ["derive", "pattern"] }
 hmac = "0.13"
 hex = "0.4"
 jiff = "0.2"
-jsonwebtoken = { version = "11.0.0", default-features = false, features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 k8s-openapi = { version = "0.29.0", features = ["latest"] }
-kube = "5.0.0"
+kube = { version = "5.0.0", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.11"
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls", "stream"] }
 ratatui = "0.30"
-rustls = "0.23"
+rustls = { version = "0.23", features = ["prefer-post-quantum"] }
 opentelemetry = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace"] }
-opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["trace", "gen-tonic-messages"] }
 opentelemetry_sdk = { version = "0.33.0", features = ["trace"] }
-prost = "0.14"
-metrics = "0.24.6"
-metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
-sqlx = { version = "0.8.6", default-features = false, features = ["derive", "json", "macros", "migrate", "postgres", "runtime-tokio-rustls", "time"] }
+metrics = "0.25.1"
+metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
+sqlx = { version = "0.9.1", default-features = false, features = ["derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "time"] }
+ssh-key = { version = "0.7.0", features = ["ed25519", "rsa", "p256", "p384", "p521"] }
 strum = { version = "0.28", features = ["derive"] }
 subtle = "2"
 standardwebhooks = "1.0.1"
-test-case = "3.3.1"
 thiserror = "2"
 tempfile = "3"
 url = "2"
@@ -78,7 +82,7 @@ tokio = "1"
 tokio-util = "0.7"
 toml = "1.1"
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7.0", features = ["trace"] }
+tower-http = { version = "0.7.0", features = ["trace", "compression-br", "compression-gzip", "fs"] }
 tracing = "0.1"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = "0.3"

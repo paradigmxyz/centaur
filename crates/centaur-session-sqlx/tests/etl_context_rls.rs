@@ -447,15 +447,20 @@ impl TestDatabase {
     async fn create(conn: &mut PgConnection, database_url: &str) -> Result<Self, Box<dyn Error>> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let name = format!("centaur_etl_rls_{}_{}", std::process::id(), nanos);
-        conn.execute(format!(r#"create database "{}""#, name).as_str())
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(r#"create database "{name}""#)))
+            .execute(&mut *conn)
             .await?;
         let options = PgConnectOptions::from_str(database_url)?.database(&name);
         Ok(Self { name, options })
     }
 
     async fn drop(&self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-        conn.execute(format!(r#"drop database if exists "{}""#, self.name).as_str())
-            .await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"drop database if exists "{}""#,
+            self.name
+        )))
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 }
@@ -873,7 +878,7 @@ async fn assert_company_context_reader_query_denied(
     tx.execute("set local search_path to public").await?;
     tx.execute("set role centaur_company_context_reader")
         .await?;
-    let error = sqlx::query(query)
+    let error = sqlx::query(sqlx::AssertSqlSafe(query))
         .fetch_all(&mut *tx)
         .await
         .expect_err("sensitive Slack source column query must be denied");
@@ -1397,7 +1402,9 @@ async fn visible_rows(
 ) -> Result<VisibleRows, sqlx::Error> {
     let mut tx = conn.begin().await?;
     tx.execute("set local search_path to public").await?;
-    tx.execute(format!("set role {role}").as_str()).await?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("set role {role}")))
+        .execute(&mut *tx)
+        .await?;
     if let Some(channel_id) = slack_channel_id {
         sqlx::query("select set_config('centaur.slack_channel_id', $1, true)")
             .bind(channel_id)
@@ -1750,14 +1757,16 @@ async fn text_array(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     query: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(query).fetch_one(&mut **tx).await
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_one(&mut **tx)
+        .await
 }
 
 async fn count(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     table: &str,
 ) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(format!("select count(*) from {table}").as_str())
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}")))
         .fetch_one(&mut **tx)
         .await
 }

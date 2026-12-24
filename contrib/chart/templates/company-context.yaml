@@ -1,4 +1,4 @@
-{{- $companyContext := .Values.experimentalCompanyContext }}
+{{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
 {{- if $companyContext.enabled }}
 {{- $name := include "centaur.componentName" (dict "root" . "component" "company-context") }}
 {{- $secretEnv := include "centaur.secretEnvName" . }}
@@ -64,6 +64,9 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sDATABASE_URL" $prefix }}
+            # The same keyword search backend api-rs migrates the database with.
+            - name: DATABASE_TEXT_SEARCH
+              value: {{ get .Values.apiRs.extraEnv "DATABASE_TEXT_SEARCH" | default (ternary "paradedb" (default "postgres" .Values.externalDatabase.textSearch) .Values.postgres.enabled) | quote }}
             - name: IRON_CONTROL_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -190,7 +193,6 @@ spec:
 {{ toYaml $companyContext.resources | nindent 12 }}
           securityContext:
 {{ toYaml .Values.containerSecurityContext | nindent 12 }}
-{{- if .Values.networkPolicy.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -212,5 +214,4 @@ spec:
     - ports:
         - protocol: TCP
           port: 443
-{{- end }}
 {{- end }}

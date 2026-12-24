@@ -16,7 +16,7 @@ const HARNESS_DISPLAY_NAMES: Record<string, string> = {
   amp: 'Amp',
   claudecode: 'Claude Code',
   codex: 'Codex',
-  nanocodex: 'Nanocodex',
+  nanocode: 'Nanocode',
   pi: 'Pi',
   omp: 'OMP'
 }
@@ -53,6 +53,7 @@ const GPT_6_ULTRA_REASONING_EFFORTS = new Set([
   'max',
   'ultra'
 ])
+const GEMINI_4_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh'])
 // Claude Code `effortLevel` values; applied per turn by the harness server.
 const CLAUDE_CODE_REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max'])
 // Pi thinking levels (`none` runs with thinking off); applied per turn by the
@@ -91,6 +92,9 @@ const CODEX_REASONING_EFFORTS_BY_MODEL: Record<string, ReadonlySet<string>> = {
   'gpt-6-sol': GPT_5_6_REASONING_EFFORTS,
   'gpt-6.1-sol': GPT_6_ULTRA_REASONING_EFFORTS,
   'gpt-6.1-terra': GPT_6_ULTRA_REASONING_EFFORTS,
+  'gpt-6.2-astra': GPT_6_ULTRA_REASONING_EFFORTS,
+  'gpt-6.2-sol': GPT_6_ULTRA_REASONING_EFFORTS,
+  'gpt-6.3-astra': GPT_6_ULTRA_REASONING_EFFORTS,
   'gpt-6-luna': GPT_5_6_REASONING_EFFORTS
 }
 
@@ -113,18 +117,17 @@ const CODEX_CONFIG = codexConfig as {
 const BAKED_DEFAULT_MODELS: Record<string, string | undefined> = {
   claudecode: typeof claudeSettings.model === 'string' ? claudeSettings.model : undefined,
   codex: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined,
-  nanocodex: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined
+  nanocode: typeof CODEX_CONFIG.model === 'string' ? CODEX_CONFIG.model : undefined
 }
 
-// Nanocodex deliberately shares Codex's default reasoning policy. Its harness
-// adapter consumes the same CODEX_MODEL_REASONING_EFFORT deployment override,
-// and falls back to the baked Codex effort when that override is absent.
+// Nanocode shares Codex's default reasoning policy and the same
+// CODEX_MODEL_REASONING_EFFORT deployment override.
 const BAKED_DEFAULT_REASONING: Record<string, string | undefined> = {
   codex:
     typeof CODEX_CONFIG.model_reasoning_effort === 'string'
       ? CODEX_CONFIG.model_reasoning_effort
       : undefined,
-  nanocodex:
+  nanocode:
     typeof CODEX_CONFIG.model_reasoning_effort === 'string'
       ? CODEX_CONFIG.model_reasoning_effort
       : undefined
@@ -206,10 +209,8 @@ export function effectiveReasoningForHarness(
   if (key === 'claudecode' || key === 'pi' || key === 'omp') {
     return requested?.trim().toLowerCase() || undefined
   }
-  if (key !== 'codex' && key !== 'nanocodex') return undefined
-  const reasoning = requested?.trim().toLowerCase() || defaultReasoningForHarness(key, configured)
-  // Nanocodex has no distinct Minimal level; its adapter maps Minimal to Low.
-  return key === 'nanocodex' && reasoning === 'minimal' ? 'low' : reasoning
+  if (key !== 'codex' && key !== 'nanocode') return undefined
+  return requested?.trim().toLowerCase() || defaultReasoningForHarness(key, configured)
 }
 
 /** Returns the requested effort only when the selected model supports it. */
@@ -235,18 +236,25 @@ export function reasoningForModel(
     return effort && PI_REASONING_EFFORTS.has(effort) ? effort : undefined
   }
   if (!selectedModel || !effort) return undefined
-  if (harness !== 'codex' && harness !== 'nanocodex') return undefined
-  // Nanocodex maps its compatibility-only Minimal value to Low before it
-  // reaches the Responses API, so validate the effective value against the
-  // selected model while preserving Minimal for the adapter to normalize.
-  const effectiveEffort = harness === 'nanocodex' && effort === 'minimal' ? 'low' : effort
+  if (harness !== 'codex' && harness !== 'nanocode') return undefined
+  if (harness === 'nanocode') {
+    const bareModel = selectedModel.replace(/^(?:google|antigravity)\//, '')
+    if (
+      bareModel === 'neon' ||
+      bareModel === 'hydrogen' ||
+      bareModel === 'gemini-4-neon' ||
+      bareModel === 'gemini-4-hydrogen'
+    ) {
+      return GEMINI_4_REASONING_EFFORTS.has(effort) ? effort : undefined
+    }
+  }
   if (selectedModel === 'gpt-5.6') {
-    return GPT_5_6_REASONING_EFFORTS.has(effectiveEffort) ? effort : undefined
+    return GPT_5_6_REASONING_EFFORTS.has(effort) ? effort : undefined
   }
   const supported = Object.entries(CODEX_REASONING_EFFORTS_BY_MODEL).find(
     ([modelId]) => selectedModel === modelId || selectedModel.startsWith(`${modelId}-20`)
   )?.[1]
-  return supported?.has(effectiveEffort) ? effort : undefined
+  return supported?.has(effort) ? effort : undefined
 }
 
 // Claude model IDs: family, dash-separated version, optional variant words,
@@ -258,16 +266,27 @@ const CLAUDE_MODEL_ID = /^claude-([a-z]+)((?:-\d{1,2})*)((?:-[a-z]+)*)(?:-\d{8})
 const GPT_MODEL_ID = /^gpt-(\d+(?:\.\d+)?)((?:-[a-z]+)*)(?:-\d{4}-\d{2}-\d{2})?$/
 // GPT codenames shown in place of the "GPT" prefix (gpt-5.6-sol -> "Sol 5.6").
 const GPT_CODENAMES = new Set(['sol', 'luna', 'terra', 'astra'])
+// Gemini model IDs: version and optional variant words (gemini-4-neon -> "Gemini 4 Neon").
+const GEMINI_MODEL_ID = /^gemini-(\d+(?:\.\d+)?)((?:-[a-z]+)*)$/
 
 /**
  * Formats a model ID for the footer as its product name: claude-opus-5-5 ->
- * "Opus 5.5", gpt-5.6-sol -> "Sol 5.6", gpt-5.2 -> "GPT 5.2". Unrecognized
+ * "Opus 5.5", gpt-5.6-sol -> "Sol 5.6", gpt-5.2 -> "GPT 5.2",
+ * gemini-4-neon / neon -> "Gemini 4 Neon",
+ * gemini-4-hydrogen / hydrogen -> "Gemini 4 Hydrogen". Unrecognized
  * models (provider-prefixed IDs, o-series) are uppercased.
  */
 export function modelDisplayName(model: string, provider?: string | null): string {
   const configured = findConfiguredModel(model, provider)
   if (configured) return configured.displayName
   const id = model.toLowerCase()
+  if (id === 'neon') return 'Gemini 4 Neon'
+  if (id === 'hydrogen') return 'Gemini 4 Hydrogen'
+  const gemini = GEMINI_MODEL_ID.exec(id)
+  if (gemini) {
+    const [, version = '', variant = ''] = gemini
+    return ['Gemini', version, titleCase(variant)].filter(Boolean).join(' ')
+  }
   const gpt = GPT_MODEL_ID.exec(id)
   if (gpt) {
     const [, version = '', variant = ''] = gpt

@@ -11,9 +11,11 @@
  *   }'
  *
  * Fields are independent. Precedence (in index.ts): per-thread override, then
- * channel default, then deployment default. Setting `harness` restarts a thread
- * onto it like `--claude`/`--codex`; `reasoning` affects Codex, Nanocodex, and Claude Code.
- * `persona` applies only when a session is created, like `--persona`.
+ * existing thread / persona default, then channel default, then deployment
+ * default. `harness` is a default for new threads (it does not restart existing
+ * threads or override a persona's default harness); `reasoning` affects Codex
+ * and Claude Code. `persona` applies only when a session is created, like
+ * `--persona`.
  */
 
 import { normalizeHarnessOverrides, PERSONA_ID_PATTERN, type HarnessOverrides } from './overrides'

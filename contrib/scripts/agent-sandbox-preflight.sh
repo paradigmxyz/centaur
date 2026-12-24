@@ -249,7 +249,7 @@ done
 api_port="$(k get endpoints kubernetes -n default -o jsonpath='{.subsets[0].ports[0].port}' 2> /dev/null || true)"
 # The hook's egress policy, like api-rs's, allows 443 and networkPolicy.apiServerPort.
 if [[ -n "$api_port" && "$api_port" != 443 ]]; then
-  info "the API server endpoint listens on $api_port; with networkPolicy.enabled, set networkPolicy.apiServerPort to $api_port (default 6443)"
+  info "the API server endpoint listens on $api_port; set networkPolicy.apiServerPort to $api_port (default 6443)"
 fi
 
 # --- Verdict ------------------------------------------------------------------------

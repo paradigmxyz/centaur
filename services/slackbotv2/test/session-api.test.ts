@@ -7,6 +7,8 @@ import {
   harnessRestartPreamble,
   interruptSessionExecution,
   isSessionPrincipalAdmissionDenied,
+  isSlackFileUrl,
+  NON_SLACK_FILE_URL_ERROR,
   openSessionEventStream,
   resolveSlackHomeTeamId,
   SessionApiError,
@@ -308,7 +310,7 @@ describe('session event streaming', () => {
     expect(seenEventIds).toEqual([1, 2, 3])
   })
 
-  test('uses interrupted wording for cancelled executions without error text', async () => {
+  test('passes cancelled executions through without interruption wording', async () => {
     const encoded = new TextEncoder().encode(
       [
         'id: 1',
@@ -340,7 +342,7 @@ describe('session event streaming', () => {
 
     expect(events).toEqual([
       {
-        data: { error: 'Execution interrupted.' },
+        data: { status: 'cancelled', reason: 'turn_interrupted' },
         event: 'session.execution_cancelled',
         eventId: 1,
         eventKind: 'session.execution_cancelled'
@@ -454,7 +456,7 @@ describe('Slack display text fallback', () => {
     expect(context?.text).toContain('session_context.slack.channel_id: C1')
     expect(context?.text).toContain('session_context.slack.thread_ts: 1700000000.000100')
     expect(context?.text).toContain('thread_key: slack:C1:1700000000.000100')
-    expect(context?.text).toContain('slack upload C1 /path/to/file --thread 1700000000.000100')
+    expect(context?.text).toContain('tools.slack.upload_file({ channel: "C1", thread_ts: "1700000000.000100"')
     expect(context?.text).toContain('Do not recover this destination with Slack search.')
   })
 
@@ -625,6 +627,82 @@ describe('Slack attachment serialization', () => {
     expect(Date.now() - startedAt).toBeLessThan(500)
     expect(attachment.fetchError).toBe('fetch Slack attachment timed out after 25ms')
   })
+
+  test('trusts only Slack file origins', () => {
+    for (const url of [
+      'https://files.slack.com/files-pri/T1-F1/download/a.png',
+      'https://files.slack-gov.com/files-pri/T1-F1/a.png'
+    ]) {
+      expect(isSlackFileUrl(url), url).toBe(true)
+    }
+    for (const url of [
+      'https://slack.com/api/auth.test',
+      'https://slack.com/files/a.png',
+      'http://slack.test/files/a.png',
+      'https://files.example/a.png',
+      'https://files.slack.com.example/a.png',
+      'https://files.slack.com@files.example/a.png',
+      'http://files.slack.com/a.png',
+      'not a url'
+    ]) {
+      expect(isSlackFileUrl(url), url).toBe(false)
+    }
+  })
+
+  test('sends the bot token only to Slack-hosted raw event files', async () => {
+    const requests: { authorization: string | null; url: string }[] = []
+    const fetchFn = (async (input, init) => {
+      requests.push({
+        authorization: new Headers(init?.headers).get('authorization'),
+        url: String(input)
+      })
+      return new Response('file-bytes')
+    }) as SlackbotV2Options['fetch']
+    const slackFileUrl = 'https://files.slack.com/files-pri/T1-F1/download/slack.png'
+
+    const message = await serializeMessage(
+      {
+        attachments: [],
+        author: {
+          fullName: 'Test User',
+          isBot: false,
+          isMe: false,
+          userId: 'U1',
+          userName: 'test'
+        },
+        id: '1700000000.000100',
+        isMention: true,
+        links: [],
+        metadata: { dateSent: new Date('2026-06-10T00:00:00.000Z') },
+        raw: {
+          files: [
+            { id: 'F1', mimetype: 'image/png', name: 'slack.png', url_private_download: slackFileUrl },
+            {
+              id: 'F2',
+              mimetype: 'image/png',
+              name: 'elsewhere.png',
+              url_private_download: 'https://files.example/elsewhere.png'
+            }
+          ],
+          team_id: 'T1',
+          text: 'see attached'
+        },
+        text: 'see attached',
+        threadId: 'slack:C1:1700000000.000100'
+      } as unknown as Parameters<typeof serializeMessage>[0],
+      options(fetchFn)
+    )
+
+    expect(requests).toEqual([{ authorization: 'Bearer xoxb-test', url: slackFileUrl }])
+    expect(message.attachments).toEqual([
+      expect.objectContaining({
+        dataBase64: Buffer.from('file-bytes').toString('base64'),
+        name: 'slack.png'
+      }),
+      expect.objectContaining({ fetchError: NON_SLACK_FILE_URL_ERROR, name: 'elsewhere.png' })
+    ])
+    expect(message.attachments[1]).not.toHaveProperty('dataBase64')
+  })
 })
 
 describe('forwardToSessionApi generative UI note', () => {
@@ -756,9 +834,10 @@ describe('forwardToSessionApi overrides', () => {
     })
     await forwardToSessionApi(options(fetchFn), forwardInput(apiMessage('hi')))
     const creates = requests.filter(request => request.url.endsWith('.000100'))
-    expect(creates.map(request => (request.body as { harness_type: string }).harness_type)).toEqual(
-      ['codex', 'amp']
-    )
+    expect(creates.map(request => request.body)).toEqual([
+      expect.objectContaining({ default_harness_type: 'codex' }),
+      expect.objectContaining({ harness_type: 'amp' })
+    ])
   })
 
   test('restarts an existing disabled harness instead of routing back to it on conflict', async () => {
@@ -780,7 +859,7 @@ describe('forwardToSessionApi overrides', () => {
     )
     const creates = requests.filter(request => request.url.endsWith('.000100'))
     expect(creates.map(request => request.body)).toEqual([
-      expect.objectContaining({ harness_type: 'codex' }),
+      expect.objectContaining({ default_harness_type: 'codex' }),
       expect.objectContaining({ harness_type: 'codex', on_harness_conflict: 'restart' })
     ])
     expect(requests.some(request => request.url.endsWith('/execute'))).toBe(true)
@@ -1053,6 +1132,73 @@ describe('session principal display name', () => {
       }
     )
     expect(createBody(requests).metadata?.slack_team_id).toBe('TEXTERNAL')
+  })
+
+  test('channel execute metadata omits slack_team_id when users.info fails', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const dm = apiMessage('hi')
+    dm.threadId = 'slack:D9:1700000000.000100'
+    dm.raw = { channel: 'D9', team: 'THOST' }
+    dm.teamId = 'THOST'
+    const channelMessage = apiMessage('hi in channel')
+    channelMessage.threadId = 'slack:C1:1700000000.000100'
+    channelMessage.raw = { channel: 'C1', team: 'THOST' }
+    channelMessage.teamId = 'THOST'
+    await withSlackStub(
+      () => Response.json({ error: 'user_not_found', ok: false }),
+      async () => {
+        // Warm the negative cache from a DM first to prove an unverified DM
+        // fallback team cannot leak into a subsequent channel turn.
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+          forwardInput(dm)
+        )
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+          forwardInput(channelMessage)
+        )
+      }
+    )
+    const channelExecute = requests.find(
+      request =>
+        request.url.includes('C1')
+        && request.url.endsWith('/execute')
+    )?.body as { metadata?: { slack_team_id?: string } } | undefined
+    expect(channelExecute?.metadata?.slack_team_id).toBeUndefined()
+  })
+
+  test('channel execute metadata uses authoritative users.info team_id when lookup succeeds', async () => {
+    const { fetchFn, requests } = fakeApi()
+    const channelMessage = apiMessage('hi in channel')
+    channelMessage.threadId = 'slack:C1:1700000000.000100'
+    channelMessage.raw = { channel: 'C1', team: 'THOST' }
+    channelMessage.teamId = 'THOST'
+    await withSlackStub(
+      url => {
+        if (url.includes('users.info')) {
+          return Response.json({
+            ok: true,
+            user: {
+              profile: { display_name: 'Ada Lovelace' },
+              team_id: 'THOST'
+            }
+          })
+        }
+        return Response.json({ ok: true, profile: { display_name: 'Ada Lovelace' } })
+      },
+      async () => {
+        await forwardToSessionApi(
+          { ...slackOptions(fetchFn), slackHomeTeamId: 'THOST' },
+          forwardInput(channelMessage)
+        )
+      }
+    )
+    const channelExecute = requests.find(
+      request =>
+        request.url.includes('C1')
+        && request.url.endsWith('/execute')
+    )?.body as { metadata?: { slack_team_id?: string } } | undefined
+    expect(channelExecute?.metadata?.slack_team_id).toBe('THOST')
   })
 
   test('falls back to no name when the channel lookup fails', async () => {

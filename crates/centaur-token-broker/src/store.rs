@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use active_record_encryption::ActiveRecordEncryption;
+use centaur_crypto::{PinnedDek, SecretCipher};
 use chrono::NaiveDateTime;
 use serde_json::Value;
 use sqlx::{PgConnection, PgPool, Row, postgres::PgRow, types::Json};
@@ -13,22 +13,22 @@ use crate::{
 
 pub(crate) type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Console's `BrokerCredential.refreshable` with `$1` as the current time: live
-/// credentials that are due and have what their grant needs to refresh.
+/// Refreshable credentials with `$1` as the current time: live credentials that
+/// are due and have what their grant needs to refresh.
 const REFRESHABLE: &str = "broker_credentials.dead = FALSE \
      AND ((broker_credentials.\"grant\" = 'refresh_token' \
            AND (broker_credentials.last_refresh IS NULL OR broker_credentials.refresh_token IS NOT NULL)) \
-          OR broker_credentials.\"grant\" IN ('client_credentials', 'password', 'preqin')) \
+          OR broker_credentials.\"grant\" IN ('client_credentials', 'password', 'preqin', 'github_app', 'gcp_workload_identity')) \
      AND (broker_credentials.next_attempt_at IS NULL OR broker_credentials.next_attempt_at <= $1)";
 
 pub(crate) async fn due_credential_ids(
     pool: &PgPool,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT id FROM broker_credentials WHERE {REFRESHABLE} \
          ORDER BY next_attempt_at NULLS FIRST, id"
-    ))
+    )))
     .bind(now)
     .fetch_all(pool)
     .await
@@ -78,15 +78,16 @@ pub(crate) struct DueCredential {
 /// refresh token is never used by two refreshes at once.
 pub(crate) async fn lock_due_credential(
     connection: &mut PgConnection,
-    encryption: &ActiveRecordEncryption,
+    encryption: &SecretCipher,
     id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<DueCredential>, Error> {
-    let row = sqlx::query(&format!(
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT broker_credentials.\"grant\", broker_credentials.token_endpoint, \
                 broker_credentials.client_id, broker_credentials.client_secret, \
                 broker_credentials.refresh_token, broker_credentials.username, \
                 broker_credentials.password, broker_credentials.api_key, \
+                broker_credentials.private_key, \
                 broker_credentials.token_endpoint_headers, broker_credentials.scopes, \
                 broker_credentials.refresh_timeout_seconds, broker_credentials.failure_count, \
                 broker_credentials.early_refresh_slack_seconds, \
@@ -99,8 +100,8 @@ pub(crate) async fn lock_due_credential(
          FROM broker_credentials \
          LEFT JOIN oauth_apps ON oauth_apps.id = broker_credentials.oauth_app_id \
          WHERE broker_credentials.id = $2 AND {REFRESHABLE} \
-         FOR UPDATE OF broker_credentials SKIP LOCKED"
-    ))
+         FOR NO KEY UPDATE OF broker_credentials SKIP LOCKED"
+    )))
     .bind(now)
     .bind(id)
     .fetch_optional(connection)
@@ -108,21 +109,18 @@ pub(crate) async fn lock_due_credential(
     let Some(row) = row else {
         return Ok(None);
     };
-    let decrypt = |column: &str| -> Result<Option<String>, Error> {
-        row.try_get::<Option<String>, _>(column)?
-            .map(|value| encryption.decrypt(&value))
-            .transpose()
-            .map_err(|error| format!("decrypting {column}: {error}").into())
-    };
     // Flow-minted credentials use their app's client, so rotating the app's
     // secret applies to every credential it minted.
     let (client_id, client_secret) = if row.try_get("has_oauth_app")? {
         (
             row.try_get("oauth_app_client_id")?,
-            decrypt("oauth_app_client_secret")?,
+            decrypt_col(&row, encryption, "oauth_app_client_secret").await?,
         )
     } else {
-        (row.try_get("client_id")?, decrypt("client_secret")?)
+        (
+            row.try_get("client_id")?,
+            decrypt_col(&row, encryption, "client_secret").await?,
+        )
     };
     let refresh_timeout_seconds: i32 = row.try_get("refresh_timeout_seconds")?;
     Ok(Some(DueCredential {
@@ -133,11 +131,14 @@ pub(crate) async fn lock_due_credential(
             provider: row.try_get("provider")?,
             client_id,
             client_secret,
-            refresh_token: decrypt("refresh_token")?,
-            username: decrypt("username")?,
-            password: decrypt("password")?,
-            api_key: decrypt("api_key")?,
-            token_endpoint_headers: headers(decrypt("token_endpoint_headers")?)?,
+            refresh_token: decrypt_col(&row, encryption, "refresh_token").await?,
+            username: decrypt_col(&row, encryption, "username").await?,
+            password: decrypt_col(&row, encryption, "password").await?,
+            api_key: decrypt_col(&row, encryption, "api_key").await?,
+            private_key: decrypt_col(&row, encryption, "private_key").await?,
+            token_endpoint_headers: headers(
+                decrypt_col(&row, encryption, "token_endpoint_headers").await?,
+            )?,
             scopes: row.try_get::<Json<Vec<String>>, _>("scopes")?.0,
             resource: row.try_get("resource")?,
             timeout: Duration::from_secs(refresh_timeout_seconds.max(1) as u64)
@@ -146,6 +147,24 @@ pub(crate) async fn lock_due_credential(
         schedule: schedule(&row)?,
         failure_count: row.try_get("failure_count")?,
     }))
+}
+
+async fn decrypt_col(
+    row: &PgRow,
+    encryption: &SecretCipher,
+    column: &str,
+) -> Result<Option<String>, Error> {
+    let Some(value) = row
+        .try_get::<Option<String>, _>(column)?
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    encryption
+        .decrypt(&value)
+        .await
+        .map(Some)
+        .map_err(|error| format!("decrypting {column}: {error}").into())
 }
 
 fn schedule(row: &PgRow) -> Result<Schedule, sqlx::Error> {
@@ -187,7 +206,7 @@ pub(crate) struct Refreshed<'a> {
 
 pub(crate) async fn record_refresh(
     connection: &mut PgConnection,
-    encryption: &ActiveRecordEncryption,
+    encryption: &PinnedDek,
     id: i64,
     now: NaiveDateTime,
     refreshed: Refreshed<'_>,
@@ -213,7 +232,6 @@ pub(crate) async fn record_refresh(
     .bind(refresh_token)
     .execute(&mut *connection)
     .await?;
-    invalidate_proxy_configs(connection, id).await?;
     Ok(())
 }
 
@@ -245,43 +263,14 @@ pub(crate) async fn record_dead(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE broker_credentials \
-         SET dead = TRUE, dead_reason = $2, updated_at = $3 WHERE id = $1",
+         SET dead = TRUE, dead_reason = $2, access_token = NULL, expires_at = NULL, \
+             updated_at = $3 \
+         WHERE id = $1",
     )
     .bind(id)
     .bind(reason)
     .bind(now)
     .execute(&mut *connection)
-    .await?;
-    invalidate_proxy_configs(connection, id).await
-}
-
-/// Bumps the sync config cache version of every principal granted, directly or
-/// through a role, a secret whose `token_broker` source delivers this
-/// credential, so proxy-sync rebuilds their proxy configuration.
-async fn invalidate_proxy_configs(
-    connection: &mut PgConnection,
-    id: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "WITH owner_grants AS ( \
-             SELECT grants.principal_id, grants.role_id \
-             FROM secret_sources sources \
-             JOIN grants ON grants.static_secret_id = sources.static_secret_id \
-                 OR grants.gcp_auth_secret_id = sources.gcp_auth_secret_id \
-                 OR grants.gcp_id_token_secret_id = sources.gcp_id_token_secret_id \
-                 OR grants.aws_auth_secret_id = sources.aws_auth_secret_id \
-                 OR grants.oauth_token_secret_id = sources.oauth_token_secret_id \
-                 OR grants.pg_dsn_secret_id = sources.pg_dsn_secret_id \
-                 OR grants.hmac_secret_id = sources.hmac_secret_id \
-             WHERE sources.source_type = 'token_broker' AND sources.broker_credential_id = $1 \
-         ) \
-         UPDATE principals SET sync_config_cache_version = sync_config_cache_version + 1 \
-         WHERE id IN (SELECT principal_id FROM owner_grants) \
-            OR id IN (SELECT principal_roles.principal_id FROM principal_roles \
-                      JOIN owner_grants ON owner_grants.role_id = principal_roles.role_id)",
-    )
-    .bind(id)
-    .execute(connection)
     .await?;
     Ok(())
 }

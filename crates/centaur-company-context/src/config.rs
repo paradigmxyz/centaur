@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, str::FromStr, time::Duration};
 
 use clap::Parser;
 
@@ -63,6 +63,17 @@ pub const SLACK_CONVERSATION_TYPES: [&str; 3] = ["public_channel", "private_chan
 pub struct Config {
     #[arg(long, env = "DATABASE_URL", value_parser = nonempty)]
     pub database_url: String,
+    /// Keyword search backend that migrations install and queries use:
+    /// `paradedb` (requires the pg_search extension) or `postgres` (built-in
+    /// full-text search). A database keeps the backend it was first migrated
+    /// with.
+    #[arg(
+        long,
+        env = "DATABASE_TEXT_SEARCH",
+        default_value = "paradedb",
+        value_parser = crate::database::TextSearchBackend::from_str
+    )]
+    pub text_search: crate::database::TextSearchBackend,
     #[arg(long, env = "IRON_CONTROL_DATABASE_URL", value_parser = nonempty)]
     pub console_database_url: String,
     #[arg(long, env = "IRON_CONTROL_DATABASE_NAME", value_parser = nonempty)]
@@ -73,14 +84,14 @@ pub struct Config {
         value_parser = nonempty,
         hide_env_values = true
     )]
-    pub active_record_primary_key: String,
+    pub active_record_primary_key: Option<String>,
     #[arg(
         long,
         env = "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
         value_parser = nonempty,
         hide_env_values = true
     )]
-    pub active_record_key_derivation_salt: String,
+    pub active_record_key_derivation_salt: Option<String>,
     #[arg(
         long,
         env = "COMPANY_CONTEXT_GOOGLE_OAUTH_APP_SLUG",
@@ -95,8 +106,7 @@ pub struct Config {
         value_parser = nonempty
     )]
     pub granola_oauth_app_slug: String,
-    /// Rails Console OAuth app whose per-user Slack credentials are synchronized.
-    /// Keep it aligned with the app the Console Slack DM sync uses.
+    /// Console OAuth app whose per-user Slack credentials are synchronized.
     #[arg(
         long,
         env = "COMPANY_CONTEXT_SLACK_OAUTH_APP_SLUG",

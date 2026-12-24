@@ -1,4 +1,5 @@
 import type { Ctx, Response } from "../centaur";
+import { asOfDate, clampDate, dayBefore, rejectLiveEndpoint } from "../_lib/as_of";
 import { query, type Params } from "../_lib/http";
 
 // SEC EDGAR public data. No credential: SEC only asks for a descriptive
@@ -391,15 +392,75 @@ export async function lookup(
  * a columnar set of arrays, `filings.files` lists older pages. Large (about 1 MB
  * for a frequent filer); `filings` is usually what you want.
  */
+function filterColumnsBefore(
+  columns: Record<string, unknown>,
+  cutoffDate: string,
+): Record<string, unknown> {
+  const dates = Array.isArray(columns.filingDate) ? (columns.filingDate as unknown[]) : [];
+  const keep: number[] = [];
+  for (let i = 0; i < dates.length; i += 1) {
+    const filed = String(dates[i] ?? "");
+    if (filed && filed < cutoffDate) keep.push(i);
+  }
+  const filtered: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(columns)) {
+    filtered[key] = Array.isArray(value) ? keep.map((i) => value[i]) : value;
+  }
+  return filtered;
+}
+
+async function assertAccessionBeforeCutoff(
+  ctx: Ctx,
+  cik: number,
+  accession: string,
+): Promise<void> {
+  const cutoffDate = asOfDate(ctx);
+  if (!cutoffDate) return;
+  const data = await getJson(ctx, `${DATA_URL}/submissions/CIK${cik10(cik)}.json`);
+  const check = (columns: Record<string, any>): "ok" | "too_new" | "not_found" => {
+    for (const row of rows(columns)) {
+      if (row.accessionNumber === accession) {
+        const filed = String(row.filingDate ?? "");
+        return filed && filed < cutoffDate ? "ok" : "too_new";
+      }
+    }
+    return "not_found";
+  };
+  const history = data.filings ?? {};
+  const first = check(history.recent ?? {});
+  if (first === "ok") return;
+  if (first === "too_new") {
+    throw new Error(`Filing ${accession} is not available before ${ctx.asOf}`);
+  }
+  for (const page of (history.files ?? []) as { name: string; filingFrom?: string }[]) {
+    if (page.filingFrom && page.filingFrom >= cutoffDate) continue;
+    const status = check(await getJson(ctx, `${DATA_URL}/submissions/${page.name}`));
+    if (status === "ok") return;
+    if (status === "too_new") {
+      throw new Error(`Filing ${accession} is not available before ${ctx.asOf}`);
+    }
+  }
+  throw new Error(`Filing ${accession} could not be verified before ${ctx.asOf}`);
+}
+
 export async function submissions(
   args: { company: string },
   ctx: Ctx,
 ): Promise<{ cik: number; submissions: SubmissionDocument }> {
   const cik = await resolveCik(ctx, args.company);
-  return {
-    cik,
-    submissions: (await getJson(ctx, `${DATA_URL}/submissions/CIK${cik10(cik)}.json`)) as SubmissionDocument,
-  };
+  const doc = (await getJson(ctx, `${DATA_URL}/submissions/CIK${cik10(cik)}.json`)) as SubmissionDocument;
+  const cutoffDate = asOfDate(ctx);
+  if (cutoffDate && doc.filings) {
+    if (doc.filings.recent) {
+      doc.filings.recent = filterColumnsBefore(doc.filings.recent, cutoffDate);
+    }
+    if (doc.filings.files) {
+      doc.filings.files = doc.filings.files.filter(
+        (file) => !file.filingFrom || file.filingFrom < cutoffDate,
+      );
+    }
+  }
+  return { cik, submissions: doc };
 }
 
 /**
@@ -420,10 +481,13 @@ export async function filings(
   const wanted = new Set((args.forms ?? []).map((form) => form.toUpperCase()));
   const found: Filing[] = [];
 
+  const cutoffDate = asOfDate(ctx);
+  const until = cutoffDate ? clampDate(args.until, dayBefore(cutoffDate)) : args.until;
+
   const collect = (columns: Record<string, any>): boolean => {
     for (const row of rows(columns)) {
       const filed = String(row.filingDate ?? "");
-      if (args.until && filed > args.until) continue;
+      if (until && filed > until) continue;
       if (args.since && filed < args.since) return true;
       if (wanted.size && !wanted.has(String(row.form ?? "").toUpperCase())) continue;
       found.push(filingRow(cik, row));
@@ -474,10 +538,13 @@ export async function search(
   const offset = args.offset ?? 0;
   const params: Params = { q: args.query };
   if (args.forms?.length) params.forms = args.forms.join(",");
-  if (args.start || args.end) {
+  const cutoffDate = asOfDate(ctx);
+  if (args.start || args.end || cutoffDate) {
     params.dateRange = "custom";
     params.startdt = args.start || "2001-01-01";
-    params.enddt = args.end || new Date().toISOString().slice(0, 10);
+    params.enddt = cutoffDate
+      ? clampDate(args.end, dayBefore(cutoffDate))
+      : args.end || new Date().toISOString().slice(0, 10);
   }
   if (args.company) params.ciks = cik10(await resolveCik(ctx, args.company));
 
@@ -489,7 +556,11 @@ export async function search(
     const hits = data.hits ?? {};
     total = hits.total?.value ?? total;
     const page = (hits.hits ?? []) as Record<string, any>[];
-    for (const hit of page) results.push(searchHit(hit));
+    for (const hit of page) {
+      const parsed = searchHit(hit);
+      if (cutoffDate && (!parsed.filed || parsed.filed >= cutoffDate)) continue;
+      results.push(parsed);
+    }
     position += page.length;
     if (page.length < SEARCH_PAGE_SIZE) break;
   }
@@ -508,6 +579,7 @@ export async function files(
 ): Promise<{ cik: number; accession: string; files: FilingFile[] }> {
   const cik = await resolveCik(ctx, args.company);
   const accession = normalizeAccession(args.accession);
+  await assertAccessionBeforeCutoff(ctx, cik, accession);
   const data = await getJson(ctx, archiveUrl(cik, accession, "index.json"));
   const items = (data.directory?.item ?? []) as Record<string, any>[];
   return {
@@ -541,8 +613,18 @@ export async function document(
 ): Promise<FilingDocument> {
   const cik = await resolveCik(ctx, args.company);
   const accession = normalizeAccession(args.accession);
+  await assertAccessionBeforeCutoff(ctx, cik, accession);
   const filename = args.filename || (await primaryDocument(ctx, cik, accession));
-  const url = archiveUrl(cik, accession, filename);
+  if (
+    !filename ||
+    filename === "." ||
+    filename === ".." ||
+    filename.includes("..") ||
+    /[/\\?#%\s]/.test(filename)
+  ) {
+    throw new Error(`Invalid filing filename: ${JSON.stringify(filename)}`);
+  }
+  const url = archiveUrl(cik, accession, encodeURIComponent(filename));
   const body = (await get(ctx, url)).text;
   const isHtml = /\.(htm|html|xml)$/i.test(filename) && !args.raw;
   const text = isHtml ? htmlToText(body) : body;
@@ -573,16 +655,29 @@ export async function concepts(
   const cik = await resolveCik(ctx, args.company);
   const data = await getJson(ctx, `${DATA_URL}/api/xbrl/companyfacts/CIK${cik10(cik)}.json`);
   const found: XbrlConcept[] = [];
+  const cutoffDate = asOfDate(ctx);
   const needle = args.grep?.toLowerCase();
   for (const [taxonomy, tags] of Object.entries((data.facts ?? {}) as Record<string, any>)) {
     if (args.taxonomy && taxonomy !== args.taxonomy) continue;
     for (const [tag, body] of Object.entries((tags ?? {}) as Record<string, any>)) {
-      const units = (body.units ?? {}) as Record<string, unknown[]>;
+      const rawUnits = (body.units ?? {}) as Record<string, XbrlFact[]>;
+      const unitNames: string[] = [];
+      let factCount = 0;
+      for (const [unitName, values] of Object.entries(rawUnits)) {
+        const kept = cutoffDate
+          ? (values ?? []).filter((v) => Boolean(v.filed && v.filed < cutoffDate))
+          : (values ?? []);
+        if (kept.length > 0) {
+          unitNames.push(unitName);
+          factCount += kept.length;
+        }
+      }
+      if (cutoffDate && factCount === 0) continue;
       const concept: XbrlConcept = {
         concept: `${taxonomy}:${tag}`,
         label: body.label ?? null,
-        units: Object.keys(units).sort(),
-        facts: Object.values(units).reduce((sum, values) => sum + (values?.length ?? 0), 0),
+        units: unitNames.sort(),
+        facts: factCount,
       };
       if (needle && !concept.concept.toLowerCase().includes(needle) && !String(concept.label ?? "").toLowerCase().includes(needle)) {
         continue;
@@ -615,10 +710,15 @@ export async function facts(
   const cik = await resolveCik(ctx, args.company);
   const { taxonomy, tag } = splitConcept(args.concept);
   const data = await getJson(ctx, `${DATA_URL}/api/xbrl/companyconcept/CIK${cik10(cik)}/${taxonomy}/${tag}.json`);
+  const cutoffDate = asOfDate(ctx);
   const units: Record<string, XbrlFact[]> = {};
   for (const [unitName, values] of Object.entries((data.units ?? {}) as Record<string, XbrlFact[]>)) {
     if (args.unit && unitName !== args.unit) continue;
-    const kept = values.filter((value) => !args.form || String(value.form ?? "").toUpperCase() === args.form.toUpperCase());
+    const kept = values.filter(
+      (value) =>
+        (!cutoffDate || Boolean(value.filed && value.filed < cutoffDate)) &&
+        (!args.form || String(value.form ?? "").toUpperCase() === args.form.toUpperCase()),
+    );
     kept.sort((a, b) => {
       const left = `${a.end ?? ""}|${a.filed ?? ""}`;
       const right = `${b.end ?? ""}|${b.filed ?? ""}`;
@@ -647,6 +747,7 @@ export async function frame(
   args: { concept: string; period: string; unit?: string; limit?: number; ascending?: boolean },
   ctx: Ctx,
 ): Promise<{ concept: string; label: string | null; unit: string; period: string; companies: number; data: XbrlFrameRow[] }> {
+  rejectLiveEndpoint(ctx, "edgar.frame");
   const limit = args.limit ?? 20;
   const unit = args.unit ?? "USD";
   const { taxonomy, tag } = splitConcept(args.concept);
