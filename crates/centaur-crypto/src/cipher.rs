@@ -195,6 +195,16 @@ impl SecretCipher {
         Ok(())
     }
 
+    /// Whether newly encrypted values are written in the KMS v2 envelope format.
+    pub fn writes_v2(&self) -> bool {
+        self.write_v2
+    }
+
+    /// Whether legacy Active Record encryption keys are configured for decryption.
+    pub fn has_legacy_key(&self) -> bool {
+        self.legacy.is_some()
+    }
+
     /// Pins the current 1-hour process-local write DEK (or legacy cipher).
     /// On transient KMS failure after soft expiry, reuses the existing DEK up
     /// to its 24-hour hard TTL with a 30s retry backoff.
@@ -526,6 +536,13 @@ mod tests {
         assert_eq!(ct1.split('.').nth(2), ct2.split('.').nth(2));
         assert_ne!(ct1, ct2);
 
+        assert!(writer.writes_v2());
+        assert!(writer.has_legacy_key());
+        assert!(crate::is_v2_ciphertext(&ct1));
+        assert!(!crate::is_legacy_ciphertext(&ct1));
+        assert!(crate::is_legacy_ciphertext(&legacy_ct));
+        assert!(!crate::is_v2_ciphertext(&legacy_ct));
+
         // Cold reader decrypts both v2.kms and legacy rows.
         let reader = SecretCipher::new(
             Some(kek),
@@ -533,6 +550,8 @@ mod tests {
             false,
         )
         .unwrap();
+        assert!(!reader.writes_v2());
+        assert!(reader.has_legacy_key());
         assert_eq!(reader.decrypt(&ct1).await.unwrap(), "new-secret-1");
         assert_eq!(reader.decrypt(&ct2).await.unwrap(), "new-secret-2");
         assert_eq!(reader.decrypt(&legacy_ct).await.unwrap(), "old-secret");
