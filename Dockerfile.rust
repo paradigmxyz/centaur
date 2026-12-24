@@ -100,7 +100,7 @@ RUN --mount=type=cache,id=debian-runtime-apt-cache-${TARGETARCH},target=/var/cac
 FROM docker.io/library/node:25-slim AS console-web
 WORKDIR /repo
 RUN --mount=type=cache,target=/root/.npm,sharing=locked \
-    npm install -g pnpm@10.34.9
+    npm install -g pnpm@10.34.10
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY patches/ patches/
 COPY services/console/web/package.json services/console/web/package.json
