@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'bun:test';
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import type { Thread } from 'chat';
 import type { TeamsbotConfig } from '../src/config.js';
-import { createRenderRecoveryScheduler, createTeamsbot } from '../src/index.js';
+import { createRenderRecoveryScheduler, createTeamsbot, MAX_ACTIVITY_BODY_BYTES } from '../src/index.js';
 import { CentaurSessionClient } from '../src/session-api.js';
 import { hasLiveActiveExecution, TeamsbotService } from '../src/teamsbot.js';
 import { isAllowedTeamsActivity, serializeTeamsMessage } from '../src/teams-message.js';
@@ -41,6 +43,45 @@ describe('TeamsbotService', () => {
       },
       stateStore: new InMemoryTeamsThreadStateStore(),
     })).rejects.toThrow('TEAMS_BOT_APP_PASSWORD is required');
+  });
+
+  it('refuses an oversized body before the adapter reads it', async () => {
+    const receivedBytes: number[] = [];
+    const teamsbot = await createTeamsbot({
+      config,
+      state: { connect: async () => undefined } as never,
+      stateStore: new InMemoryTeamsThreadStateStore(),
+      teamsAdapter: {
+        name: 'teams',
+        initialize: async () => undefined,
+        handleWebhook: async (request: Request) => {
+          receivedBytes.push((await request.text()).length);
+          return new Response('ok');
+        },
+      } as never,
+    });
+    // The default error handler prints the stack trace outside the test environment.
+    teamsbot.app.set('env', 'test');
+    const server = teamsbot.app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address() as AddressInfo;
+    const post = async (body?: BodyInit): Promise<number> => {
+      const response = await fetch(`http://127.0.0.1:${port}/api/messages`, { method: 'POST', body });
+      await response.text();
+      return response.status;
+    };
+    const atLimit = 'a'.repeat(MAX_ACTIVITY_BODY_BYTES);
+    try {
+      expect(await post(atLimit)).toBe(200);
+      expect(await post(`${atLimit}a`)).toBe(413);
+      // A stream is sent chunked, without a content-length to check up front.
+      expect(await post(new Blob([atLimit]).stream())).toBe(200);
+      expect(await post(new Blob([atLimit, 'a']).stream())).toBe(413);
+      expect(await post()).toBe(200);
+      expect(receivedBytes).toEqual([MAX_ACTIVITY_BODY_BYTES, MAX_ACTIVITY_BODY_BYTES, 0]);
+    } finally {
+      server.close();
+    }
   });
 
   it('reschedules render recovery after an idle scan exits', async () => {
