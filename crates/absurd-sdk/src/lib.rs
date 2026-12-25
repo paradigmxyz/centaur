@@ -1335,9 +1335,13 @@ impl TaskContext {
             wake_at
         };
 
-        if Utc::now() < actual_wake_at {
-            self.schedule_run(actual_wake_at).await?;
-            return Err(Error::Suspend);
+        // Claims compare `available_at` with the database clock, so schedule the wake-up as the
+        // remaining delay from the database's now rather than as a worker timestamp.
+        if let Ok(remaining) = (actual_wake_at - Utc::now()).to_std() {
+            if !remaining.is_zero() {
+                self.schedule_run_after(remaining).await?;
+                return Err(Error::Suspend);
+            }
         }
         Ok(())
     }
@@ -1583,11 +1587,13 @@ impl TaskContext {
         Ok(())
     }
 
-    async fn schedule_run(&self, wake_at: DateTime<Utc>) -> Result<()> {
-        sqlx::query("SELECT absurd.schedule_run($1, $2::uuid, $3)")
+    async fn schedule_run_after(&self, delay: Duration) -> Result<()> {
+        sqlx::query(
+            "SELECT absurd.schedule_run($1, $2::uuid, absurd.current_time() + make_interval(secs => $3::double precision))",
+        )
             .bind(&self.inner.queue_name)
             .bind(&self.inner.run_id)
-            .bind(wake_at)
+            .bind(delay.as_secs_f64())
             .execute(&self.inner.client.pool)
             .await?;
         Ok(())
@@ -2233,6 +2239,70 @@ mod tests {
         for run_id in ["run-a", "run-b", "", "0196f0c4-7b5e-7c3a-9d1e-2f4a6b8c0d1e"] {
             assert!(deterministic_jitter(run_id) <= UNKNOWN_TASK_DEFER_JITTER_SECONDS);
         }
+    }
+
+    #[tokio::test]
+    async fn integration_sleep_for_schedules_on_database_clock_when_database_url_is_set(
+    ) -> Result<()> {
+        let Ok(database_url) = env::var("ABSURD_TEST_DATABASE_URL") else {
+            return Ok(());
+        };
+
+        // Run the database clock an hour ahead of the worker clock.
+        let db_now = Utc::now() + chrono::Duration::hours(1);
+        let fake_now = db_now.to_rfc3339();
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(move |conn, _| {
+                let fake_now = fake_now.clone();
+                Box::pin(async move {
+                    sqlx::query("SELECT set_config('absurd.fake_now', $1, false)")
+                        .bind(fake_now)
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
+            })
+            .connect(&database_url)
+            .await?;
+
+        let queue = unique_queue("rust_sdk_sleep_clock");
+        let app = Client::from_pool_with_options(
+            pool.clone(),
+            ClientOptions {
+                queue_name: queue.clone(),
+                ..ClientOptions::default()
+            },
+        )?;
+        app.create_queue(None, CreateQueueOptions::default())
+            .await?;
+        app.register_task("sleep", |_: Value, ctx: TaskContext| async move {
+            ctx.sleep_for("wait", Duration::from_secs(10)).await?;
+            Ok(json!({}))
+        })?;
+
+        let spawned = app
+            .spawn("sleep", json!({}), SpawnOptions::default())
+            .await?;
+        app.work_batch(WorkBatchOptions::default()).await?;
+
+        let (state, available_at): (String, DateTime<Utc>) =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT state::text, available_at FROM absurd.{} WHERE run_id = $1::uuid",
+                quote_pg_ident(&format!("r_{queue}"))?
+            )))
+            .bind(&spawned.run_id)
+            .fetch_one(&pool)
+            .await?;
+        app.drop_queue(None).await?;
+
+        assert_eq!(state, "sleeping");
+        let delay = available_at - db_now;
+        assert!(
+            delay >= chrono::Duration::seconds(9) && delay <= chrono::Duration::seconds(11),
+            "available_at {available_at} is not 10s after the database clock {db_now}"
+        );
+        Ok(())
     }
 
     #[tokio::test]
