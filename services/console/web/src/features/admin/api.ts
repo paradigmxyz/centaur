@@ -278,3 +278,34 @@ export async function replaceSlackExternalTeams(queryClient: QueryClient, text: 
   queryClient.setQueryData(slackTeamsKey, body);
   return body;
 }
+
+export interface EncryptionMigrationStatus {
+  write_v2_enabled: boolean;
+  has_legacy_key: boolean;
+  running: boolean;
+  legacy_count: number;
+  v2_count: number;
+}
+
+const encryptionMigrationKey = adminKeys.sub("system_settings", "encryption_migration");
+
+export function useEncryptionMigration() {
+  return useQuery({
+    queryKey: encryptionMigrationKey,
+    queryFn: ({ signal }) =>
+      api.get<DataEnvelope<EncryptionMigrationStatus>>(`${settingsBase}/encryption_migration`, undefined, signal),
+    select: (body) => body.data,
+    refetchInterval: (query) => (query.state.data?.data.running ? 5000 : false),
+    retry: false,
+  });
+}
+
+export async function triggerEncryptionMigration(queryClient: QueryClient) {
+  try {
+    const body = await api.post<DataEnvelope<EncryptionMigrationStatus>>(`${settingsBase}/encryption_migration/run`);
+    queryClient.setQueryData(encryptionMigrationKey, body);
+    return body;
+  } finally {
+    void queryClient.invalidateQueries({ queryKey: encryptionMigrationKey });
+  }
+}

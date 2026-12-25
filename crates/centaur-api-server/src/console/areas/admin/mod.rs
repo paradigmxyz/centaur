@@ -7,6 +7,7 @@
 mod api_clients;
 mod api_keys;
 mod common;
+pub(crate) mod encryption;
 mod proxies;
 mod system_settings;
 mod users;
@@ -18,6 +19,7 @@ pub(crate) fn console(routes: GuardedRoutes) -> GuardedRoutes {
     let routes = users::console(routes);
     let routes = api_keys::console(routes);
     let routes = api_clients::console(routes);
+    let routes = encryption::console(routes);
     system_settings::console(routes)
 }
 
