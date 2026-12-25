@@ -1,4 +1,3 @@
-import { Readable } from 'node:stream';
 import { createTeamsAdapter, type TeamsAdapter } from '@chat-adapter/teams';
 import {
   Chat,
@@ -12,6 +11,8 @@ import { PostgresTeamsbotStateStore } from './state.js';
 import { TeamsbotService } from './teamsbot.js';
 import type { TeamsThreadState, TeamsThreadStateStore } from './types.js';
 
+// Teams caps a message at about 100 KB; the rest is room for activity metadata.
+export const MAX_ACTIVITY_BODY_BYTES = 1024 * 1024;
 const RECOVERY_RETRY_INITIAL_DELAY_MS = 250;
 const RECOVERY_RETRY_MAX_DELAY_MS = 5_000;
 
@@ -96,7 +97,13 @@ export async function createTeamsbot(options: TeamsbotOptions): Promise<Teamsbot
     response.status(ready ? 200 : 503).json({ ok: ready, service: 'teamsbot' });
   });
 
-  app.post('/api/messages', async (request, response, next) => {
+  // The adapter reads the whole body before it authenticates the activity.
+  const readActivityBody = express.raw({
+    inflate: false,
+    limit: MAX_ACTIVITY_BODY_BYTES,
+    type: () => true,
+  });
+  app.post('/api/messages', readActivityBody, async (request, response, next) => {
     try {
       const webhookResponse = await chat.webhooks.teams(toWebRequest(request), {
         waitUntil: (task) => {
@@ -256,13 +263,12 @@ function toWebRequest(request: ExpressRequest): Request {
   const method = request.method.toUpperCase();
   const body = method === 'GET' || method === 'HEAD'
     ? undefined
-    : (Readable.toWeb(request) as unknown as ReadableStream<Uint8Array>);
+    : (request.body as Uint8Array<ArrayBuffer> | undefined);
   return new Request(url, {
     method,
     headers,
     body,
-    ...(body ? { duplex: 'half' as const } : {}),
-  } as RequestInit & { duplex?: 'half' });
+  });
 }
 
 async function writeWebResponse(response: ExpressResponse, webResponse: Response): Promise<void> {
