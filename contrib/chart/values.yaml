@@ -958,6 +958,10 @@ slackbotv2:
   # A change updates the pod checksum so the runtime reloads its trust at startup.
   extraCaCertificates: ""
   enabled: true
+  # Set to true to skip importing all of secretManager.existingSecretName
+  # via envFrom. The explicit secretKeyRef entries still apply. Leave false
+  # if you rely on additional keys such as SLACKBOTV2_PROACTIVITY_OPENAI_API_KEY.
+  explicitSecretKeysOnly: false
   replicaCount: 1
   image:
     repository: centaur-slackbotv2

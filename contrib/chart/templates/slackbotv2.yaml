@@ -213,9 +213,11 @@ spec:
             - name: {{ $name }}
               value: {{ $value | quote }}
 {{- end }}
+{{- if not .Values.slackbotv2.explicitSecretKeysOnly }}
           envFrom:
             - secretRef:
                 name: {{ include "centaur.secretEnvName" . }}
+{{- end }}
           ports:
             - containerPort: 3001
               name: http

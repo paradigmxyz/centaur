@@ -591,6 +591,7 @@
       "type": "object",
       "properties": {
         "extraCaCertificates": { "type": "string" },
+        "explicitSecretKeysOnly": { "type": "boolean" },
         "agentViewEnabled": { "type": "boolean" },
         "mcpPublicUrl": { "type": "string" },
         "responseMetadataMode": {
