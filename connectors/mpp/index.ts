@@ -26,6 +26,7 @@ const COINGECKO_ID_MAP: Record<string, string> = {
   JTO: "jito-governance-token", RAY: "raydium", PENDLE: "pendle", EIGEN: "eigenlayer",
   STRK: "starknet", NEAR: "near", ATOM: "cosmos", FIL: "filecoin",
   INJ: "injective-protocol", TRX: "tron", PEPE: "pepe", SHIB: "shiba-inu", BONK: "bonk",
+  XNO: "nano",
 };
 
 const TOKEN_NAME_MAP: Record<string, string> = {
@@ -34,6 +35,7 @@ const TOKEN_NAME_MAP: Record<string, string> = {
   RIPPLE: "XRP", TONCOIN: "TON", UNISWAP: "UNI", CELESTIA: "TIA", ARBITRUM: "ARB",
   OPTIMISM: "OP", APTOS: "APT", HYPERLIQUID: "HYPE", JUPITER: "JUP", JITO: "JTO",
   RAYDIUM: "RAY", EIGENLAYER: "EIGEN", STARKNET: "STRK", MONAD: "MON", NOBLE: "NOBLE",
+  NANO: "XNO",
 };
 
 /** One service as the catalog summary endpoint returns it. */
