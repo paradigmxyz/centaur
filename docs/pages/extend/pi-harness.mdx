@@ -21,7 +21,7 @@ tool item.
 
 ## Credentials
 
-Pi supports API-key auth only. It reads `ANTHROPIC_API_KEY`,
+Pi reads `ANTHROPIC_API_KEY`,
 `OPENAI_API_KEY`, and `GEMINI_API_KEY` from the sandbox environment, where api-rs sets iron-proxy
 placeholders that the proxy replaces with the real keys. The sandbox has the
 Anthropic placeholder only when `CLAUDE_CODE_AUTH_MODE` is `api_key`, and the
@@ -30,6 +30,15 @@ always present; store `GEMINI_API_KEY` in the iron-proxy secret source to use
 Gemini models, and iron-proxy swaps it into the `x-goog-api-key` header for
 `generativelanguage.googleapis.com` only. Pi uses the providers it has keys for. api-rs refuses to start with `pi` as the default harness when
 `CLAUDE_CODE_AUTH_MODE` is `access_token`.
+
+With `CODEX_AUTH_MODE=access_token`, Pi can also run OpenAI models on the
+ChatGPT subscription that Codex uses. The sandbox seeds Pi's `openai-codex`
+OAuth entry with the same broker-only placeholder as Codex, and iron-proxy
+injects the brokered token on requests to `chatgpt.com`, so the sandbox never
+holds a real token. Select it with `--model openai-codex/<id>` (for example
+`openai-codex/gpt-5.6-luna`), or send `provider: openai-codex` with a bare model
+id on the turn. Set up the `openai-codex` broker credential as described in
+[Codex Auth Modes](/deploying-in-production#codex-auth-modes).
 
 ## Configuration
 
