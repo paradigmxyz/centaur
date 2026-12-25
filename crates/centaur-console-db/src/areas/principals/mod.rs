@@ -286,7 +286,7 @@ pub(crate) fn role_summary(row: &RoleRow) -> RoleSummaryPayload {
 /// The singleton row a principal write needs, without creating it.
 pub(crate) async fn principal_defaults(
     conn: &mut sqlx::PgConnection,
-) -> Result<PrincipalRowDefaults> {
+) -> sqlx::Result<PrincipalRowDefaults> {
     let row: Option<PrincipalDefaultsRow> = sqlx::query_as(
         "SELECT default_sandbox_repo_cache, default_sandbox_observability_enabled, \
                 default_sandbox_sessions_read_enabled, default_sandbox_workflows_read_enabled, \
