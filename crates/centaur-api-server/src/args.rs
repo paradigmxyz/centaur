@@ -445,14 +445,6 @@ struct ActivitySummaryArgs {
         default_value = "gpt-5.4-nano"
     )]
     model: String,
-    /// Deprecated activity-summary-specific endpoint. `OPENAI_BASE_URL` takes
-    /// precedence when set, but this remains supported for existing deployments.
-    #[arg(
-        long = "session-activity-summary-openai-base-url",
-        env = "SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL",
-        default_value = "https://api.openai.com/v1"
-    )]
-    openai_base_url: String,
     #[arg(
         long = "session-activity-summary-min-interval-secs",
         env = "SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS",
@@ -564,7 +556,7 @@ impl ActivitySummaryArgs {
         };
         let base_url = clean_optional_value(env::var("OPENAI_BASE_URL").ok().as_deref())
             .map(|value| value.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| self.openai_base_url.trim_end_matches('/').to_owned());
+            .unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
         Some(ActivitySummaryConfig {
             base_url,
             api_key,
@@ -1028,13 +1020,6 @@ pub(crate) struct ServerArgs {
         value_parser = TextSearchBackend::from_str
     )]
     pub(crate) text_search: TextSearchBackend,
-    /// Deprecated Helm-era Slack Connect allowlist. Seeds the Console-managed
-    /// list once, only if it was never configured.
-    #[arg(
-        long = "legacy-slack-external-org-allowlist",
-        env = "SLACKBOT_EXTERNAL_ORG_ALLOWLIST"
-    )]
-    pub(crate) legacy_slack_external_org_allowlist: Option<String>,
     /// How long shutdown waits for in-flight executions to finish before
     /// releasing their stdout-owner leases for adoption by a peer. Keep
     /// below the pod's terminationGracePeriodSeconds (35s in the chart) so
@@ -1186,16 +1171,11 @@ struct SandboxArgs {
     default_persona: Option<String>,
     #[arg(
         long = "session-sandbox-k8s-namespace",
-        alias = "kubernetes-namespace",
         env = "SESSION_SANDBOX_K8S_NAMESPACE",
         default_value = "centaur-sandbox-e2e"
     )]
     k8s_namespace: String,
-    #[arg(
-        long = "session-sandbox-image",
-        alias = "kubernetes-agent-image",
-        env = "SESSION_SANDBOX_IMAGE"
-    )]
+    #[arg(long = "session-sandbox-image", env = "SESSION_SANDBOX_IMAGE")]
     agent_image: Option<String>,
     /// Full image reference for MCP Code Mode sandboxes. Defaults to
     /// `centaur-codemode:latest`.
@@ -1203,7 +1183,6 @@ struct SandboxArgs {
     codemode_image: Option<String>,
     #[arg(
         long = "session-sandbox-image-pull-policy",
-        alias = "kubernetes-agent-image-pull-policy",
         env = "SESSION_SANDBOX_IMAGE_PULL_POLICY"
     )]
     agent_image_pull_policy: Option<String>,
@@ -1238,7 +1217,6 @@ struct SandboxArgs {
     state_volume_storage_class_name: Option<String>,
     #[arg(
         long = "session-sandbox-ready-timeout-secs",
-        alias = "kubernetes-sandbox-ready-timeout-s",
         env = "SESSION_SANDBOX_READY_TIMEOUT_SECS",
         default_value_t = 90
     )]
@@ -1315,7 +1293,6 @@ struct SandboxArgs {
     sandbox_idle_cleanup_backstop_secs: u64,
     #[arg(
         long = "session-sandbox-k8s-context",
-        alias = "kubernetes-context",
         env = "SESSION_SANDBOX_K8S_CONTEXT"
     )]
     k8s_context: Option<String>,
@@ -3433,16 +3410,9 @@ mod tests {
     }
 
     #[test]
-    fn activity_summary_preserves_legacy_base_url_when_global_url_is_unset() {
+    fn activity_summary_defaults_to_openai_api_when_global_url_is_unset() {
         let _lock = ENV_LOCK.lock().unwrap();
-        let _env = EnvGuard::set(&[
-            ("OPENAI_API_KEY", "sk-test"),
-            ("OPENAI_BASE_URL", ""),
-            (
-                "SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL",
-                "https://legacy-compatible.example/v1/",
-            ),
-        ]);
+        let _env = EnvGuard::set(&[("OPENAI_API_KEY", "sk-test"), ("OPENAI_BASE_URL", "")]);
         let args = Args::try_parse_from([
             "centaur-api-server",
             "--database-url",
@@ -3453,11 +3423,11 @@ mod tests {
         .unwrap();
 
         let config = args.activity_summary_config().unwrap();
-        assert_eq!(config.base_url, "https://legacy-compatible.example/v1");
+        assert_eq!(config.base_url, "https://api.openai.com/v1");
     }
 
     #[test]
-    fn activity_summary_global_base_url_overrides_legacy_base_url() {
+    fn activity_summary_uses_global_openai_base_url() {
         let _lock = ENV_LOCK.lock().unwrap();
         let _env = EnvGuard::set(&[
             ("OPENAI_API_KEY", "sk-test"),
@@ -3469,8 +3439,6 @@ mod tests {
             "postgres://postgres:postgres@localhost/centaur",
             "--session-activity-summary-enabled",
             "true",
-            "--session-activity-summary-openai-base-url",
-            "https://legacy-compatible.example/v1",
         ])
         .unwrap();
 

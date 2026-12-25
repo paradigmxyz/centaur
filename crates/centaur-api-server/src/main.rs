@@ -2,9 +2,8 @@ mod activity_summary;
 mod args;
 
 use centaur_api_server::{
-    ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
-    warm_slack_public_channel_cache,
+    ApiAuthConfig, AppState, build_router_with_app_state, spawn_scheduled_task_scheduler,
+    spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{
     BotBrainConfig, ModelRoute, ModelRoutingConfig, PromptSkill, SessionRuntime, SystemPromptSource,
@@ -133,32 +132,6 @@ async fn install_agent_sandbox_crds(args: InstallAgentSandboxCrdsArgs) -> Result
     Ok(())
 }
 
-/// Best effort: a failure here must not keep the control plane from starting.
-async fn seed_legacy_slack_external_team_ids(store: &PgSessionStore, raw: &str) {
-    let entries: Vec<&str> = raw.split([',', ' ', '\t', '\n']).collect();
-    let (team_ids, invalid) = partition_slack_external_team_ids(&entries);
-    if !invalid.is_empty() {
-        warn!(
-            invalid = invalid.join(", "),
-            "skipping invalid SLACKBOT_EXTERNAL_ORG_ALLOWLIST entries"
-        );
-    }
-    if team_ids.is_empty() {
-        return;
-    }
-    match store.seed_slack_external_team_ids(&team_ids).await {
-        Ok(true) => info!(
-            team_count = team_ids.len(),
-            "seeded Slack Connect allowlist from SLACKBOT_EXTERNAL_ORG_ALLOWLIST"
-        ),
-        Ok(false) => {}
-        Err(error) => warn!(
-            error = %error,
-            "failed to seed Slack Connect allowlist from SLACKBOT_EXTERNAL_ORG_ALLOWLIST"
-        ),
-    }
-}
-
 fn bot_brain_config(bot: centaur_console_db::areas::bots::BotSessionRuntime) -> BotBrainConfig {
     BotBrainConfig {
         principal_id: bot
@@ -283,9 +256,6 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         store.run_migrations(args.server.text_search).await?;
     }
     prepare_console_db(&args).await?;
-    if let Some(raw) = args.server.legacy_slack_external_org_allowlist.as_deref() {
-        seed_legacy_slack_external_team_ids(&store, raw).await;
-    }
     if let Some(config) = args.activity_summary_config() {
         let worker = activity_summary::ActivitySummaryWorker::new(store.clone(), config)?;
         tokio::spawn(worker.run());

@@ -1,6 +1,6 @@
 {{- $ingressSourceNamespaces := default .Values.networkPolicy.ingressControllerNamespaces .Values.networkPolicy.ingressSourceNamespaces }}
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
-{{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
+{{- $console := .Values.console }}
+{{- $companyContext := .Values.companyContext }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

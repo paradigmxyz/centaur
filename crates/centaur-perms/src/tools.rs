@@ -444,7 +444,6 @@ pub fn parse_secret(entry: &Value, default_hosts: &[String]) -> Result<ParsedSec
         .as_table()
         .ok_or_else(|| eyre!("secret entry must be a string or table"))?;
     let name = req_str(table, "name").wrap_err("secret entry missing 'name'")?;
-    // `header` is a deprecated alias for `http`.
     let secret_type = table.get("type").and_then(Value::as_str).unwrap_or("http");
     let secret_ref = match table.get("secret_ref") {
         Some(v) => v
@@ -455,7 +454,7 @@ pub fn parse_secret(entry: &Value, default_hosts: &[String]) -> Result<ParsedSec
         None => name.clone(),
     };
     match secret_type {
-        "http" | "header" => Ok(ParsedSecret::Http(parse_http(
+        "http" => Ok(ParsedSecret::Http(parse_http(
             table,
             &name,
             &secret_ref,

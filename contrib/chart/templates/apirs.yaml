@@ -2,8 +2,8 @@
 {{- if and .Values.hands.enabled (not .Values.brain.enabled) }}
 {{- fail "hands.enabled requires brain.enabled: only brain turns check out hands" }}
 {{- end }}
-{{- $console := include "centaur.consoleValues" . | fromYaml -}}
-{{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
+{{- $console := .Values.console -}}
+{{- $companyContext := .Values.companyContext -}}
 {{- $mcpPublicUrl := default .Values.slackbotv2.mcpPublicUrl .Values.apiRs.mcpPublicUrl -}}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") -}}
 {{- $repoCacheStorageType := include "centaur.repoCacheStorageType" . -}}
@@ -334,12 +334,6 @@ spec:
 {{- end }}
             - name: IRON_CONTROL_SYNC_INFRA_SECRETS
               value: {{ .Values.apiRs.syncInfraSecrets | quote }}
-{{- with .Values.slackbotv2.externalOrgAllowlist }}
-            # Deprecated: seeds the Slack Connect allowlist once when upgrading
-            # from this Helm value. Manage it in Console Settings.
-            - name: SLACKBOT_EXTERNAL_ORG_ALLOWLIST
-              value: {{ . | quote }}
-{{- end }}
             - name: RUST_LOG
               value: info
             - name: TOOL_DIRS
@@ -447,8 +441,6 @@ spec:
 {{- if .Values.apiRs.activitySummary.enabled }}
             - name: SESSION_ACTIVITY_SUMMARY_MODEL
               value: {{ .Values.apiRs.activitySummary.model | quote }}
-            - name: SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL
-              value: {{ .Values.apiRs.activitySummary.openaiBaseUrl | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_MIN_INTERVAL_SECS
               value: {{ .Values.apiRs.activitySummary.minIntervalSecs | quote }}
             - name: SESSION_ACTIVITY_SUMMARY_TIMEOUT_SECS

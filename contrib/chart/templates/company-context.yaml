@@ -1,9 +1,9 @@
-{{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
+{{- $companyContext := .Values.companyContext }}
 {{- if $companyContext.enabled }}
 {{- $name := include "centaur.componentName" (dict "root" . "component" "company-context") }}
 {{- $secretEnv := include "centaur.secretEnvName" . }}
 {{- $prefix := .Values.secretManager.envPrefix }}
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
+{{- $console := .Values.console }}
 {{- $metricsAnnotations := dict -}}
 {{- if $companyContext.metrics.scrapeAnnotations -}}
 {{- $metricsAnnotations = dict "prometheus.io/scrape" "true" "prometheus.io/path" $companyContext.metrics.path "prometheus.io/port" (printf "%v" $companyContext.port) -}}

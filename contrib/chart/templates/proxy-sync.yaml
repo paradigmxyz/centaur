@@ -1,8 +1,8 @@
 {{- $name := include "centaur.proxySyncName" . }}
 {{- $secretEnv := include "centaur.secretEnvName" . }}
 {{- $prefix := .Values.secretManager.envPrefix }}
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
-{{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
+{{- $console := .Values.console }}
+{{- $companyContext := .Values.companyContext }}
 {{- $apiRsName := include "centaur.componentName" (dict "root" . "component" "api-rs") }}
 {{- $metricsAnnotations := dict -}}
 {{- if .Values.proxySync.metrics.scrapeAnnotations -}}

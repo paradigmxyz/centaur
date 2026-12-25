@@ -2,7 +2,7 @@
 {{- $name := include "centaur.componentName" (dict "root" . "component" "token-broker") }}
 {{- $secretEnv := include "centaur.secretEnvName" . }}
 {{- $prefix := .Values.secretManager.envPrefix }}
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
+{{- $console := .Values.console }}
 {{- $tokenBroker := .Values.tokenBroker }}
 {{- $wiAudience := (($tokenBroker.workloadIdentity | default dict).audience | default "") }}
 {{- $wiTokenAudience := $wiAudience }}

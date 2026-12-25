@@ -152,7 +152,6 @@
       }
     },
     "console": { "$ref": "#/definitions/consoleConfig" },
-    "ironControl": { "$ref": "#/definitions/consoleConfig" },
     "secrets": {
       "type": "object",
       "properties": {

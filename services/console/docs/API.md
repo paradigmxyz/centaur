@@ -94,7 +94,7 @@ Sandbox skill catalog endpoints use the existing sandbox entitlement JWT injecte
 
 Resources are global and `foreign_id` values are globally unique within each resource type. The removed `namespace` and `credential_namespace` fields are not part of requests or responses.
 
-Canonical foreign-id lookups use `/lookup/:foreign_id`. `/lookup/default/:foreign_id` remains as a temporary compatibility alias. Other formerly namespaced lookup paths return `404`.
+Canonical foreign-id lookups use `/lookup/:foreign_id`. Other formerly namespaced lookup paths return `404`.
 
 - **Request bodies** wrap attributes in a top-level `data` object. A missing `data` key returns `400`.
 - **Single-resource responses** wrap the resource in `data`.

@@ -15,7 +15,7 @@
 {{- fail "externalDatabase.textSearch is set but postgres.enabled=true; the bundled Postgres always uses paradedb" }}
 {{- end }}
 {{- if .Values.postgres.enabled }}
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
+{{- $console := .Values.console }}
 # First-boot provisioning for the bundled server: the image runs these scripts
 # once, when it initializes an empty data directory. The Console database lives
 # here because nothing at runtime creates databases; api-rs only migrates it.

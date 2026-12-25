@@ -67,7 +67,6 @@ fn from_lookup(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| get("SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL"))
         .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
     let reasoning_effort = match lookup("SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT") {
         Some(value) => {
@@ -627,10 +626,6 @@ mod tests {
 
         let env = HashMap::from([
             ("SESSION_ACTIVITY_SUMMARY_ENABLED", "true"),
-            (
-                "SESSION_ACTIVITY_SUMMARY_OPENAI_BASE_URL",
-                "https://legacy.example/v1",
-            ),
             ("SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT", ""),
             ("SESSION_PROGRESS_UPDATE_ENABLED", "true"),
             ("SESSION_PROGRESS_UPDATE_AFTER_SECS", "45"),
@@ -650,7 +645,7 @@ mod tests {
         );
         assert_eq!(
             from_lookup(None, lookup).unwrap().base_url,
-            "https://legacy.example/v1"
+            "https://api.openai.com/v1"
         );
     }
 

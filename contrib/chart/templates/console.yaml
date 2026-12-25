@@ -1,5 +1,5 @@
 {{- if .Values.apiRs.enabled }}
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
+{{- $console := .Values.console }}
 # console — compatibility Service for the Console, which api-rs serves. The
 # Console host, its JSON API, the SPA, the MCP
 # OAuth endpoints, and the bearer/sandbox APIs all answer from the api-rs

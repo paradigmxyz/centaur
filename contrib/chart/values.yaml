@@ -113,11 +113,6 @@ toolServer:
 # DATABASE_URL, the bootstrap login, and the Active Record encryption keys are
 # injected from the shared infra Secret. Point IRON_CONTROL_DATABASE_URL
 # elsewhere to use an external DB.
-#
-# Backwards compatibility: this block used to be named `ironControl`. That key is
-# still honored as a deprecated alias — anything set under `ironControl` is merged
-# on top of these `console` defaults (see the `centaur.consoleValues` helper), so
-# existing values files keep working. Prefer `console` for new configuration.
 console:
   # The Console is served by api-rs. The `console` Service is only a
   # compatibility alias (same name and port, forwarding to api-rs) for
@@ -670,11 +665,6 @@ apiClients:
 # OPENAI_API_KEY, SLACK_BOT_TOKEN, and CENTAUR_JWT_SIGNING_SECRET in the shared
 # Secret; the pod does not start without them. Review the indexers and
 # syncLimits below before enabling. See docs/pages/operate/company-context.mdx.
-#
-# Backwards compatibility: this block used to be named
-# `experimentalCompanyContext`. That key is still honored as a deprecated alias:
-# anything set under it is merged on top of these `companyContext` values (see
-# the `centaur.companyContextValues` helper), and wins for keys set under both.
 companyContext:
   enabled: false
   replicaCount: 1
@@ -876,8 +866,6 @@ apiRs:
   activitySummary:
     enabled: false
     model: gpt-5.4-nano
-    # Deprecated compatibility fallback. Prefer OPENAI_BASE_URL in apiRs.extraEnv.
-    openaiBaseUrl: https://api.openai.com/v1
     minIntervalSecs: 5
     timeoutSecs: 5
     maxFacts: 12
