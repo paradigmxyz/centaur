@@ -16,7 +16,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
-use args::{Args, InstallAgentSandboxCrdsArgs, MigrateArgs};
+use args::{Args, MigrateArgs};
 
 #[tokio::main]
 async fn main() -> Result<(), ServerError> {
@@ -25,11 +25,6 @@ async fn main() -> Result<(), ServerError> {
 
     if let Some(args) = MigrateArgs::from_command_line() {
         let result = migrate(args).await;
-        telemetry.shutdown();
-        return result;
-    }
-    if let Some(args) = InstallAgentSandboxCrdsArgs::from_command_line() {
-        let result = install_agent_sandbox_crds(args).await;
         telemetry.shutdown();
         return result;
     }
@@ -123,12 +118,6 @@ async fn prepare_console_db(args: &Args) -> Result<(), ServerError> {
             "created the initial Console admin"
         ),
     }
-    Ok(())
-}
-
-async fn install_agent_sandbox_crds(args: InstallAgentSandboxCrdsArgs) -> Result<(), ServerError> {
-    let client = kube::Client::try_default().await?;
-    centaur_sandbox_agent_k8s::install_agent_sandbox_crds(&client, &args.stop_deployments).await?;
     Ok(())
 }
 
@@ -402,8 +391,6 @@ pub(crate) enum ServerError {
     Kube(#[from] kube::Error),
     #[error(transparent)]
     Sandbox(#[from] centaur_sandbox_core::SandboxError),
-    #[error(transparent)]
-    AgentSandboxCrds(#[from] centaur_sandbox_agent_k8s::CrdMigrationError),
     #[error(transparent)]
     IronProxy(#[from] centaur_iron_proxy::IronProxyConfigError),
     #[error(transparent)]
