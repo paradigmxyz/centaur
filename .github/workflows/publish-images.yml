@@ -13,7 +13,6 @@ on:
       - crates/**
       # The agent image bakes in the Code Mode connectors.
       - connectors/**
-      - contrib/chart/charts/agent-sandbox/crds/**
       - harness/**
       - centaur_sdk/**
       - packages/**
