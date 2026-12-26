@@ -4,7 +4,7 @@
 {{- $proactivityPolicy := $proactivity.policy | default "when_mentioned" -}}
 {{- $proactivityEnabled := ne $proactivityPolicy "when_mentioned" -}}
 {{- $proactivityRules := and $proactivityEnabled (or $proactivity.defaultRules $proactivity.channelRules) -}}
-{{- $console := include "centaur.consoleValues" . | fromYaml -}}
+{{- $console := .Values.console -}}
 {{- $slackbotV2MetricsAnnotations := dict -}}
 {{- if .Values.slackbotv2.metrics.scrapeAnnotations -}}
 {{- $slackbotV2MetricsAnnotations = dict "prometheus.io/scrape" "true" "prometheus.io/path" .Values.slackbotv2.metrics.path "prometheus.io/port" "3001" -}}

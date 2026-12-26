@@ -2,9 +2,8 @@ mod activity_summary;
 mod args;
 
 use centaur_api_server::{
-    ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
-    spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
-    warm_slack_public_channel_cache,
+    ApiAuthConfig, AppState, build_router_with_app_state, spawn_scheduled_task_scheduler,
+    spawn_slack_channel_catalog_refresh, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{
     BotBrainConfig, ModelRoute, ModelRoutingConfig, PromptSkill, SessionRuntime, SystemPromptSource,
@@ -17,7 +16,7 @@ use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
-use args::{Args, InstallAgentSandboxCrdsArgs, MigrateArgs};
+use args::{Args, MigrateArgs};
 
 #[tokio::main]
 async fn main() -> Result<(), ServerError> {
@@ -26,11 +25,6 @@ async fn main() -> Result<(), ServerError> {
 
     if let Some(args) = MigrateArgs::from_command_line() {
         let result = migrate(args).await;
-        telemetry.shutdown();
-        return result;
-    }
-    if let Some(args) = InstallAgentSandboxCrdsArgs::from_command_line() {
-        let result = install_agent_sandbox_crds(args).await;
         telemetry.shutdown();
         return result;
     }
@@ -141,38 +135,6 @@ async fn prepare_console_db(args: &Args) -> Result<(), ServerError> {
         ),
     }
     Ok(())
-}
-
-async fn install_agent_sandbox_crds(args: InstallAgentSandboxCrdsArgs) -> Result<(), ServerError> {
-    let client = kube::Client::try_default().await?;
-    centaur_sandbox_agent_k8s::install_agent_sandbox_crds(&client, &args.stop_deployments).await?;
-    Ok(())
-}
-
-/// Best effort: a failure here must not keep the control plane from starting.
-async fn seed_legacy_slack_external_team_ids(store: &PgSessionStore, raw: &str) {
-    let entries: Vec<&str> = raw.split([',', ' ', '\t', '\n']).collect();
-    let (team_ids, invalid) = partition_slack_external_team_ids(&entries);
-    if !invalid.is_empty() {
-        warn!(
-            invalid = invalid.join(", "),
-            "skipping invalid SLACKBOT_EXTERNAL_ORG_ALLOWLIST entries"
-        );
-    }
-    if team_ids.is_empty() {
-        return;
-    }
-    match store.seed_slack_external_team_ids(&team_ids).await {
-        Ok(true) => info!(
-            team_count = team_ids.len(),
-            "seeded Slack Connect allowlist from SLACKBOT_EXTERNAL_ORG_ALLOWLIST"
-        ),
-        Ok(false) => {}
-        Err(error) => warn!(
-            error = %error,
-            "failed to seed Slack Connect allowlist from SLACKBOT_EXTERNAL_ORG_ALLOWLIST"
-        ),
-    }
 }
 
 fn bot_brain_config(bot: centaur_console_db::areas::bots::BotSessionRuntime) -> BotBrainConfig {
@@ -299,9 +261,6 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         store.run_migrations(args.server.text_search).await?;
     }
     prepare_console_db(&args).await?;
-    if let Some(raw) = args.server.legacy_slack_external_org_allowlist.as_deref() {
-        seed_legacy_slack_external_team_ids(&store, raw).await;
-    }
     if let Some(config) = args.activity_summary_config() {
         let worker = activity_summary::ActivitySummaryWorker::new(store.clone(), config)?;
         tokio::spawn(worker.run());
@@ -448,8 +407,6 @@ pub(crate) enum ServerError {
     Kube(#[from] kube::Error),
     #[error(transparent)]
     Sandbox(#[from] centaur_sandbox_core::SandboxError),
-    #[error(transparent)]
-    AgentSandboxCrds(#[from] centaur_sandbox_agent_k8s::CrdMigrationError),
     #[error(transparent)]
     IronProxy(#[from] centaur_iron_proxy::IronProxyConfigError),
     #[error(transparent)]

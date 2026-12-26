@@ -731,7 +731,7 @@ fn parse_secret(
         .unwrap_or(name.as_str())
         .to_owned();
     match optional_str(table, "type").unwrap_or("http") {
-        "http" | "header" => parse_http_secret(table, name, secret_ref, default_hosts, labels),
+        "http" => parse_http_secret(table, name, secret_ref, default_hosts, labels),
         "oauth_token" => parse_oauth_token_secret(table, name, labels),
         "gcp_auth" => parse_gcp_auth_secret(table, name, secret_ref, labels),
         "gcp_id_token" => parse_gcp_id_token_secret(table, name, secret_ref, labels),
