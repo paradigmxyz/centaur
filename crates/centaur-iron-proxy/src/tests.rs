@@ -80,6 +80,11 @@ fn harness_auth_fragments_are_baked_in() {
         infra.top_level["proxy"]["upstream_response_header_timeout"].as_str(),
         Some("120s")
     );
+    assert!(
+        infra.top_level["proxy"]["user_agent"]
+            .as_str()
+            .is_some_and(|ua| ua.starts_with("Mozilla/5.0 "))
+    );
     let placeholders = placeholder_env(&[infra]);
     for name in ["GITHUB_TOKEN", "SLACK_BOT_TOKEN"] {
         assert_eq!(placeholders.get(name).map(String::as_str), None);

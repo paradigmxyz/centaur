@@ -51,6 +51,7 @@ const PROXY_TLS_MODE: &str = "mitm";
 const PROXY_TLS_CA_CERT_PATH: &str = "/etc/iron-proxy/ca.crt";
 const PROXY_TLS_CA_KEY_PATH: &str = "/etc/iron-proxy/ca.key";
 const PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT: &str = "120s";
+const PROXY_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
 const PROXY_UPSTREAM_DENY_CIDRS_ENV: &str = "IRON_PROXY_UPSTREAM_DENY_CIDRS";
 const PROXY_LOG_LEVEL: &str = "info";
 // iron-control multiplexes every Postgres upstream through a single listener,
@@ -1891,6 +1892,7 @@ fn iron_proxy_env_vars(
             "IRON_PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT",
             PROXY_UPSTREAM_RESPONSE_HEADER_TIMEOUT.to_owned(),
         ),
+        ("IRON_PROXY_USER_AGENT", PROXY_USER_AGENT.to_owned()),
         ("IRON_DNS_LISTEN", PROXY_DNS_LISTEN.to_owned()),
         ("IRON_DNS_PROXY_IP", PROXY_DNS_PROXY_IP.to_owned()),
         ("IRON_TLS_MODE", PROXY_TLS_MODE.to_owned()),
