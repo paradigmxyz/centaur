@@ -111,6 +111,9 @@ spec:
             httpGet:
               path: /healthz
               port: http
+            timeoutSeconds: 5
+            periodSeconds: 15
+            failureThreshold: 6
           resources:
 {{ toYaml $executor.resources | nindent 12 }}
           securityContext:
