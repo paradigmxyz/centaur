@@ -140,7 +140,7 @@ pub(crate) fn cleanup_stale_scratch_dirs(parent: &Path) {
     }
 }
 
-/// Serve until ctrl-c.
+/// Serve until SIGINT or SIGTERM.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     engine: Engine,
@@ -148,9 +148,7 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     cleanup_stale_scratch_dirs(&std::env::temp_dir());
     axum::serve(listener, router(engine, config))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(crate::server::shutdown_signal())
         .await
 }
 
