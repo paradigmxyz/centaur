@@ -50,8 +50,6 @@ ARG RUST_BUILD_PROFILE=release
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-# Embedded by centaur-sandbox-agent-k8s (installed from a chart hook).
-COPY contrib/chart/charts/agent-sandbox/crds/ contrib/chart/charts/agent-sandbox/crds/
 # Embedded with include_bytes!/include_str! by the Rust Console.
 COPY services/console/public/assets/oauth-page/ services/console/public/assets/oauth-page/
 COPY services/console/public/icon.svg services/console/public/icon.svg
