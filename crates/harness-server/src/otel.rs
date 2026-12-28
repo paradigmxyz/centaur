@@ -1331,6 +1331,15 @@ fn anthropic_pricing(model: &str) -> Option<TokenPricing> {
             source: "centaur_estimate:anthropic:opus-4-deprecated:5m-cache-write",
         });
     }
+    if model.contains("sonnet-5-6") {
+        return Some(TokenPricing {
+            input_per_mtok: 2.0,
+            cache_creation_per_mtok: 2.5,
+            cache_read_per_mtok: 0.1,
+            output_per_mtok: 10.0,
+            source: "centaur_estimate:anthropic:sonnet-5-6:5m-cache-write",
+        });
+    }
     if model.contains("sonnet-5-5") {
         return Some(TokenPricing {
             input_per_mtok: 2.0,
@@ -2223,6 +2232,12 @@ mod tests {
                 8.3,
                 5.0,
                 "centaur_estimate:anthropic:fable-mythos-5-1:5m-cache-write",
+            ),
+            (
+                "claude-sonnet-5-6",
+                1.67,
+                1.0,
+                "centaur_estimate:anthropic:sonnet-5-6:5m-cache-write",
             ),
             (
                 "claude-sonnet-5-5",

@@ -87,11 +87,11 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
 RUN useradd -m -s /bin/bash -u 1001 agent \
     && echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/agent
 
-ARG CLAUDE_CODE_VERSION=2.1.349
+ARG CLAUDE_CODE_VERSION=2.1.358
 # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
 # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
 ARG CODEX_VERSION=0.178.0
-ARG PI_CODING_AGENT_VERSION=1.10.0
+ARG PI_CODING_AGENT_VERSION=1.12.0
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
 # The pinned Hermes checkout pins certifi 2026.5.20, which still trusts the
@@ -213,7 +213,7 @@ ARG FOUNDRY_VERSION=v1.10.1
 ARG AMP_CLI_VERSION=0.0.1797422445-g4c8a6f
 ARG BUN_VERSION=bun-v1.4.5
 ARG UV_VERSION=0.13.16
-ARG OMP_VERSION=19.7.0
+ARG OMP_VERSION=19.8.15
 
 # ── Agent-scoped toolchains ─────────────────────────────────────────────────
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \

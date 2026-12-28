@@ -72,7 +72,7 @@ describe("extractMessageOverrides", () => {
       model: "claude-opus-5-6",
     });
     expect(extractMessageOverrides("--sonnet fix it").model).toBe(
-      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
     );
     expect(extractMessageOverrides("--haiku fix it").model).toBe(
       "claude-haiku-5-5",
@@ -129,7 +129,7 @@ describe("extractMessageOverrides", () => {
       model: "claude-opus-5-6",
     });
     expect(extractMessageOverrides("--model Sonnet go").model).toBe(
-      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
     );
     expect(extractMessageOverrides("--model fable go").model).toBe(
       "claude-fable-5-2",

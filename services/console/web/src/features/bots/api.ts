@@ -19,7 +19,7 @@ export type BotThinkingLevel = (typeof BOT_THINKING_LEVELS)[number]["value"];
 
 export const BOT_MODELS = [
   { value: "claude-opus-5-6", label: "Claude Opus 5.6" },
-  { value: "claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
+  { value: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" },
   { value: "claude-haiku-5-5", label: "Claude Haiku 5.5" },
   { value: "gpt-6.2-sol", label: "GPT-6.2 Sol" },
   { value: "gpt-6.1-terra", label: "GPT-6.1 Terra" },

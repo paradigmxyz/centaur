@@ -73,8 +73,9 @@ const MODEL_CHOICES: Choice[] = [
       'Default Claude model: plain "opus", "opus 5.6", or "claude" / "using claude:" with no other Claude model named.'
   },
   { value: 'claude-sonnet-4-6', description: 'Only when the user says "sonnet 4.6".' },
-  { value: 'claude-sonnet-5', description: 'Only when the user says "sonnet 5" (not 5.5).' },
-  { value: 'claude-sonnet-5-5', description: 'Sonnet: plain "sonnet" or "sonnet 5.5".' },
+  { value: 'claude-sonnet-5', description: 'Only when the user says "sonnet 5" (not 5.5 or 5.6).' },
+  { value: 'claude-sonnet-5-5', description: 'Only when the user says "sonnet 5.5".' },
+  { value: 'claude-sonnet-5-6', description: 'Sonnet: plain "sonnet" or "sonnet 5.6".' },
   {
     value: 'deep',
     description: 'Amp deep model. Only when the user asks for "the deep model" or "deep mode"; naming Amp alone does not select it.'

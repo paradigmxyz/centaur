@@ -68,7 +68,7 @@ describe('parseChannelDefaults', () => {
     ).toEqual({
       C0A: { model: 'claude-opus-5-6' },
       C0F: { model: 'claude-fable-5-2' },
-      C0S: { model: 'claude-sonnet-5-5' },
+      C0S: { model: 'claude-sonnet-5-6' },
       C0H: { model: 'claude-haiku-5-5' },
       C0B: { model: 'gpt-5.2' }
     })

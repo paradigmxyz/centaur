@@ -86,7 +86,7 @@ describe('extractMessageOverrides', () => {
       model: 'claude-opus-5-6',
       reasoning: undefined
     })
-    expect(extractMessageOverrides('--sonnet fix it').model).toBe('claude-sonnet-5-5')
+    expect(extractMessageOverrides('--sonnet fix it').model).toBe('claude-sonnet-5-6')
     expect(extractMessageOverrides('--haiku fix it').model).toBe('claude-haiku-5-5')
     expect(extractMessageOverrides('--fable fix it').model).toBe('claude-fable-5-2')
   })
@@ -136,7 +136,7 @@ describe('extractMessageOverrides', () => {
       harnessType: 'claudecode',
       model: 'claude-opus-5-6'
     })
-    expect(extractMessageOverrides('--model Sonnet go').model).toBe('claude-sonnet-5-5')
+    expect(extractMessageOverrides('--model Sonnet go').model).toBe('claude-sonnet-5-6')
     expect(extractMessageOverrides('--model fable go').model).toBe('claude-fable-5-2')
   })
 
@@ -480,7 +480,7 @@ describe('validateStrategyOverrides', () => {
       provider: undefined,
       reasoning: undefined
     })
-    for (const model of ['claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5']) {
+    for (const model of ['claude-fable-5-1', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5']) {
       expect(validateStrategyOverrides({ model })).toEqual({
         harnessType: 'claudecode',
         model,
