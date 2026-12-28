@@ -84,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
         "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
     )?);
+    encryption.verify_kms_auth().await?;
     let broker = Broker {
         pool,
         encryption,

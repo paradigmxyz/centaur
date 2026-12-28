@@ -5,6 +5,7 @@ import { toast } from "sonner";
 
 import { ErrorAlert } from "@/components/alerts";
 import { AppLink } from "@/components/app-link";
+import { StatusBadge } from "@/components/badges";
 import { ControlTabs } from "@/components/control-tabs";
 import { CheckboxField, FieldShell, FormSection, SelectField } from "@/components/form/fields";
 import { applyApiErrors, FormErrorSummary } from "@/components/form/form-errors";
@@ -23,9 +24,11 @@ import { useSubmit } from "@/lib/use-submit";
 import {
   replaceSlackExternalTeams,
   SYSTEM_PROMPT_MAX_BYTES,
+  triggerEncryptionMigration,
   updateModelRouting,
   updateSystemPrompt,
   updateSystemSettings,
+  useEncryptionMigration,
   useSlackExternalTeams,
   useSystemSettings,
   type ModelRoute,
@@ -95,6 +98,7 @@ function SystemSettingsPage() {
       <SystemPromptSection />
       <ModelRoutingSection />
       <SlackConnectSection />
+      <EncryptionMigrationSection />
     </>
   );
 }
@@ -533,6 +537,74 @@ function SlackConnectSection() {
           </Button>
         </form>
       )}
+    </section>
+  );
+}
+
+function EncryptionMigrationSection() {
+  const migration = useEncryptionMigration();
+  const queryClient = useQueryClient();
+  const trigger = useSubmit(() => triggerEncryptionMigration(queryClient));
+
+  const onRun = async () => {
+    try {
+      await trigger.run();
+      toast.success("Secret encryption migration started.");
+    } catch {
+      // Shown inline below.
+    }
+  };
+
+  const data = migration.data;
+  if (!data?.write_v2_enabled) {
+    return null;
+  }
+
+  const canRun = data.has_legacy_key && !data.running && data.legacy_count > 0 && !trigger.pending;
+
+  return (
+    <section
+      id="encryption-migration"
+      aria-labelledby="encryption-migration-heading"
+      className="mt-6 max-w-4xl rounded-xl border bg-card p-5 shadow-xs"
+    >
+      <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <h2 id="encryption-migration-heading" className="text-sm font-medium">
+          Secret Encryption
+        </h2>
+        <StatusBadge tone="success">Writing KMS v2</StatusBadge>
+      </div>
+      <p className="mb-4 text-sm text-muted-foreground">
+        Rewrite legacy Active Record encrypted secret fields to KMS v2 in the background. Safe to re-run.
+      </p>
+
+      {trigger.error ? <ErrorAlert className="mb-4">{errorMessage(trigger.error)}</ErrorAlert> : null}
+
+      <div className="space-y-4">
+        <div className="flex flex-wrap gap-6 font-mono text-sm">
+          <div>
+            <span className="text-muted-foreground">Legacy AR: </span>
+            <span className="font-medium">{data.legacy_count}</span>
+          </div>
+          <div>
+            <span className="text-muted-foreground">KMS v2: </span>
+            <span className="font-medium">{data.v2_count}</span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="button" onClick={onRun} disabled={!canRun}>
+            {data.running || trigger.pending ? "Migrating…" : "Rewrite legacy secrets to KMS v2"}
+          </Button>
+          {!data.has_legacy_key ? (
+            <span className="text-xs text-muted-foreground">
+              Legacy Active Record keys are not configured on this server.
+            </span>
+          ) : data.legacy_count === 0 && !data.running ? (
+            <span className="text-xs text-muted-foreground">No legacy fields remain.</span>
+          ) : null}
+        </div>
+      </div>
     </section>
   );
 }

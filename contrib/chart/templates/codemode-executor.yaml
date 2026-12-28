@@ -11,7 +11,7 @@ client, whose turns get their only tools from Code Mode.
 {{- $executor := .Values.codemode.executor -}}
 {{- $executorName := include "centaur.codemodeExecutorName" . -}}
 {{- $proxyName := include "centaur.codemodeIronProxyName" . -}}
-{{- $companyContext := include "centaur.companyContextValues" . | fromYaml -}}
+{{- $companyContext := .Values.companyContext -}}
 {{- $connectorRoots := include "centaur.codemodeConnectorRoots" . -}}
 {{- $caKey := .Values.firewall.existingCaSecretKey | default "ca-cert.pem" -}}
 apiVersion: v1
@@ -111,6 +111,9 @@ spec:
             httpGet:
               path: /healthz
               port: http
+            timeoutSeconds: 5
+            periodSeconds: 15
+            failureThreshold: 6
           resources:
 {{ toYaml $executor.resources | nindent 12 }}
           securityContext:

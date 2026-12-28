@@ -113,8 +113,34 @@ fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Serve until ctrl-c, or until nothing has used the process for the idle
-/// timeout and no cell is running. Both shut down gracefully and return
+/// Wait for SIGINT (ctrl-c) or SIGTERM.
+pub(crate) async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to install SIGTERM handler");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+/// Serve until SIGINT/SIGTERM, or until nothing has used the process for the
+/// idle timeout and no cell is running. Both shut down gracefully and return
 /// `Ok(())`, so the process exits 0.
 pub async fn serve(
     listener: tokio::net::TcpListener,
@@ -128,9 +154,7 @@ pub async fn serve(
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             tokio::select! {
-                result = tokio::signal::ctrl_c() => {
-                    let _ = result;
-                }
+                () = shutdown_signal() => {}
                 _ = receiver.changed() => {}
             }
         })

@@ -13,6 +13,7 @@ proxy:
   http_listen: "127.0.0.1:18080"
   https_listen: "127.0.0.1:18443"
   upstream_response_header_timeout: "120s"
+  user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 
 tls:
   mode: "mitm"

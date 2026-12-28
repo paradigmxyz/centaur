@@ -145,6 +145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
         "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
     )?);
+    encryption.verify_kms_auth().await?;
     let mut api_hosts = configured_hosts("CENTAUR_API_SERVER_PROXY_HOSTS", "CENTAUR_API_URL");
     // The Console host is an api-rs host: both surfaces share one listener and
     // one sandbox token, injected once per host.

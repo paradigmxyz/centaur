@@ -65,6 +65,7 @@ Rules:
 - Pick components by the shape of the data: Fields for a few key numbers, Table for row data, Chart for a trend or a share of a whole, Actions for next steps.
 - Text content uses markdown: **bold**, _italic_, `code` and [label](https://url). Do not use headings inside Text.
 - Field elements MUST be children of a Fields element. Button and LinkButton elements MUST be children of an Actions element.
+- Button ids MUST be unique within one Actions element. For one button per item, repeat a Section that holds the Actions, keep a fixed id, and put the item's id in value.
 - Every series in a bar, line or area Chart has exactly one value per category, in category order.
 - Every element MUST include a "children" array. Leaf elements use "children": [].
 ---
@@ -157,7 +158,10 @@ Correct: {"type":"Card","props":{"title":"Weekly deploys","subtitle":"Oct 27 to 
 - `{ "$state": "/path", "not": true }` - visible when state at path is falsy
 - `{ "$state": "/path", "eq": "value" }` - visible when state equals value
 - `{ "$state": "/path", "neq": "value" }` - visible when state does not equal value
+- `{ "$value": <expression>, "eq": ... }` - compares the result of any prop expression, for example `{ "$value": { "$item": "qty" }, "gte": 1 }` or `{ "$value": { "$state": "/total" }, "gt": 0 }`
+- `{ "$item": "<field>", ... }` and `{ "$index": true, ... }` - per-item conditions inside a repeat scope; on a repeat container they filter the list
 - `{ "$state": "/path", "gt": N }` / `gte` / `lt` / `lte` - numeric comparisons
+- Comparison operands after `eq`, `neq`, `gt`, `gte`, `lt`, or `lte` may be prop expressions such as `{ "$item": "qty" }`, `{ "$state": "/limit" }`, `{ "$template": "${qty}" }`, or `{ "$computed": "fn" }`
 - Use ONE operator per condition (eq, neq, gt, gte, lt, lte). Do not combine multiple operators.
 - Any condition can add `"not": true` to invert its result
 - `[condition, condition]` - all conditions must be true (implicit AND)
@@ -202,11 +206,12 @@ RULES:
 11. For a Table backed by state, set rows to { "$state": "/path" } where the path holds an array of rows (arrays or objects with one value per header).
 12. Text content uses markdown: **bold**, _italic_, `code` and [label](https://url). Do not use headings inside Text.
 13. Field elements MUST be children of a Fields element. Button and LinkButton elements MUST be children of an Actions element.
-14. Every series in a bar, line or area Chart has exactly one value per category, in category order.
-15. Every element MUST include a "children" array. Leaf elements use "children": [].
-16. Centaur delivers your answer as Slack markdown. To add a card, put the JSONL patches above (or one complete flat spec object with "root" and "elements") inside a single fenced code block tagged json-render anywhere in your final answer. This fence is the one exception to the no-code-fences rule; prose outside the fence stays markdown.
-17. Use at most one json-render block per answer. Only use a card when the data has a shape a component serves better than prose: row data, a trend, or a few key figures.
-18. Do not emit a card when the user asked for plain text only, no interactive blocks or no dashboards.
-19. Buttons that trigger actions are not available. For next steps, use LinkButton with a URL.
-20. Per-message limits (a spec beyond them is rejected and no card is posted): tables: 1, charts: 2.
+14. Button ids MUST be unique within one Actions element. For one button per item, repeat a Section that holds the Actions, keep a fixed id, and put the item's id in value.
+15. Every series in a bar, line or area Chart has exactly one value per category, in category order.
+16. Every element MUST include a "children" array. Leaf elements use "children": [].
+17. Centaur delivers your answer as Slack markdown. To add a card, put the JSONL patches above (or one complete flat spec object with "root" and "elements") inside a single fenced code block tagged json-render anywhere in your final answer. This fence is the one exception to the no-code-fences rule; prose outside the fence stays markdown.
+18. Use at most one json-render block per answer. Only use a card when the data has a shape a component serves better than prose: row data, a trend, or a few key figures.
+19. Do not emit a card when the user asked for plain text only, no interactive blocks or no dashboards.
+20. Buttons that trigger actions are not available. For next steps, use LinkButton with a URL.
+21. Per-message limits (a spec beyond them is rejected and no card is posted): tables: 1, charts: 2.
 ```

@@ -199,6 +199,38 @@ export function buildCommentReplyBody(input: {
 }
 
 /**
+ * The comment posted for a finished turn. The chain of thought and a failed
+ * turn's error text can carry the agent's reasoning, tool commands and output,
+ * so they are included only when the caller has established that the repository
+ * is private.
+ */
+export function buildTurnReplyBody(
+  result: {
+    answer: string;
+    cotLines: string[];
+    errorText: string;
+    failed: boolean;
+    fallbackText: string;
+  },
+  showTurnDetails: boolean,
+): string {
+  const cotLines = showTurnDetails ? result.cotLines : [];
+  const errorDetails = showTurnDetails
+    ? `:\n\n${result.errorText || "unknown error"}`
+    : ".";
+  return result.failed
+    ? buildCommentReplyBody({
+        answer: `⚠️ I ran into an error before finishing${errorDetails}`,
+        cotLines,
+      })
+    : buildCommentReplyBody({
+        answer: result.answer,
+        cotLines,
+        fallback: result.fallbackText,
+      });
+}
+
+/**
  * A GitHub-flavored-markdown collapsible section. GitHub renders raw HTML
  * <details>/<summary> in issue and PR comments, so the chain-of-thought folds
  * away by default and expands on click.

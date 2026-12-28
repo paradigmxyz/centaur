@@ -6,16 +6,29 @@
 //! Legacy Active Record JSON envelopes (`{...}`) remain transparently readable.
 
 pub mod cipher;
+pub mod gcp_kms;
 
+pub use active_record_encryption::ActiveRecordEncryption;
 pub use cipher::{PinnedDek, SecretCipher};
+pub use gcp_kms::{GcpKmsKekProvider, validate_gcp_kms_key_name};
+pub use zeroize::Zeroizing;
 
 use std::fmt;
 
 use async_trait::async_trait;
 use thiserror::Error;
-use zeroize::Zeroizing;
 
 pub const V2_PREFIX: &str = "v2.";
+
+/// Returns `true` when `encoded` carries a `v2.` envelope prefix.
+pub fn is_v2_ciphertext(encoded: &str) -> bool {
+    encoded.trim_start().starts_with(V2_PREFIX)
+}
+
+/// Returns `true` when `encoded` looks like a legacy Active Record JSON envelope (`{...}`).
+pub fn is_legacy_ciphertext(encoded: &str) -> bool {
+    encoded.trim_start().starts_with('{')
+}
 
 #[async_trait]
 pub trait KekProvider: Send + Sync + fmt::Debug {
@@ -25,6 +38,11 @@ pub trait KekProvider: Send + Sync + fmt::Debug {
         wrapped_dek: &[u8],
         aad: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, CryptoError>;
+    /// Verifies that the provider can obtain credentials / reach its auth
+    /// endpoint (safe for both encrypt+decrypt and decrypt-only identities).
+    async fn verify_auth(&self) -> Result<(), CryptoError> {
+        Ok(())
+    }
 }
 
 #[derive(Debug, Error)]

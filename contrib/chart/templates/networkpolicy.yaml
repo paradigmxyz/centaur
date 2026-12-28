@@ -1,6 +1,6 @@
 {{- $ingressSourceNamespaces := default .Values.networkPolicy.ingressControllerNamespaces .Values.networkPolicy.ingressSourceNamespaces }}
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
-{{- $companyContext := include "centaur.companyContextValues" . | fromYaml }}
+{{- $console := .Values.console }}
+{{- $companyContext := .Values.companyContext }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -320,6 +320,9 @@ spec:
     - Egress
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
+{{- if .Values.encryption.kms.enabled }}
+    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+{{- end }}
     # Per-sandbox iron-proxy listeners (HTTP proxy + postgres + management API).
     - to:
         - podSelector:

@@ -525,3 +525,276 @@ async fn dead_or_expired_broker_credentials_are_withheld() {
     assert_eq!(future.secrets.len(), 1);
     assert!(future.earliest_broker_expiry.is_some());
 }
+
+#[derive(Debug)]
+struct XorTestKek([u8; 32]);
+
+impl centaur_crypto::KekProvider for XorTestKek {
+    fn wrap<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        plaintext_dek: &'life1 [u8],
+        _aad: &'life2 [u8],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<u8>, centaur_crypto::CryptoError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let out: Vec<u8> = plaintext_dek
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ self.0[i % self.0.len()])
+            .collect();
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn unwrap<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        wrapped_dek: &'life1 [u8],
+        _aad: &'life2 [u8],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        centaur_crypto::Zeroizing<[u8; 32]>,
+                        centaur_crypto::CryptoError,
+                    >,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let mut out = centaur_crypto::Zeroizing::new([0u8; 32]);
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = wrapped_dek[i] ^ self.0[i % self.0.len()];
+        }
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+#[tokio::test]
+async fn reencrypt_legacy_fields_rewrites_all_tables_and_respects_advisory_lock() {
+    use centaur_console_db::areas::encryption::{
+        count_encrypted_fields, is_reencryption_locked, reencrypt_legacy_fields,
+        try_acquire_reencryption_lock,
+    };
+    use std::sync::Arc;
+
+    // Run against a throwaway database so table-wide re-encryption never
+    // mutates or races with parallel tests sharing CONSOLE_DB_TEST_DATABASE_URL.
+    let Some(admin_pool) = database().await else {
+        return;
+    };
+    let base_url = std::env::var("CONSOLE_DB_TEST_DATABASE_URL").unwrap();
+    let unique = format!("{:032x}", rand::random::<u128>());
+    let temp_db = format!("centaur_reenc_{}", &unique[..12]);
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {temp_db}")))
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let mut parsed = url::Url::parse(&base_url).unwrap();
+    parsed.set_path(&format!("/{temp_db}"));
+    let pool = PgPool::connect(parsed.as_str()).await.unwrap();
+    centaur_console_db::migrate(&pool).await.unwrap();
+
+    let admin: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, admin, status, created_at, updated_at) \
+         VALUES ('admin@example.com', true, 'active', now(), now()) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let fixture = Fixture {
+        pool: pool.clone(),
+        admin,
+        unique,
+    };
+
+    let legacy = SecretCipher::legacy_only(PRIMARY_KEY, SALT);
+    let v2 = SecretCipher::new(
+        Some(Arc::new(XorTestKek([0x5a; 32]))),
+        Some(centaur_crypto::ActiveRecordEncryption::new(
+            PRIMARY_KEY,
+            SALT,
+        )),
+        true,
+    )
+    .unwrap();
+
+    let static_id = fixture.static_secret("reenc", json!({}), None).await;
+    let source_id: i64 = sqlx::query_scalar(
+        "INSERT INTO secret_sources (static_secret_id, source_type, secret, config, created_at, updated_at) \
+         VALUES ($1, 'control_plane', $2, '{}'::jsonb, now(), now()) RETURNING id",
+    )
+    .bind(static_id)
+    .bind(legacy.encrypt("inline-val").await.unwrap())
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    let app_id: i64 = sqlx::query_scalar(
+        "INSERT INTO oauth_apps (slug, provider, client_id, client_secret, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'slack', 'cid', $2, $3, now(), now()) RETURNING id",
+    )
+    .bind(fixture.name("oauth-app"))
+    .bind(legacy.encrypt("oauth-sec").await.unwrap())
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    let broker_id: i64 = sqlx::query_scalar(
+        "INSERT INTO broker_credentials \
+         (foreign_id, name, token_endpoint, access_token, refresh_token, client_secret, \
+          username, password, api_key, private_key, token_endpoint_headers, created_by_id, created_at, updated_at) \
+         VALUES ($1, 'reenc', 'https://auth.example/token', $2, $3, $4, $5, $6, $7, $8, $9, $10, now(), now()) RETURNING id",
+    )
+    .bind(fixture.name("broker"))
+    .bind(legacy.encrypt("bc-access").await.unwrap())
+    .bind(legacy.encrypt("bc-refresh").await.unwrap())
+    .bind(legacy.encrypt("bc-client").await.unwrap())
+    .bind(legacy.encrypt("bc-user").await.unwrap())
+    .bind(legacy.encrypt("bc-pass").await.unwrap())
+    .bind(legacy.encrypt("bc-key").await.unwrap())
+    .bind(legacy.encrypt("bc-pem").await.unwrap())
+    .bind(legacy.encrypt(r#"{"X":"1"}"#).await.unwrap())
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    let bot_p = fixture.principal("bot-p").await;
+    let bot_id: i64 = sqlx::query_scalar(
+        "INSERT INTO bots (slug, name, principal_id, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, created_by_id) \
+         VALUES ($1, 'Bot', $2, 'A1', 'U1', $3, $4, $5) RETURNING id",
+    )
+    .bind(fixture.name("bot"))
+    .bind(bot_p)
+    .bind(legacy.encrypt("xoxb-tok").await.unwrap())
+    .bind(legacy.encrypt("sign-sec").await.unwrap())
+    .bind(fixture.admin)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap();
+
+    assert!(
+        reencrypt_legacy_fields(&fixture.pool, &legacy)
+            .await
+            .is_err()
+    );
+
+    let lock = try_acquire_reencryption_lock(&fixture.pool)
+        .await
+        .unwrap()
+        .expect("acquire lock");
+    assert!(is_reencryption_locked(&fixture.pool).await.unwrap());
+    assert!(
+        try_acquire_reencryption_lock(&fixture.pool)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    lock.release().await;
+    assert!(!is_reencryption_locked(&fixture.pool).await.unwrap());
+
+    assert_eq!(
+        count_encrypted_fields(&fixture.pool)
+            .await
+            .unwrap()
+            .legacy_count,
+        12
+    );
+    let report = reencrypt_legacy_fields(&fixture.pool, &v2).await.unwrap();
+    assert_eq!(report.rewritten, 12);
+    assert_eq!(report.failed, 0);
+
+    let checks: Vec<(String, &str)> = vec![
+        (
+            sqlx::query_scalar("SELECT secret FROM secret_sources WHERE id = $1")
+                .bind(source_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+            "inline-val",
+        ),
+        (
+            sqlx::query_scalar("SELECT client_secret FROM oauth_apps WHERE id = $1")
+                .bind(app_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+            "oauth-sec",
+        ),
+        (
+            sqlx::query_scalar("SELECT access_token FROM broker_credentials WHERE id = $1")
+                .bind(broker_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+            "bc-access",
+        ),
+        (
+            sqlx::query_scalar("SELECT private_key FROM broker_credentials WHERE id = $1")
+                .bind(broker_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+            "bc-pem",
+        ),
+        (
+            sqlx::query_scalar("SELECT slack_bot_token FROM bots WHERE id = $1")
+                .bind(bot_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap(),
+            "xoxb-tok",
+        ),
+    ];
+    for (ct, expected) in checks {
+        assert!(centaur_crypto::is_v2_ciphertext(&ct));
+        assert_eq!(v2.decrypt(&ct).await.unwrap(), expected);
+    }
+
+    assert_eq!(
+        count_encrypted_fields(&fixture.pool)
+            .await
+            .unwrap()
+            .legacy_count,
+        0
+    );
+    assert_eq!(
+        count_encrypted_fields(&fixture.pool)
+            .await
+            .unwrap()
+            .v2_count,
+        12
+    );
+    assert_eq!(
+        reencrypt_legacy_fields(&fixture.pool, &v2)
+            .await
+            .unwrap()
+            .rewritten,
+        0
+    );
+
+    drop(fixture);
+    pool.close().await;
+    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS {temp_db} WITH (FORCE)"
+    )))
+    .execute(&admin_pool)
+    .await;
+}

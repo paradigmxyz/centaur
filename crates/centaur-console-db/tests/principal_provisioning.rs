@@ -15,12 +15,16 @@
 use centaur_console_db::{
     ConsoleUser, ConsoleUserStatus,
     areas::{
+        admin::{SystemSettingValues, system_setting, write_system_settings},
         auth_pages::{SsoIdentity, link_or_provision_user, provision_user_principal},
-        principals::{PrincipalWrite, upsert_principal},
+        principals::{PrincipalWrite, load_principal_view, upsert_principal},
     },
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row};
+use sqlx::{
+    PgPool, Row,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 
 mod common;
 
@@ -249,6 +253,94 @@ async fn a_blank_name_falls_back_to_the_email() {
         Some(format!("provisioner-{}@example.com", fixture.unique))
     );
     fixture.cleanup(&[principal.id]).await;
+}
+
+/// Asserts that a principal's stored sandbox access matches `defaults`.
+async fn assert_sandbox_access(pool: &PgPool, principal_id: i64, defaults: &SystemSettingValues) {
+    let row = load_principal_view(pool, principal_id)
+        .await
+        .unwrap()
+        .expect("the principal exists")
+        .row;
+    assert_eq!(
+        row.labels["centaur.sandbox_repo_cache"],
+        json!(defaults.default_sandbox_repo_cache)
+    );
+    assert_eq!(row.sandbox_repo_cache, defaults.default_sandbox_repo_cache);
+    assert_eq!(
+        row.sandbox_observability_enabled,
+        defaults.default_sandbox_observability_enabled
+    );
+    assert_eq!(
+        row.sandbox_sessions_read_enabled,
+        defaults.default_sandbox_sessions_read_enabled
+    );
+    assert_eq!(
+        row.sandbox_workflows_read_enabled,
+        defaults.default_sandbox_workflows_read_enabled
+    );
+    assert_eq!(
+        row.sandbox_workflows_write_enabled,
+        defaults.default_sandbox_workflows_write_enabled
+    );
+}
+
+#[tokio::test]
+async fn new_users_start_with_the_administrator_sandbox_defaults() {
+    let Some(fixture) = Fixture::new().await else {
+        return;
+    };
+    // The settings row is deployment-wide and the admin tests assert on it, so
+    // shadow its table on a connection only this test uses.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(PgConnectOptions::clone(&fixture.pool.connect_options()))
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMPORARY TABLE system_settings (LIKE system_settings INCLUDING ALL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let setting = system_setting(&pool).await.unwrap();
+    let user = fixture.user(None);
+
+    // Across the two saves each flag takes a different pair of values, at least
+    // one of them unlike the column default, so a missing or swapped column
+    // fails.
+    let first_defaults = SystemSettingValues {
+        default_sandbox_repo_cache: "none".to_owned(),
+        default_sandbox_observability_enabled: false,
+        default_sandbox_sessions_read_enabled: true,
+        default_sandbox_workflows_read_enabled: false,
+        default_sandbox_workflows_write_enabled: true,
+        ..setting.values.clone()
+    };
+    write_system_settings(&pool, setting.id, &first_defaults, None)
+        .await
+        .unwrap();
+    let first = provision_user_principal(&pool, &user).await.unwrap();
+    assert_sandbox_access(&pool, first.id, &first_defaults).await;
+
+    // New defaults do not change a principal that already exists.
+    let second_defaults = SystemSettingValues {
+        default_sandbox_repo_cache: "public".to_owned(),
+        default_sandbox_observability_enabled: false,
+        default_sandbox_sessions_read_enabled: false,
+        default_sandbox_workflows_read_enabled: true,
+        default_sandbox_workflows_write_enabled: true,
+        ..setting.values
+    };
+    write_system_settings(&pool, setting.id, &second_defaults, None)
+        .await
+        .unwrap();
+    let again = provision_user_principal(&pool, &user).await.unwrap();
+    assert_eq!(again.id, first.id);
+    assert_sandbox_access(&pool, first.id, &first_defaults).await;
+
+    fixture.cleanup(&[first.id]).await;
+    let second = provision_user_principal(&pool, &user).await.unwrap();
+    assert_sandbox_access(&pool, second.id, &second_defaults).await;
+    fixture.cleanup(&[second.id]).await;
 }
 
 #[tokio::test]

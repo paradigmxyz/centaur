@@ -142,18 +142,16 @@ impl ConsoleCredentials {
             .await
             .context("connect to Console database")?;
         let encryption = Arc::new(
-            match (
+            SecretCipher::from_env_with_legacy(
                 config.active_record_primary_key.as_deref(),
                 config.active_record_key_derivation_salt.as_deref(),
-            ) {
-                (Some(pk), Some(salt)) => SecretCipher::legacy_only(pk, salt),
-                _ => SecretCipher::from_env(
-                    "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
-                    "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
-                )
-                .context("configure Console database encryption")?,
-            },
+            )
+            .context("configure Console database encryption")?,
         );
+        encryption
+            .verify_kms_auth()
+            .await
+            .context("verify Cloud KMS workload identity authentication")?;
         let credentials = Self {
             pool,
             encryption,

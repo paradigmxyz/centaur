@@ -23,6 +23,7 @@ use sqlx::{FromRow, PgConnection, PgPool};
 use url::Url;
 
 use crate::areas::automation::principal_labels;
+use crate::areas::principals::principal_defaults;
 use crate::model::{self, ConsoleModel, McpOauthClient, Principal};
 use crate::write;
 use crate::{ConsoleUser, Result, find_console_user};
@@ -628,7 +629,8 @@ async fn provision_user_principal_once(pool: &PgPool, user: &ConsoleUser) -> Res
 
 /// The provisioner's transaction body. Every Console user has a single 1:1
 /// `kind = 'user'` principal keyed by `console_user_id`; external identities
-/// live solely in `user_identities`.
+/// live solely in `user_identities`. A new principal starts with the
+/// administrator's sandbox defaults; an existing one keeps its own access.
 async fn provision_principal_in_tx(
     tx: &mut PgConnection,
     user: &ConsoleUser,
@@ -671,9 +673,21 @@ async fn provision_principal_in_tx(
             (row.id, false)
         }
         None => {
+            let defaults = principal_defaults(&mut *tx).await?;
             let sql = write::insert_returning_sql(
                 Principal::TABLE,
-                &["name", "kind", "console_user_id", "created_by_id", "labels"],
+                &[
+                    "name",
+                    "kind",
+                    "console_user_id",
+                    "created_by_id",
+                    "labels",
+                    "sandbox_repo_cache",
+                    "sandbox_observability_enabled",
+                    "sandbox_sessions_read_enabled",
+                    "sandbox_workflows_read_enabled",
+                    "sandbox_workflows_write_enabled",
+                ],
                 "id",
             );
             let id: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -681,7 +695,12 @@ async fn provision_principal_in_tx(
                 .bind("user")
                 .bind(user.id)
                 .bind(user.id)
-                .bind(principal_labels(&json!({}), "all"))
+                .bind(principal_labels(&json!({}), &defaults.sandbox_repo_cache))
+                .bind(&defaults.sandbox_repo_cache)
+                .bind(defaults.sandbox_observability_enabled)
+                .bind(defaults.sandbox_sessions_read_enabled)
+                .bind(defaults.sandbox_workflows_read_enabled)
+                .bind(defaults.sandbox_workflows_write_enabled)
                 .fetch_one(&mut *tx)
                 .await?;
             (id, true)

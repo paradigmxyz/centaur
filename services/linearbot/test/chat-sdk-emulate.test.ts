@@ -27,6 +27,7 @@ import {
 import { createMemoryState } from "@chat-adapter/state-memory";
 import {
   createLinearbot,
+  MAX_WEBHOOK_BODY_BYTES,
   type Linearbot,
   type LinearbotAppendMessagesRequest,
   type LinearbotCreateSessionRequest,
@@ -742,6 +743,28 @@ describe("linearbot comment-thread pipeline", () => {
     expect(response.status).toBeGreaterThanOrEqual(400);
     await Bun.sleep(50);
     expect(codexApi.executes).toHaveLength(0);
+  });
+
+  it("refuses an oversized body before the adapter reads it", async () => {
+    const server = Bun.serve({ port: 0, fetch: bot.app.fetch });
+    const post = async (body: BodyInit): Promise<number> => {
+      const response = await fetch(
+        new URL("/api/webhooks/linear", server.url),
+        { method: "POST", headers: { "linear-signature": "00" }, body },
+      );
+      await response.text();
+      return response.status;
+    };
+    const atLimit = "a".repeat(MAX_WEBHOOK_BODY_BYTES);
+    try {
+      expect(await post(atLimit)).toBe(400);
+      expect(await post(`${atLimit}a`)).toBe(413);
+      // A stream is sent chunked, without a content-length to check up front.
+      expect(await post(new Blob([atLimit]).stream())).toBe(400);
+      expect(await post(new Blob([atLimit, "a"]).stream())).toBe(413);
+    } finally {
+      await server.stop(true);
+    }
   });
 });
 
