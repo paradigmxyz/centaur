@@ -12,6 +12,7 @@
   <a href="#features">Features</a> •
   <a href="#overview">Overview</a> •
   <a href="#getting-started">Getting Started</a> •
+  <a href="#official-packages">Official Packages</a> •
   <a href="#documentation">Documentation</a>
 </p>
 
@@ -218,6 +219,38 @@ Centaur is designed around practical isolation and auditability:
 - outbound activity can be audited
 
 See [Security](docs/pages/security.mdx) for the full threat model and the mechanisms behind each of these points, including known limitations like the shared credential vault.
+
+## Official Packages
+
+> [!WARNING]
+> **We do not publish any PyPI or npm packages for Centaur.** Any package named `centaur` (or similar) on PyPI or npm is unofficial and not affiliated with this repository.
+
+Official Centaur packages are published only from this repository (`paradigmxyz/centaur`):
+
+### Container Images (GHCR)
+
+Published to GitHub Container Registry under `ghcr.io/paradigmxyz/centaur/`:
+
+- `ghcr.io/paradigmxyz/centaur/centaur-api-rs` — Rust control plane
+- `ghcr.io/paradigmxyz/centaur/centaur-agent` — sandbox agent runtime
+- `ghcr.io/paradigmxyz/centaur/centaur-iron-proxy` — outbound credential-injecting proxy
+- `ghcr.io/paradigmxyz/centaur/centaur-proxy-sync` — proxy configuration sync
+- `ghcr.io/paradigmxyz/centaur/centaur-token-broker` — token broker service
+- `ghcr.io/paradigmxyz/centaur/centaur-codemode` — Code Mode connector runtime
+- `ghcr.io/paradigmxyz/centaur/centaur-company-context` — company context indexing service
+- `ghcr.io/paradigmxyz/centaur/centaur-brain` — brain service
+- `ghcr.io/paradigmxyz/centaur/centaur-hand` — hand service
+- `ghcr.io/paradigmxyz/centaur/centaur-chart-renderer` — chart rendering service
+- `ghcr.io/paradigmxyz/centaur/centaur-slackbotv2` — Slack ingress
+- `ghcr.io/paradigmxyz/centaur/centaur-discordbot` — Discord ingress
+- `ghcr.io/paradigmxyz/centaur/centaur-githubbot` — GitHub ingress
+- `ghcr.io/paradigmxyz/centaur/centaur-linearbot` — Linear ingress
+- `ghcr.io/paradigmxyz/centaur/centaur-teamsbot` — Microsoft Teams ingress
+
+### Helm Chart
+
+- **Chart**: `centaur` (source in [`contrib/chart`](contrib/chart/))
+- **Helm repository**: `https://paradigmxyz.github.io/centaur` (and GitHub Releases tagged `centaur-<version>`)
 
 ## Documentation
 
