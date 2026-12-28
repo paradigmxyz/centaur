@@ -541,6 +541,13 @@ async function resolveFileDownload(
  *
  * @requires files
  */
+// Slack's file host returns HTTP 200 with a text/html login/error page when auth or scope fails.
+function isUnexpectedHtml(contentType: string | undefined, fileMimetype: string | null): boolean {
+  const upstreamIsHtml = contentType?.trimStart().toLowerCase().startsWith("text/html") ?? false;
+  const fileIsHtml = fileMimetype?.trim().toLowerCase() === "text/html";
+  return upstreamIsHtml && !fileIsHtml;
+}
+
 export async function download_file(
   args: { file: string; channel?: string; path?: string },
   ctx: Ctx,
@@ -548,7 +555,13 @@ export async function download_file(
   requireFiles(ctx, "slack.download_file");
   const { info, url, init } = await resolveFileDownload(args, "download_file", ctx);
   const path = outputPath(args.path, "slack", safeFilename(info.name ?? args.file));
-  return { ...(await downloadTo(ctx, url, path, `downloading Slack file ${args.file}`, init)), file: info };
+  const saved = await downloadTo(ctx, url, path, `downloading Slack file ${args.file}`, init);
+  if (isUnexpectedHtml(saved.mime_type, info.mimetype)) {
+    throw new Error(
+      `downloading Slack file ${args.file}: Slack returned an HTML page instead of the file contents`,
+    );
+  }
+  return { ...saved, file: info };
 }
 
 /**
@@ -576,6 +589,11 @@ export async function read_file(
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
     throw new Error(`reading Slack file ${args.file}: HTTP ${res.status}${body ? `: ${body}` : ""}`);
+  }
+  if (isUnexpectedHtml(res.headers["content-type"], info.mimetype)) {
+    throw new Error(
+      `reading Slack file ${args.file}: Slack returned an HTML page instead of the file contents`,
+    );
   }
   const bytes = await res.bytes();
   const truncated = bytes.byteLength > maxBytes;
