@@ -211,9 +211,9 @@ const PROVIDERS: [ProviderSpec; 10] = [
         display_name: "Slack",
         authorization_endpoint: Some("https://slack.com/oauth/v2/authorize"),
         token_endpoint: None,
-        api_hosts: &["slack.com"],
+        api_hosts: &["slack.com", "files.slack.com"],
         identity_scopes: &[],
-        required_scopes: &["search:read"],
+        required_scopes: &["search:read", "files:read"],
         separator: ",",
     },
     ProviderSpec {
@@ -1621,7 +1621,14 @@ mod tests {
         );
         let slack = Provider::registry("slack").unwrap();
         assert_eq!(slack.authorization_scope_param(), "user_scope");
-        assert_eq!(slack.required_scopes(), vec!["search:read".to_owned()]);
+        assert_eq!(
+            slack.api_hosts(),
+            vec!["slack.com".to_owned(), "files.slack.com".to_owned()]
+        );
+        assert_eq!(
+            slack.required_scopes(),
+            vec!["search:read".to_owned(), "files:read".to_owned()]
+        );
     }
 
     #[test]
