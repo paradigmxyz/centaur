@@ -1,4 +1,4 @@
--- Backfill GET files.slack.com onto canonical owner-only Slack OAuth wrapping
+-- Backfill GET files.slack.com onto canonical non-shared Slack OAuth wrapping
 -- secrets so iron-proxy injects the user token on Slack file downloads without
 -- touching shared apps or operator-customized rules.
 INSERT INTO public.request_rules (
@@ -22,12 +22,13 @@ FROM public.static_secrets ss
 JOIN public.broker_credentials bc ON bc.id = ss.broker_credential_id
 JOIN public.oauth_apps oa ON oa.id = bc.oauth_app_id
 WHERE oa.provider = 'slack'
-  AND oa.owner_only = true
+  AND oa.shared = false
   AND EXISTS (
       SELECT 1
       FROM public.request_rules r
       WHERE r.static_secret_id = ss.id
         AND r.host = 'slack.com'
+        AND r.cidr IS NULL
         AND r.http_methods = '[]'::jsonb
         AND r.paths = '[]'::jsonb
   )
@@ -35,9 +36,10 @@ WHERE oa.provider = 'slack'
       SELECT 1
       FROM public.request_rules r
       WHERE r.static_secret_id = ss.id
-        AND NOT (
-            r.host = 'slack.com'
-            AND r.http_methods = '[]'::jsonb
-            AND r.paths = '[]'::jsonb
+        AND (
+            r.host IS DISTINCT FROM 'slack.com'
+            OR r.cidr IS NOT NULL
+            OR r.http_methods IS DISTINCT FROM '[]'::jsonb
+            OR r.paths IS DISTINCT FROM '[]'::jsonb
         )
   );
