@@ -967,6 +967,20 @@ async fn slack_consent_enriches_identity_and_tolerates_provider_error() {
     .await
     .unwrap();
     assert_eq!(secret_name, "Slack – Grace Hopper token");
+    let rules: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT host, http_methods FROM request_rules WHERE static_secret_id = (         SELECT id FROM static_secrets WHERE broker_credential_id = (         SELECT id FROM broker_credentials WHERE oauth_app_id = $1         )) ORDER BY position",
+    )
+    .bind(app_id)
+    .fetch_all(&fixture.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rules,
+        vec![
+            ("slack.com".to_owned(), serde_json::json!([])),
+            ("files.slack.com".to_owned(), serde_json::json!(["GET"])),
+        ]
+    );
 
     // A provider error leaves the credential connected and its generated names
     // untouched; it must not turn the consent into a failure page.
