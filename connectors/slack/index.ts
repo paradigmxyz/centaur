@@ -533,6 +533,13 @@ async function resolveFileDownload(
   return { info, url: downloadUrl, init: { headers: slackHeaders(ctx) } };
 }
 
+// Slack's file host returns HTTP 200 with a text/html login/error page when auth or scope fails.
+function isUnexpectedHtml(contentType: string | undefined, fileMimetype: string | null): boolean {
+  const upstreamIsHtml = contentType?.trimStart().toLowerCase().startsWith("text/html") ?? false;
+  const fileIsHtml = fileMimetype?.trim().toLowerCase() === "text/html";
+  return upstreamIsHtml && !fileIsHtml;
+}
+
 /**
  * Download a Slack file (F…) to the cell's scratch directory and return where it landed, plus
  * Slack's metadata. `channel` is the conversation the file is shared in, required through the
@@ -541,13 +548,6 @@ async function resolveFileDownload(
  *
  * @requires files
  */
-// Slack's file host returns HTTP 200 with a text/html login/error page when auth or scope fails.
-function isUnexpectedHtml(contentType: string | undefined, fileMimetype: string | null): boolean {
-  const upstreamIsHtml = contentType?.trimStart().toLowerCase().startsWith("text/html") ?? false;
-  const fileIsHtml = fileMimetype?.trim().toLowerCase() === "text/html";
-  return upstreamIsHtml && !fileIsHtml;
-}
-
 export async function download_file(
   args: { file: string; channel?: string; path?: string },
   ctx: Ctx,
