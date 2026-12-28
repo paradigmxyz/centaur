@@ -12,6 +12,7 @@
   <a href="#features">Features</a> •
   <a href="#overview">Overview</a> •
   <a href="#getting-started">Getting Started</a> •
+  <a href="#official-packages">Official Packages</a> •
   <a href="#documentation">Documentation</a>
 </p>
 
@@ -218,6 +219,16 @@ Centaur is designed around practical isolation and auditability:
 - outbound activity can be audited
 
 See [Security](docs/pages/security.mdx) for the full threat model and the mechanisms behind each of these points, including known limitations like the shared credential vault.
+
+## Official Packages
+
+> [!WARNING]
+> **We do not publish any PyPI or npm packages for Centaur.** Any package named `centaur` (or similar) on PyPI or npm is unofficial and not affiliated with this repository.
+
+Official Centaur packages are published only from this repository (`paradigmxyz/centaur`):
+
+- **Container images (GHCR)**: `ghcr.io/paradigmxyz/centaur/*`
+- **Helm chart**: `centaur` from `https://paradigmxyz.github.io/centaur` (source in [`contrib/chart`](contrib/chart/), GitHub Releases tagged `centaur-<version>`)
 
 ## Documentation
 
