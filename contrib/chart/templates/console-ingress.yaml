@@ -1,4 +1,4 @@
-{{- $console := include "centaur.consoleValues" . | fromYaml }}
+{{- $console := .Values.console }}
 {{- if and .Values.apiRs.enabled $console.ingress.enabled }}
 {{- $backendName := include "centaur.componentName" (dict "root" . "component" "api-rs") }}
 {{- $backendPort := .Values.apiRs.port }}

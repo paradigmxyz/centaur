@@ -265,15 +265,6 @@ chart-managed workloads.
 console — control plane (formerly "iron-control"), served by api-rs, for authenticated API
 access and encrypted secret storage. Required in-cluster ClusterIP Service.
 
-Backwards compatibility: the canonical values key is `console`; `ironControl` is
-a deprecated alias that is still honored. `centaur.consoleValues` returns the
-effective config by deep-merging the two — chart defaults live under `console`,
-and any explicitly set `ironControl.*` values are layered on top so existing
-deployments that still configure `ironControl` keep working unchanged. If a key
-is set under BOTH, the legacy `ironControl` value wins for that key. All
-templates should consume this helper rather than `.Values.console` /
-`.Values.ironControl` directly.
-
 In-cluster Service/DNS names use the "console" component (e.g.
 `<release>-centaur-console`). The api-rs-facing env var stays IRON_CONTROL_URL
 (its name is hardcoded in the Rust binaries); the URL *value* is derived from
@@ -285,25 +276,6 @@ clients that default to `centaur-console:3000`, and `centaur.consoleUrl` returns
 the api-rs Service URL. api-rs also owns the Console schema and the Slack
 channel catalog.
 */ -}}
-{{- define "centaur.consoleValues" -}}
-{{- $console := deepCopy (.Values.console | default dict) -}}
-{{- $legacy := .Values.ironControl | default dict -}}
-{{- toYaml (mergeOverwrite $console $legacy) -}}
-{{- end -}}
-
-{{- /*
-Company-context values. `companyContext` used to be named
-`experimentalCompanyContext`; the old key is a deprecated alias that is still
-honored. As with `ironControl`, explicitly set alias values are layered over
-the chart defaults and win for any key set under both. Templates should
-consume this helper rather than the raw values.
-*/ -}}
-{{- define "centaur.companyContextValues" -}}
-{{- $companyContext := deepCopy (.Values.companyContext | default dict) -}}
-{{- $legacy := .Values.experimentalCompanyContext | default dict -}}
-{{- toYaml (mergeOverwrite $companyContext $legacy) -}}
-{{- end -}}
-
 {{- define "centaur.consoleName" -}}
 {{- include "centaur.componentName" (dict "root" . "component" "console") -}}
 {{- end -}}
