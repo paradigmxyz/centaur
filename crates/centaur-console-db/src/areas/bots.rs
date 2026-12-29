@@ -330,6 +330,24 @@ fn validate_slack_app_token(token: Option<&str>, errors: &mut FieldErrors) {
     }
 }
 
+fn validate_slack_transport_credentials(
+    has_signing_secret: bool,
+    has_app_token: bool,
+    errors: &mut FieldErrors,
+) {
+    match (has_signing_secret, has_app_token) {
+        (false, false) => errors.add(
+            "slack_signing_secret",
+            "can't be blank unless slack_app_token is provided",
+        ),
+        (true, true) => errors.add(
+            "slack_app_token",
+            "cannot be set together with slack_signing_secret",
+        ),
+        _ => {}
+    }
+}
+
 fn bot_principal_foreign_id(slug: &str) -> String {
     format!("bot-{slug}")
 }
@@ -523,12 +541,11 @@ pub async fn create_bot(
         require_present("slack_bot_user_id", &slack_bot_user_id, &mut errors);
         require_present("slack_bot_token", &slack_bot_token, &mut errors);
         validate_slack_app_token(slack_app_token.as_deref(), &mut errors);
-        if slack_signing_secret.is_none() && slack_app_token.is_none() {
-            errors.add(
-                "slack_signing_secret",
-                "can't be blank unless slack_app_token is provided",
-            );
-        }
+        validate_slack_transport_credentials(
+            slack_signing_secret.is_some(),
+            slack_app_token.is_some(),
+            &mut errors,
+        );
     }
 
     let existing_slug: Option<i64> =
@@ -704,12 +721,11 @@ pub async fn update_bot(
         require_present("slack_app_id", &slack_app_id, &mut errors);
         require_present("slack_bot_user_id", &slack_bot_user_id, &mut errors);
         require_present("slack_bot_token", &slack_bot_token, &mut errors);
-        if slack_signing_secret.is_none() && slack_app_token.is_none() {
-            errors.add(
-                "slack_signing_secret",
-                "can't be blank unless slack_app_token is provided",
-            );
-        }
+        validate_slack_transport_credentials(
+            slack_signing_secret.is_some(),
+            slack_app_token.is_some(),
+            &mut errors,
+        );
     }
 
     let enabled = input.enabled.unwrap_or(existing.enabled);
@@ -1329,5 +1345,21 @@ mod tests {
         let mut bad = FieldErrors::new();
         validate_slack_app_token(Some("xoxb-not-an-app-token"), &mut bad);
         assert!(!bad.is_empty());
+
+        let mut both = FieldErrors::new();
+        validate_slack_transport_credentials(true, true, &mut both);
+        assert!(!both.is_empty());
+
+        let mut neither = FieldErrors::new();
+        validate_slack_transport_credentials(false, false, &mut neither);
+        assert!(!neither.is_empty());
+
+        let mut webhook = FieldErrors::new();
+        validate_slack_transport_credentials(true, false, &mut webhook);
+        assert!(webhook.is_empty());
+
+        let mut socket = FieldErrors::new();
+        validate_slack_transport_credentials(false, true, &mut socket);
+        assert!(socket.is_empty());
     }
 }

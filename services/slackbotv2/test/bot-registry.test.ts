@@ -12,9 +12,15 @@ function stubBaseOptions(bots: () => ActiveSlackBotConfig[]): SlackbotV2Options 
     botUserId: 'UDEFAULT',
     signingSecret: 'default-secret',
     fetch: async input => {
-      const url = typeof input === 'string' ? input : input.toString()
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
       if (url === 'http://api-rs.test/api/slack/bots') {
         return new Response(JSON.stringify({ bots: bots() }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        })
+      }
+      if (url.endsWith('/auth.test')) {
+        return new Response(JSON.stringify({ ok: true, team_id: 'T_NAMED' }), {
           status: 200,
           headers: { 'content-type': 'application/json' }
         })
@@ -55,6 +61,7 @@ describe('createBotRegistry', () => {
     const created: SlackbotV2Options[] = []
     const registry = createBotRegistry({
       baseOptions: stubBaseOptions(() => activeBots),
+      resolveHomeTeamId: async () => 'T_NAMED',
       createBot: opts => {
         created.push(opts)
         const app = new Hono()
@@ -160,6 +167,7 @@ describe('createBotRegistry', () => {
     let drainedCount = 0
     const registry = createBotRegistry({
       baseOptions: stubBaseOptions(() => activeBots),
+      resolveHomeTeamId: async () => 'T_NAMED',
       createBot: opts => {
         created.push(opts)
         return {
@@ -181,6 +189,8 @@ describe('createBotRegistry', () => {
     expect(created[0]?.mode).toBe('socket')
     expect(created[0]?.appToken).toBe('xapp-ops-1')
     expect(created[0]?.signingSecret).toBeUndefined()
+    expect(created[0]?.socketModeRetryInitialStart).toBe(true)
+    expect(created[0]?.slackHomeTeamId).toBe('T_NAMED')
     expect(startedCount).toBe(1)
     expect(drainedCount).toBe(0)
 

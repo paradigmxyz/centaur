@@ -302,7 +302,7 @@ if secret_exists centaur-infra-env; then
   fi
   if [[ "${#patch_data[@]}" -gt 0 ]]; then
     patch_json="{\"data\":{$(IFS=,; echo "${patch_data[*]}")}}"
-    kubectl -n "$NAMESPACE" patch secret centaur-infra-env --type merge -p "$patch_json" >/dev/null
+    printf '%s' "$patch_json" | kubectl -n "$NAMESPACE" patch secret centaur-infra-env --type merge --patch-file /dev/stdin >/dev/null
     echo "Updated optional keys in Secret centaur-infra-env in namespace $NAMESPACE"
   fi
   echo "Secret centaur-infra-env already exists in namespace $NAMESPACE; leaving unchanged"

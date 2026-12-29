@@ -235,6 +235,8 @@ export type SlackbotV2Options = {
   appToken?: string
   /** Optional grace window before a disconnected socket marks /health 503. */
   socketModeDisconnectStaleMs?: number
+  /** Retry transient initial Socket Mode start failures in the background (used for named bots). */
+  socketModeRetryInitialStart?: boolean
   /** Invoked when Socket Mode hits an unrecoverable auth error after starting. */
   onSocketModeFatal?: (error: unknown) => void
   signingSecret?: string

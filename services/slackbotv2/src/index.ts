@@ -702,17 +702,18 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
 
   const dispatchSlackPayload = async (input: {
     payload: Record<string, unknown> | null
-    request: Request
+    buildRequest: () => Request | null
     route: string
     retryFields: JsonObject
     extraKeepAlive?: (promise: Promise<unknown>) => void
   }): Promise<{
     allowed: boolean
+    oversized?: boolean
     response?: Response
     unavailable?: boolean
     workflowActionFailed?: boolean
   }> => {
-    const { payload, request, route, retryFields, extraKeepAlive } = input
+    const { payload, buildRequest, route, retryFields, extraKeepAlive } = input
     const webhookFields = {
       ...slackPayloadLogFields(payload),
       ...retryFields
@@ -726,6 +727,10 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
     }
     if (!allowed) {
       return { allowed: false }
+    }
+    const request = buildRequest()
+    if (!request) {
+      return { allowed: true, oversized: true }
     }
     const workflowAction = isWorkflowBlockActionPayload(payload)
     const awaitHandoff = workflowAction || shouldAwaitSlackPayloadHandoff(payload)
@@ -804,29 +809,44 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         ...slackPayloadLogFields(payload),
         ...retryFields
       })
-      const internalRequest = new globalThis.Request('http://socket-mode.local/api/webhooks/slack', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-slack-socket-token': socketForwardingSecret!
-        },
-        body: JSON.stringify({
-          type: 'socket_event',
-          eventType: envelope.eventType,
-          body: envelope.body,
-          retryNum: envelope.retryNum,
-          timestamp: Date.now()
-        })
-      })
       const result = await dispatchSlackPayload({
         payload,
-        request: internalRequest,
+        buildRequest: () => {
+          const serialized = JSON.stringify({
+            type: 'socket_event',
+            eventType: envelope.eventType,
+            body: envelope.body,
+            retryNum: envelope.retryNum,
+            timestamp: Date.now()
+          })
+          if (Buffer.byteLength(serialized, 'utf8') > MAX_SLACK_WEBHOOK_BODY_BYTES) {
+            logger.warn('slackbotv2_socket_event_too_large', {
+              envelope_id: envelope.envelopeId,
+              max_bytes: MAX_SLACK_WEBHOOK_BODY_BYTES,
+              route
+            })
+            return null
+          }
+          return new globalThis.Request('http://socket-mode.local/api/webhooks/slack', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-slack-socket-token': socketForwardingSecret!
+            },
+            body: serialized
+          })
+        },
         route,
         retryFields
       })
       if (result.unavailable) {
         outcome = 'error'
         // Omit ack() so Slack retries events_api deliveries once the allowlist recovers.
+        return
+      }
+      if (result.oversized) {
+        outcome = 'error'
+        await envelope.ack()
         return
       }
       if (!result.allowed) {
@@ -861,6 +881,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
           logger,
           onEnvelope: handleSocketEnvelope,
           onFatal: options.onSocketModeFatal,
+          retryInitialStart: options.socketModeRetryInitialStart,
           slackApiUrl: options.slackApiUrl
         })
       : undefined
@@ -921,7 +942,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       })
       const result = await dispatchSlackPayload({
         payload,
-        request: verifiedRequest,
+        buildRequest: () => verifiedRequest,
         route,
         retryFields,
         extraKeepAlive: promise => waitUntil(c, promise)

@@ -1,5 +1,5 @@
 import { createSlackbotV2 } from './index'
-import { fetchWithTimeout } from './session-api'
+import { fetchWithTimeout, resolveSlackHomeTeamId } from './session-api'
 import type { SlackbotV2, SlackbotV2Options } from './types'
 import { errorMessage } from './utils'
 
@@ -25,6 +25,7 @@ export type BotRegistryOptions = {
   baseOptions: SlackbotV2Options
   pollIntervalMs?: number
   createBot?: (options: SlackbotV2Options) => SlackbotV2
+  resolveHomeTeamId?: (options: SlackbotV2Options) => Promise<string | undefined>
 }
 
 export type BotRegistry = {
@@ -56,6 +57,7 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
   const { baseOptions } = options
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS
   const createBot = options.createBot ?? createSlackbotV2
+  const resolveHomeTeamId = options.resolveHomeTeamId ?? (opts => resolveSlackHomeTeamId(opts).catch(() => undefined))
   const fetchFn = baseOptions.fetch ?? fetch
   const logger = baseOptions.logger
 
@@ -111,11 +113,18 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
         const prefix = baseOptions.stateKeyPrefix
           ? `${baseOptions.stateKeyPrefix}:bot:${slug}`
           : `slackbotv2:bot:${slug}`
+        const slackHomeTeamId = await resolveHomeTeamId({
+          ...baseOptions,
+          botToken: bot.bot_token,
+          slackHomeTeamId: undefined
+        })
         const instance = createBot({
           ...baseOptions,
           mode,
           appToken,
           signingSecret,
+          slackHomeTeamId,
+          socketModeRetryInitialStart: mode === 'socket',
           onSocketModeFatal: error => {
             logger?.error('slackbotv2_bot_socket_mode_fatal', {
               bot_slug: slug,

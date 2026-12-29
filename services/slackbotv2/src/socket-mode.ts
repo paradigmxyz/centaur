@@ -27,6 +27,7 @@ export type SocketModeControllerOptions = {
   onFatal?: (error: unknown) => void
   reconnectBaseDelayMs?: number
   reconnectMaxDelayMs?: number
+  retryInitialStart?: boolean
   slackApiUrl?: string
 }
 
@@ -95,9 +96,11 @@ export function createSocketModeController(
   const disconnectStaleMs = options.disconnectStaleMs ?? DEFAULT_DISCONNECT_STALE_MS
   const reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS
   const reconnectMaxDelayMs = options.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS
+  const retryInitialStart = options.retryInitialStart === true
   const logFields = botSlug ? { bot_slug: botSlug } : {}
 
   let client: SocketModeClient | null = null
+  let generation = 0
   let started = false
   let stopping = false
   let connected = false
@@ -210,20 +213,30 @@ export function createSocketModeController(
 
   async function attemptReconnect(): Promise<void> {
     if (stopping || fatal) return
+    const myGeneration = generation
     const previous = client
-    const next = buildClient()
-    client = next
+    client = null
     if (previous) {
       await previous.disconnect().catch(() => undefined)
     }
+    if (stopping || fatal || myGeneration !== generation) return
+    const next = buildClient()
+    client = next
     try {
       await next.start()
+      if (stopping || fatal || myGeneration !== generation) {
+        if (client === next) client = null
+        await next.disconnect().catch(() => undefined)
+        return
+      }
       connected = true
       disconnectedAtMs = null
       reconnectAttempt = 0
     } catch (error) {
+      if (client === next) client = null
       connected = false
-      if (stopping) return
+      await next.disconnect().catch(() => undefined)
+      if (stopping || myGeneration !== generation) return
       disconnectedAtMs ??= nowMs()
       if (isUnrecoverableSocketModeError(error)) {
         fatal = true
@@ -248,19 +261,39 @@ export function createSocketModeController(
       if (started) return
       stopping = false
       fatal = false
+      const myGeneration = (generation += 1)
       const initial = buildClient()
       client = initial
       try {
         await initial.start()
+        if (stopping || myGeneration !== generation) {
+          if (client === initial) client = null
+          await initial.disconnect().catch(() => undefined)
+          return
+        }
         started = true
         connected = true
         disconnectedAtMs = null
         reconnectAttempt = 0
       } catch (error) {
-        client = null
+        if (client === initial) client = null
         await initial.disconnect().catch(() => undefined)
+        if (stopping || myGeneration !== generation) return
         if (isUnrecoverableSocketModeError(error)) {
           fatal = true
+          onFatal?.(error)
+          throw error
+        }
+        if (retryInitialStart) {
+          started = true
+          connected = false
+          disconnectedAtMs = nowMs()
+          logger.warn('slackbotv2_socket_mode_initial_start_failed_retrying', {
+            ...logFields,
+            error: errorMessage(error)
+          })
+          scheduleReconnect()
+          return
         }
         throw error
       }
@@ -268,6 +301,7 @@ export function createSocketModeController(
 
     async stop(): Promise<void> {
       stopping = true
+      generation += 1
       clearReconnectTimer()
       const current = client
       client = null

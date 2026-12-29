@@ -14,5 +14,5 @@ ALTER TABLE public.bots
         (slack_app_id IS NOT NULL
             AND slack_bot_user_id IS NOT NULL
             AND slack_bot_token IS NOT NULL
-            AND (slack_signing_secret IS NOT NULL OR slack_app_token IS NOT NULL))
+            AND ((slack_signing_secret IS NOT NULL) <> (slack_app_token IS NOT NULL)))
     );

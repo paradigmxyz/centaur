@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test'
 import type { Logger, Message } from 'chat'
-import { isAllowedSlackMessage } from '../src/slack-events'
+import { isAllowedSlackMessage, isAllowedSlackPayload } from '../src/slack-events'
 import type { SlackbotV2Options } from '../src/types'
 
 const logger: Logger = {
@@ -148,5 +148,27 @@ describe('Slack external org allowlist', () => {
     const config = options(async () => new Response('unavailable', { status: 503 }))
 
     expect(await isAllowedSlackMessage(externalMessage('TPARTNER'), config, logger)).toBe(false)
+  })
+
+  it('checks block_actions against slackHomeTeamId and fails closed when team is null', async () => {
+    const payload = {
+      type: 'block_actions',
+      team: null,
+      user: { id: 'UEXT', team_id: 'TSTRANGER' },
+      actions: [{ action_id: 'approve' }]
+    }
+    const withHome: SlackbotV2Options = {
+      ...options(async () => Response.json({ slack_external_team_ids: ['TPARTNER'] })),
+      slackHomeTeamId: 'THOME'
+    }
+    expect(await isAllowedSlackPayload(payload, withHome, logger)).toBe(false)
+
+    const allowedExt = { ...payload, user: { id: 'UPART', team_id: 'TPARTNER' } }
+    expect(await isAllowedSlackPayload(allowedExt, withHome, logger)).toBe(true)
+
+    const withoutHome: SlackbotV2Options = {
+      ...options(async () => Response.json({ slack_external_team_ids: ['TPARTNER'] }))
+    }
+    expect(await isAllowedSlackPayload(payload, withoutHome, logger)).toBe(false)
   })
 })
