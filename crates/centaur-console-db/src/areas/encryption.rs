@@ -33,7 +33,10 @@ const ENCRYPTED_TABLES: &[(&str, &[&str])] = &[
             "token_endpoint_headers",
         ],
     ),
-    ("bots", &["slack_bot_token", "slack_signing_secret"]),
+    (
+        "bots",
+        &["slack_bot_token", "slack_signing_secret", "slack_app_token"],
+    ),
 ];
 
 /// Aggregate counts of legacy Active Record vs KMS v2 ciphertexts.

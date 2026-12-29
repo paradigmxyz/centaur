@@ -133,10 +133,15 @@ Expected shape:
 Then continue with the [Quickstart](/quickstart) smoke test and agent-turn
 verification steps.
 
-## 6. Optional: expose local Slackbot with a tunnel
+## 6. Optional: connect Slack without a public URL (Socket Mode) or via tunnel
 
-If you are running Centaur only on your laptop, Slack cannot reach the in-cluster
-Slackbot service directly. Use any HTTPS tunnel that can forward to localhost,
+If you are running Centaur locally without a public HTTPS endpoint, the simplest
+option is Slack Socket Mode: enable **Socket Mode** on your Slack app, generate
+an App-Level Token (`xapp-...`) with the `connections:write` scope, export
+`SLACK_APP_TOKEN`, and deploy with `slackbotv2.mode=socket`. No tunnel or
+Request URL is required.
+
+Alternatively, for HTTP webhooks, use any HTTPS tunnel that can forward to localhost,
 such as Cloudflare Tunnel, ngrok, zrok, or Tailscale Funnel. For example, with
 Cloudflare Tunnel, forward Slackbot to localhost and expose it with a temporary
 HTTPS URL:

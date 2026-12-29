@@ -140,4 +140,61 @@ describe('createBotRegistry', () => {
       timeoutMs: 2_500
     })
   })
+
+  test('starts socket-mode named bots and drains them on token rotation or removal', async () => {
+    let activeBots: ActiveSlackBotConfig[] = [
+      {
+        id: 'bot_sock',
+        slug: 'ops',
+        name: 'Ops',
+        bot_token: 'xoxb-ops',
+        app_token: 'xapp-ops-1',
+        bot_user_id: 'UOPSBOT',
+        app_id: 'AOPSBOT',
+        principal_id: 'prn_2',
+        principal_foreign_id: 'bot-ops'
+      }
+    ]
+    const created: SlackbotV2Options[] = []
+    let startedCount = 0
+    let drainedCount = 0
+    const registry = createBotRegistry({
+      baseOptions: stubBaseOptions(() => activeBots),
+      createBot: opts => {
+        created.push(opts)
+        return {
+          app: new Hono(),
+          chat: {} as SlackbotV2['chat'],
+          start: async () => {
+            startedCount += 1
+          },
+          drain: async () => {
+            drainedCount += 1
+            return 0
+          }
+        }
+      }
+    })
+
+    await registry.refresh()
+    expect(created).toHaveLength(1)
+    expect(created[0]?.mode).toBe('socket')
+    expect(created[0]?.appToken).toBe('xapp-ops-1')
+    expect(created[0]?.signingSecret).toBeUndefined()
+    expect(startedCount).toBe(1)
+    expect(drainedCount).toBe(0)
+
+    // Rotating app_token drains the old socket and starts a new one
+    activeBots = [{ ...activeBots[0]!, app_token: 'xapp-ops-2' }]
+    await registry.refresh()
+    expect(created).toHaveLength(2)
+    expect(created[1]?.appToken).toBe('xapp-ops-2')
+    expect(startedCount).toBe(2)
+    expect(drainedCount).toBe(1)
+
+    // Removing the bot drains the active socket
+    activeBots = []
+    await registry.refresh()
+    expect(drainedCount).toBe(2)
+  })
 })

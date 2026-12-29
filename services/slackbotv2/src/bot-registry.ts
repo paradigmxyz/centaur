@@ -8,7 +8,8 @@ export type ActiveSlackBotConfig = {
   slug: string
   name: string
   bot_token: string
-  signing_secret: string
+  signing_secret?: string | null
+  app_token?: string | null
   bot_user_id: string
   app_id: string
   principal_id: string
@@ -44,7 +45,8 @@ function botFingerprint(bot: ActiveSlackBotConfig): string {
     bot.slug,
     bot.name,
     bot.bot_token,
-    bot.signing_secret,
+    bot.signing_secret ?? null,
+    bot.app_token ?? null,
     bot.bot_user_id,
     bot.app_id
   ])
@@ -95,7 +97,10 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
     const seen = new Set<string>()
     for (const bot of active) {
       const slug = bot.slug.trim().toLowerCase()
-      if (!slug || !bot.bot_token || !bot.signing_secret || !bot.bot_user_id || !bot.app_id) continue
+      const appToken = bot.app_token?.trim() || undefined
+      const signingSecret = bot.signing_secret?.trim() || undefined
+      if (!slug || !bot.bot_token || (!appToken && !signingSecret) || !bot.bot_user_id || !bot.app_id) continue
+      const mode = appToken ? 'socket' : 'webhook'
       seen.add(slug)
 
       const fingerprint = botFingerprint(bot)
@@ -108,9 +113,17 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           : `slackbotv2:bot:${slug}`
         const instance = createBot({
           ...baseOptions,
+          mode,
+          appToken,
+          signingSecret,
+          onSocketModeFatal: error => {
+            logger?.error('slackbotv2_bot_socket_mode_fatal', {
+              bot_slug: slug,
+              error: errorMessage(error)
+            })
+          },
           botSlug: slug,
           botToken: bot.bot_token,
-          signingSecret: bot.signing_secret,
           botUserId: bot.bot_user_id,
           userName: slug,
           defaultHarnessType: 'nanocode',
@@ -123,15 +136,24 @@ export function createBotRegistry(options: BotRegistryOptions): BotRegistry {
           state: undefined,
           stateKeyPrefix: prefix
         })
-        bots.set(slug, { fingerprint, instance })
         if (existing) {
-          void existing.instance.drain(5_000)
+          await existing.instance.drain(5_000)
+        }
+        bots.set(slug, { fingerprint, instance })
+        if (mode === 'socket' && instance.start) {
+          void instance.start().catch(error => {
+            logger?.warn('slackbotv2_bot_socket_mode_start_failed', {
+              bot_slug: slug,
+              error: errorMessage(error)
+            })
+          })
         }
         logger?.info('slackbotv2_bot_registered', {
           bot_slug: slug,
           bot_name: bot.name,
           bot_user_id: bot.bot_user_id,
-          app_id: bot.app_id
+          app_id: bot.app_id,
+          mode
         })
       } catch (error) {
         logger?.warn('slackbotv2_bot_register_failed', {

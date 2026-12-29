@@ -57,6 +57,7 @@ export interface Bot {
   editors: BotEditorRef[];
   slack_app_id: string | null;
   slack_bot_user_id: string | null;
+  slack_mode: "webhook" | "socket" | null;
   enabled: boolean;
   created_at: string;
   updated_at: string;
@@ -76,6 +77,7 @@ export interface CreateBotPayload {
   slack_bot_user_id?: string | null;
   slack_bot_token?: string | null;
   slack_signing_secret?: string | null;
+  slack_app_token?: string | null;
   enabled?: boolean;
 }
 
@@ -92,6 +94,7 @@ export interface UpdateBotPayload {
   slack_bot_user_id?: string | null;
   slack_bot_token?: string | null;
   slack_signing_secret?: string | null;
+  slack_app_token?: string | null;
   enabled?: boolean;
 }
 

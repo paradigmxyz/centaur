@@ -78,6 +78,8 @@ struct CreateBotBody {
     slack_bot_token: Option<String>,
     #[serde(default)]
     slack_signing_secret: Option<String>,
+    #[serde(default)]
+    slack_app_token: Option<String>,
     #[serde(default = "default_enabled")]
     enabled: bool,
 }
@@ -116,6 +118,8 @@ struct UpdateBotBody {
     slack_bot_token: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_nullable")]
     slack_signing_secret: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_nullable")]
+    slack_app_token: Option<Option<String>>,
     #[serde(default)]
     enabled: Option<bool>,
 }
@@ -132,6 +136,7 @@ impl UpdateBotBody {
             || self.slack_bot_user_id.is_some()
             || self.slack_bot_token.is_some()
             || self.slack_signing_secret.is_some()
+            || self.slack_app_token.is_some()
             || self.enabled.is_some()
     }
 }
@@ -302,6 +307,7 @@ async fn update_for_actor(
             slack_bot_user_id: body.slack_bot_user_id,
             slack_bot_token: body.slack_bot_token,
             slack_signing_secret: body.slack_signing_secret,
+            slack_app_token: body.slack_app_token,
             enabled: body.enabled,
         },
         user_id,
@@ -354,6 +360,7 @@ async fn create_handler(
             slack_bot_user_id: body.slack_bot_user_id,
             slack_bot_token: body.slack_bot_token,
             slack_signing_secret: body.slack_signing_secret,
+            slack_app_token: body.slack_app_token,
             enabled: body.enabled,
         },
         user.id,

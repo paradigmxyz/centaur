@@ -344,6 +344,9 @@ importers:
       '@json-render/core':
         specifier: 0.24.0
         version: 0.24.0(zod@4.6.7)
+      '@slack/socket-mode':
+        specifier: 2.0.7
+        version: 2.0.7
       chat:
         specifier: 4.44.0
         version: 4.44.0(zod@4.6.7)
