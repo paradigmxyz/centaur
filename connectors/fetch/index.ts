@@ -6,11 +6,18 @@ import { dispositionFilename, downloadTo, outputPath, safeFilename } from "../_l
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+const DEFAULT_ACCEPT = "*/*";
+const DEFAULT_ACCEPT_LANGUAGE = "en-US,en;q=0.9";
+
+function hasHeader(headers: Record<string, string>, name: string): boolean {
+  return Object.keys(headers).some((key) => key.toLowerCase() === name);
+}
 
 function requestHeaders(headers?: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = headers ? { ...headers } : {};
-  const hasUa = Object.keys(out).some((key) => key.toLowerCase() === "user-agent");
-  if (!hasUa) out["user-agent"] = DEFAULT_USER_AGENT;
+  if (!hasHeader(out, "user-agent")) out["user-agent"] = DEFAULT_USER_AGENT;
+  if (!hasHeader(out, "accept")) out["accept"] = DEFAULT_ACCEPT;
+  if (!hasHeader(out, "accept-language")) out["accept-language"] = DEFAULT_ACCEPT_LANGUAGE;
   return out;
 }
 
