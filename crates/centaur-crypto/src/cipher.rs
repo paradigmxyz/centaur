@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{CryptoError, GcpKmsKekProvider, KekProvider, V2_PREFIX};
+use crate::{AwsKmsKekProvider, CryptoError, GcpKmsKekProvider, KekProvider, V2_PREFIX};
 
 const DEK_WRAP_AAD: &[u8] = b"centaur-dek:v2";
 const WRITE_DEK_SOFT_TTL: Duration = Duration::from_secs(60 * 60);
@@ -146,8 +146,8 @@ impl SecretCipher {
 
     /// Builds a cipher from standard environment variables:
     /// - `CENTAUR_KMS_KEY_NAME` (optional): enables GCP Cloud KMS / Cloud HSM
-    ///   decryption of `v2.kms.*` envelopes (and encryption when
-    ///   `CENTAUR_ENVELOPE_WRITE_V2=true`).
+    ///   (`projects/...`) or AWS KMS (`arn:aws*:kms:...`) decryption of
+    ///   `v2.kms.*` envelopes (and encryption when `CENTAUR_ENVELOPE_WRITE_V2=true`).
     /// - `CENTAUR_ENVELOPE_WRITE_V2` (optional, default `false`): strict boolean
     ///   (`true`/`1`/`false`/`0`) activating `v2.kms.*` writes.
     /// - `primary_key_env` & `salt_env`: legacy Active Record key material.
@@ -173,7 +173,7 @@ impl SecretCipher {
         let write_v2 = parse_bool_env("CENTAUR_ENVELOPE_WRITE_V2")?;
 
         let kms_kek: Option<Arc<dyn KekProvider>> = match kms_key {
-            Some(key_name) => Some(Arc::new(GcpKmsKekProvider::new(key_name)?)),
+            Some(key_name) => Some(kms_provider_from_key_name(&key_name)?),
             None => None,
         };
         let legacy = match (
@@ -355,6 +355,18 @@ impl SecretCipher {
 
         Err(CryptoError::InvalidEnvelope(
             "unrecognized ciphertext format".to_owned(),
+        ))
+    }
+}
+
+fn kms_provider_from_key_name(key_name: &str) -> Result<Arc<dyn KekProvider>, CryptoError> {
+    if key_name.starts_with("arn:") {
+        Ok(Arc::new(AwsKmsKekProvider::new(key_name)?))
+    } else if key_name.starts_with("projects/") {
+        Ok(Arc::new(GcpKmsKekProvider::new(key_name)?))
+    } else {
+        Err(CryptoError::KmsPermanent(
+            "invalid CENTAUR_KMS_KEY_NAME; expected a GCP KMS key path (projects/...) or an AWS KMS key ARN (arn:<partition>:kms:<region>:<account-id>:key/<key-id>)".to_owned(),
         ))
     }
 }
@@ -692,5 +704,25 @@ mod tests {
         let p2: Vec<&str> = env2.splitn(4, '.').collect();
         let swapped = format!("v2.kms.{}.{}", p1[2], p2[3]);
         assert!(c1.decrypt(&swapped).await.is_err());
+    }
+
+    #[test]
+    fn selects_kms_provider_from_key_name() {
+        let gcp = kms_provider_from_key_name(
+            "projects/my-proj/locations/us-central1/keyRings/ring/cryptoKeys/db-key",
+        )
+        .unwrap();
+        assert!(format!("{gcp:?}").contains("GcpKmsKekProvider"));
+
+        let aws = kms_provider_from_key_name(
+            "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        )
+        .unwrap();
+        assert!(format!("{aws:?}").contains("AwsKmsKekProvider"));
+
+        assert!(matches!(
+            kms_provider_from_key_name("invalid-key-name"),
+            Err(CryptoError::KmsPermanent(_))
+        ));
     }
 }

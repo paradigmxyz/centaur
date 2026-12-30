@@ -418,3 +418,27 @@ required on GKE Dataplane V2).
     - protocol: TCP
       port: 988
 {{- end -}}
+
+{{- /*
+Metadata / workload-identity egress rules for the configured KMS provider:
+- AWS KMS (arn:...): EC2 IMDSv2 (169.254.169.254:80) and EKS Pod Identity Agent (169.254.170.23:80).
+- GCP KMS (projects/...): GKE Workload Identity metadata server.
+*/ -}}
+{{- define "centaur.kmsMetadataEgress" -}}
+{{- if hasPrefix "arn:" (.Values.encryption.kms.keyName | default "") }}
+- to:
+    - ipBlock:
+        cidr: 169.254.169.254/32
+  ports:
+    - protocol: TCP
+      port: 80
+- to:
+    - ipBlock:
+        cidr: 169.254.170.23/32
+  ports:
+    - protocol: TCP
+      port: 80
+{{- else }}
+{{- include "centaur.gcpMetadataEgress" . }}
+{{- end }}
+{{- end -}}

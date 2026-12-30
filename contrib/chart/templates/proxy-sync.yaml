@@ -189,9 +189,9 @@ spec:
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
 {{- if .Values.encryption.kms.enabled }}
-    # HTTPS to Cloud KMS and GKE Workload Identity metadata server.
+    # HTTPS to KMS / STS and workload-identity metadata server.
     - ports:
         - protocol: TCP
           port: 443
-    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+    {{- include "centaur.kmsMetadataEgress" . | nindent 4 }}
 {{- end }}

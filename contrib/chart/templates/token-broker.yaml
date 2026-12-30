@@ -150,9 +150,14 @@ spec:
     - ports:
         - protocol: TCP
           port: 443
-{{- if or .Values.encryption.kms.enabled (and $tokenBroker.serviceAccountName (not $wiAudience)) }}
+{{- if .Values.encryption.kms.enabled }}
+    {{- include "centaur.kmsMetadataEgress" . | nindent 4 }}
+{{- end }}
+{{- if and $tokenBroker.serviceAccountName (not $wiAudience) }}
+{{- if or (not .Values.encryption.kms.enabled) (hasPrefix "arn:" (.Values.encryption.kms.keyName | default "")) }}
     # GKE Workload Identity metadata server for token-broker
     # (169.254.169.252:988 is required on GKE Dataplane V2).
     {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

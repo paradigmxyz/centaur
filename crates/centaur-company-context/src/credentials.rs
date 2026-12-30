@@ -151,7 +151,7 @@ impl ConsoleCredentials {
         encryption
             .verify_kms_auth()
             .await
-            .context("verify Cloud KMS workload identity authentication")?;
+            .context("verify KMS authentication")?;
         let credentials = Self {
             pool,
             encryption,
