@@ -40,7 +40,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     && pip3 install --break-system-packages --no-compile \
     python-docx==1.2.0 lxml==6.2.1 docx-revisions==0.1.5 \
     matplotlib==3.11.2 numpy==2.5.5 pandas==3.1.2 \
-    python-pptx==1.0.2 openpyxl==3.1.5 PyMuPDF==2.2 mammoth==1.13.1 \
+    python-pptx==1.0.2 openpyxl==3.1.5 PyMuPDF==2.3 mammoth==1.13.1 \
     faster-whisper \
     asyncpg==0.32.0 \
     boto3>=1.40.0 \
@@ -56,7 +56,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     "githubkit>=0.16.1" \
     pysocks>=1.7.1 \
     rich>=13.0.0 \
-    slack-sdk==3.52.0 \
+    slack-sdk==3.53.0 \
     tomli-w==1.2.0 \
     && find /usr/local/lib/python3.12 /usr/lib/python3 -type d -name __pycache__ -prune -exec rm -rf '{}' +
 
@@ -87,18 +87,18 @@ RUN --mount=type=cache,id=sandbox-apt-cache,target=/var/cache/apt,sharing=locked
 RUN useradd -m -s /bin/bash -u 1001 agent \
     && echo "agent ALL=(ALL) NOPASSWD:ALL" >> /etc/sudoers.d/agent
 
-ARG CLAUDE_CODE_VERSION=2.1.349
+ARG CLAUDE_CODE_VERSION=2.1.357
 # Bumping CODEX_VERSION: refresh services/sandbox/codex-base-instructions.md
 # from openai/codex rust-v<version>/codex-rs/models-manager/prompt.md.
-ARG CODEX_VERSION=0.178.0
-ARG PI_CODING_AGENT_VERSION=1.10.0
+ARG CODEX_VERSION=0.180.0
+ARG PI_CODING_AGENT_VERSION=1.11.0
 # Hermes Agent (NousResearch) — pinned by commit SHA per the dependency policy.
 ARG HERMES_AGENT_REF=e5e2fb8b2dbe1cae85aa5ad6ce45aef376016e43
 # The pinned Hermes checkout pins certifi 2026.5.20, which still trusts the
 # emSign roots removed in 2026.10.18 (CVE-2026-144304). Override it until the
 # Hermes pin moves to a release that ships a fixed certifi.
 ARG HERMES_CERTIFI_VERSION=2026.11.20
-ARG NUSHELL_VERSION=0.117.0
+ARG NUSHELL_VERSION=0.118.0
 ARG KUBECTL_VERSION=v1.38.0
 ARG KACHE_VERSION=v0.28.1
 # Bootstrap pnpm for agents working in JS monorepos. The exact baked version
@@ -209,11 +209,11 @@ WORKDIR /home/agent
 
 ENV PATH="/home/agent/.cargo/bin:/home/agent/.local/bin:/home/agent/.foundry/bin:/home/agent/.bun/bin:${PATH}"
 
-ARG FOUNDRY_VERSION=v1.10.1
-ARG AMP_CLI_VERSION=0.0.1797422445-g4c8a6f
+ARG FOUNDRY_VERSION=v1.11.0
+ARG AMP_CLI_VERSION=0.0.1798041645-g10a51e
 ARG BUN_VERSION=bun-v1.4.5
-ARG UV_VERSION=0.13.16
-ARG OMP_VERSION=19.7.0
+ARG UV_VERSION=0.14.0
+ARG OMP_VERSION=19.8.12
 
 # ── Agent-scoped toolchains ─────────────────────────────────────────────────
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -293,7 +293,7 @@ RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
 # Keep Playwright in uv's image-backed cache so isolated tool environments do
 # not download its large Python driver package on first use. Browser binaries
 # are intentionally omitted because DocSend connects to Browserbase over CDP.
-ARG PLAYWRIGHT_VERSION=1.66.0
+ARG PLAYWRIGHT_VERSION=1.66.1
 RUN uv tool install "playwright==${PLAYWRIGHT_VERSION}" \
     && playwright --version | grep -F "${PLAYWRIGHT_VERSION}"
 

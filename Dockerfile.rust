@@ -21,10 +21,10 @@ RUN --mount=type=cache,id=rust-builder-apt-cache-${TARGETARCH},target=/var/cache
     && apt-get update && apt-get install -y --no-install-recommends \
         cmake perl build-essential pkg-config lld
 
-ARG SCCACHE_VERSION=0.21.0
+ARG SCCACHE_VERSION=0.22.0
 RUN case "$TARGETARCH" in \
-      amd64) archive_arch=x86_64; checksum=178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80 ;; \
-      arm64) archive_arch=aarch64; checksum=3665b29aa28a6bf40eb13cbc559a0597822d3cf6c868015de1dacd8372266918 ;; \
+      amd64) archive_arch=x86_64; checksum=4b3f16ecc0fb2062961848ec79443fe1a925be80b9d1f9a6985a4fbd839e357c ;; \
+      arm64) archive_arch=aarch64; checksum=cacd62d3ca19167f6ab9a0aeb571bef7b1da368ef008817f3f40074ffa5aceb0 ;; \
       *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 2 ;; \
     esac && \
     archive="sccache-v${SCCACHE_VERSION}-${archive_arch}-unknown-linux-musl.tar.gz" && \
@@ -146,7 +146,7 @@ ENTRYPOINT ["/usr/local/bin/centaur-api-server"]
 # static, so it is fetched on the build platform for the target architecture.
 # Only executed when building `--target company-context`.
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS pandoc
-ARG PANDOC_VERSION=3.14
+ARG PANDOC_VERSION=3.15
 ARG TARGETARCH
 ARG BUILDARCH
 RUN --mount=type=cache,id=debian-runtime-apt-cache-${BUILDARCH},target=/var/cache/apt,sharing=locked \
@@ -155,8 +155,8 @@ RUN --mount=type=cache,id=debian-runtime-apt-cache-${BUILDARCH},target=/var/cach
     && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 RUN case "$TARGETARCH" in \
-      amd64) checksum=c5f4720cdefb3f7bdc5d07202ef579feef0d1370773c873804dd8fdaa8c4f1b8 ;; \
-      arm64) checksum=c692f3d78a415741bbbac4cdbbbe26fa7edca1f43d2301b982fbf4009cc8cf7f ;; \
+      amd64) checksum=b1b952cf00581713d9141f571b1855bc40fc766061ea97e51bba6f48efa0ddac ;; \
+      arm64) checksum=715e5137b7594c243c4f5462ebae6d62d9d3f5bfa826f4ae833ade5e40a07052 ;; \
       *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 2 ;; \
     esac && \
     archive="pandoc-${PANDOC_VERSION}-linux-${TARGETARCH}.tar.gz" && \
