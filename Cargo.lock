@@ -25,7 +25,7 @@ dependencies = [
  "pbkdf2",
  "serde",
  "serde_json",
- "sha1 0.11.0",
+ "sha1",
  "sha2 0.11.3",
 ]
 
@@ -274,8 +274,6 @@ checksum = "9bb1bbd5254793fd437468368cdf0b105533aedd0c3d1f386eedae88334b07d3"
 dependencies = [
  "aws-credential-types",
  "aws-runtime",
- "aws-sdk-sso",
- "aws-sdk-ssooidc",
  "aws-sdk-sts",
  "aws-smithy-async",
  "aws-smithy-http",
@@ -287,14 +285,11 @@ dependencies = [
  "aws-types",
  "bytes",
  "fastrand",
- "hex",
  "http",
- "sha1 0.10.7",
  "time",
  "tokio",
  "tracing",
  "url",
- "zeroize",
 ]
 
 [[package]]
@@ -364,52 +359,6 @@ name = "aws-sdk-kms"
 version = "1.140.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c296bfa12cf09c8ceaa955368b9ff6448e519beede2aa0fad9c7be13705e00b"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "fastrand",
- "regex-lite",
- "tracing",
-]
-
-[[package]]
-name = "aws-sdk-sso"
-version = "1.128.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2079e015d5bb2685d11547bcb699bf0bf90d126310a5432a06f0ff9a130b1d0"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "fastrand",
- "regex-lite",
- "tracing",
-]
-
-[[package]]
-name = "aws-sdk-ssooidc"
-version = "1.130.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a371ccb9b9db8a4a1adc79c0770d0533e61997a98754a320cbf183776de5be4"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1148,7 +1097,6 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-sdk-kms",
- "axum",
  "base64 0.23.1",
  "getrandom 0.4.4",
  "reqwest",
@@ -6996,17 +6944,6 @@ dependencies = [
 
 [[package]]
 name = "sha1"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest 0.10.7",
-]
-
-[[package]]
-name = "sha1"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
@@ -7356,7 +7293,7 @@ dependencies = [
  "log",
  "percent-encoding",
  "serde",
- "sha1 0.11.0",
+ "sha1",
  "sha2 0.11.3",
  "sqlx-core",
  "thiserror 2.0.21",
@@ -8136,7 +8073,7 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.10.4",
- "sha1 0.11.0",
+ "sha1",
  "thiserror 2.0.21",
 ]
 
