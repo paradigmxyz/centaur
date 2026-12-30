@@ -695,6 +695,14 @@
     "workflowDiscovery": {
       "type": "object",
       "properties": {
+        "image": {
+          "type": "object",
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "pullPolicy": { "type": "string" }
+          }
+        },
         "resources": { "type": "object" }
       }
     },

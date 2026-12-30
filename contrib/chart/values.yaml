@@ -1295,13 +1295,14 @@ ingress:
 
 httpRoutes: []
 
-# Workflow discovery service (`workflow-host serve` from the agent image). api-rs
-# calls it to discover workflows, so workflow module code never runs in api-rs.
-# Rendered with api-rs. It uses sandbox.image, the same workflow sources, and the
-# same placement and isolation (sandbox.nodeSelector, tolerations,
-# runtimeClassName, priorityClassName, hostUsers, podAnnotations, and
-# containerSecurityContext) as sandbox pods.
+# Workflow discovery (`workflow-host serve`) and per-run workflow Job image
+# (the standalone `centaur-workflow-python` image). Rendered with api-rs using
+# the same workflow sources and placement settings as sandbox pods.
 workflowDiscovery:
+  image:
+    repository: centaur-workflow-python
+    tag: latest
+    pullPolicy: Always
   resources:
     requests:
       cpu: 50m

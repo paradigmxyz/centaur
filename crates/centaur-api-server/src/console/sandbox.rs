@@ -97,6 +97,8 @@ impl SandboxJwtConfig {
 
 /// The `binding` claim of a Code Mode tool-host token, which has no proxy.
 const CODEMODE_BINDING: &str = "codemode";
+/// The `sandbox_id` claim for MCP-originated Code Mode executor tokens.
+const MCP_CODEMODE_SANDBOX_ID: &str = "mcp-codemode";
 /// The longest lifetime a `codemode` binding is accepted for.
 const CODEMODE_TOKEN_MAX_LIFETIME: i64 = 900;
 
@@ -259,12 +261,13 @@ pub(crate) async fn authenticate_sandbox(
         .iter()
         .filter_map(|name| Capability::from_str(name))
         .filter(|capability| *capability != Capability::ConsoleDelegate)
-        // Re-check live proxy workload binding for MCP-only subagents: never
-        // honor `sandbox.subagents` from a non-codemode proxy or from the
-        // shared multi-tenant executor (`proxy: None`).
+        // Re-check MCP provenance for MCP-only subagents: never honor
+        // `sandbox.subagents` from a non-codemode proxy or from a Brain turn on
+        // the shared executor (`sandbox_id == "codemode"`).
         .filter(|capability| {
             *capability != Capability::SandboxSubagents
                 || proxy.as_ref().is_some_and(ConsoleProxy::is_mcp_codemode)
+                || is_mcp_codemode_claims(&claims)
         })
         .collect();
     let identity = if claims.proxy_id.is_empty() {
@@ -413,8 +416,13 @@ fn valid_proxy_binding(proxy: &ConsoleProxy, claims: &SandboxClaims) -> bool {
         && proxy.name == claims.sandbox_id
 }
 
-/// A tool-host token has no proxy to bind. Its replacement checks are an empty
-/// `proxy_id` and a lifetime no longer than the one proxy-sync mints.
+/// Returns true when the sandbox JWT was minted by proxy-sync for an MCP
+/// turn on the shared Code Mode executor (from a signed `TurnClaims.mcp`
+/// token).
+pub(crate) fn is_mcp_codemode_claims(claims: &SandboxClaims) -> bool {
+    claims.binding == CODEMODE_BINDING && claims.sandbox_id == MCP_CODEMODE_SANDBOX_ID
+}
+
 fn valid_codemode_claims(claims: &SandboxClaims) -> bool {
     let Some(iat) = claims.iat.as_ref().and_then(serde_json::Value::as_i64) else {
         return false;

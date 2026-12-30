@@ -6,6 +6,8 @@ import importlib.util
 import json
 import os
 import select
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1526,6 +1528,465 @@ class DiscoveryServerTests(unittest.TestCase):
                     http_json("POST", f"{base}/discover", {"workflow_dirs": tmp, "env": {"X": 1}})[0],
                     400,
                 )
+
+
+class LoopbackEgressProxyTests(unittest.TestCase):
+    def test_start_egress_proxy_pops_token_and_sets_proxy_env(self) -> None:
+        host = load_workflow_host()
+
+        async def run_test() -> None:
+            with patch.dict(
+                os.environ,
+                {
+                    "CENTAUR_WORKFLOW_EGRESS_PROXY": "http://127.0.0.1:8080",
+                    "CENTAUR_WORKFLOW_EGRESS_TOKEN": "secret-turn-token",
+                },
+                clear=False,
+            ):
+                os.environ.pop("NO_PROXY", None)
+                os.environ.pop("no_proxy", None)
+                os.environ.pop("CENTAUR_WORKFLOW_EGRESS_TOKEN_FILE", None)
+                proxy = await host.start_egress_proxy()
+                assert proxy is not None
+                try:
+                    self.assertNotIn("CENTAUR_WORKFLOW_EGRESS_TOKEN", os.environ)
+                    expected = f"http://127.0.0.1:{proxy.port}"
+                    self.assertEqual(os.environ["HTTP_PROXY"], expected)
+                    self.assertEqual(os.environ["HTTPS_PROXY"], expected)
+                    self.assertEqual(os.environ["http_proxy"], expected)
+                    self.assertEqual(os.environ["https_proxy"], expected)
+                    self.assertEqual(os.environ["NO_PROXY"], "localhost,127.0.0.1")
+                    self.assertEqual(os.environ["no_proxy"], "localhost,127.0.0.1")
+                finally:
+                    await proxy.close()
+
+        asyncio.run(run_test())
+
+    def test_start_egress_proxy_pops_token_even_without_proxy_url(self) -> None:
+        host = load_workflow_host()
+
+        async def run_test() -> None:
+            with patch.dict(
+                os.environ,
+                {
+                    "CENTAUR_WORKFLOW_EGRESS_PROXY": "",
+                    "CENTAUR_WORKFLOW_EGRESS_TOKEN": "secret-turn-token",
+                },
+                clear=False,
+            ):
+                proxy = await host.start_egress_proxy()
+                self.assertIsNone(proxy)
+                self.assertNotIn("CENTAUR_WORKFLOW_EGRESS_TOKEN", os.environ)
+
+        asyncio.run(run_test())
+
+    def test_loopback_proxy_injects_bearer_and_strips_client_auth_for_connect_and_http(self) -> None:
+        host = load_workflow_host()
+
+        async def run_test() -> None:
+            received: list[tuple[str, dict[str, str], bytes]] = []
+
+            async def handle_upstream(
+                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                try:
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf:
+                        chunk = await reader.read(4096)
+                        if not chunk:
+                            return
+                        buf.extend(chunk)
+                    head, rest = bytes(buf).split(b"\r\n\r\n", 1)
+                    lines = head.decode("latin-1").split("\r\n")
+                    req_line = lines[0]
+                    headers: dict[str, str] = {}
+                    for line in lines[1:]:
+                        k, v = line.split(":", 1)
+                        headers[k.strip().lower()] = v.strip()
+
+                    if req_line.startswith("CONNECT "):
+                        writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        await writer.drain()
+                        tunnel_data = rest or await reader.read(4096)
+                        received.append((req_line, headers, tunnel_data))
+                        writer.write(b"tunnel-echo:" + tunnel_data)
+                        await writer.drain()
+                    else:
+                        received.append((req_line, headers, rest))
+                        body = b'{"proxied":true}'
+                        writer.write(
+                            (
+                                f"HTTP/1.1 200 OK\r\n"
+                                f"Content-Type: application/json\r\n"
+                                f"Content-Length: {len(body)}\r\n"
+                                f"Connection: close\r\n\r\n"
+                            ).encode("latin-1")
+                            + body
+                        )
+                        await writer.drain()
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            upstream = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+            upstream_port = upstream.sockets[0].getsockname()[1]
+            proxy = host.LoopbackEgressProxy("127.0.0.1", upstream_port, "wf-turn-jwt-123")
+            proxy_port = await proxy.start()
+            try:
+                async with upstream:
+                    # 1. CONNECT request with spoofed client Proxy-Authorization
+                    c_reader, c_writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                    c_writer.write(
+                        b"CONNECT api.example.com:443 HTTP/1.1\r\n"
+                        b"Host: api.example.com:443\r\n"
+                        b"Proxy-Authorization: Basic Zm9vOmJhcg==\r\n"
+                        b"\r\n"
+                    )
+                    await c_writer.drain()
+                    status_line = await asyncio.wait_for(c_reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+                    self.assertTrue(status_line.startswith(b"HTTP/1.1 200"))
+                    c_writer.write(b"hello-tls")
+                    await c_writer.drain()
+                    tunnel_reply = await asyncio.wait_for(c_reader.read(4096), timeout=5.0)
+                    self.assertEqual(tunnel_reply, b"tunnel-echo:hello-tls")
+                    c_writer.close()
+                    await c_writer.wait_closed()
+
+                    # 2. Absolute-form http:// request with spoofed client Proxy-Authorization
+                    h_reader, h_writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                    h_writer.write(
+                        b"GET http://api.example.com/v1/items HTTP/1.1\r\n"
+                        b"Host: api.example.com\r\n"
+                        b"Proxy-Authorization: Bearer attacker-token\r\n"
+                        b"X-Custom: ok\r\n"
+                        b"\r\n"
+                    )
+                    await h_writer.drain()
+                    http_reply = await asyncio.wait_for(h_reader.read(), timeout=5.0)
+                    self.assertIn(b'{"proxied":true}', http_reply)
+                    h_writer.close()
+                    await h_writer.wait_closed()
+            finally:
+                await proxy.close()
+
+            self.assertEqual(len(received), 2)
+            connect_req, connect_headers, connect_payload = received[0]
+            self.assertEqual(connect_req, "CONNECT api.example.com:443 HTTP/1.1")
+            self.assertEqual(connect_headers.get("proxy-authorization"), "Bearer wf-turn-jwt-123")
+            self.assertEqual(connect_payload, b"hello-tls")
+
+            http_req, http_headers, _ = received[1]
+            self.assertEqual(http_req, "GET http://api.example.com/v1/items HTTP/1.1")
+            self.assertEqual(http_headers.get("proxy-authorization"), "Bearer wf-turn-jwt-123")
+            self.assertEqual(http_headers.get("x-custom"), "ok")
+
+        asyncio.run(run_test())
+
+    def test_configure_ca_bundle_concatenates_system_and_workflow_ca(self) -> None:
+        host = load_workflow_host()
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_ca = Path(tmp) / "sys.crt"
+            wf_ca = Path(tmp) / "wf.crt"
+            out_ca = Path(tmp) / "combined.crt"
+            sys_ca.write_text("-----BEGIN CERTIFICATE-----\nSYS\n-----END CERTIFICATE-----")
+            wf_ca.write_text("-----BEGIN CERTIFICATE-----\nWF\n-----END CERTIFICATE-----\n")
+
+            with patch.dict(os.environ, {"CENTAUR_WORKFLOW_CA_CERT": str(wf_ca)}, clear=False):
+                written = host.configure_ca_bundle(system_bundle=sys_ca, output_path=out_ca)
+                self.assertEqual(written, out_ca)
+                combined = out_ca.read_text()
+                self.assertIn("SYS", combined)
+                self.assertIn("WF", combined)
+                self.assertEqual(os.environ["SSL_CERT_FILE"], str(out_ca))
+                self.assertEqual(os.environ["REQUESTS_CA_BUNDLE"], str(out_ca))
+                self.assertEqual(os.environ["CURL_CA_BUNDLE"], str(out_ca))
+
+    def test_main_strips_egress_token_before_workflow_runs_and_proxies_http(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        host_path = Path(__file__).resolve().parents[1] / "workflow_host.py"
+        seen_auth: list[str] = []
+
+        class MockProxyHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen_auth.append(self.headers.get("Proxy-Authorization", ""))
+                body = b"proxied-ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        mock_proxy = ThreadingHTTPServer(("127.0.0.1", 0), MockProxyHandler)
+        proxy_port = mock_proxy.server_address[1]
+        thread = threading.Thread(target=mock_proxy.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "egress_check.py").write_text(
+                    "import os, urllib.request\n"
+                    'WORKFLOW_NAME = "egress_check"\n'
+                    "async def handler(inp, ctx):\n"
+                    '    token_present = "CENTAUR_WORKFLOW_EGRESS_TOKEN" in os.environ\n'
+                    '    with urllib.request.urlopen("http://example.test/ping", timeout=5) as resp:\n'
+                    '        body = resp.read().decode("utf-8")\n'
+                    '    return {"token_present": token_present, "body": body, "http_proxy": os.environ.get("HTTP_PROXY")}\n'
+                )
+                env = os.environ.copy()
+                env["WORKFLOW_DIRS"] = tmp
+                env["CENTAUR_WORKFLOW_EGRESS_PROXY"] = f"http://127.0.0.1:{proxy_port}"
+                env["CENTAUR_WORKFLOW_EGRESS_TOKEN"] = "end-to-end-token"
+                proc = subprocess.Popen(
+                    [sys.executable, str(host_path)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(
+                        json.dumps(
+                            {
+                                "type": "workflow.start",
+                                "run_id": "run-e2e",
+                                "task_id": "task-e2e",
+                                "workflow_name": "egress_check",
+                                "input": {},
+                            }
+                        )
+                        + "\n"
+                    )
+                    proc.stdin.flush()
+                    line = proc.stdout.readline()
+                    reply = json.loads(line)
+                    self.assertEqual(reply["type"], "workflow.result")
+                    self.assertFalse(reply["result"]["token_present"])
+                    self.assertEqual(reply["result"]["body"], "proxied-ok")
+                    self.assertTrue(reply["result"]["http_proxy"].startswith("http://127.0.0.1:"))
+                    self.assertEqual(seen_auth, ["Bearer end-to-end-token"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=5)
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None and not stream.closed:
+                            stream.close()
+        finally:
+            mock_proxy.shutdown()
+            mock_proxy.server_close()
+
+    def test_start_egress_proxy_reads_token_file_and_preserves_no_proxy(self) -> None:
+        host = load_workflow_host()
+
+        async def run_test() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                token_path = Path(tmp) / "egress-token"
+                token_path.write_text("file-turn-token\n", encoding="utf-8")
+                with patch.dict(
+                    os.environ,
+                    {
+                        "CENTAUR_WORKFLOW_EGRESS_PROXY": "http://127.0.0.1:8080",
+                        "CENTAUR_WORKFLOW_EGRESS_TOKEN_FILE": str(token_path),
+                        "NO_PROXY": ".svc.cluster.local,localhost",
+                        "no_proxy": "10.0.0.0/8",
+                    },
+                    clear=False,
+                ):
+                    os.environ.pop("CENTAUR_WORKFLOW_EGRESS_TOKEN", None)
+                    proxy = await host.start_egress_proxy()
+                    assert proxy is not None
+                    try:
+                        self.assertEqual(proxy._token, "file-turn-token")
+                        self.assertEqual(
+                            os.environ["NO_PROXY"],
+                            ".svc.cluster.local,localhost,10.0.0.0/8,127.0.0.1",
+                        )
+                        self.assertEqual(os.environ["no_proxy"], os.environ["NO_PROXY"])
+                    finally:
+                        await proxy.close()
+
+        asyncio.run(run_test())
+
+    def test_start_egress_proxy_rejects_non_http_scheme(self) -> None:
+        host = load_workflow_host()
+
+        async def run_test() -> None:
+            with patch.dict(
+                os.environ,
+                {
+                    "CENTAUR_WORKFLOW_EGRESS_PROXY": "https://proxy.example.com:8443",
+                    "CENTAUR_WORKFLOW_EGRESS_TOKEN": "secret-turn-token",
+                },
+                clear=False,
+            ):
+                os.environ.pop("CENTAUR_WORKFLOW_EGRESS_TOKEN_FILE", None)
+                with self.assertRaisesRegex(RuntimeError, "http://"):
+                    await host.start_egress_proxy()
+
+        asyncio.run(run_test())
+
+    def test_loopback_proxy_rejects_bare_lf_smuggling_and_malformed_heads(self) -> None:
+        host = load_workflow_host()
+
+        async def run_test() -> None:
+            upstream_hits = 0
+
+            async def handle_upstream(
+                reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+            ) -> None:
+                nonlocal upstream_hits
+                upstream_hits += 1
+                writer.close()
+                await writer.wait_closed()
+
+            upstream = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+            upstream_port = upstream.sockets[0].getsockname()[1]
+            proxy = host.LoopbackEgressProxy("127.0.0.1", upstream_port, "wf-turn-jwt-123")
+            proxy_port = await proxy.start()
+            try:
+                async with upstream:
+                    bad_requests = [
+                        # Bare LF in header value smuggling a second header
+                        (
+                            b"GET http://api.example.com/v1 HTTP/1.1\r\n"
+                            b"Host: api.example.com\nProxy-Authorization: Bearer evil\r\n"
+                            b"\r\n"
+                        ),
+                        # Bare LF in request line
+                        b"GET http://api.example.com/v1 HTTP/1.1\nHost: api.example.com\r\n\r\n",
+                        # Bare CR in header line
+                        b"GET http://api.example.com/v1 HTTP/1.1\r\nHost: api.example.com\rX-Evil: 1\r\n\r\n",
+                        # ASCII control character in header value
+                        b"GET http://api.example.com/v1 HTTP/1.1\r\nHost: api.example.com\r\nX-Bad: a\x00b\r\n\r\n",
+                        # Unsupported HTTP version
+                        b"GET http://api.example.com/v1 HTTP/2.0\r\nHost: api.example.com\r\n\r\n",
+                        # Extra whitespace / >3 parts in request line
+                        b"GET http://api.example.com/v1 EXTRA HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+                        # Empty header name
+                        b"GET http://api.example.com/v1 HTTP/1.1\r\n: empty-name\r\n\r\n",
+                    ]
+                    for raw_request in bad_requests:
+                        reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                        writer.write(raw_request)
+                        await writer.drain()
+                        reply = await asyncio.wait_for(reader.read(), timeout=5.0)
+                        writer.close()
+                        await writer.wait_closed()
+                        self.assertTrue(
+                            reply.startswith(b"HTTP/1.1 400 Bad Request"),
+                            f"expected 400 for {raw_request!r}, got {reply!r}",
+                        )
+            finally:
+                await proxy.close()
+
+            self.assertEqual(upstream_hits, 0)
+
+        asyncio.run(run_test())
+
+        # Case-sensitive CONNECT matching: lowercase connect is not treated as CONNECT tunnel.
+        proxy = host.LoopbackEgressProxy("127.0.0.1", 8080, "tok")
+        rewritten = proxy._rewrite_request_head(
+            b"connect api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443"
+        )
+        assert rewritten is not None
+        is_connect, forwarded = rewritten
+        self.assertFalse(is_connect)
+        self.assertIn(b"Connection: close\r\n", forwarded)
+
+    def test_loopback_proxy_returns_431_on_oversized_header_block(self) -> None:
+        host = load_workflow_host()
+
+        async def run_test() -> None:
+            proxy = host.LoopbackEgressProxy("127.0.0.1", 1, "wf-turn-jwt-123")
+            proxy_port = await proxy.start()
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                oversized = (
+                    b"GET http://api.example.com/ HTTP/1.1\r\n"
+                    b"Host: api.example.com\r\n"
+                    b"X-Pad: "
+                    + b"a" * (host.PROXY_HEADER_MAX_BYTES + 1024)
+                    + b"\r\n\r\n"
+                )
+                writer.write(oversized)
+                try:
+                    await writer.drain()
+                except ConnectionError:
+                    pass
+                reply = await asyncio.wait_for(reader.read(), timeout=5.0)
+                writer.close()
+                await writer.wait_closed()
+                self.assertTrue(
+                    reply.startswith(b"HTTP/1.1 431 Request Header Fields Too Large"),
+                    f"expected 431, got {reply!r}",
+                )
+            finally:
+                await proxy.close()
+
+        asyncio.run(run_test())
+
+    def test_loopback_proxy_returns_502_when_upstream_is_down(self) -> None:
+        host = load_workflow_host()
+
+        # Reserve an unused loopback port, then close it so connections fail immediately.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            closed_port = sock.getsockname()[1]
+
+        async def run_test() -> None:
+            proxy = host.LoopbackEgressProxy("127.0.0.1", closed_port, "wf-turn-jwt-123")
+            proxy_port = await proxy.start()
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", proxy_port)
+                writer.write(
+                    b"GET http://api.example.com/ping HTTP/1.1\r\n"
+                    b"Host: api.example.com\r\n"
+                    b"\r\n"
+                )
+                await writer.drain()
+                reply = await asyncio.wait_for(reader.read(), timeout=5.0)
+                writer.close()
+                await writer.wait_closed()
+                self.assertTrue(
+                    reply.startswith(b"HTTP/1.1 502 Bad Gateway"),
+                    f"expected 502, got {reply!r}",
+                )
+            finally:
+                await proxy.close()
+
+        asyncio.run(run_test())
+
+    def test_main_exits_cleanly_on_sigterm(self) -> None:
+        host_path = Path(__file__).resolve().parents[1] / "workflow_host.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.Popen(
+                [sys.executable, str(host_path)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={**os.environ, "WORKFLOW_DIRS": tmp},
+            )
+            try:
+                # Give main() time to enter the asyncio loop and install the SIGTERM handler.
+                import time
+
+                time.sleep(0.3)
+                proc.send_signal(signal.SIGTERM)
+                exit_code = proc.wait(timeout=5)
+                self.assertEqual(exit_code, 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None and not stream.closed:
+                        stream.close()
 
 
 if __name__ == "__main__":

@@ -1,21 +1,27 @@
-//! MCP forwarding to a principal's Code Mode sandbox.
+//! MCP forwarding to Code Mode (shared `codemode-executor` or legacy per-principal sandbox).
 //!
-//! When Code Mode is enabled, `/mcp` does not run the tool host: it resolves
-//! the principal's endpoint and forwards the request to that sandbox's HTTP
-//! API. The wire shapes are documented in `crates/centaur-codemode/README.md`;
-//! api-rs deliberately declares its own serde types instead of depending on
-//! the runtime crate. Forwarded requests carry no credential: the NetworkPolicy
-//! that admits only api-rs to the Code Mode port is the boundary.
+//! When `CENTAUR_CODEMODE_EXECUTOR_URL` is configured, `/mcp` mints a signed
+//! MCP turn token (`TurnClaims.mcp = true`) and calls the shared executor's
+//! `/v1/exec` endpoint. The wire shapes are documented in
+//! `crates/centaur-codemode/README.md`.
 
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
-use centaur_codemode_protocol::tools;
+use centaur_codemode_protocol::{
+    token::{ToolPolicy, TurnGrant, TurnTokenSigner},
+    tools, wire,
+};
 use centaur_sandbox_core::SandboxError;
 use centaur_session_runtime::{
     CodemodeEndpoint, SessionRuntime, SessionRuntimeError, ToolHostCallPolicy, ToolHostToolFilter,
 };
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use tracing::Span;
+use uuid::Uuid;
 
 use crate::ApiError;
 
@@ -51,6 +57,112 @@ fn policy_json(filter: &ToolHostToolFilter) -> Value {
         "allowlist": split(filter.allowlist.as_deref()),
         "blocklist": split(filter.blocklist.as_deref()).unwrap_or_default(),
     })
+}
+
+/// Client for the shared multi-tenant Code Mode executor (`centaur-codemode serve-executor`).
+#[derive(Clone, Debug)]
+pub struct CodemodeExecutorClient {
+    base_url: String,
+    signer: Arc<TurnTokenSigner>,
+}
+
+impl CodemodeExecutorClient {
+    pub fn new(base_url: impl AsRef<str>, signer: Arc<TurnTokenSigner>) -> Result<Self, String> {
+        let base_url = base_url.as_ref().trim().trim_end_matches('/');
+        if base_url.is_empty() {
+            return Err("codemode executor URL must not be empty".to_owned());
+        }
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err(format!(
+                "codemode executor URL must start with http:// or https://: {base_url:?}"
+            ));
+        }
+        Ok(Self {
+            base_url: base_url.to_owned(),
+            signer,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+/// Forward one MCP call to the shared Code Mode executor using a freshly minted
+/// turn token for `principal_id` and `thread_key`.
+pub(super) async fn call_executor(
+    executor: &CodemodeExecutorClient,
+    principal_id: &str,
+    thread_key: &str,
+    filter: &ToolHostToolFilter,
+    request: CodemodeRequest,
+) -> Result<McpToolCallOutcome, ApiError> {
+    let split = |raw: Option<&str>| {
+        raw.and_then(super::split_tool_list)
+            .map(|set| set.into_iter().collect::<Vec<_>>())
+    };
+    let execution_id = format!("mcp_{}", Uuid::new_v4().simple());
+    let grant = TurnGrant {
+        principal: principal_id.to_owned(),
+        fallback_principal: None,
+        requester: None,
+        thread_key: thread_key.to_owned(),
+        execution_id: execution_id.clone(),
+        tools: ToolPolicy {
+            allowlist: split(filter.allowlist.as_deref()),
+            blocklist: split(filter.blocklist.as_deref()),
+        },
+        as_of: None,
+    };
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let (token, _) = executor
+        .signer
+        .sign_mcp(&grant, now)
+        .map_err(|error| ApiError::Internal(format!("signing Code Mode turn token: {error}")))?;
+
+    let (path, body) = match &request {
+        CodemodeRequest::Search { query, limit } => (
+            wire::SEARCH_PATH,
+            serde_json::to_value(wire::SearchRequest {
+                query: query.clone(),
+                limit: Some(*limit),
+            })
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        ),
+        CodemodeRequest::Load { tool } => (
+            wire::LOAD_PATH,
+            serde_json::to_value(wire::LoadRequest { tool: tool.clone() })
+                .map_err(|error| ApiError::Internal(error.to_string()))?,
+        ),
+        CodemodeRequest::Exec { code } => (
+            wire::EXEC_PATH,
+            serde_json::to_value(wire::ExecRequest {
+                code: code.clone(),
+                cell_id: execution_id,
+                hand: None,
+            })
+            .map_err(|error| ApiError::Internal(error.to_string()))?,
+        ),
+    };
+
+    let url = format!("{}{path}", executor.base_url);
+    let mut builder = client()
+        .post(url)
+        .timeout(request.timeout())
+        .bearer_auth(token);
+    if let Some(traceparent) = centaur_telemetry::traceparent_for_span(&Span::current()) {
+        builder = builder.header("traceparent", traceparent);
+    }
+    let response = match builder.json(&body).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(%error, "Code Mode executor request failed");
+            return Ok(tool_error(
+                "Code Mode executor is unavailable; retry in a few seconds.".to_owned(),
+            ));
+        }
+    };
+    decode_response(&request, response).await
 }
 
 /// One request to a Code Mode sandbox.
@@ -546,6 +658,129 @@ mod tests {
         .err()
         .expect("an oversized response is refused");
         assert!(internal_detail(oversized).contains("exceeded"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_executor_mints_turn_token_and_forwards_to_v1_routes() {
+        use axum::http::HeaderMap;
+        use centaur_codemode_protocol::token::TurnTokenVerifier;
+
+        let (private_pem, public_pem) = centaur_codemode_protocol::token::testing::mldsa65_pair();
+        let signer = Arc::new(TurnTokenSigner::from_pem(private_pem.as_bytes()).unwrap());
+        let verifier = Arc::new(TurnTokenVerifier::from_pem(public_pem.as_bytes()).unwrap());
+        let seen_tokens = Arc::new(StdMutex::new(Vec::<String>::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let tokens_for_search = Arc::clone(&seen_tokens);
+        let tokens_for_exec = Arc::clone(&seen_tokens);
+        let app = Router::new()
+            .route(
+                wire::SEARCH_PATH,
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let tokens = Arc::clone(&tokens_for_search);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        tokens.lock().unwrap().push(auth);
+                        assert_eq!(body["query"], "slack");
+                        assert_eq!(body["limit"], 4);
+                        (
+                            StatusCode::OK,
+                            Json(json!({"results": [], "catalog_revision": "r1"})),
+                        )
+                    }
+                }),
+            )
+            .route(
+                wire::EXEC_PATH,
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let tokens = Arc::clone(&tokens_for_exec);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        tokens.lock().unwrap().push(auth);
+                        assert_eq!(body["code"], "return 42");
+                        assert!(body["cell_id"].as_str().unwrap().starts_with("mcp_"));
+                        (
+                            StatusCode::OK,
+                            Json(
+                                json!({"ok": true, "result": 42, "logs": [], "calls": [], "ms": 1}),
+                            ),
+                        )
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let executor = CodemodeExecutorClient::new(&base_url, signer).unwrap();
+        let tool_filter = ToolHostToolFilter {
+            allowlist: Some("slack,github".to_owned()),
+            blocklist: Some("secret".to_owned()),
+        };
+
+        let thread_key = centaur_session_runtime::tool_host_thread_key("prn_test123").unwrap();
+        let search_out = call_executor(
+            &executor,
+            "prn_test123",
+            thread_key.as_str(),
+            &tool_filter,
+            CodemodeRequest::Search {
+                query: "slack".to_owned(),
+                limit: 4,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!mcp_result_is_error(&search_out.result));
+
+        let exec_out = call_executor(
+            &executor,
+            "prn_test123",
+            thread_key.as_str(),
+            &tool_filter,
+            CodemodeRequest::Exec {
+                code: "return 42".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!mcp_result_is_error(&exec_out.result));
+        assert_eq!(text(&exec_out), "42");
+
+        let tokens = seen_tokens.lock().unwrap().clone();
+        assert_eq!(tokens.len(), 2);
+        for header in tokens {
+            let raw = header.strip_prefix("Bearer ").expect("Bearer prefix");
+            let header_b64 = raw.split('.').next().expect("jws header");
+            let header_bytes = base64::Engine::decode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                header_b64,
+            )
+            .expect("decode jws header");
+            let header_json: Value = serde_json::from_slice(&header_bytes).expect("parse header");
+            assert_eq!(header_json["alg"], "ML-DSA-65");
+            let claims = verifier.verify(raw).expect("valid ML-DSA-65 turn token");
+            assert_eq!(claims.sub, "prn_test123");
+            assert_eq!(claims.thread_key, thread_key.as_str());
+            assert!(claims.mcp);
+            assert!(claims.execution_id.starts_with("mcp_"));
+            assert_eq!(
+                claims.tools.allowlist,
+                Some(vec!["github".to_owned(), "slack".to_owned()])
+            );
+            assert_eq!(claims.tools.blocklist, Some(vec!["secret".to_owned()]));
+        }
         server.abort();
     }
 }

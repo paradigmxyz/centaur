@@ -576,3 +576,113 @@ fn cleanup_stale_scratch_dirs_removes_only_matching_directories() {
         "symlink must not be followed"
     );
 }
+
+#[tokio::test]
+async fn mcp_only_connectors_require_signed_mcp_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let mcp_dir = dir.path().join("centaur_subagents");
+    std::fs::create_dir_all(&mcp_dir).unwrap();
+    std::fs::write(
+        mcp_dir.join("connector.toml"),
+        "description = \"MCP subagents\"\nmcp_only = true\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mcp_dir.join("index.ts"),
+        "export async function spawn(): Promise<string> { return \"spawned\"; }\n",
+    )
+    .unwrap();
+
+    let catalog = Arc::new(
+        crate::catalog::Catalog::load_with_mcp(&[dir.path().to_path_buf()], true, true).unwrap(),
+    );
+    let engine = crate::engine::Engine::new(catalog, None, None, None).unwrap();
+    let (priv_pem, pub_pem) = centaur_codemode_protocol::token::testing::mldsa65_pair();
+    let signer =
+        centaur_codemode_protocol::token::TurnTokenSigner::from_pem(priv_pem.as_bytes()).unwrap();
+    let verifier =
+        centaur_codemode_protocol::token::TurnTokenVerifier::from_pem(pub_pem.as_bytes()).unwrap();
+
+    let app = executor::router(
+        engine,
+        executor::Config {
+            verifier,
+            proxy_url: "http://127.0.0.1:1".to_owned(),
+            console_url: None,
+            max_cells: 2,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let grant = centaur_codemode_protocol::token::TurnGrant {
+        principal: "prn_1".to_owned(),
+        fallback_principal: None,
+        requester: None,
+        thread_key: "mcp:prn_1".to_owned(),
+        execution_id: "exe_1".to_owned(),
+        tools: centaur_codemode_protocol::token::ToolPolicy::default(),
+        as_of: None,
+    };
+    let (brain_token, _) = signer.sign(&grant, now).unwrap();
+    let (mcp_token, _) = signer.sign_mcp(&grant, now).unwrap();
+    let http = reqwest::Client::new();
+
+    // Brain token (even with an mcp: thread key) cannot load or exec mcp_only connectors.
+    let brain_load = http
+        .post(format!("http://{addr}/v1/load"))
+        .bearer_auth(&brain_token)
+        .json(&serde_json::json!({"tool": "centaur_subagents"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(brain_load.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let brain_exec: serde_json::Value = http
+        .post(format!("http://{addr}/v1/exec"))
+        .bearer_auth(&brain_token)
+        .json(&serde_json::json!({
+            "code": "return await tools.centaur_subagents.spawn();",
+            "cell_id": "c1",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(brain_exec["ok"], false, "{brain_exec}");
+
+    // Signed MCP token CAN load and exec mcp_only connectors.
+    let mcp_load = http
+        .post(format!("http://{addr}/v1/load"))
+        .bearer_auth(&mcp_token)
+        .json(&serde_json::json!({"tool": "centaur_subagents"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_load.status(), reqwest::StatusCode::OK);
+
+    let mcp_exec: serde_json::Value = http
+        .post(format!("http://{addr}/v1/exec"))
+        .bearer_auth(&mcp_token)
+        .json(&serde_json::json!({
+            "code": "return await tools.centaur_subagents.spawn();",
+            "cell_id": "c2",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_exec["ok"], true, "{mcp_exec}");
+    assert_eq!(mcp_exec["result"], "spawned");
+
+    server.abort();
+}

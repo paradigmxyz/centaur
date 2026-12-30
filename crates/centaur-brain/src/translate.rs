@@ -1,16 +1,12 @@
-//! Translates nanocode agent events into the Codex app-server notifications
-//! every Centaur harness speaks, through harness-server's turn normalizer.
-//! Tool calls become Codex `mcpToolCall` items, which the normalizer does not
-//! model, so this writes them in the app-server wire shape itself.
+//! Translates nanocode agent events directly into the Codex app-server
+//! notifications consumed by Centaur's chat renderers.
 
-use std::collections::{HashMap, HashSet};
-
-use harness_server::{
-    BridgeConfig, CodexTurnNormalizer, NormalizedContent, NormalizedEvent,
-    notification_to_wire_value, protocol::ServerNotification,
+use std::{
+    collections::{HashMap, HashSet},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
 use serde_json::{Value, json};
-use tracing::warn;
 
 /// The MCP server name renderers show for the Code Mode tools.
 const CODE_MODE_SERVER: &str = "centaur";
@@ -19,12 +15,19 @@ const NANOCODE_SERVER: &str = "nanocode";
 
 /// One turn's translation state.
 pub struct Turn {
-    normalizer: CodexTurnNormalizer,
-    agent_messages: HashSet<String>,
+    thread_id: String,
+    turn_id: String,
+    /// Agent message text buffered per item id (presence means `item/started`
+    /// was already emitted).
+    agent_messages: HashMap<String, (String, Option<String>)>,
+    /// Reasoning item ids whose `item/started` has already been emitted.
+    reasoning: HashSet<String>,
     /// Tool calls started and not yet completed, by call id.
     tool_calls: HashMap<String, ToolCall>,
     /// Tool calls already completed, so a replayed result is not repeated.
     tools_done: HashSet<String>,
+    /// Last non-observational `run.error` recorded before turn end.
+    last_error: Option<String>,
     finished: bool,
 }
 
@@ -38,73 +41,183 @@ impl Turn {
     /// Start a turn, returning it with its opening lines (`turn/started`,
     /// preceded by `thread/started` when `announce_thread`).
     pub fn start(thread_id: &str, turn_id: &str, announce_thread: bool) -> (Self, Vec<String>) {
-        let mut config = BridgeConfig::new(thread_id, turn_id);
-        config.cli_version = "centaur-brain".to_owned();
-        config.model_provider = "nanocode".to_owned();
-        let mut normalizer = CodexTurnNormalizer::new(config);
-        let opening = normalizer.start_notifications(announce_thread);
+        let mut opening = Vec::new();
+        if announce_thread {
+            let now = now_secs();
+            opening.push(
+                json!({
+                    "method": "thread/started",
+                    "params": {
+                        "thread": {
+                            "id": thread_id,
+                            "preview": "",
+                            "ephemeral": true,
+                            "modelProvider": "nanocode",
+                            "createdAt": now,
+                            "updatedAt": now,
+                            "status": { "type": "active", "activeFlags": [] },
+                            "path": null,
+                            "cwd": "/",
+                            "cliVersion": "centaur-brain",
+                            "source": "appServer",
+                            "agentNickname": null,
+                            "agentRole": null,
+                            "gitInfo": null,
+                            "name": null,
+                            "turns": [],
+                        }
+                    }
+                })
+                .to_string(),
+            );
+        }
+        opening.push(
+            json!({
+                "method": "turn/started",
+                "params": {
+                    "threadId": thread_id,
+                    "turn": {
+                        "id": turn_id,
+                        "items": [],
+                        "status": "inProgress",
+                        "error": null,
+                    }
+                }
+            })
+            .to_string(),
+        );
         let turn = Self {
-            normalizer,
-            agent_messages: HashSet::new(),
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            agent_messages: HashMap::new(),
+            reasoning: HashSet::new(),
             tool_calls: HashMap::new(),
             tools_done: HashSet::new(),
+            last_error: None,
             finished: false,
         };
-        (turn, lines(opening.map_err(|error| error.to_string())))
+        (turn, opening)
     }
 
     /// Translate one nanocode agent event of this turn, given its wire type
     /// (`assistant.delta`, `run.completed`, ...), payload, and log time.
     pub fn event(&mut self, kind: &str, payload: &Value, at_ms: u64) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
         let text = |key: &str| payload[key].as_str().unwrap_or_default().to_owned();
         let mut out = Vec::new();
         match kind {
             "assistant.delta" => {
                 let item_id = text("item_id");
-                if self.agent_messages.insert(item_id.clone()) {
-                    out.extend(self.process(&NormalizedEvent::AgentMessageStarted {
-                        item_id: item_id.clone(),
-                        stop_reason: stop_reason(payload),
-                    }));
+                let delta = text("text");
+                let phase = phase(payload);
+                if !self.agent_messages.contains_key(&item_id) {
+                    self.agent_messages
+                        .insert(item_id.clone(), (String::new(), phase.clone()));
+                    out.push(self.item_notification(
+                        "item/started",
+                        agent_message_item(&item_id, "", phase.as_deref()),
+                        at_ms,
+                    ));
                 }
-                out.extend(self.process(&NormalizedEvent::AgentTextDelta {
-                    item_id,
-                    delta: text("text"),
-                }));
+                if let Some((buf, _)) = self.agent_messages.get_mut(&item_id) {
+                    buf.push_str(&delta);
+                }
+                if !delta.is_empty() {
+                    out.push(
+                        json!({
+                            "method": "item/agentMessage/delta",
+                            "params": {
+                                "threadId": self.thread_id,
+                                "turnId": self.turn_id,
+                                "itemId": item_id,
+                                "delta": delta,
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
             }
             "assistant.message" => {
                 let item_id = text("item_id");
-                self.agent_messages.insert(item_id.clone());
-                out.extend(self.process(&NormalizedEvent::AssistantMessage {
-                    partial: false,
-                    stop_reason: stop_reason(payload),
-                    content: vec![NormalizedContent::AgentText {
-                        item_id,
-                        text: text("text"),
-                    }],
-                }));
+                let full_text = text("text");
+                let phase = phase(payload);
+                let prev = self.agent_messages.remove(&item_id);
+                let effective_phase = phase.or_else(|| prev.as_ref().and_then(|(_, p)| p.clone()));
+                if prev.is_none() {
+                    out.push(self.item_notification(
+                        "item/started",
+                        agent_message_item(&item_id, "", effective_phase.as_deref()),
+                        at_ms,
+                    ));
+                }
+                let prev_text = prev.map(|(buf, _)| buf).unwrap_or_default();
+                let suffix = full_text
+                    .strip_prefix(&prev_text)
+                    .unwrap_or(if prev_text.is_empty() { &full_text } else { "" });
+                if !suffix.is_empty() {
+                    out.push(
+                        json!({
+                            "method": "item/agentMessage/delta",
+                            "params": {
+                                "threadId": self.thread_id,
+                                "turnId": self.turn_id,
+                                "itemId": item_id,
+                                "delta": suffix,
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                out.push(self.item_notification(
+                    "item/completed",
+                    agent_message_item(&item_id, &full_text, effective_phase.as_deref()),
+                    at_ms,
+                ));
             }
             "reasoning.summary.delta" => {
                 let item_id = payload["item_id"].as_str().map_or_else(
                     || format!("reasoning-{}", payload["model_call_index"]),
                     str::to_owned,
                 );
-                out.extend(self.process(&NormalizedEvent::ReasoningTextDelta {
-                    item_id,
-                    delta: text("text"),
-                }));
+                let delta = text("text");
+                if delta.is_empty() {
+                    return out;
+                }
+                if self.reasoning.insert(item_id.clone()) {
+                    out.push(self.item_notification(
+                        "item/started",
+                        json!({
+                            "type": "reasoning",
+                            "id": item_id,
+                            "summary": [],
+                            "content": [],
+                        }),
+                        at_ms,
+                    ));
+                }
+                out.push(
+                    json!({
+                        "method": "item/reasoning/textDelta",
+                        "params": {
+                            "threadId": self.thread_id,
+                            "turnId": self.turn_id,
+                            "itemId": item_id,
+                            "delta": delta,
+                            "contentIndex": 0,
+                        }
+                    })
+                    .to_string(),
+                );
             }
             "run.error" if payload["observational"] != true => {
-                // Recorded for the turn's end; a nanocode run error is not
-                // terminal on its own, so it is not an app-server `error`.
                 let message = payload["message"]
                     .as_str()
                     .or_else(|| payload["error"].as_str())
                     .unwrap_or("run error")
                     .to_owned();
-                out.extend(self.process(&NormalizedEvent::Result {
-                    error: Some(message),
-                }));
+                self.last_error = Some(message);
             }
             "tool.call" => out.extend(self.tool_started(payload, at_ms)),
             "tool.result" => out.extend(self.tool_completed(payload, at_ms)),
@@ -138,7 +251,6 @@ impl Turn {
             return Vec::new();
         }
         self.finished = true;
-        // A call the turn ended during never completes on its own.
         let mut out = Vec::new();
         let mut open = self.tool_calls.drain().collect::<Vec<_>>();
         open.sort_by_key(|(_, call)| call.started_at_ms);
@@ -154,15 +266,35 @@ impl Turn {
             );
             out.push(self.item_notification("item/completed", item, at_ms));
         }
-        let finished = match outcome {
-            Ok(error) => self.normalizer.finish_turn(error),
-            Err(()) => self.normalizer.finish_turn_interrupted(),
+        let (status, error) = match outcome {
+            Err(()) => ("interrupted", Value::Null),
+            Ok(explicit_error) => match explicit_error.or_else(|| self.last_error.take()) {
+                Some(message) => (
+                    "failed",
+                    json!({
+                        "message": message,
+                        "codexErrorInfo": null,
+                        "additionalDetails": null,
+                    }),
+                ),
+                None => ("completed", Value::Null),
+            },
         };
-        out.extend(lines(
-            finished
-                .map(|notification| notification.into_iter().collect())
-                .map_err(|error| error.to_string()),
-        ));
+        out.push(
+            json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": self.thread_id,
+                    "turn": {
+                        "id": self.turn_id,
+                        "items": [],
+                        "status": status,
+                        "error": error,
+                    }
+                }
+            })
+            .to_string(),
+        );
         out
     }
 
@@ -282,20 +414,12 @@ impl Turn {
             "method": method,
             "params": {
                 "item": item,
-                "threadId": self.normalizer.thread_id(),
-                "turnId": self.normalizer.turn_id(),
+                "threadId": self.thread_id,
+                "turnId": self.turn_id,
                 (at): at_ms,
             },
         })
         .to_string()
-    }
-
-    fn process(&mut self, event: &NormalizedEvent) -> Vec<String> {
-        lines(
-            self.normalizer
-                .process_event(event)
-                .map_err(|error| error.to_string()),
-        )
     }
 }
 
@@ -322,35 +446,31 @@ fn result_text(result: &Value) -> String {
     }
 }
 
-/// nanocode marks agent messages by phase; the normalizer reads the phase from
-/// a Claude-style stop reason.
-fn stop_reason(payload: &Value) -> Option<String> {
+fn phase(payload: &Value) -> Option<String> {
     match payload["phase"].as_str() {
-        Some("final_answer") => Some("end_turn".to_owned()),
-        Some("commentary") => Some("tool_use".to_owned()),
+        Some("final_answer") => Some("final_answer".to_owned()),
+        Some("commentary") => Some("commentary".to_owned()),
         _ => None,
     }
 }
 
-fn lines(notifications: Result<Vec<ServerNotification>, String>) -> Vec<String> {
-    match notifications {
-        Ok(notifications) => notifications
-            .iter()
-            .filter_map(
-                |notification| match notification_to_wire_value(notification) {
-                    Ok(value) => Some(value.to_string()),
-                    Err(error) => {
-                        warn!(%error, "cannot encode a notification");
-                        None
-                    }
-                },
-            )
-            .collect(),
-        Err(error) => {
-            warn!(%error, "cannot translate a nanocode event");
-            Vec::new()
-        }
+fn agent_message_item(id: &str, text: &str, phase: Option<&str>) -> Value {
+    let mut item = json!({
+        "type": "agentMessage",
+        "id": id,
+        "text": text,
+    });
+    if let Some(phase) = phase {
+        item["phase"] = Value::String(phase.to_owned());
     }
+    item
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

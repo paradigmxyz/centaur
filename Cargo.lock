@@ -608,7 +608,6 @@ dependencies = [
  "centaur-telemetry",
  "clap",
  "futures-util",
- "harness-server",
  "nanocode",
  "nanocode-executor",
  "nanocode-store-sql",

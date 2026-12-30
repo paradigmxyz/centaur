@@ -130,6 +130,9 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "delete", "get", "list"]
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["create", "delete", "get", "list", "patch", "watch"]
@@ -353,6 +356,14 @@ spec:
             - name: WORKFLOW_DISCOVERY_URL
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "workflow-discovery")) 8090 | quote }}
 {{- end }}
+{{- if not (hasKey .Values.apiRs.extraEnv "WORKFLOW_HOST_IMAGE") }}
+            - name: WORKFLOW_HOST_IMAGE
+              value: {{ printf "%s:%s" .Values.workflowDiscovery.image.repository .Values.workflowDiscovery.image.tag | quote }}
+{{- end }}
+{{- if not (hasKey .Values.apiRs.extraEnv "WORKFLOW_HOST_IMAGE_PULL_POLICY") }}
+            - name: WORKFLOW_HOST_IMAGE_PULL_POLICY
+              value: {{ .Values.workflowDiscovery.image.pullPolicy | quote }}
+{{- end }}
 {{- if and .Values.brain.enabled (not (hasKey .Values.apiRs.extraEnv "CENTAUR_BRAIN_URL")) }}
             # nanocode harness turns run in the brain, which api-rs treats as a
             # sandbox backend.
@@ -360,13 +371,18 @@ spec:
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "brain")) .Values.brain.port | quote }}
 {{- end }}
 {{- if .Values.brain.enabled }}
+{{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_CODEMODE_EXECUTOR_URL") }}
+            # Shared multi-tenant Code Mode executor for /mcp.
+            - name: CENTAUR_CODEMODE_EXECUTOR_URL
+              value: {{ printf "http://%s:8790" (include "centaur.codemodeExecutorName" .) | quote }}
+{{- end }}
 {{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_EGRESS_PROXY_URL") }}
             # Shared multi-tenant iron-proxy for hands and workflow pods.
             - name: CENTAUR_EGRESS_PROXY_URL
               value: {{ printf "http://%s:8080" (include "centaur.codemodeIronProxyName" .) | quote }}
 {{- end }}
             # Signs the turn token api-rs hands the brain with every nanocode
-            # turn; only api-rs holds this key.
+            # turn and sends to codemode-executor for /mcp; only api-rs holds this key.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_SIGNING_KEY" "key" "token-signing-key") | indent 12 }}
             # Public key bundle so hands lease verification accepts pre-rotation
             # tokens while api-rs rotates onto a new signing key.

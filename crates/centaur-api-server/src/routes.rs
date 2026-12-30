@@ -82,6 +82,9 @@ pub struct AppState {
     /// with the rest of the runtime, so routes can be mounted before it is
     /// ready.
     hands_enabled: bool,
+    /// Shared multi-tenant Code Mode executor client for `/mcp`, when
+    /// `CENTAUR_CODEMODE_EXECUTOR_URL` is configured.
+    codemode_executor: Option<crate::mcp::CodemodeExecutorClient>,
 }
 
 #[derive(Clone)]
@@ -102,7 +105,17 @@ impl AppState {
             console_write_db: None,
             console_session: None,
             hands_enabled: false,
+            codemode_executor: None,
         }
+    }
+
+    pub fn with_codemode_executor(mut self, executor: crate::mcp::CodemodeExecutorClient) -> Self {
+        self.codemode_executor = Some(executor);
+        self
+    }
+
+    pub(crate) fn codemode_executor(&self) -> Option<&crate::mcp::CodemodeExecutorClient> {
+        self.codemode_executor.as_ref()
     }
 
     /// Mount the hand lease routes. They answer once the runtime, with its

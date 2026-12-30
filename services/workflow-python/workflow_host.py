@@ -30,6 +30,7 @@ import threading
 import time
 import traceback
 import typing
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -42,9 +43,22 @@ DATABASE_CONNECT_BACKOFF_SECONDS = 0.25
 DATABASE_CONNECT_BACKOFF_MAX_SECONDS = 2.0
 DISCOVERY_PORT = 8090
 DISCOVERY_TIMEOUT_SECONDS = 120.0
+DEFAULT_WORKFLOW_CA_CERT = "/etc/centaur-workflow/ca.crt"
+SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+COMBINED_CA_BUNDLE = "/tmp/ca-certificates.crt"
+PROXY_HEADER_MAX_BYTES = 256 * 1024
+PROXY_HEADER_READ_TIMEOUT_SECONDS = 15.0
+PROXY_UPSTREAM_CONNECT_TIMEOUT_SECONDS = 15.0
+_HTTP_TCHAR_BYTES = frozenset(
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
 
 
 class ProtocolError(RuntimeError):
+    pass
+
+
+class _ProxyHeaderTooLarge(Exception):
     pass
 
 
@@ -480,9 +494,388 @@ async def read_protocol_line(reader: asyncio.StreamReader, buffer: bytearray) ->
         return b""
 
 
+def configure_ca_bundle(
+    ca_cert_path: str | Path | None = None,
+    *,
+    system_bundle: str | Path = SYSTEM_CA_BUNDLE,
+    output_path: str | Path = COMBINED_CA_BUNDLE,
+) -> Path | None:
+    """Combine the system CA bundle with the workflow proxy CA cert if present."""
+    raw_path = (
+        str(ca_cert_path)
+        if ca_cert_path is not None
+        else os.getenv("CENTAUR_WORKFLOW_CA_CERT", DEFAULT_WORKFLOW_CA_CERT)
+    ).strip()
+    if not raw_path:
+        return None
+    cert_file = Path(raw_path)
+    if not cert_file.is_file():
+        return None
+    extra_ca = cert_file.read_bytes()
+    if not extra_ca.strip():
+        return None
+
+    parts: list[bytes] = []
+    sys_file = Path(system_bundle)
+    if sys_file.is_file():
+        base_ca = sys_file.read_bytes()
+        if base_ca:
+            parts.append(base_ca if base_ca.endswith(b"\n") else base_ca + b"\n")
+    parts.append(extra_ca if extra_ca.endswith(b"\n") else extra_ca + b"\n")
+
+    out_file = Path(output_path)
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_bytes(b"".join(parts))
+
+    bundle_str = str(out_file)
+    os.environ["SSL_CERT_FILE"] = bundle_str
+    os.environ["REQUESTS_CA_BUNDLE"] = bundle_str
+    os.environ["CURL_CA_BUNDLE"] = bundle_str
+    return out_file
+
+
+class LoopbackEgressProxy:
+    """Loopback HTTP/CONNECT proxy that injects ``Proxy-Authorization: Bearer``.
+
+    Runs its asyncio server in a dedicated daemon thread so synchronous HTTP
+    clients (e.g. ``requests``, ``urllib.request``) invoked inside workflow
+    handlers cannot deadlock the proxy's event loop.
+    """
+
+    def __init__(self, upstream_host: str, upstream_port: int, token: str) -> None:
+        self._upstream_host = upstream_host
+        self._upstream_port = upstream_port
+        self._token = token
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._server: asyncio.AbstractServer | None = None
+        self._active_tasks: set[asyncio.Task[None]] = set()
+        self.port: int = 0
+
+    async def start(self) -> int:
+        ready = threading.Event()
+        startup_error: list[BaseException] = []
+
+        def _run_loop() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            self._loop = loop
+            try:
+                loop.run_until_complete(self._serve(ready, startup_error))
+            finally:
+                loop.close()
+
+        self._thread = threading.Thread(
+            target=_run_loop, name="workflow-egress-proxy", daemon=True
+        )
+        self._thread.start()
+        await asyncio.to_thread(ready.wait)
+        if startup_error:
+            raise startup_error[0]
+        return self.port
+
+    async def _serve(
+        self, ready: threading.Event, startup_error: list[BaseException]
+    ) -> None:
+        self._stop_event = asyncio.Event()
+        try:
+            self._server = await asyncio.start_server(self._on_connect, "127.0.0.1", 0)
+            sockets = self._server.sockets
+            assert sockets
+            self.port = int(sockets[0].getsockname()[1])
+        except BaseException as exc:
+            startup_error.append(exc)
+            ready.set()
+            return
+        ready.set()
+        try:
+            await self._stop_event.wait()
+        finally:
+            if self._server is not None:
+                self._server.close()
+            for task in list(self._active_tasks):
+                if not task.done():
+                    task.cancel()
+            if self._active_tasks:
+                await asyncio.gather(*list(self._active_tasks), return_exceptions=True)
+            if self._server is not None:
+                await self._server.wait_closed()
+                self._server = None
+
+    async def close(self) -> None:
+        loop = self._loop
+        stop_event = self._stop_event
+        if loop is not None and stop_event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(stop_event.set)
+            except RuntimeError:
+                pass
+        thread = self._thread
+        if thread is not None:
+            await asyncio.to_thread(thread.join, 5.0)
+            self._thread = None
+
+    def _on_connect(
+        self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
+    ) -> None:
+        task = asyncio.create_task(self._handle_client(client_reader, client_writer))
+        self._active_tasks.add(task)
+        task.add_done_callback(self._active_tasks.discard)
+
+    async def _handle_client(
+        self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter
+    ) -> None:
+        upstream_writer: asyncio.StreamWriter | None = None
+        try:
+            try:
+                head_and_rest = await asyncio.wait_for(
+                    self._read_request_head(client_reader),
+                    timeout=PROXY_HEADER_READ_TIMEOUT_SECONDS,
+                )
+            except _ProxyHeaderTooLarge:
+                client_writer.write(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                await client_writer.drain()
+                return
+            except TimeoutError:
+                client_writer.write(
+                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                await client_writer.drain()
+                return
+            if head_and_rest is None:
+                return
+            head, remainder = head_and_rest
+            rewritten = self._rewrite_request_head(head)
+            if rewritten is None:
+                client_writer.write(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                await client_writer.drain()
+                return
+            is_connect, forwarded_head = rewritten
+
+            try:
+                upstream_reader, upstream_writer = await asyncio.wait_for(
+                    asyncio.open_connection(self._upstream_host, self._upstream_port),
+                    timeout=PROXY_UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+                )
+            except (OSError, TimeoutError):
+                client_writer.write(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                await client_writer.drain()
+                return
+
+            upstream_writer.write(forwarded_head)
+            if remainder:
+                upstream_writer.write(remainder)
+            await upstream_writer.drain()
+
+            async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+                try:
+                    while True:
+                        chunk = await src.read(65536)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        await dst.drain()
+                except (ConnectionError, BrokenPipeError, OSError):
+                    pass
+                finally:
+                    try:
+                        if dst.can_write_eof() and not dst.is_closing():
+                            dst.write_eof()
+                    except OSError:
+                        pass
+
+            c2u = asyncio.create_task(pipe(client_reader, upstream_writer))
+            u2c = asyncio.create_task(pipe(upstream_reader, client_writer))
+            try:
+                if is_connect:
+                    await asyncio.gather(c2u, u2c, return_exceptions=True)
+                else:
+                    done, pending = await asyncio.wait(
+                        {c2u, u2c}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if u2c in done:
+                        for task in pending:
+                            task.cancel()
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    else:
+                        await u2c
+            finally:
+                for task in (c2u, u2c):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(c2u, u2c, return_exceptions=True)
+        except Exception:
+            pass
+        finally:
+            for writer in (upstream_writer, client_writer):
+                if writer is not None:
+                    try:
+                        writer.close()
+                        await writer.wait_closed()
+                    except Exception:
+                        pass
+
+    async def _read_request_head(
+        self, reader: asyncio.StreamReader
+    ) -> tuple[bytes, bytes] | None:
+        buf = bytearray()
+        while True:
+            sep = buf.find(b"\r\n\r\n")
+            if sep != -1:
+                if sep > PROXY_HEADER_MAX_BYTES:
+                    raise _ProxyHeaderTooLarge()
+                return bytes(buf[:sep]), bytes(buf[sep + 4 :])
+            if len(buf) > PROXY_HEADER_MAX_BYTES + 3:
+                raise _ProxyHeaderTooLarge()
+            chunk = await reader.read(8192)
+            if not chunk:
+                return None
+            buf.extend(chunk)
+
+    def _rewrite_request_head(self, head: bytes) -> tuple[bool, bytes] | None:
+        lines = head.split(b"\r\n")
+        if not lines or not lines[0]:
+            return None
+        request_line = lines[0]
+        if any(b < 0x20 or b == 0x7F for b in request_line):
+            return None
+        parts = request_line.split(b" ")
+        if len(parts) != 3:
+            return None
+        method, target, version = parts
+        if (
+            not method
+            or not target
+            or version not in (b"HTTP/1.0", b"HTTP/1.1")
+            or not all(b in _HTTP_TCHAR_BYTES for b in method)
+        ):
+            return None
+        is_connect = method == b"CONNECT"
+
+        out_lines = [request_line]
+        for raw_line in lines[1:]:
+            if not raw_line:
+                return None
+            colon = raw_line.find(b":")
+            if colon <= 0:
+                return None
+            raw_name = raw_line[:colon]
+            raw_value = raw_line[colon + 1 :]
+            if not all(b in _HTTP_TCHAR_BYTES for b in raw_name):
+                return None
+            if any((b < 0x20 and b != 0x09) or b == 0x7F for b in raw_value):
+                return None
+            header_name = raw_name.lower()
+            if header_name == b"proxy-authorization":
+                continue
+            if not is_connect and header_name in (b"connection", b"proxy-connection"):
+                continue
+            out_lines.append(raw_line)
+
+        out_lines.append(f"Proxy-Authorization: Bearer {self._token}".encode("latin-1"))
+        if not is_connect:
+            out_lines.append(b"Connection: close")
+
+        return is_connect, b"\r\n".join(out_lines) + b"\r\n\r\n"
+
+
+def _merge_no_proxy(*values: str) -> str:
+    entries: list[str] = []
+    seen: set[str] = set()
+    for raw in (*values, "localhost", "127.0.0.1"):
+        for item in raw.split(","):
+            entry = item.strip()
+            if not entry:
+                continue
+            key = entry.lower()
+            if key not in seen:
+                seen.add(key)
+                entries.append(entry)
+    return ",".join(entries)
+
+
+async def start_egress_proxy() -> LoopbackEgressProxy | None:
+    """Start a loopback proxy forwarder when egress proxy and token are configured.
+
+    This forwarder is a local convenience shim that injects
+    ``Proxy-Authorization: Bearer`` for standard HTTP clients (``requests``,
+    ``httpx``, ``urllib``) that do not natively attach bearer proxy auth; it is
+    not a security boundary against code running inside the workflow pod.
+    """
+    env_token = os.environ.pop("CENTAUR_WORKFLOW_EGRESS_TOKEN", "").strip()
+    token_file = os.getenv("CENTAUR_WORKFLOW_EGRESS_TOKEN_FILE", "").strip()
+    raw_proxy = os.getenv("CENTAUR_WORKFLOW_EGRESS_PROXY", "").strip()
+    if not raw_proxy:
+        return None
+    if token_file:
+        path = Path(token_file)
+        if not path.is_file():
+            raise RuntimeError(
+                f"CENTAUR_WORKFLOW_EGRESS_TOKEN_FILE does not exist: {token_file!r}"
+            )
+        token = path.read_text(encoding="utf-8").strip()
+    else:
+        token = env_token
+    if not token:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        raise RuntimeError("invalid workflow egress token")
+    parsed = urllib.parse.urlsplit(raw_proxy)
+    if parsed.scheme.lower() != "http":
+        raise RuntimeError(
+            f"CENTAUR_WORKFLOW_EGRESS_PROXY must use http:// scheme: {raw_proxy!r}"
+        )
+    host = parsed.hostname
+    if not host:
+        raise RuntimeError(f"invalid CENTAUR_WORKFLOW_EGRESS_PROXY: {raw_proxy!r}")
+    port = parsed.port or 80
+
+    proxy = LoopbackEgressProxy(host, port, token)
+    listen_port = await proxy.start()
+    proxy_url = f"http://127.0.0.1:{listen_port}"
+    os.environ["HTTP_PROXY"] = proxy_url
+    os.environ["HTTPS_PROXY"] = proxy_url
+    os.environ["http_proxy"] = proxy_url
+    os.environ["https_proxy"] = proxy_url
+    merged_no_proxy = _merge_no_proxy(os.getenv("NO_PROXY", ""), os.getenv("no_proxy", ""))
+    os.environ["NO_PROXY"] = merged_no_proxy
+    os.environ["no_proxy"] = merged_no_proxy
+    return proxy
+
+
 async def main() -> int:
     rpc = RpcClient()
     active_workflow: asyncio.Task[dict[str, Any]] | None = None
+    egress_proxy: LoopbackEgressProxy | None = None
+    transport: asyncio.BaseTransport | None = None
+    stdin_read: asyncio.Task[bytes] | None = None
+
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    terminated = False
+
+    def _handle_sigterm() -> None:
+        nonlocal terminated
+        if terminated:
+            return
+        terminated = True
+        if main_task is not None and not main_task.done():
+            main_task.cancel()
+
+    sigterm_installed = False
+    try:
+        loop.add_signal_handler(signal.SIGTERM, _handle_sigterm)
+        sigterm_installed = True
+    except (NotImplementedError, RuntimeError):
+        pass
 
     async def workflow_response(task: asyncio.Task[dict[str, Any]]) -> dict[str, Any]:
         try:
@@ -494,25 +887,36 @@ async def main() -> int:
                 "traceback": traceback.format_exc(),
             }
 
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
-    protocol = asyncio.StreamReaderProtocol(reader)
     try:
-        transport, _ = await loop.connect_read_pipe(lambda: protocol, sys.stdin)
-    except Exception as exc:
-        await rpc.write(
-            {
-                "type": "host.error",
-                "message": f"failed to read workflow host input: {exc}",
-                "traceback": traceback.format_exc(),
-            }
-        )
-        return 1
+        try:
+            configure_ca_bundle()
+            egress_proxy = await start_egress_proxy()
+        except Exception as exc:
+            await rpc.write(
+                {
+                    "type": "host.error",
+                    "message": f"failed to configure workflow egress proxy: {exc}",
+                    "traceback": traceback.format_exc(),
+                }
+            )
+            return 1
 
-    stdin_read: asyncio.Task[bytes] | None = None
-    stdin_buffer = bytearray()
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        try:
+            transport, _ = await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+        except Exception as exc:
+            await rpc.write(
+                {
+                    "type": "host.error",
+                    "message": f"failed to read workflow host input: {exc}",
+                    "traceback": traceback.format_exc(),
+                }
+            )
+            return 1
 
-    try:
+        stdin_buffer = bytearray()
+
         while True:
             if active_workflow is None:
                 line = await read_protocol_line(reader, stdin_buffer)
@@ -576,13 +980,23 @@ async def main() -> int:
                         "traceback": traceback.format_exc(),
                     }
                 )
+    except asyncio.CancelledError:
+        if terminated:
+            return 0
+        raise
     finally:
-        transport.close()
+        if sigterm_installed:
+            loop.remove_signal_handler(signal.SIGTERM)
+        if transport is not None:
+            transport.close()
         remaining = [task for task in (stdin_read, active_workflow) if task is not None]
         for task in remaining:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*remaining, return_exceptions=True)
+        if remaining:
+            await asyncio.gather(*remaining, return_exceptions=True)
+        if egress_proxy is not None:
+            await egress_proxy.close()
 
 
 def discover_in_child(

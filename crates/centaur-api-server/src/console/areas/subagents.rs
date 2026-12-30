@@ -1,9 +1,10 @@
 //! MCP-only `nanocode` subagent API under `/api/v1/sandbox/subagents`.
 //!
-//! Only per-principal MCP Code Mode sandboxes receive `Capability::SandboxSubagents`
-//! (re-verified live against `proxies.labels["centaur.ai/workload"] == "codemode"`).
-//! Every subagent runs as a `HarnessType::Nanocode` session in
-//! `mcp-subagent:<principal_oid>:<subagent_id>`, strictly bound to the caller's principal.
+//! Only MCP Code Mode callers receive `Capability::SandboxSubagents`—either via
+//! a signed `TurnClaims.mcp` token on the shared executor or a legacy
+//! per-principal Code Mode sandbox. Every subagent runs as a
+//! `HarnessType::Nanocode` session in `mcp-subagent:<principal_oid>:<subagent_id>`,
+//! strictly bound to the caller's principal.
 
 use std::time::{Duration, Instant};
 
@@ -107,11 +108,12 @@ struct TurnOutcome {
 }
 
 fn require_mcp_principal(context: &SandboxContext) -> Result<(i64, String), ApiError> {
-    if !context
+    let allowed = context
         .proxy
         .as_ref()
         .is_some_and(ConsoleProxy::is_mcp_codemode)
-    {
+        || crate::console::sandbox::is_mcp_codemode_claims(&context.claims);
+    if !allowed {
         return Err(ApiError::Forbidden(
             "subagents are only available from MCP Code Mode".to_owned(),
         ));
@@ -538,14 +540,29 @@ mod tests {
             require_mcp_principal(&mcp_context(false, Some(42))),
             Err(ApiError::Forbidden(_))
         ));
-        let shared = SandboxContext {
+        let mut brain_claims = mcp_context(true, Some(42)).claims;
+        brain_claims.binding = "codemode".to_owned();
+        brain_claims.sandbox_id = "codemode".to_owned();
+        brain_claims.proxy_id.clear();
+        let brain_shared = SandboxContext {
             proxy: None,
-            claims: mcp_context(true, Some(42)).claims,
+            claims: brain_claims.clone(),
         };
         assert!(matches!(
-            require_mcp_principal(&shared),
+            require_mcp_principal(&brain_shared),
             Err(ApiError::Forbidden(_))
         ));
+
+        let mut mcp_executor_claims = brain_claims;
+        mcp_executor_claims.sandbox_id = "mcp-codemode".to_owned();
+        let mcp_executor = SandboxContext {
+            proxy: None,
+            claims: mcp_executor_claims,
+        };
+        assert_eq!(
+            require_mcp_principal(&mcp_executor).unwrap(),
+            (42, oid("prn", 42))
+        );
     }
 
     #[test]

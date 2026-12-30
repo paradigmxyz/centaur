@@ -119,10 +119,14 @@ pub struct TurnClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<String>,
     /// When `true`, this token authorizes only multi-tenant egress proxy
-    /// credential injection (for example from a hand's loopback proxy) and must
-    /// never execute Code Mode cells or receive internal `api-rs` tokens.
+    /// credential injection (for example from a hand or workflow loopback proxy)
+    /// and must never execute Code Mode cells or receive internal `api-rs` tokens.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub egress_only: bool,
+    /// True only for tokens minted by api-rs's `/mcp` endpoint. Gates
+    /// `mcp_only` connectors on the executor and `sandbox.subagents` in proxy-sync.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp: bool,
     pub iat: i64,
     pub exp: i64,
 }
@@ -386,6 +390,15 @@ impl TurnTokenSigner {
         self.sign_for(grant, now, AUDIENCE)
     }
 
+    /// Mint a Code Mode turn token for an `/mcp` call (`mcp: true`).
+    pub fn sign_mcp(
+        &self,
+        grant: &TurnGrant,
+        now: i64,
+    ) -> Result<(String, TurnClaims), TokenError> {
+        self.sign_claims(grant, now, AUDIENCE, true)
+    }
+
     /// Mint a token for `grant` with an explicit audience. The claims and TTL
     /// are the same as a turn token; only the audience differs.
     pub fn sign_for(
@@ -393,6 +406,16 @@ impl TurnTokenSigner {
         grant: &TurnGrant,
         now: i64,
         audience: &str,
+    ) -> Result<(String, TurnClaims), TokenError> {
+        self.sign_claims(grant, now, audience, false)
+    }
+
+    fn sign_claims(
+        &self,
+        grant: &TurnGrant,
+        now: i64,
+        audience: &str,
+        mcp: bool,
     ) -> Result<(String, TurnClaims), TokenError> {
         let claims = TurnClaims {
             iss: ISSUER.to_owned(),
@@ -405,6 +428,7 @@ impl TurnTokenSigner {
             tools: grant.tools.clone(),
             as_of: grant.as_of.clone(),
             egress_only: false,
+            mcp,
             iat: now,
             exp: now + TTL_SECS,
         };
@@ -437,6 +461,7 @@ impl TurnTokenSigner {
             tools: ToolPolicy::from_allowlist(Vec::new()),
             as_of: None,
             egress_only: true,
+            mcp: false,
             iat: now_unix,
             exp: now_unix + TTL_SECS,
         };

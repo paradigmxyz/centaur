@@ -48,6 +48,7 @@ pub(crate) async fn tenant_config(
         &record,
         Utc::now().timestamp(),
         opts.include_codemode_sandbox_token,
+        claims.mcp,
     )
     .await?;
     let config_value = json!({

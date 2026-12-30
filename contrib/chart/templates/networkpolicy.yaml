@@ -111,13 +111,10 @@ spec:
 ---
 {{- end }}
 {{- if .Values.apiRs.enabled }}
-# Python workflow-host sandboxes (centaur.ai/component=workflow-run) are spawned
-# by api-rs, so the per-sandbox egress policy api-rs renders already covers their
-# proxy, the control plane, and DNS. The host process additionally talks to
-# Postgres directly (DATABASE_URL) and may make direct outbound HTTPS calls
-# (mirroring api-rs), neither of which the per-sandbox policy grants -- without
-# this the host fails to start with ECONNREFUSED to Postgres under any enforcing
-# CNI (the default-deny denies all egress).
+# Python workflow-host Jobs (centaur.ai/component=workflow-run) are spawned by
+# api-rs. They talk to Postgres directly (DATABASE_URL), may make direct
+# outbound HTTPS calls (mirroring api-rs), and reach the shared tenancy
+# iron-proxy when brain.enabled is true (DNS is allowed namespace-wide).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -132,6 +129,16 @@ spec:
     - Egress
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
+{{- if .Values.brain.enabled }}
+    # Shared multi-tenant iron-proxy for credentialed workflow egress.
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8080
+{{- end }}
     # Trusted workflow code may make direct outbound HTTPS calls (mirrors api-rs).
     - ports:
         - protocol: TCP
@@ -352,6 +359,14 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.brain.port }}
+    # Shared Code Mode executor for /mcp.
+    - to:
+        - podSelector:
+            matchLabels:
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 8790
 {{- end }}
     # Code Mode sandboxes (centaur.ai/workload=codemode, created by api-rs) serve
     # the connector HTTP API on a fixed port. api-rs calls them directly: their
