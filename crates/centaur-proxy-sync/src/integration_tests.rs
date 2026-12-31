@@ -2538,8 +2538,8 @@ async fn centaur_id_token_resolves_linked_home_team_slack_dm_user() {
     .await
     .unwrap();
 
-    let decoding_key = jsonwebtoken::DecodingKey::from_ed_pem(public_pem.as_bytes()).unwrap();
-    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::EdDSA);
+    let decoding_key = jsonwebtoken::DecodingKey::from_ec_pem(public_pem.as_bytes()).unwrap();
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES384);
     validation.set_issuer(&[crate::tokens::CENTAUR_ID_TOKEN_ISSUER]);
     validation.set_audience(&["https://service.example.com"]);
 

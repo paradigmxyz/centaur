@@ -13,7 +13,8 @@ testing = []
 
 [dependencies]
 aws-lc-rs = "1"
-jsonwebtoken = { workspace = true, features = ["use_pem"] }
+base64.workspace = true
+pem = "4"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

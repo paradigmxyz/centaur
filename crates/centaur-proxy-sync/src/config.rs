@@ -93,9 +93,35 @@ pub(crate) fn config_hash(proxy: &ProxyRecord, config: &Value) -> Result<String,
             timestamp(proxy.requester_principal_assigned_at),
         );
     }
+    normalize_id_token_secrets_for_hash(&mut payload);
     let canonical = serde_json::to_vec(&Value::Object(payload))
         .map_err(|_| ApiError::internal("config serialization failed"))?;
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(canonical))))
+}
+
+/// Replace each `X-Centaur-Id-Token` JWT value with its deterministic
+/// `header.payload` signing input before hashing so randomized ES384
+/// signatures stay stable across proxy-sync replicas within the same window.
+fn normalize_id_token_secrets_for_hash(payload: &mut serde_json::Map<String, Value>) {
+    let Some(secrets) = payload.get_mut("secrets").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for secret in secrets {
+        let is_id_token = secret
+            .pointer("/inject/header")
+            .and_then(Value::as_str)
+            .is_some_and(crate::tokens::is_reserved_id_token_header);
+        if !is_id_token {
+            continue;
+        }
+        if let Some(value) = secret.pointer_mut("/source/value")
+            && let Some(jwt) = value.as_str()
+            && let Some((signing_input, _sig)) = jwt.rsplit_once('.')
+            && signing_input.contains('.')
+        {
+            *value = Value::String(signing_input.to_owned());
+        }
+    }
 }
 
 fn timestamp(value: Option<DateTime<Utc>>) -> Value {

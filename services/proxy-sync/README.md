@@ -24,7 +24,7 @@ requests to Console and configures managed proxies to poll this service through
 - `IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT` — Active Record key derivation salt.
 - `CENTAUR_JWT_SIGNING_SECRET` — optional shared key for the single sandbox token.
 - `CENTAUR_CODEMODE_SYNC_TOKEN` — optional bearer token the tenancy `iron-proxy` presents to `/api/v1/proxy/tenant_config`. Unset or empty disables the route.
-- `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — SPKI PEM Ed25519 public key turn tokens are verified with. Without it the route refuses every tenant token.
+- `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — SPKI PEM ECDSA P-384 (or legacy Ed25519; concatenated multi-PEM supported during rotation) public key turn tokens are verified with. Without it the route refuses every tenant token.
 - `CENTAUR_CONSOLE_URL` — Console URL. The Console host is an api-rs host, so the sandbox token is injected there too.
 - `CENTAUR_API_URL` / `CENTAUR_API_SERVER_PROXY_HOSTS` — api-rs hosts the sandbox token is injected for.
 - `BIND_ADDR` — listen address; defaults to `0.0.0.0:8080`.
@@ -45,7 +45,7 @@ X-Iron-Tenant-Token: <turn token>
 404 unknown principal, or the route is not configured
 ```
 
-The turn token is an Ed25519 JWT minted by api-rs (`iss: centaur-api`,
+The turn token is an ES384 (or legacy Ed25519) JWT minted by api-rs (`iss: centaur-api`,
 `aud: centaur-codemode`). Its `sub` claim is the principal and its optional
 `requester` claim is the requesting user on a shared-channel turn. The body and
 response follow the tenancy `iron-proxy` control-plane contract: the proxy sends

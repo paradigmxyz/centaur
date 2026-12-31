@@ -24,6 +24,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use centaur_codemode_protocol::token::{SigningKey, TokenError};
 use centaur_console_db::{models::Config, oid, slack_channels};
 
 use crate::{
@@ -127,11 +128,11 @@ struct CentaurIdTokenClaims<'a> {
 
 pub(crate) fn centaur_id_token_signing_key(
     pem: Option<&str>,
-) -> Result<Option<Arc<EncodingKey>>, jsonwebtoken::errors::Error> {
+) -> Result<Option<Arc<SigningKey>>, TokenError> {
     let Some(pem) = pem.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    EncodingKey::from_ed_pem(pem.as_bytes()).map(|key| Some(Arc::new(key)))
+    SigningKey::from_pem(pem.as_bytes()).map(|key| Some(Arc::new(key)))
 }
 
 pub(crate) fn parse_centaur_id_token_audiences(
@@ -247,7 +248,7 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
     }
 }
 
-/// Signs and appends an Ed25519 Centaur ID token for each configured
+/// Signs and appends an ES384 (or legacy Ed25519) Centaur ID token for each configured
 /// `CENTAUR_ID_TOKEN_AUDIENCES` target when the signing key and either a
 /// verified actor email or an autonomous workflow run on an active Slack
 /// channel principal are available. Always prepends a wildcard clearing entry
@@ -271,7 +272,7 @@ pub(crate) fn append_centaur_id_tokens(
     )
 }
 
-fn is_reserved_id_token_header(name: &str) -> bool {
+pub(crate) fn is_reserved_id_token_header(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(CENTAUR_ID_TOKEN_HEADER)
 }
 
@@ -329,7 +330,7 @@ fn strip_reserved_header_transforms(transforms: &mut Vec<Value>) {
 
 #[allow(clippy::too_many_arguments)]
 fn append_centaur_id_tokens_with_key(
-    key: Option<&EncodingKey>,
+    key: Option<&SigningKey>,
     targets: &[CentaurIdTokenTarget],
     principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
@@ -374,9 +375,6 @@ fn append_centaur_id_tokens_with_key(
     };
     let iat = window_start(&principal, now, CENTAUR_ID_TOKEN_WINDOW);
     let exp = iat + CENTAUR_ID_TOKEN_LIFETIME;
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.typ = Some("JWT".to_owned());
-
     for target in targets {
         let claims = CentaurIdTokenClaims {
             iss: CENTAUR_ID_TOKEN_ISSUER,
@@ -390,7 +388,8 @@ fn append_centaur_id_tokens_with_key(
             iat,
             exp,
         };
-        let value = encode(&header, &claims, key)
+        let value = key
+            .encode(&claims)
             .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
@@ -688,8 +687,8 @@ mod tests {
         );
 
         let token = secret["source"]["value"].as_str().expect("jwt string");
-        let decoding_key = DecodingKey::from_ed_pem(public_pem.as_bytes()).unwrap();
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let decoding_key = DecodingKey::from_ec_pem(public_pem.as_bytes()).unwrap();
+        let mut validation = Validation::new(Algorithm::ES384);
         validation.set_issuer(&[CENTAUR_ID_TOKEN_ISSUER]);
         validation.set_audience(&["https://service.example.com"]);
         validation.validate_exp = false;
@@ -778,6 +777,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unverified_requester.secrets.len(), 1);
+
+        // Legacy Ed25519 signing keys remain accepted for backwards-compatible rollout.
+        let (ed_priv, ed_pub) = testing::ed25519_pair();
+        let ed_key = centaur_id_token_signing_key(Some(&ed_priv))
+            .unwrap()
+            .unwrap();
+        let mint = |k: &centaur_codemode_protocol::token::SigningKey, ts: i64| {
+            let mut cfg = Config::default();
+            append_centaur_id_tokens_with_key(
+                Some(k),
+                &targets,
+                Some(11),
+                Some(22),
+                Some("alice@example.com"),
+                false,
+                Some(("T0123456789", "C0123456789")),
+                &mut cfg,
+                ts,
+            )
+            .unwrap();
+            cfg
+        };
+        let ed_cfg = mint(&ed_key, now);
+        let mut ed_val = Validation::new(Algorithm::EdDSA);
+        ed_val.set_issuer(&[CENTAUR_ID_TOKEN_ISSUER]);
+        ed_val.set_audience(&["https://service.example.com"]);
+        ed_val.validate_exp = false;
+        let ed_decoded = decode::<DecodedActorClaims>(
+            ed_cfg.secrets[1]["source"]["value"].as_str().unwrap(),
+            &DecodingKey::from_ed_pem(ed_pub.as_bytes()).unwrap(),
+            &ed_val,
+        )
+        .unwrap();
+        assert_eq!(ed_decoded.claims.sub, "alice@example.com");
+
+        // Multi-replica hash stability (ES384 & ML-DSA-65) and immediate hash
+        // change on same-algorithm key rotation or next window.
+        let hash_of = |cfg: &Config| {
+            let mut proxy = crate::models::ProxyRecord {
+                id: 1,
+                name: "p".to_owned(),
+                labels: json!({}),
+                principal_id: Some(11),
+                fallback_principal_id: None,
+                requester_principal_id: Some(22),
+                principal_assigned_at: None,
+                principal_cache_version: Some(0),
+                principal: None,
+                console_user_email: None,
+                actor_email: Some("alice@example.com".to_owned()),
+                console_user_id: None,
+                console_user_admin: false,
+                console_user_status: None,
+                slack_bot_home_team: false,
+                slack_channel_active: false,
+                autonomous_channel_turn: false,
+                slack_history_channel_ids: json!([]),
+                has_owner_only_grant: false,
+                requester_principal_assigned_at: None,
+                suppress_console_delegate: false,
+            };
+            let _ = &mut proxy;
+            crate::config::config_hash(&proxy, &json!({ "secrets": cfg.secrets })).unwrap()
+        };
+        let cfg_b = mint(&key, now);
+        assert_ne!(cfg_b.secrets[1]["source"]["value"], token);
+        assert_eq!(hash_of(&config), hash_of(&cfg_b));
+        assert_ne!(hash_of(&config), hash_of(&mint(&key, now + 600)));
+
+        let (other_p384_priv, _) = testing::pair();
+        let other_p384 = centaur_id_token_signing_key(Some(&other_p384_priv))
+            .unwrap()
+            .unwrap();
+        assert_ne!(hash_of(&config), hash_of(&mint(&other_p384, now)));
+
+        let (pq_priv, _) = testing::mldsa65_pair();
+        let pq_key = centaur_id_token_signing_key(Some(&pq_priv))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hash_of(&mint(&pq_key, now)), hash_of(&mint(&pq_key, now)));
     }
 
     #[test]

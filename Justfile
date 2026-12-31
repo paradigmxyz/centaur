@@ -171,7 +171,7 @@ bootstrap-codemode-secret name="centaur-codemode":
     fi
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
-    openssl genpkey -algorithm ed25519 -out "$work/signing.pem" 2>/dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out "$work/signing.pem" 2>/dev/null
     openssl pkey -in "$work/signing.pem" -pubout -out "$work/public.pem"
     (umask 077; openssl rand -hex 32 | tr -d '\n' > "$work/sync-token")
     kubectl create namespace {{namespace}} --dry-run=client -o yaml | kubectl apply -f - >/dev/null

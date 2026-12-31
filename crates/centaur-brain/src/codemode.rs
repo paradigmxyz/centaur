@@ -1278,11 +1278,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// Ed25519 test keys, as PEM.
+    /// ECDSA P-384 test keys, as PEM.
     pub(crate) mod keys {
         use aws_lc_rs::{
             encoding::AsDer,
-            signature::{Ed25519KeyPair, KeyPair},
+            signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
         };
         use base64::Engine as _;
 
@@ -1299,9 +1299,13 @@ pub(crate) mod tests {
 
         /// A fresh (private PEM, public PEM) pair.
         pub(crate) fn pair() -> (String, String) {
-            let pkcs8 =
-                Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).unwrap();
-            let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(
+                &ECDSA_P384_SHA384_FIXED_SIGNING,
+                &aws_lc_rs::rand::SystemRandom::new(),
+            )
+            .unwrap();
+            let pair =
+                EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
             let spki = pair.public_key().as_der().unwrap();
             (
                 pem("PRIVATE KEY", pkcs8.as_ref()),

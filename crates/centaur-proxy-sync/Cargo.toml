@@ -12,7 +12,7 @@ centaur-crypto = { path = "../centaur-crypto" }
 chrono = { version = "0.4", features = ["clock", "serde"] }
 crc32fast = "1"
 hex = "0.4"
-jsonwebtoken.workspace = true
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false }
 # Enables rustls `prefer-post-quantum` so reqwest/sqlx TLS leads with X25519MLKEM768.

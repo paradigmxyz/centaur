@@ -137,7 +137,8 @@ impl Args {
     }
 
     /// The Code Mode turn-token signer, when
-    /// `CENTAUR_CODEMODE_TOKEN_SIGNING_KEY` holds a PKCS#8 PEM Ed25519 key.
+    /// `CENTAUR_CODEMODE_TOKEN_SIGNING_KEY` holds a PKCS#8 PEM ECDSA P-384 (or
+    /// legacy Ed25519) key.
     /// Read from the environment only, never a flag, since it is a private
     /// key. Required with `CENTAUR_BRAIN_URL`.
     pub(crate) fn codemode_token_signer(
@@ -161,9 +162,9 @@ impl Args {
     }
 
     /// Build the hand pool and its hands-token verifier when hands are enabled.
-    /// The verifier comes from api-rs's own token signing key and accepts only
-    /// the `centaur-hands` audience, so a Code Mode turn token cannot lease a
-    /// hand.
+    /// The verifier includes api-rs's signing key plus any keys in
+    /// `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` (for rotation) and accepts only the
+    /// `centaur-hands` audience, so a Code Mode turn token cannot lease a hand.
     pub(crate) async fn hands_runtime(
         &self,
         pool: PgPool,
@@ -185,6 +186,20 @@ impl Args {
                     .to_owned(),
             )
         })?;
+        let mut verifier = signer.verifier_for(centaur_codemode_protocol::token::HANDS_AUDIENCE);
+        if let Some(public_pem) = std::env::var(centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV)
+            .ok()
+            .filter(|pem| !pem.trim().is_empty())
+        {
+            verifier = verifier
+                .with_public_pem(public_pem.as_bytes())
+                .map_err(|error| {
+                    ServerError::UnsupportedConfig(format!(
+                        "invalid {}: {error}",
+                        centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV
+                    ))
+                })?;
+        }
         let iron_control_client = self.sandbox.iron_control.required_client()?;
         let proxy = self.sandbox.iron_proxy.to_config()?;
         let control_url = self.sandbox.iron_control.settings()?.control_url;
@@ -253,7 +268,7 @@ impl Args {
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
         let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
-        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), signer)))
+        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), verifier)))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to

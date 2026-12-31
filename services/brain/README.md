@@ -18,7 +18,7 @@ centaur-brain serve --listen 0.0.0.0:8790
 ```
 
 Thread keys are percent-encoded path segments. Every `/v1/threads/*` route
-requires `Authorization: Bearer <token>`, a short-lived Ed25519 JWT minted by
+requires `Authorization: Bearer <token>`, a short-lived ES384 (or legacy Ed25519) JWT minted by
 api-rs (`iss = "centaur-api"`, `aud = "centaur-brain"`, bound to `thread_key`)
 and verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Its audience is distinct
 from Code Mode turn tokens (`aud = "centaur-codemode"`), so neither kind of
@@ -173,7 +173,7 @@ DSN. nanocode creates its own tables inside `nanocode` at runtime.
   Secret named by `brain.databaseUrl.existingSecretName`; the migration init
   container enables the login with that password on every start, so rotating
   it means changing the Secret and restarting the pod.
-- `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — required SPKI PEM Ed25519 key that
+- `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` — required SPKI PEM ECDSA P-384 (or legacy Ed25519; concatenated multi-PEM supported during rotation) key that
   verifies turn tokens, including the `centaur-hands` token.
 - `CENTAUR_CODEMODE_EXECUTOR_URL` — required base URL of the Code Mode
   executor.
