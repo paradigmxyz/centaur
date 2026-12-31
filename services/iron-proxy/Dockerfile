@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-FROM ironsh/iron-proxy:0.68.0@sha256:5d69be4f524b73e47d96cdd869121bb453e2082c5225efd2b3e87596d9a9d6b1
+FROM ironsh/iron-proxy:0.69.0@sha256:d85f50305240089df74e4c8a55026dd235da8c3b034bb9739d07d3771abd2aa3
 
 USER root
 RUN --mount=type=cache,target=/var/cache/apk,sharing=locked \
