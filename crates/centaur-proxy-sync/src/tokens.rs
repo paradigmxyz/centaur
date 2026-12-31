@@ -24,6 +24,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use centaur_codemode_protocol::token::{SigningKey, TokenError};
 use centaur_console_db::{models::Config, oid, slack_channels};
 
 use crate::{
@@ -127,11 +128,11 @@ struct CentaurIdTokenClaims<'a> {
 
 pub(crate) fn centaur_id_token_signing_key(
     pem: Option<&str>,
-) -> Result<Option<Arc<EncodingKey>>, jsonwebtoken::errors::Error> {
+) -> Result<Option<Arc<SigningKey>>, TokenError> {
     let Some(pem) = pem.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    EncodingKey::from_ed_pem(pem.as_bytes()).map(|key| Some(Arc::new(key)))
+    SigningKey::from_pem(pem.as_bytes()).map(|key| Some(Arc::new(key)))
 }
 
 pub(crate) fn parse_centaur_id_token_audiences(
@@ -247,7 +248,7 @@ pub(crate) fn token_windows(state: &AppState, proxy: &ProxyRecord, now: i64) -> 
     }
 }
 
-/// Signs and appends an Ed25519 Centaur ID token for each configured
+/// Signs and appends an ES384 (or legacy Ed25519) Centaur ID token for each configured
 /// `CENTAUR_ID_TOKEN_AUDIENCES` target when the signing key and either a
 /// verified actor email or an autonomous workflow run on an active Slack
 /// channel principal are available. Always prepends a wildcard clearing entry
@@ -329,7 +330,7 @@ fn strip_reserved_header_transforms(transforms: &mut Vec<Value>) {
 
 #[allow(clippy::too_many_arguments)]
 fn append_centaur_id_tokens_with_key(
-    key: Option<&EncodingKey>,
+    key: Option<&SigningKey>,
     targets: &[CentaurIdTokenTarget],
     principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
@@ -374,7 +375,7 @@ fn append_centaur_id_tokens_with_key(
     };
     let iat = window_start(&principal, now, CENTAUR_ID_TOKEN_WINDOW);
     let exp = iat + CENTAUR_ID_TOKEN_LIFETIME;
-    let mut header = Header::new(Algorithm::EdDSA);
+    let mut header = Header::new(key.algorithm());
     header.typ = Some("JWT".to_owned());
 
     for target in targets {
@@ -390,7 +391,8 @@ fn append_centaur_id_tokens_with_key(
             iat,
             exp,
         };
-        let value = encode(&header, &claims, key)
+        let value = key
+            .encode(&mut header, &claims)
             .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
@@ -688,8 +690,8 @@ mod tests {
         );
 
         let token = secret["source"]["value"].as_str().expect("jwt string");
-        let decoding_key = DecodingKey::from_ed_pem(public_pem.as_bytes()).unwrap();
-        let mut validation = Validation::new(Algorithm::EdDSA);
+        let decoding_key = DecodingKey::from_ec_pem(public_pem.as_bytes()).unwrap();
+        let mut validation = Validation::new(Algorithm::ES384);
         validation.set_issuer(&[CENTAUR_ID_TOKEN_ISSUER]);
         validation.set_audience(&["https://service.example.com"]);
         validation.validate_exp = false;
@@ -778,6 +780,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unverified_requester.secrets.len(), 1);
+
+        // Legacy Ed25519 signing keys remain accepted for backwards-compatible rollout.
+        let (ed_private_pem, ed_public_pem) = testing::ed25519_pair();
+        let ed_key = centaur_id_token_signing_key(Some(&ed_private_pem))
+            .unwrap()
+            .expect("ed25519 key");
+        let mut ed_config = Config::default();
+        append_centaur_id_tokens_with_key(
+            Some(&ed_key),
+            &targets,
+            Some(11),
+            None,
+            Some("alice@example.com"),
+            false,
+            None,
+            &mut ed_config,
+            now,
+        )
+        .unwrap();
+        let ed_token = ed_config.secrets[1]["source"]["value"]
+            .as_str()
+            .expect("ed25519 jwt");
+        let ed_decoding = DecodingKey::from_ed_pem(ed_public_pem.as_bytes()).unwrap();
+        let mut ed_validation = Validation::new(Algorithm::EdDSA);
+        ed_validation.set_issuer(&[CENTAUR_ID_TOKEN_ISSUER]);
+        ed_validation.set_audience(&["https://service.example.com"]);
+        ed_validation.validate_exp = false;
+        let ed_decoded =
+            decode::<DecodedActorClaims>(ed_token, &ed_decoding, &ed_validation).unwrap();
+        assert_eq!(ed_decoded.claims.sub, "alice@example.com");
     }
 
     #[test]

@@ -137,7 +137,8 @@ impl Args {
     }
 
     /// The Code Mode turn-token signer, when
-    /// `CENTAUR_CODEMODE_TOKEN_SIGNING_KEY` holds a PKCS#8 PEM Ed25519 key.
+    /// `CENTAUR_CODEMODE_TOKEN_SIGNING_KEY` holds a PKCS#8 PEM ECDSA P-384 (or
+    /// legacy Ed25519) key.
     /// Read from the environment only, never a flag, since it is a private
     /// key. Required with `CENTAUR_BRAIN_URL`.
     pub(crate) fn codemode_token_signer(

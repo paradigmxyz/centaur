@@ -1,4 +1,5 @@
-//! EdDSA (Ed25519) tokens signed by api-rs:
+//! ES384 (ECDSA P-384) tokens signed by api-rs (with legacy EdDSA / Ed25519
+//! accepted during key rotation):
 //!
 //! - **Turn tokens** (`aud = "centaur-codemode"`): what a turn may do with Code
 //!   Mode, minted after resolving the session's principal and tool policy.
@@ -7,16 +8,20 @@
 //!   `centaur-brain`'s `/v1/threads/*` routes.
 //!
 //! Only api-rs holds the private key. Everything else holds only the public
-//! key, so they can verify tokens but never mint them.
+//! key (or a concatenated multi-PEM bundle during rotation), so they can
+//! verify tokens but never mint them.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::{
     encoding::AsDer,
-    signature::{Ed25519KeyPair, KeyPair},
+    signature::{
+        ECDSA_P384_SHA384_FIXED, ECDSA_P384_SHA384_FIXED_SIGNING, ED25519, EcdsaKeyPair,
+        Ed25519KeyPair, KeyPair, ParsedPublicKey,
+    },
 };
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
 pub const ISSUER: &str = "centaur-api";
@@ -139,24 +144,47 @@ pub enum TokenError {
     Invalid(String),
 }
 
-/// Mints turn tokens. Only api-rs constructs one.
 #[derive(Clone)]
-pub struct TurnTokenSigner {
-    key: EncodingKey,
-    /// The public half, so api-rs can verify the tokens it mints without a
-    /// second copy of the key pair.
-    public: DecodingKey,
+struct VerifyingKey {
+    algorithm: Algorithm,
+    key: DecodingKey,
 }
 
-impl std::fmt::Debug for TurnTokenSigner {
+/// Asymmetric JWT signing key supporting ECDSA P-384 (`ES384`) and, during
+/// key rotation, legacy Ed25519 (`EdDSA`).
+#[derive(Clone)]
+pub struct SigningKey {
+    algorithm: Algorithm,
+    key: EncodingKey,
+    public: VerifyingKey,
+}
+
+impl std::fmt::Debug for SigningKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TurnTokenSigner(..)")
+        f.debug_struct("SigningKey")
+            .field("algorithm", &self.algorithm)
+            .finish_non_exhaustive()
     }
 }
 
-impl TurnTokenSigner {
-    /// From a PKCS#8 PEM Ed25519 private key.
+impl SigningKey {
+    /// Parse a PKCS#8 PEM ECDSA P-384 or legacy Ed25519 private key.
+    /// Other curves (including P-256) are rejected.
     pub fn from_pem(pem: &[u8]) -> Result<Self, TokenError> {
+        if let Ok(key) = EncodingKey::from_ec_pem(pem) {
+            let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, key.as_bytes())
+                .map_err(|error| {
+                TokenError::Key(format!("expected P-384 ECDSA key: {error}"))
+            })?;
+            return Ok(Self {
+                algorithm: Algorithm::ES384,
+                key,
+                public: VerifyingKey {
+                    algorithm: Algorithm::ES384,
+                    key: DecodingKey::from_ec_der(pair.public_key().as_ref()),
+                },
+            });
+        }
         let key =
             EncodingKey::from_ed_pem(pem).map_err(|error| TokenError::Key(error.to_string()))?;
         let pair = Ed25519KeyPair::from_pkcs8(key.as_bytes())
@@ -166,8 +194,51 @@ impl TurnTokenSigner {
             .as_der()
             .map_err(|error| TokenError::Key(error.to_string()))?;
         Ok(Self {
+            algorithm: Algorithm::EdDSA,
             key,
-            public: DecodingKey::from_ed_der(public_der.as_ref()),
+            public: VerifyingKey {
+                algorithm: Algorithm::EdDSA,
+                key: DecodingKey::from_ed_der(public_der.as_ref()),
+            },
+        })
+    }
+
+    /// The JWT `alg` this key signs with (`ES384` or `EdDSA`).
+    #[must_use]
+    pub fn algorithm(&self) -> Algorithm {
+        self.algorithm
+    }
+
+    /// Encode and sign `claims` with `header`, pinning `header.alg` to this
+    /// key's algorithm.
+    pub fn encode<T: Serialize>(
+        &self,
+        header: &mut Header,
+        claims: &T,
+    ) -> Result<String, TokenError> {
+        header.alg = self.algorithm;
+        jsonwebtoken::encode(header, claims, &self.key)
+            .map_err(|error| TokenError::Sign(error.to_string()))
+    }
+}
+
+/// Mints turn tokens. Only api-rs constructs one.
+#[derive(Clone)]
+pub struct TurnTokenSigner {
+    signing: SigningKey,
+}
+
+impl std::fmt::Debug for TurnTokenSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TurnTokenSigner(..)")
+    }
+}
+
+impl TurnTokenSigner {
+    /// From a PKCS#8 PEM ECDSA P-384 (or legacy Ed25519) private key.
+    pub fn from_pem(pem: &[u8]) -> Result<Self, TokenError> {
+        Ok(Self {
+            signing: SigningKey::from_pem(pem)?,
         })
     }
 
@@ -175,7 +246,7 @@ impl TurnTokenSigner {
     #[must_use]
     pub fn verifier_for(&self, audience: &str) -> TurnTokenVerifier {
         TurnTokenVerifier {
-            key: self.public.clone(),
+            keys: vec![self.signing.public.clone()],
             audience: audience.to_owned(),
         }
     }
@@ -207,8 +278,8 @@ impl TurnTokenSigner {
             iat: now,
             exp: now + TTL_SECS,
         };
-        let token = jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.key)
-            .map_err(|error| TokenError::Sign(error.to_string()))?;
+        let mut header = Header::new(self.signing.algorithm());
+        let token = self.signing.encode(&mut header, &claims)?;
         Ok((token, claims))
     }
 
@@ -227,8 +298,8 @@ impl TurnTokenSigner {
             iat: now,
             exp: now + BRAIN_TTL_SECS,
         };
-        let token = jsonwebtoken::encode(&Header::new(Algorithm::EdDSA), &claims, &self.key)
-            .map_err(|error| TokenError::Sign(error.to_string()))?;
+        let mut header = Header::new(self.signing.algorithm());
+        let token = self.signing.encode(&mut header, &claims)?;
         Ok((token, claims))
     }
 }
@@ -236,7 +307,7 @@ impl TurnTokenSigner {
 /// Verifies turn tokens: the brain, the executor and proxy-sync.
 #[derive(Clone)]
 pub struct TurnTokenVerifier {
-    key: DecodingKey,
+    keys: Vec<VerifyingKey>,
     audience: String,
 }
 
@@ -247,37 +318,74 @@ impl std::fmt::Debug for TurnTokenVerifier {
 }
 
 impl TurnTokenVerifier {
-    /// From an SPKI PEM Ed25519 public key, accepting Code Mode turn tokens.
+    /// From one or more concatenated SPKI PEM ECDSA P-384 (or legacy Ed25519)
+    /// public keys, accepting Code Mode turn tokens.
     pub fn from_pem(pem: &[u8]) -> Result<Self, TokenError> {
         Self::from_pem_for(pem, AUDIENCE)
     }
 
-    /// From an SPKI PEM Ed25519 public key, accepting only tokens minted for
-    /// `audience`.
+    /// From one or more concatenated SPKI PEM ECDSA P-384 (or legacy Ed25519)
+    /// public keys, accepting only tokens minted for `audience`.
     pub fn from_pem_for(pem: &[u8], audience: &str) -> Result<Self, TokenError> {
-        DecodingKey::from_ed_pem(pem)
-            .map(|key| Self {
-                key,
-                audience: audience.to_owned(),
-            })
-            .map_err(|error| TokenError::Key(error.to_string()))
+        let blocks = split_public_key_pems(pem)?;
+        let mut keys = Vec::with_capacity(blocks.len());
+        for (block, der) in blocks {
+            keys.push(parse_verifying_key(block.as_bytes(), &der)?);
+        }
+        Ok(Self {
+            keys,
+            audience: audience.to_owned(),
+        })
+    }
+
+    fn decode_claims<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        audience: &str,
+        required_claims: &[&str],
+    ) -> Result<T, TokenError> {
+        let header = jsonwebtoken::decode_header(token)
+            .map_err(|error| TokenError::Invalid(error.to_string()))?;
+        let mut last_error = None;
+        let mut matched_algorithm = false;
+        for key in &self.keys {
+            if key.algorithm != header.alg {
+                continue;
+            }
+            matched_algorithm = true;
+            let mut validation = Validation::new(key.algorithm);
+            validation.set_issuer(&[ISSUER]);
+            validation.set_audience(&[audience]);
+            validation.set_required_spec_claims(required_claims);
+            validation.leeway = LEEWAY_SECS;
+            match jsonwebtoken::decode::<T>(token, &key.key, &validation) {
+                Ok(data) => return Ok(data.claims),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if !matched_algorithm {
+            return Err(TokenError::Invalid(format!(
+                "token algorithm {:?} does not match any configured key",
+                header.alg
+            )));
+        }
+        Err(TokenError::Invalid(
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "signature verification failed".to_owned()),
+        ))
     }
 
     /// Verify the signature, issuer, audience and expiry, and return the claims.
     pub fn verify(&self, token: &str) -> Result<TurnClaims, TokenError> {
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[ISSUER]);
-        validation.set_audience(&[self.audience.as_str()]);
-        validation.set_required_spec_claims(&["iss", "aud", "exp", "sub"]);
-        validation.leeway = LEEWAY_SECS;
-        let data = jsonwebtoken::decode::<TurnClaims>(token, &self.key, &validation)
-            .map_err(|error| TokenError::Invalid(error.to_string()))?;
-        if data.claims.sub.trim().is_empty() {
+        let claims: TurnClaims =
+            self.decode_claims(token, &self.audience, &["iss", "aud", "exp", "sub"])?;
+        if claims.sub.trim().is_empty() {
             return Err(TokenError::Invalid(
                 "the token names no principal".to_owned(),
             ));
         }
-        Ok(data.claims)
+        Ok(claims)
     }
 
     /// Verify a brain request token's signature, issuer, audience, issued-at
@@ -287,29 +395,129 @@ impl TurnTokenVerifier {
         token: &str,
         thread_key: &str,
     ) -> Result<BrainRequestClaims, TokenError> {
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.set_issuer(&[ISSUER]);
-        validation.set_audience(&[BRAIN_AUDIENCE]);
-        validation.set_required_spec_claims(&["iss", "aud", "exp"]);
-        validation.leeway = LEEWAY_SECS;
-        let data = jsonwebtoken::decode::<BrainRequestClaims>(token, &self.key, &validation)
-            .map_err(|error| TokenError::Invalid(error.to_string()))?;
+        let claims: BrainRequestClaims =
+            self.decode_claims(token, BRAIN_AUDIENCE, &["iss", "aud", "exp"])?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| TokenError::Invalid(format!("system clock before epoch: {error}")))?
             .as_secs() as i64;
-        if data.claims.iat > now + LEEWAY_SECS as i64 {
+        if claims.iat > now + LEEWAY_SECS as i64 {
             return Err(TokenError::Invalid(
                 "the token was issued in the future".to_owned(),
             ));
         }
-        if data.claims.thread_key != thread_key {
+        if claims.thread_key != thread_key {
             return Err(TokenError::Invalid(
                 "the token was minted for another thread".to_owned(),
             ));
         }
-        Ok(data.claims)
+        Ok(claims)
     }
+}
+
+fn parse_verifying_key(pem_block: &[u8], spki_der: &[u8]) -> Result<VerifyingKey, TokenError> {
+    if let Ok(key) = DecodingKey::from_ec_pem(pem_block) {
+        ParsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, spki_der).map_err(|error| {
+            TokenError::Key(format!("expected P-384 ECDSA public key: {error}"))
+        })?;
+        return Ok(VerifyingKey {
+            algorithm: Algorithm::ES384,
+            key,
+        });
+    }
+    let key =
+        DecodingKey::from_ed_pem(pem_block).map_err(|error| TokenError::Key(error.to_string()))?;
+    ParsedPublicKey::new(&ED25519, spki_der)
+        .map_err(|error| TokenError::Key(format!("invalid Ed25519 public key: {error}")))?;
+    Ok(VerifyingKey {
+        algorithm: Algorithm::EdDSA,
+        key,
+    })
+}
+
+fn split_public_key_pems(input: &[u8]) -> Result<Vec<(String, Vec<u8>)>, TokenError> {
+    const BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
+    const END: &str = "-----END PUBLIC KEY-----";
+
+    let text = std::str::from_utf8(input)
+        .map_err(|_| TokenError::Key("public key PEM is not valid UTF-8".to_owned()))?;
+    let mut rest = text.trim();
+    if rest.is_empty() {
+        return Err(TokenError::Key("empty public key PEM".to_owned()));
+    }
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let Some(after_begin) = rest.strip_prefix(BEGIN) else {
+            return Err(TokenError::Key(
+                "expected SPKI PUBLIC KEY PEM block".to_owned(),
+            ));
+        };
+        let Some((body, after_end)) = after_begin.split_once(END) else {
+            return Err(TokenError::Key(
+                "unterminated PUBLIC KEY PEM block".to_owned(),
+            ));
+        };
+        let der = decode_pem_base64(body)?;
+        let block = format!("{BEGIN}{body}{END}\n");
+        out.push((block, der));
+        rest = after_end.trim_start();
+    }
+    Ok(out)
+}
+
+fn decode_pem_base64(body: &str) -> Result<Vec<u8>, TokenError> {
+    let mut buf = [0u8; 4];
+    let mut buf_len = 0usize;
+    let mut out = Vec::with_capacity(body.len() * 3 / 4);
+    let mut saw_pad = false;
+    for byte in body.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match byte {
+            b'A'..=b'Z' if !saw_pad => byte - b'A',
+            b'a'..=b'z' if !saw_pad => byte - b'a' + 26,
+            b'0'..=b'9' if !saw_pad => byte - b'0' + 52,
+            b'+' if !saw_pad => 62,
+            b'/' if !saw_pad => 63,
+            b'=' => {
+                saw_pad = true;
+                64
+            }
+            _ => {
+                return Err(TokenError::Key(
+                    "invalid base64 in public key PEM".to_owned(),
+                ));
+            }
+        };
+        buf[buf_len] = val;
+        buf_len += 1;
+        if buf_len == 4 {
+            if buf[0] == 64 || buf[1] == 64 {
+                return Err(TokenError::Key(
+                    "invalid base64 padding in public key PEM".to_owned(),
+                ));
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if buf[2] != 64 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+                if buf[3] != 64 {
+                    out.push((buf[2] << 6) | buf[3]);
+                }
+            } else if buf[3] != 64 {
+                return Err(TokenError::Key(
+                    "invalid base64 padding in public key PEM".to_owned(),
+                ));
+            }
+            buf_len = 0;
+        }
+    }
+    if buf_len != 0 || out.is_empty() {
+        return Err(TokenError::Key(
+            "invalid base64 length in public key PEM".to_owned(),
+        ));
+    }
+    Ok(out)
 }
 
 /// The bearer token in an `Authorization` header value.
@@ -326,7 +534,7 @@ pub fn bearer(value: &str) -> Option<&str> {
 pub mod testing {
     use aws_lc_rs::{
         encoding::AsDer,
-        signature::{Ed25519KeyPair, KeyPair},
+        signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair},
     };
 
     fn pem(label: &str, der: &[u8]) -> String {
@@ -355,12 +563,29 @@ pub mod testing {
         out
     }
 
-    /// A fresh (private PEM, public PEM) Ed25519 pair.
+    /// A fresh (private PEM, public PEM) ECDSA P-384 pair.
     #[must_use]
     pub fn pair() -> (String, String) {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(
+            &ECDSA_P384_SHA384_FIXED_SIGNING,
+            &aws_lc_rs::rand::SystemRandom::new(),
+        )
+        .expect("generate P-384 key");
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref())
+            .expect("parse P-384 key");
+        let spki = pair.public_key().as_der().expect("public key der");
+        (
+            pem("PRIVATE KEY", pkcs8.as_ref()),
+            pem("PUBLIC KEY", spki.as_ref()),
+        )
+    }
+
+    /// A fresh (private PEM, public PEM) legacy Ed25519 pair, for rotation tests.
+    #[must_use]
+    pub fn ed25519_pair() -> (String, String) {
         let pkcs8 = Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new())
-            .expect("generate key");
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse key");
+            .expect("generate Ed25519 key");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse Ed25519 key");
         let spki = pair.public_key().as_der().expect("public key der");
         (
             pem("PRIVATE KEY", pkcs8.as_ref()),
@@ -515,5 +740,83 @@ mod tests {
         assert!(verifier.verify(&brain_token).is_err());
         let (turn_token, _) = signer.sign(&grant(), now()).expect("sign");
         assert!(verifier.verify_brain_request(&turn_token, thread).is_err());
+    }
+
+    #[test]
+    fn signs_es384_by_default_and_supports_legacy_ed25519_and_multi_key_rotation() {
+        let (p384_priv, p384_pub) = testing::pair();
+        let (ed_priv, ed_pub) = testing::ed25519_pair();
+        let (other_priv, _) = testing::pair();
+
+        let p384_signer = TurnTokenSigner::from_pem(p384_priv.as_bytes()).expect("p384 signer");
+        let ed_signer = TurnTokenSigner::from_pem(ed_priv.as_bytes()).expect("ed25519 signer");
+        let other_signer = TurnTokenSigner::from_pem(other_priv.as_bytes()).expect("other signer");
+
+        let (p384_token, p384_claims) = p384_signer.sign(&grant(), now()).expect("sign p384");
+        let (ed_token, ed_claims) = ed_signer.sign(&grant(), now()).expect("sign ed25519");
+        let (other_token, _) = other_signer.sign(&grant(), now()).expect("sign other");
+
+        assert_eq!(
+            jsonwebtoken::decode_header(&p384_token).unwrap().alg,
+            Algorithm::ES384
+        );
+        assert_eq!(
+            jsonwebtoken::decode_header(&ed_token).unwrap().alg,
+            Algorithm::EdDSA
+        );
+
+        // Single-key verifiers only accept their own algorithm and key.
+        let p384_verifier = TurnTokenVerifier::from_pem(p384_pub.as_bytes()).expect("p384 pub");
+        let ed_verifier = TurnTokenVerifier::from_pem(ed_pub.as_bytes()).expect("ed25519 pub");
+        assert_eq!(p384_verifier.verify(&p384_token).unwrap(), p384_claims);
+        assert!(p384_verifier.verify(&ed_token).is_err());
+        assert_eq!(ed_verifier.verify(&ed_token).unwrap(), ed_claims);
+        assert!(ed_verifier.verify(&p384_token).is_err());
+
+        // Concatenated multi-PEM bundle accepts both during rotation, rejects others.
+        let bundle = format!("{ed_pub}\n{p384_pub}");
+        let bundle_verifier =
+            TurnTokenVerifier::from_pem(bundle.as_bytes()).expect("multi-PEM verifier");
+        assert_eq!(bundle_verifier.verify(&p384_token).unwrap(), p384_claims);
+        assert_eq!(bundle_verifier.verify(&ed_token).unwrap(), ed_claims);
+        assert!(bundle_verifier.verify(&other_token).is_err());
+    }
+
+    #[test]
+    fn rejects_p256_private_and_public_keys() {
+        use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(
+            &ECDSA_P256_SHA256_FIXED_SIGNING,
+            &aws_lc_rs::rand::SystemRandom::new(),
+        )
+        .expect("generate p256");
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref())
+            .expect("parse p256");
+        let spki = pair.public_key().as_der().expect("spki");
+
+        fn encode_pem(label: &str, der: &[u8]) -> String {
+            const ALPHABET: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut b64 = String::new();
+            for chunk in der.chunks(3) {
+                let n = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+                for i in 0..4 {
+                    if i <= chunk.len() {
+                        b64.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
+                    } else {
+                        b64.push('=');
+                    }
+                }
+            }
+            format!("-----BEGIN {label}-----\n{b64}\n-----END {label}-----\n")
+        }
+
+        let p256_priv = encode_pem("PRIVATE KEY", pkcs8.as_ref());
+        let p256_pub = encode_pem("PUBLIC KEY", spki.as_ref());
+        assert!(TurnTokenSigner::from_pem(p256_priv.as_bytes()).is_err());
+        assert!(TurnTokenVerifier::from_pem(p256_pub.as_bytes()).is_err());
     }
 }

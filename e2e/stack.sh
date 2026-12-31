@@ -242,15 +242,15 @@ seed_broker_credentials() {
 }
 
 # The Code Mode Secret (codemode.executor in e2e/infra/values.yaml): the
-# Ed25519 turn-token keypair api-rs signs with and the brain, executor, tenancy
-# iron-proxy, and proxy-sync verify with, and the sync token the tenancy
-# iron-proxy presents to proxy-sync. Created once per cluster, so redeploys keep
-# the tokens of in-flight turns valid.
+# ECDSA P-384 turn-token keypair api-rs signs with and the brain, executor,
+# tenancy iron-proxy, and proxy-sync verify with, and the sync token the
+# tenancy iron-proxy presents to proxy-sync. Created once per cluster, so
+# redeploys keep the tokens of in-flight turns valid.
 create_codemode_secret() {
   if kubectl -n "$NAMESPACE" get secret centaur-e2e-codemode > /dev/null 2>&1; then
     return 0
   fi
-  openssl genpkey -algorithm ed25519 -out "$WORK/codemode-signing.pem" 2> /dev/null
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve -out "$WORK/codemode-signing.pem" 2> /dev/null
   openssl pkey -in "$WORK/codemode-signing.pem" -pubout -out "$WORK/codemode-public.pem"
   (umask 077; openssl rand -hex 32 | tr -d '\n' > "$WORK/codemode-sync-token")
   kubectl -n "$NAMESPACE" create secret generic centaur-e2e-codemode \

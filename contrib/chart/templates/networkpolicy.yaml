@@ -411,7 +411,7 @@ spec:
 ---{{- end }}
 {{- if .Values.brain.enabled }}
 # The brain is reachable only from api-rs (which also authenticates every
-# `/v1/threads/*` request with a short-lived Ed25519 bearer token). DNS is
+# `/v1/threads/*` request with a short-lived signed bearer token). DNS is
 # allowed namespace-wide; egress covers Postgres, Code Mode, and direct model
 # HTTPS.
 apiVersion: networking.k8s.io/v1

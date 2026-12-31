@@ -76,7 +76,7 @@ centaur-codemode serve-executor --listen 0.0.0.0:8790 --egress-proxy http://iron
 ```
 
 - Every request (`POST /v1/exec {code, cell_id, hand?}`, `/v1/search`, `/v1/load`)
-  needs `Authorization: Bearer <turn token>`, an Ed25519 JWT api-rs mints per
+  needs `Authorization: Bearer <turn token>`, an ES384 (or legacy Ed25519) JWT api-rs mints per
   turn, verified with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`. Nothing runs
   without one. The token's tool filter decides what a cell, search and load
   see; its thread and the principal's Console permissions are the calling
