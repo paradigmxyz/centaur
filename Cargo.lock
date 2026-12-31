@@ -669,6 +669,7 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "jsonwebtoken",
+ "pem",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

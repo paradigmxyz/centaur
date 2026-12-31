@@ -162,9 +162,9 @@ impl Args {
     }
 
     /// Build the hand pool and its hands-token verifier when hands are enabled.
-    /// The verifier comes from api-rs's own token signing key and accepts only
-    /// the `centaur-hands` audience, so a Code Mode turn token cannot lease a
-    /// hand.
+    /// The verifier includes api-rs's signing key plus any keys in
+    /// `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` (for rotation) and accepts only the
+    /// `centaur-hands` audience, so a Code Mode turn token cannot lease a hand.
     pub(crate) async fn hands_runtime(
         &self,
         pool: PgPool,

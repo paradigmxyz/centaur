@@ -15,8 +15,9 @@ use centaur_hands::{HandLease, HandPool, LeaseExpiry, LeaseRequest};
 use crate::{ApiError, AppState};
 
 /// The hand pool plus the verifier for the hands tokens that authorize leases.
-/// api-rs derives the verifier from its own signing key and binds it to the
-/// `centaur-hands` audience, so a Code Mode turn token cannot lease a hand.
+/// Bound to the `centaur-hands` audience so a Code Mode turn token cannot lease
+/// a hand; includes `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY` keys when configured
+/// for zero-downtime key rotation.
 #[derive(Clone)]
 pub struct HandsRuntime {
     pool: Arc<HandPool>,

@@ -327,11 +327,7 @@ impl TurnTokenVerifier {
     /// From one or more concatenated SPKI PEM ECDSA P-384 (or legacy Ed25519)
     /// public keys, accepting only tokens minted for `audience`.
     pub fn from_pem_for(pem: &[u8], audience: &str) -> Result<Self, TokenError> {
-        let blocks = split_public_key_pems(pem)?;
-        let mut keys = Vec::with_capacity(blocks.len());
-        for (block, der) in blocks {
-            keys.push(parse_verifying_key(block.as_bytes(), &der)?);
-        }
+        let keys = parse_public_key_pems(pem)?;
         Ok(Self {
             keys,
             audience: audience.to_owned(),
@@ -342,10 +338,7 @@ impl TurnTokenVerifier {
     /// (for example, adding a pre-rotation public key bundle to a
     /// signer-derived verifier).
     pub fn with_public_pem(mut self, pem: &[u8]) -> Result<Self, TokenError> {
-        let blocks = split_public_key_pems(pem)?;
-        for (block, der) in blocks {
-            self.keys.push(parse_verifying_key(block.as_bytes(), &der)?);
-        }
+        self.keys.extend(parse_public_key_pems(pem)?);
         Ok(self)
     }
 
@@ -371,7 +364,12 @@ impl TurnTokenVerifier {
             validation.leeway = LEEWAY_SECS;
             match jsonwebtoken::decode::<T>(token, &key.key, &validation) {
                 Ok(data) => return Ok(data.claims),
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    if *error.kind() != jsonwebtoken::errors::ErrorKind::InvalidSignature {
+                        return Err(TokenError::Invalid(error.to_string()));
+                    }
+                    last_error = Some(error);
+                }
             }
         }
         if !matched_algorithm {
@@ -426,109 +424,44 @@ impl TurnTokenVerifier {
     }
 }
 
-fn parse_verifying_key(pem_block: &[u8], spki_der: &[u8]) -> Result<VerifyingKey, TokenError> {
-    if let Ok(key) = DecodingKey::from_ec_pem(pem_block) {
-        ParsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, spki_der).map_err(|error| {
-            TokenError::Key(format!("expected P-384 ECDSA public key: {error}"))
-        })?;
+fn parse_public_key_pems(input: &[u8]) -> Result<Vec<VerifyingKey>, TokenError> {
+    let input = input.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(input);
+    let blocks = pem::parse_many(input).map_err(|error| TokenError::Key(error.to_string()))?;
+    if blocks.is_empty() {
+        return Err(TokenError::Key("no PUBLIC KEY PEM blocks found".to_owned()));
+    }
+    let mut keys = Vec::with_capacity(blocks.len());
+    for (index, block) in blocks.into_iter().enumerate() {
+        if block.tag() != "PUBLIC KEY" {
+            return Err(TokenError::Key(format!(
+                "PEM block {index} has tag {:?}, expected PUBLIC KEY",
+                block.tag()
+            )));
+        }
+        keys.push(
+            parse_verifying_key(block.contents())
+                .map_err(|error| TokenError::Key(format!("PEM block {index}: {error}")))?,
+        );
+    }
+    Ok(keys)
+}
+
+fn parse_verifying_key(spki_der: &[u8]) -> Result<VerifyingKey, TokenError> {
+    if ParsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, spki_der).is_ok() {
         return Ok(VerifyingKey {
             algorithm: Algorithm::ES384,
-            key,
+            key: DecodingKey::from_ec_der(spki_der),
         });
     }
-    let key =
-        DecodingKey::from_ed_pem(pem_block).map_err(|error| TokenError::Key(error.to_string()))?;
-    ParsedPublicKey::new(&ED25519, spki_der)
-        .map_err(|error| TokenError::Key(format!("invalid Ed25519 public key: {error}")))?;
-    Ok(VerifyingKey {
-        algorithm: Algorithm::EdDSA,
-        key,
-    })
-}
-
-fn split_public_key_pems(input: &[u8]) -> Result<Vec<(String, Vec<u8>)>, TokenError> {
-    const BEGIN: &str = "-----BEGIN PUBLIC KEY-----";
-    const END: &str = "-----END PUBLIC KEY-----";
-
-    let text = std::str::from_utf8(input)
-        .map_err(|_| TokenError::Key("public key PEM is not valid UTF-8".to_owned()))?;
-    let mut rest = text.trim();
-    if rest.is_empty() {
-        return Err(TokenError::Key("empty public key PEM".to_owned()));
+    if ParsedPublicKey::new(&ED25519, spki_der).is_ok() {
+        return Ok(VerifyingKey {
+            algorithm: Algorithm::EdDSA,
+            key: DecodingKey::from_ed_der(spki_der),
+        });
     }
-    let mut out = Vec::new();
-    while !rest.is_empty() {
-        let Some(after_begin) = rest.strip_prefix(BEGIN) else {
-            return Err(TokenError::Key(
-                "expected SPKI PUBLIC KEY PEM block".to_owned(),
-            ));
-        };
-        let Some((body, after_end)) = after_begin.split_once(END) else {
-            return Err(TokenError::Key(
-                "unterminated PUBLIC KEY PEM block".to_owned(),
-            ));
-        };
-        let der = decode_pem_base64(body)?;
-        let block = format!("{BEGIN}{body}{END}\n");
-        out.push((block, der));
-        rest = after_end.trim_start();
-    }
-    Ok(out)
-}
-
-fn decode_pem_base64(body: &str) -> Result<Vec<u8>, TokenError> {
-    let mut buf = [0u8; 4];
-    let mut buf_len = 0usize;
-    let mut out = Vec::with_capacity(body.len() * 3 / 4);
-    let mut saw_pad = false;
-    for byte in body.bytes() {
-        if byte.is_ascii_whitespace() {
-            continue;
-        }
-        let val = match byte {
-            b'A'..=b'Z' if !saw_pad => byte - b'A',
-            b'a'..=b'z' if !saw_pad => byte - b'a' + 26,
-            b'0'..=b'9' if !saw_pad => byte - b'0' + 52,
-            b'+' if !saw_pad => 62,
-            b'/' if !saw_pad => 63,
-            b'=' => {
-                saw_pad = true;
-                64
-            }
-            _ => {
-                return Err(TokenError::Key(
-                    "invalid base64 in public key PEM".to_owned(),
-                ));
-            }
-        };
-        buf[buf_len] = val;
-        buf_len += 1;
-        if buf_len == 4 {
-            if buf[0] == 64 || buf[1] == 64 {
-                return Err(TokenError::Key(
-                    "invalid base64 padding in public key PEM".to_owned(),
-                ));
-            }
-            out.push((buf[0] << 2) | (buf[1] >> 4));
-            if buf[2] != 64 {
-                out.push((buf[1] << 4) | (buf[2] >> 2));
-                if buf[3] != 64 {
-                    out.push((buf[2] << 6) | buf[3]);
-                }
-            } else if buf[3] != 64 {
-                return Err(TokenError::Key(
-                    "invalid base64 padding in public key PEM".to_owned(),
-                ));
-            }
-            buf_len = 0;
-        }
-    }
-    if buf_len != 0 || out.is_empty() {
-        return Err(TokenError::Key(
-            "invalid base64 length in public key PEM".to_owned(),
-        ));
-    }
-    Ok(out)
+    Err(TokenError::Key(
+        "expected P-384 ECDSA or Ed25519 SPKI public key".to_owned(),
+    ))
 }
 
 /// The bearer token in an `Authorization` header value.
@@ -811,6 +744,30 @@ mod tests {
         );
         assert!(hands_verifier.verify(&ed_token).is_err());
         assert!(hands_verifier.verify(&p384_token).is_err());
+
+        // Leading comment and UTF-8 BOM in PEM bundles remain accepted.
+        let annotated = format!("\u{feff}# rotated key bundle\n{ed_pub}\n# new key\n{p384_pub}");
+        let annotated_verifier =
+            TurnTokenVerifier::from_pem(annotated.as_bytes()).expect("annotated bundle");
+        assert_eq!(annotated_verifier.verify(&p384_token).unwrap(), p384_claims);
+        assert_eq!(annotated_verifier.verify(&ed_token).unwrap(), ed_claims);
+
+        // Multi-key verification preserves ExpiredSignature even when a non-matching
+        // key of the same algorithm follows the signing key in the bundle.
+        let (_, other_p384_pub) = testing::pair();
+        let ordered_bundle = format!("{p384_pub}\n{other_p384_pub}");
+        let ordered_verifier =
+            TurnTokenVerifier::from_pem(ordered_bundle.as_bytes()).expect("ordered bundle");
+        let (expired_p384, _) = p384_signer
+            .sign(&grant(), now() - TTL_SECS - 120)
+            .expect("sign expired");
+        let err = ordered_verifier
+            .verify(&expired_p384)
+            .expect_err("expired token must fail");
+        assert!(
+            err.to_string().contains("ExpiredSignature"),
+            "expected ExpiredSignature, got: {err}"
+        );
     }
 
     #[test]

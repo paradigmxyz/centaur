@@ -26,6 +26,7 @@ use std::{
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 
 use centaur_codemode_protocol::token::{SigningKey, TokenError};
 use centaur_console_db::{models::Config, oid, slack_channels};
@@ -131,25 +132,11 @@ struct CentaurIdTokenClaims<'a> {
 
 const MAX_ID_TOKEN_CACHE_ENTRIES: usize = 4096;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct CentaurIdTokenCacheKey {
-    aud: String,
-    sub: String,
-    email: Option<String>,
-    principal: String,
-    requester: Option<String>,
-    slack_team_id: Option<String>,
-    slack_channel_id: Option<String>,
-    iat: i64,
-    exp: i64,
-}
-
 /// Signs `X-Centaur-Id-Token` assertions and caches each signed JWT for its
-/// rotation window so randomized ECDSA signatures keep `config_hash` stable
-/// across polls within the same window.
+/// rotation window so repeated polls avoid re-signing identical claims.
 pub(crate) struct CentaurIdTokenSigner {
     key: SigningKey,
-    cache: RwLock<HashMap<CentaurIdTokenCacheKey, (i64, String)>>,
+    cache: RwLock<HashMap<[u8; 32], (i64, String)>>,
 }
 
 impl CentaurIdTokenSigner {
@@ -166,17 +153,9 @@ impl CentaurIdTokenSigner {
         claims: &CentaurIdTokenClaims<'_>,
         now: i64,
     ) -> Result<String, ApiError> {
-        let cache_key = CentaurIdTokenCacheKey {
-            aud: claims.aud.to_owned(),
-            sub: claims.sub.to_owned(),
-            email: claims.email.map(str::to_owned),
-            principal: claims.principal.clone(),
-            requester: claims.requester.clone(),
-            slack_team_id: claims.slack_team_id.map(str::to_owned),
-            slack_channel_id: claims.slack_channel_id.map(str::to_owned),
-            iat: claims.iat,
-            exp: claims.exp,
-        };
+        let serialized = serde_json::to_vec(&(&*header, claims))
+            .map_err(|_| ApiError::internal("Centaur ID token cache key serialization failed"))?;
+        let cache_key: [u8; 32] = sha2::Sha256::digest(&serialized).into();
         if let Some((_, cached)) = self
             .cache
             .read()
@@ -189,12 +168,15 @@ impl CentaurIdTokenSigner {
             .key
             .encode(header, claims)
             .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
+        let window_end = claims.iat + CENTAUR_ID_TOKEN_WINDOW;
         let mut cache = self.cache.write().unwrap_or_else(|lock| lock.into_inner());
-        cache.retain(|_, (entry_exp, _)| *entry_exp > now);
-        if cache.len() >= MAX_ID_TOKEN_CACHE_ENTRIES {
-            cache.clear();
+        cache.retain(|_, (entry_end, _)| *entry_end > now);
+        if let Some((_, existing)) = cache.get(&cache_key) {
+            return Ok(existing.clone());
         }
-        cache.insert(cache_key, (claims.exp, token.clone()));
+        if cache.len() < MAX_ID_TOKEN_CACHE_ENTRIES {
+            cache.insert(cache_key, (window_end, token.clone()));
+        }
         Ok(token)
     }
 }
@@ -913,6 +895,59 @@ mod tests {
         )
         .unwrap();
         assert_ne!(next_window.secrets[1]["source"]["value"], token);
+
+        // Two separate signers (simulating two proxy-sync replicas) over the same
+        // P-384 key produce distinct ES384 signatures yet identical config_hash.
+        let replica_b = centaur_id_token_signing_key(Some(&private_pem))
+            .unwrap()
+            .expect("replica b key");
+        let mut config_b = Config::default();
+        append_centaur_id_tokens_with_key(
+            Some(&replica_b),
+            &targets,
+            Some(11),
+            Some(22),
+            Some("alice@example.com"),
+            false,
+            Some(("T0123456789", "C0123456789")),
+            &mut config_b,
+            now,
+        )
+        .unwrap();
+        let token_b = config_b.secrets[1]["source"]["value"]
+            .as_str()
+            .expect("replica b jwt");
+        assert_ne!(token_b, token);
+        let dummy_proxy = crate::models::ProxyRecord {
+            id: 1,
+            name: "p".to_owned(),
+            labels: json!({}),
+            principal_id: Some(11),
+            fallback_principal_id: None,
+            requester_principal_id: Some(22),
+            principal_assigned_at: None,
+            principal_cache_version: Some(0),
+            principal: None,
+            console_user_email: None,
+            actor_email: Some("alice@example.com".to_owned()),
+            console_user_id: None,
+            console_user_admin: false,
+            console_user_status: None,
+            slack_bot_home_team: false,
+            slack_channel_active: false,
+            autonomous_channel_turn: false,
+            slack_history_channel_ids: json!([]),
+            has_owner_only_grant: false,
+            requester_principal_assigned_at: None,
+            suppress_console_delegate: false,
+        };
+        let hash_a =
+            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": config.secrets }))
+                .unwrap();
+        let hash_b =
+            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": config_b.secrets }))
+                .unwrap();
+        assert_eq!(hash_a, hash_b);
     }
 
     #[test]
