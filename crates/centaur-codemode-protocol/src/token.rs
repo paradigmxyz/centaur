@@ -253,32 +253,13 @@ impl SigningKey {
     /// private key. Other curves (including P-256) and key types are rejected.
     /// Error messages never echo PEM contents.
     pub fn from_pem(pem_bytes: &[u8]) -> Result<Self, TokenError> {
-        let text = std::str::from_utf8(pem_bytes)
-            .map_err(|_| TokenError::Key("malformed PRIVATE KEY PEM".to_owned()))?;
-        let blocks = pem::parse_many(text)
-            .map_err(|_| TokenError::Key("malformed PRIVATE KEY PEM".to_owned()))?;
-        if blocks.len() != 1 || text.matches("-----BEGIN ").count() != 1 {
+        let blocks = parse_pem_blocks(pem_bytes, "PRIVATE KEY")?;
+        if blocks.len() != 1 {
             return Err(TokenError::Key(
                 "expected exactly one PKCS#8 PRIVATE KEY PEM block".to_owned(),
             ));
         }
-        let Some((_, tail)) = text.rsplit_once("-----END PRIVATE KEY-----") else {
-            return Err(TokenError::Key(
-                "expected PKCS#8 PRIVATE KEY PEM".to_owned(),
-            ));
-        };
-        if !tail.trim().is_empty() {
-            return Err(TokenError::Key(
-                "trailing data after PRIVATE KEY PEM".to_owned(),
-            ));
-        }
-        let parsed = &blocks[0];
-        if parsed.tag() != "PRIVATE KEY" {
-            return Err(TokenError::Key(
-                "expected PKCS#8 PRIVATE KEY PEM".to_owned(),
-            ));
-        }
-        let der = parsed.contents();
+        let der = blocks[0].contents();
 
         for (alg, signing_alg, verify_alg) in [
             (SigningAlgorithm::MlDsa65, &ML_DSA_65_SIGNING, &ML_DSA_65),
@@ -321,38 +302,16 @@ impl SigningKey {
         ))
     }
 
-    /// The JOSE `alg` this key signs with.
-    #[must_use]
-    pub fn algorithm(&self) -> SigningAlgorithm {
-        self.algorithm
-    }
-
-    /// Base64url-encoded SHA-256 thumbprint of this key's SPKI DER.
-    #[must_use]
-    pub fn kid(&self) -> &str {
-        &self.kid
-    }
-
-    /// Encode and sign `claims` with `typ: Some("JWT")`.
+    /// Encode and sign `claims` as a JWS (`typ: "JWT"`, `alg`, and SPKI `kid`).
     pub fn encode<T: Serialize>(&self, claims: &T) -> Result<String, TokenError> {
-        self.encode_with_typ(Some("JWT"), claims)
-    }
-
-    /// Encode and sign `claims` with an optional JOSE `typ` header.
-    pub fn encode_with_typ<T: Serialize>(
-        &self,
-        typ: Option<&str>,
-        claims: &T,
-    ) -> Result<String, TokenError> {
         #[derive(Serialize)]
         struct JwsHeader<'a> {
-            #[serde(skip_serializing_if = "Option::is_none")]
-            typ: Option<&'a str>,
+            typ: &'static str,
             alg: &'static str,
             kid: &'a str,
         }
         let header_json = serde_json::to_vec(&JwsHeader {
-            typ,
+            typ: "JWT",
             alg: self.algorithm.as_str(),
             kid: &self.kid,
         })
@@ -622,45 +581,50 @@ impl TurnTokenVerifier {
     }
 }
 
-fn parse_public_key_pems(input: &[u8]) -> Result<Vec<VerifyingKey>, TokenError> {
+fn parse_pem_blocks(input: &[u8], expected_tag: &str) -> Result<Vec<pem::Pem>, TokenError> {
     let text = std::str::from_utf8(input)
-        .map_err(|_| TokenError::Key("malformed PUBLIC KEY PEM".to_owned()))?;
-    if text.starts_with('﻿') || text.contains('﻿') {
-        return Err(TokenError::Key(
-            "unexpected UTF-8 BOM in PUBLIC KEY PEM".to_owned(),
-        ));
+        .map_err(|_| TokenError::Key(format!("malformed {expected_tag} PEM")))?;
+    if text.contains('\u{feff}') {
+        return Err(TokenError::Key(format!(
+            "unexpected UTF-8 BOM in {expected_tag} PEM"
+        )));
+    }
+    let begin_line = format!("-----BEGIN {expected_tag}-----");
+    let end_line = format!("-----END {expected_tag}-----");
+    let (mut begins, mut ends) = (0usize, 0usize);
+    for line in text.lines() {
+        let trimmed = line.trim_end();
+        if trimmed == begin_line {
+            begins += 1;
+        } else if trimmed == end_line {
+            ends += 1;
+        } else if trimmed.contains("-----") {
+            return Err(TokenError::Key(format!("malformed {expected_tag} PEM")));
+        }
     }
     let blocks = pem::parse_many(text)
-        .map_err(|_| TokenError::Key("malformed PUBLIC KEY PEM".to_owned()))?;
-    if blocks.is_empty() {
-        return Err(TokenError::Key("no PUBLIC KEY PEM blocks found".to_owned()));
+        .map_err(|_| TokenError::Key(format!("malformed {expected_tag} PEM")))?;
+    if blocks.is_empty() || begins != blocks.len() || ends != blocks.len() {
+        return Err(TokenError::Key(format!("malformed {expected_tag} PEM")));
     }
-    if text.matches("-----BEGIN ").count() != blocks.len() {
-        return Err(TokenError::Key(
-            "malformed or truncated block in PUBLIC KEY PEM".to_owned(),
-        ));
-    }
-    let Some((_, tail)) = text.rsplit_once("-----END PUBLIC KEY-----") else {
-        return Err(TokenError::Key("malformed PUBLIC KEY PEM block".to_owned()));
+    let Some((_, tail)) = text.rsplit_once(&end_line) else {
+        return Err(TokenError::Key(format!("malformed {expected_tag} PEM")));
     };
-    if !tail.trim().is_empty() {
-        return Err(TokenError::Key(
-            "trailing data after PUBLIC KEY PEM".to_owned(),
-        ));
+    if !tail.trim().is_empty() || blocks.iter().any(|b| b.tag() != expected_tag) {
+        return Err(TokenError::Key(format!("malformed {expected_tag} PEM")));
     }
-    let mut keys = Vec::with_capacity(blocks.len());
-    for (index, block) in blocks.into_iter().enumerate() {
-        if block.tag() != "PUBLIC KEY" {
-            return Err(TokenError::Key(format!(
-                "PEM block {index} is not a PUBLIC KEY block"
-            )));
-        }
-        keys.push(
+    Ok(blocks)
+}
+
+fn parse_public_key_pems(input: &[u8]) -> Result<Vec<VerifyingKey>, TokenError> {
+    parse_pem_blocks(input, "PUBLIC KEY")?
+        .into_iter()
+        .enumerate()
+        .map(|(index, block)| {
             parse_verifying_key(block.contents())
-                .map_err(|error| TokenError::Key(format!("PEM block {index}: {error}")))?,
-        );
-    }
-    Ok(keys)
+                .map_err(|error| TokenError::Key(format!("PEM block {index}: {error}")))
+        })
+        .collect()
 }
 
 fn validate_standard_claims(

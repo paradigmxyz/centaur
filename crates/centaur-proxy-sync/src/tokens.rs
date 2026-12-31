@@ -389,7 +389,7 @@ fn append_centaur_id_tokens_with_key(
             exp,
         };
         let value = key
-            .encode_with_typ(Some("JWT"), &claims)
+            .encode(&claims)
             .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
@@ -779,157 +779,84 @@ mod tests {
         assert_eq!(unverified_requester.secrets.len(), 1);
 
         // Legacy Ed25519 signing keys remain accepted for backwards-compatible rollout.
-        let (ed_private_pem, ed_public_pem) = testing::ed25519_pair();
-        let ed_key = centaur_id_token_signing_key(Some(&ed_private_pem))
+        let (ed_priv, ed_pub) = testing::ed25519_pair();
+        let ed_key = centaur_id_token_signing_key(Some(&ed_priv))
             .unwrap()
-            .expect("ed25519 key");
-        let mut ed_config = Config::default();
-        append_centaur_id_tokens_with_key(
-            Some(&ed_key),
-            &targets,
-            Some(11),
-            None,
-            Some("alice@example.com"),
-            false,
-            None,
-            &mut ed_config,
-            now,
-        )
-        .unwrap();
-        let ed_token = ed_config.secrets[1]["source"]["value"]
-            .as_str()
-            .expect("ed25519 jwt");
-        let ed_decoding = DecodingKey::from_ed_pem(ed_public_pem.as_bytes()).unwrap();
-        let mut ed_validation = Validation::new(Algorithm::EdDSA);
-        ed_validation.set_issuer(&[CENTAUR_ID_TOKEN_ISSUER]);
-        ed_validation.set_audience(&["https://service.example.com"]);
-        ed_validation.validate_exp = false;
-        let ed_decoded =
-            decode::<DecodedActorClaims>(ed_token, &ed_decoding, &ed_validation).unwrap();
-        assert_eq!(ed_decoded.claims.sub, "alice@example.com");
-
-        let mut next_window = Config::default();
-        append_centaur_id_tokens_with_key(
-            Some(&key),
-            &targets,
-            Some(11),
-            Some(22),
-            Some("alice@example.com"),
-            false,
-            Some(("T0123456789", "C0123456789")),
-            &mut next_window,
-            now + 600,
-        )
-        .unwrap();
-        assert_ne!(next_window.secrets[1]["source"]["value"], token);
-
-        // Two separate signers (simulating two proxy-sync replicas) over the same
-        // P-384 key produce distinct ES384 signatures yet identical config_hash.
-        let replica_b = centaur_id_token_signing_key(Some(&private_pem))
-            .unwrap()
-            .expect("replica b key");
-        let mut config_b = Config::default();
-        append_centaur_id_tokens_with_key(
-            Some(&replica_b),
-            &targets,
-            Some(11),
-            Some(22),
-            Some("alice@example.com"),
-            false,
-            Some(("T0123456789", "C0123456789")),
-            &mut config_b,
-            now,
-        )
-        .unwrap();
-        let token_b = config_b.secrets[1]["source"]["value"]
-            .as_str()
-            .expect("replica b jwt");
-        assert_ne!(token_b, token);
-        let dummy_proxy = crate::models::ProxyRecord {
-            id: 1,
-            name: "p".to_owned(),
-            labels: json!({}),
-            principal_id: Some(11),
-            fallback_principal_id: None,
-            requester_principal_id: Some(22),
-            principal_assigned_at: None,
-            principal_cache_version: Some(0),
-            principal: None,
-            console_user_email: None,
-            actor_email: Some("alice@example.com".to_owned()),
-            console_user_id: None,
-            console_user_admin: false,
-            console_user_status: None,
-            slack_bot_home_team: false,
-            slack_channel_active: false,
-            autonomous_channel_turn: false,
-            slack_history_channel_ids: json!([]),
-            has_owner_only_grant: false,
-            requester_principal_assigned_at: None,
-            suppress_console_delegate: false,
-        };
-        let hash_a =
-            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": config.secrets }))
-                .unwrap();
-        let hash_b =
-            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": config_b.secrets }))
-                .unwrap();
-        assert_eq!(hash_a, hash_b);
-
-        // ML-DSA-65 signing keys are also supported and keep config_hash stable across replicas.
-        let (pq_priv, _pq_pub) = testing::mldsa65_pair();
-        let pq_a = centaur_id_token_signing_key(Some(&pq_priv))
-            .unwrap()
-            .expect("pq a");
-        let pq_b = centaur_id_token_signing_key(Some(&pq_priv))
-            .unwrap()
-            .expect("pq b");
-        let mut pq_cfg_a = Config::default();
-        let mut pq_cfg_b = Config::default();
-        for (signer, cfg) in [(&pq_a, &mut pq_cfg_a), (&pq_b, &mut pq_cfg_b)] {
+            .unwrap();
+        let mint = |k: &centaur_codemode_protocol::token::SigningKey, ts: i64| {
+            let mut cfg = Config::default();
             append_centaur_id_tokens_with_key(
-                Some(signer),
+                Some(k),
                 &targets,
                 Some(11),
                 Some(22),
                 Some("alice@example.com"),
                 false,
                 Some(("T0123456789", "C0123456789")),
-                cfg,
-                now,
+                &mut cfg,
+                ts,
             )
             .unwrap();
-        }
-        let pq_hash_a =
-            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": pq_cfg_a.secrets }))
-                .unwrap();
-        let pq_hash_b =
-            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": pq_cfg_b.secrets }))
-                .unwrap();
-        assert_eq!(pq_hash_a, pq_hash_b);
+            cfg
+        };
+        let ed_cfg = mint(&ed_key, now);
+        let mut ed_val = Validation::new(Algorithm::EdDSA);
+        ed_val.set_issuer(&[CENTAUR_ID_TOKEN_ISSUER]);
+        ed_val.set_audience(&["https://service.example.com"]);
+        ed_val.validate_exp = false;
+        let ed_decoded = decode::<DecodedActorClaims>(
+            ed_cfg.secrets[1]["source"]["value"].as_str().unwrap(),
+            &DecodingKey::from_ed_pem(ed_pub.as_bytes()).unwrap(),
+            &ed_val,
+        )
+        .unwrap();
+        assert_eq!(ed_decoded.claims.sub, "alice@example.com");
 
-        // Rotating to a different key of the same algorithm changes config_hash immediately.
+        // Multi-replica hash stability (ES384 & ML-DSA-65) and immediate hash
+        // change on same-algorithm key rotation or next window.
+        let hash_of = |cfg: &Config| {
+            let mut proxy = crate::models::ProxyRecord {
+                id: 1,
+                name: "p".to_owned(),
+                labels: json!({}),
+                principal_id: Some(11),
+                fallback_principal_id: None,
+                requester_principal_id: Some(22),
+                principal_assigned_at: None,
+                principal_cache_version: Some(0),
+                principal: None,
+                console_user_email: None,
+                actor_email: Some("alice@example.com".to_owned()),
+                console_user_id: None,
+                console_user_admin: false,
+                console_user_status: None,
+                slack_bot_home_team: false,
+                slack_channel_active: false,
+                autonomous_channel_turn: false,
+                slack_history_channel_ids: json!([]),
+                has_owner_only_grant: false,
+                requester_principal_assigned_at: None,
+                suppress_console_delegate: false,
+            };
+            let _ = &mut proxy;
+            crate::config::config_hash(&proxy, &json!({ "secrets": cfg.secrets })).unwrap()
+        };
+        let cfg_b = mint(&key, now);
+        assert_ne!(cfg_b.secrets[1]["source"]["value"], token);
+        assert_eq!(hash_of(&config), hash_of(&cfg_b));
+        assert_ne!(hash_of(&config), hash_of(&mint(&key, now + 600)));
+
         let (other_p384_priv, _) = testing::pair();
         let other_p384 = centaur_id_token_signing_key(Some(&other_p384_priv))
             .unwrap()
-            .expect("other p384");
-        let mut rotated_cfg = Config::default();
-        append_centaur_id_tokens_with_key(
-            Some(&other_p384),
-            &targets,
-            Some(11),
-            Some(22),
-            Some("alice@example.com"),
-            false,
-            Some(("T0123456789", "C0123456789")),
-            &mut rotated_cfg,
-            now,
-        )
-        .unwrap();
-        let rotated_hash =
-            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": rotated_cfg.secrets }))
-                .unwrap();
-        assert_ne!(hash_a, rotated_hash);
+            .unwrap();
+        assert_ne!(hash_of(&config), hash_of(&mint(&other_p384, now)));
+
+        let (pq_priv, _) = testing::mldsa65_pair();
+        let pq_key = centaur_id_token_signing_key(Some(&pq_priv))
+            .unwrap()
+            .unwrap();
+        assert_eq!(hash_of(&mint(&pq_key, now)), hash_of(&mint(&pq_key, now)));
     }
 
     #[test]
