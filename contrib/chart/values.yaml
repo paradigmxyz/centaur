@@ -321,7 +321,10 @@ codemode:
     # token-public-key (SPKI PEM or concatenated PEM bundle during rotation;
     # api-rs, brain, executor, tenancy iron-proxy, proxy-sync), and sync-token
     # (the tenancy iron-proxy's credential to proxy-sync). `just bootstrap-codemode-secret`
-    # creates one. Restart the five Deployments after rotating it.
+    # creates one. For zero-downtime key rotation: (1) append the new public key
+    # to token-public-key and restart all five Deployments, (2) swap
+    # token-signing-key and restart api-rs, (3) after 61+ minutes (TTL + leeway)
+    # remove the old public key from token-public-key and restart all five.
     existingSecretName: ""
     replicaCount: 1
     nodeSelector: {}

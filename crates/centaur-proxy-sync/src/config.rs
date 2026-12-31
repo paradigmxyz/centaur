@@ -110,7 +110,7 @@ fn normalize_id_token_secrets_for_hash(payload: &mut serde_json::Map<String, Val
         let is_id_token = secret
             .pointer("/inject/header")
             .and_then(Value::as_str)
-            .is_some_and(|h| h.trim().eq_ignore_ascii_case("X-Centaur-Id-Token"));
+            .is_some_and(crate::tokens::is_reserved_id_token_header);
         if !is_id_token {
             continue;
         }

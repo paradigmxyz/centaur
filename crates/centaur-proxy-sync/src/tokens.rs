@@ -148,8 +148,11 @@ impl CentaurIdTokenSigner {
     }
 
     fn sign_cached(&self, claims: &CentaurIdTokenClaims<'_>, now: i64) -> Result<String, ApiError> {
-        let serialized = serde_json::to_vec(&(self.key.algorithm().as_str(), "JWT", claims))
-            .map_err(|_| ApiError::internal("Centaur ID token cache key serialization failed"))?;
+        let serialized =
+            serde_json::to_vec(&(self.key.algorithm().as_str(), "JWT", self.key.kid(), claims))
+                .map_err(|_| {
+                    ApiError::internal("Centaur ID token cache key serialization failed")
+                })?;
         let cache_key: [u8; 32] = sha2::Sha256::digest(&serialized).into();
         if let Some((_, cached)) = self
             .cache
@@ -322,7 +325,7 @@ pub(crate) fn append_centaur_id_tokens(
     )
 }
 
-fn is_reserved_id_token_header(name: &str) -> bool {
+pub(crate) fn is_reserved_id_token_header(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(CENTAUR_ID_TOKEN_HEADER)
 }
 
@@ -972,6 +975,29 @@ mod tests {
             crate::config::config_hash(&dummy_proxy, &json!({ "secrets": pq_cfg_b.secrets }))
                 .unwrap();
         assert_eq!(pq_hash_a, pq_hash_b);
+
+        // Rotating to a different key of the same algorithm changes config_hash immediately.
+        let (other_p384_priv, _) = testing::pair();
+        let other_p384 = centaur_id_token_signing_key(Some(&other_p384_priv))
+            .unwrap()
+            .expect("other p384");
+        let mut rotated_cfg = Config::default();
+        append_centaur_id_tokens_with_key(
+            Some(&other_p384),
+            &targets,
+            Some(11),
+            Some(22),
+            Some("alice@example.com"),
+            false,
+            Some(("T0123456789", "C0123456789")),
+            &mut rotated_cfg,
+            now,
+        )
+        .unwrap();
+        let rotated_hash =
+            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": rotated_cfg.secrets }))
+                .unwrap();
+        assert_ne!(hash_a, rotated_hash);
     }
 
     #[test]
