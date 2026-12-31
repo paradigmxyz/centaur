@@ -18,15 +18,11 @@
 //! iron-proxy sees stays stable inside the window instead of changing on every
 //! refresh.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+use std::sync::Arc;
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::Digest as _;
 
 use centaur_codemode_protocol::token::{SigningKey, TokenError};
 use centaur_console_db::{models::Config, oid, slack_channels};
@@ -130,62 +126,13 @@ struct CentaurIdTokenClaims<'a> {
     exp: i64,
 }
 
-const MAX_ID_TOKEN_CACHE_ENTRIES: usize = 4096;
-
-/// Signs `X-Centaur-Id-Token` assertions and caches each signed JWT for its
-/// rotation window so repeated polls avoid re-signing identical claims.
-pub(crate) struct CentaurIdTokenSigner {
-    key: SigningKey,
-    cache: RwLock<HashMap<[u8; 32], (i64, String)>>,
-}
-
-impl CentaurIdTokenSigner {
-    fn new(key: SigningKey) -> Self {
-        Self {
-            key,
-            cache: RwLock::new(HashMap::new()),
-        }
-    }
-
-    fn sign_cached(&self, claims: &CentaurIdTokenClaims<'_>, now: i64) -> Result<String, ApiError> {
-        let serialized =
-            serde_json::to_vec(&(self.key.algorithm().as_str(), "JWT", self.key.kid(), claims))
-                .map_err(|_| {
-                    ApiError::internal("Centaur ID token cache key serialization failed")
-                })?;
-        let cache_key: [u8; 32] = sha2::Sha256::digest(&serialized).into();
-        if let Some((_, cached)) = self
-            .cache
-            .read()
-            .unwrap_or_else(|lock| lock.into_inner())
-            .get(&cache_key)
-        {
-            return Ok(cached.clone());
-        }
-        let token = self
-            .key
-            .encode_with_typ(Some("JWT"), claims)
-            .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
-        let window_end = claims.iat + CENTAUR_ID_TOKEN_WINDOW;
-        let mut cache = self.cache.write().unwrap_or_else(|lock| lock.into_inner());
-        cache.retain(|_, (entry_end, _)| *entry_end > now);
-        if let Some((_, existing)) = cache.get(&cache_key) {
-            return Ok(existing.clone());
-        }
-        if cache.len() < MAX_ID_TOKEN_CACHE_ENTRIES {
-            cache.insert(cache_key, (window_end, token.clone()));
-        }
-        Ok(token)
-    }
-}
-
 pub(crate) fn centaur_id_token_signing_key(
     pem: Option<&str>,
-) -> Result<Option<Arc<CentaurIdTokenSigner>>, TokenError> {
+) -> Result<Option<Arc<SigningKey>>, TokenError> {
     let Some(pem) = pem.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    SigningKey::from_pem(pem.as_bytes()).map(|key| Some(Arc::new(CentaurIdTokenSigner::new(key))))
+    SigningKey::from_pem(pem.as_bytes()).map(|key| Some(Arc::new(key)))
 }
 
 pub(crate) fn parse_centaur_id_token_audiences(
@@ -383,7 +330,7 @@ fn strip_reserved_header_transforms(transforms: &mut Vec<Value>) {
 
 #[allow(clippy::too_many_arguments)]
 fn append_centaur_id_tokens_with_key(
-    key: Option<&CentaurIdTokenSigner>,
+    key: Option<&SigningKey>,
     targets: &[CentaurIdTokenTarget],
     principal_id: Option<i64>,
     requester_principal_id: Option<i64>,
@@ -441,7 +388,9 @@ fn append_centaur_id_tokens_with_key(
             iat,
             exp,
         };
-        let value = key.sign_cached(&claims, now)?;
+        let value = key
+            .encode_with_typ(Some("JWT"), &claims)
+            .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
             "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ .Value }}" },
@@ -858,23 +807,6 @@ mod tests {
         let ed_decoded =
             decode::<DecodedActorClaims>(ed_token, &ed_decoding, &ed_validation).unwrap();
         assert_eq!(ed_decoded.claims.sub, "alice@example.com");
-
-        // Same-window ES384 calls return the exact same JWT so config_hash stays
-        // stable despite randomized ECDSA nonces, and rotate on the next window.
-        let mut second = Config::default();
-        append_centaur_id_tokens_with_key(
-            Some(&key),
-            &targets,
-            Some(11),
-            Some(22),
-            Some("alice@example.com"),
-            false,
-            Some(("T0123456789", "C0123456789")),
-            &mut second,
-            now + 1,
-        )
-        .unwrap();
-        assert_eq!(second.secrets[1]["source"]["value"], token);
 
         let mut next_window = Config::default();
         append_centaur_id_tokens_with_key(

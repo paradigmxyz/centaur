@@ -268,10 +268,7 @@ impl Args {
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
         let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
-        Ok(Some(HandsRuntime::with_verifier(
-            Arc::new(hand_pool),
-            verifier,
-        )))
+        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), verifier)))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to

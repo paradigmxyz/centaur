@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use centaur_codemode_protocol::token::TurnTokenVerifier;
+use centaur_codemode_protocol::token::{SigningKey, TurnTokenVerifier};
 use centaur_crypto::SecretCipher;
 use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::PrometheusHandle;
@@ -8,7 +8,7 @@ use serde_json::Value;
 use sqlx::PgPool;
 
 use crate::cache::SyncCache;
-use crate::tokens::{CentaurIdTokenSigner, CentaurIdTokenTarget};
+use crate::tokens::CentaurIdTokenTarget;
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -16,11 +16,11 @@ pub(crate) struct AppState {
     pub(crate) pool: PgPool,
     pub(crate) encryption: Arc<SecretCipher>,
     pub(crate) jwt_secret: Option<String>,
-    /// ECDSA P-384 (or legacy Ed25519) signer (`CENTAUR_ID_TOKEN_SIGNING_KEY`)
-    /// used to sign `X-Centaur-Id-Token` assertions. `None` leaves signing
-    /// disabled while still clearing any sandbox-supplied `X-Centaur-Id-Token`
-    /// header.
-    pub(crate) centaur_id_token_key: Option<Arc<CentaurIdTokenSigner>>,
+    /// ML-DSA-44/65/87, ECDSA P-384, or legacy Ed25519 signing key
+    /// (`CENTAUR_ID_TOKEN_SIGNING_KEY`) used to sign `X-Centaur-Id-Token`
+    /// assertions. `None` leaves signing disabled while still clearing any
+    /// sandbox-supplied `X-Centaur-Id-Token` header.
+    pub(crate) centaur_id_token_key: Option<Arc<SigningKey>>,
     /// Configured `https://<hostname>` origins (`CENTAUR_ID_TOKEN_AUDIENCES`)
     /// that receive signed `X-Centaur-Id-Token` assertions.
     pub(crate) centaur_id_token_targets: Vec<CentaurIdTokenTarget>,

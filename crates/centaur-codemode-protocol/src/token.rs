@@ -19,14 +19,14 @@ use std::{
 use aws_lc_rs::{
     digest::{SHA256, digest},
     encoding::AsDer,
+    rand::SystemRandom,
     signature::{
         ECDSA_P384_SHA384_FIXED, ECDSA_P384_SHA384_FIXED_SIGNING, ED25519, EcdsaKeyPair,
         Ed25519KeyPair, KeyPair, ML_DSA_44, ML_DSA_44_SIGNING, ML_DSA_65, ML_DSA_65_SIGNING,
-        ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair,
+        ML_DSA_87, ML_DSA_87_SIGNING, ParsedPublicKey, PqdsaKeyPair, VerificationAlgorithm,
     },
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
@@ -183,32 +183,27 @@ impl SigningAlgorithm {
             _ => None,
         }
     }
-
-    fn jwt_algorithm(self) -> Option<Algorithm> {
-        match self {
-            Self::Es384 => Some(Algorithm::ES384),
-            Self::EdDsa => Some(Algorithm::EdDSA),
-            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => None,
-        }
-    }
 }
 
-#[derive(Clone)]
-enum VerifyingKeyInner {
-    Pq(Arc<ParsedPublicKey>),
-    Jwt(DecodingKey),
-}
+const VERIFY_ALGS: &[(SigningAlgorithm, &'static dyn VerificationAlgorithm)] = &[
+    (SigningAlgorithm::MlDsa65, &ML_DSA_65),
+    (SigningAlgorithm::MlDsa87, &ML_DSA_87),
+    (SigningAlgorithm::MlDsa44, &ML_DSA_44),
+    (SigningAlgorithm::Es384, &ECDSA_P384_SHA384_FIXED),
+    (SigningAlgorithm::EdDsa, &ED25519),
+];
 
 #[derive(Clone)]
 struct VerifyingKey {
     algorithm: SigningAlgorithm,
-    inner: VerifyingKeyInner,
+    key: Arc<ParsedPublicKey>,
 }
 
 #[derive(Clone)]
 enum SigningKeyInner {
     Pq(PqdsaKeyPair),
-    Jwt(EncodingKey),
+    Ec(Arc<EcdsaKeyPair>),
+    Ed(Arc<Ed25519KeyPair>),
 }
 
 /// Asymmetric JWT signing key supporting ML-DSA-44/65/87 (FIPS 204), ECDSA
@@ -235,6 +230,25 @@ fn spki_kid(spki_der: &[u8]) -> String {
 }
 
 impl SigningKey {
+    fn finish(
+        algorithm: SigningAlgorithm,
+        verify_alg: &'static dyn VerificationAlgorithm,
+        spki_der: &[u8],
+        inner: SigningKeyInner,
+    ) -> Result<Self, TokenError> {
+        let parsed_pub = ParsedPublicKey::new(verify_alg, spki_der)
+            .map_err(|_| TokenError::Key("failed to derive public key".to_owned()))?;
+        Ok(Self {
+            algorithm,
+            kid: spki_kid(spki_der),
+            inner,
+            public: VerifyingKey {
+                algorithm,
+                key: Arc::new(parsed_pub),
+            },
+        })
+    }
+
     /// Parse a single PKCS#8 PEM ML-DSA-44/65/87, ECDSA P-384, or legacy Ed25519
     /// private key. Other curves (including P-256) and key types are rejected.
     /// Error messages never echo PEM contents.
@@ -275,62 +289,36 @@ impl SigningKey {
                 let spki = pair.public_key().as_der().map_err(|_| {
                     TokenError::Key("failed to derive ML-DSA public key".to_owned())
                 })?;
-                let parsed_pub = ParsedPublicKey::new(verify_alg, spki.as_ref())
-                    .map_err(|_| TokenError::Key("failed to parse ML-DSA public key".to_owned()))?;
-                let kid = spki_kid(spki.as_ref());
-                return Ok(Self {
-                    algorithm: alg,
-                    kid,
-                    inner: SigningKeyInner::Pq(pair),
-                    public: VerifyingKey {
-                        algorithm: alg,
-                        inner: VerifyingKeyInner::Pq(Arc::new(parsed_pub)),
-                    },
-                });
+                return Self::finish(alg, verify_alg, spki.as_ref(), SigningKeyInner::Pq(pair));
             }
         }
-
-        if let Ok(key) = EncodingKey::from_ec_pem(pem_bytes) {
-            let pair =
-                EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, key.as_bytes())
-                    .map_err(|_| TokenError::Key("expected P-384 ECDSA private key".to_owned()))?;
+        if let Ok(pair) = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, der) {
             let spki = pair
                 .public_key()
                 .as_der()
                 .map_err(|_| TokenError::Key("failed to derive P-384 public key".to_owned()))?;
-            let kid = spki_kid(spki.as_ref());
-            return Ok(Self {
-                algorithm: SigningAlgorithm::Es384,
-                kid,
-                inner: SigningKeyInner::Jwt(key),
-                public: VerifyingKey {
-                    algorithm: SigningAlgorithm::Es384,
-                    inner: VerifyingKeyInner::Jwt(DecodingKey::from_ec_der(spki.as_ref())),
-                },
-            });
+            return Self::finish(
+                SigningAlgorithm::Es384,
+                &ECDSA_P384_SHA384_FIXED,
+                spki.as_ref(),
+                SigningKeyInner::Ec(Arc::new(pair)),
+            );
         }
-
-        let key = EncodingKey::from_ed_pem(pem_bytes).map_err(|_| {
-            TokenError::Key(
-                "expected ML-DSA-44/65/87, P-384 ECDSA, or Ed25519 private key".to_owned(),
-            )
-        })?;
-        let pair = Ed25519KeyPair::from_pkcs8(key.as_bytes())
-            .map_err(|_| TokenError::Key("invalid Ed25519 private key".to_owned()))?;
-        let public_der = pair
-            .public_key()
-            .as_der()
-            .map_err(|_| TokenError::Key("failed to derive Ed25519 public key".to_owned()))?;
-        let kid = spki_kid(public_der.as_ref());
-        Ok(Self {
-            algorithm: SigningAlgorithm::EdDsa,
-            kid,
-            inner: SigningKeyInner::Jwt(key),
-            public: VerifyingKey {
-                algorithm: SigningAlgorithm::EdDsa,
-                inner: VerifyingKeyInner::Jwt(DecodingKey::from_ed_der(public_der.as_ref())),
-            },
-        })
+        if let Ok(pair) = Ed25519KeyPair::from_pkcs8(der) {
+            let spki = pair
+                .public_key()
+                .as_der()
+                .map_err(|_| TokenError::Key("failed to derive Ed25519 public key".to_owned()))?;
+            return Self::finish(
+                SigningAlgorithm::EdDsa,
+                &ED25519,
+                spki.as_ref(),
+                SigningKeyInner::Ed(Arc::new(pair)),
+            );
+        }
+        Err(TokenError::Key(
+            "expected ML-DSA-44/65/87, P-384 ECDSA, or Ed25519 PKCS#8 private key".to_owned(),
+        ))
     }
 
     /// The JOSE `alg` this key signs with.
@@ -356,50 +344,46 @@ impl SigningKey {
         typ: Option<&str>,
         claims: &T,
     ) -> Result<String, TokenError> {
-        match &self.inner {
-            SigningKeyInner::Pq(pair) => {
-                #[derive(Serialize)]
-                struct PqHeader<'a> {
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    typ: Option<&'a str>,
-                    alg: &'static str,
-                    kid: &'a str,
-                }
-                let header_json = serde_json::to_vec(&PqHeader {
-                    typ,
-                    alg: self.algorithm.as_str(),
-                    kid: &self.kid,
-                })
-                .map_err(|error| TokenError::Sign(error.to_string()))?;
-                let payload_json = serde_json::to_vec(claims)
-                    .map_err(|error| TokenError::Sign(error.to_string()))?;
-                let signing_input = format!(
-                    "{}.{}",
-                    URL_SAFE_NO_PAD.encode(header_json),
-                    URL_SAFE_NO_PAD.encode(payload_json),
-                );
-                let mut signature = vec![0u8; pair.algorithm().signature_len()];
-                let sig_len = pair
-                    .sign(signing_input.as_bytes(), &mut signature)
-                    .map_err(|error| TokenError::Sign(error.to_string()))?;
-                signature.truncate(sig_len);
-                Ok(format!(
-                    "{signing_input}.{}",
-                    URL_SAFE_NO_PAD.encode(&signature)
-                ))
-            }
-            SigningKeyInner::Jwt(key) => {
-                let alg = self
-                    .algorithm
-                    .jwt_algorithm()
-                    .ok_or_else(|| TokenError::Sign("unexpected JWT algorithm".to_owned()))?;
-                let mut header = Header::new(alg);
-                header.typ = typ.map(str::to_owned);
-                header.kid = Some(self.kid.clone());
-                jsonwebtoken::encode(&header, claims, key)
-                    .map_err(|error| TokenError::Sign(error.to_string()))
-            }
+        #[derive(Serialize)]
+        struct JwsHeader<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            typ: Option<&'a str>,
+            alg: &'static str,
+            kid: &'a str,
         }
+        let header_json = serde_json::to_vec(&JwsHeader {
+            typ,
+            alg: self.algorithm.as_str(),
+            kid: &self.kid,
+        })
+        .map_err(|error| TokenError::Sign(error.to_string()))?;
+        let payload_json =
+            serde_json::to_vec(claims).map_err(|error| TokenError::Sign(error.to_string()))?;
+        let signing_input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header_json),
+            URL_SAFE_NO_PAD.encode(payload_json),
+        );
+        let sig_bytes: Vec<u8> = match &self.inner {
+            SigningKeyInner::Pq(pair) => {
+                let mut sig = vec![0u8; pair.algorithm().signature_len()];
+                let len = pair
+                    .sign(signing_input.as_bytes(), &mut sig)
+                    .map_err(|error| TokenError::Sign(error.to_string()))?;
+                sig.truncate(len);
+                sig
+            }
+            SigningKeyInner::Ec(pair) => pair
+                .sign(&SystemRandom::new(), signing_input.as_bytes())
+                .map_err(|error| TokenError::Sign(error.to_string()))?
+                .as_ref()
+                .to_vec(),
+            SigningKeyInner::Ed(pair) => pair.sign(signing_input.as_bytes()).as_ref().to_vec(),
+        };
+        Ok(format!(
+            "{signing_input}.{}",
+            URL_SAFE_NO_PAD.encode(&sig_bytes)
+        ))
     }
 }
 
@@ -537,66 +521,30 @@ impl TurnTokenVerifier {
             .split_once('.')
             .ok_or_else(|| TokenError::Invalid("malformed JWT".to_owned()))?;
 
-        #[derive(Deserialize)]
-        struct RawHeader {
-            alg: String,
-            #[serde(default)]
-            crit: Option<serde_json::Value>,
-        }
         let header_bytes = URL_SAFE_NO_PAD
             .decode(header_b64)
             .map_err(|_| TokenError::Invalid("invalid JWT header encoding".to_owned()))?;
-        let raw_header: RawHeader = serde_json::from_slice(&header_bytes)
-            .map_err(|error| TokenError::Invalid(error.to_string()))?;
-        if raw_header.crit.is_some() {
+        let header_map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&header_bytes)
+                .map_err(|error| TokenError::Invalid(error.to_string()))?;
+        if header_map.get("crit").is_some_and(|v| !v.is_null()) {
             return Err(TokenError::Invalid(
                 "unsupported crit header parameter".to_owned(),
             ));
         }
-        let alg = SigningAlgorithm::from_alg_name(&raw_header.alg).ok_or_else(|| {
-            TokenError::Invalid(format!("unsupported token algorithm {:?}", raw_header.alg))
-        })?;
-
-        if let Some(jwt_alg) = alg.jwt_algorithm() {
-            let mut last_error = None;
-            let mut matched_algorithm = false;
-            for key in &self.keys {
-                if key.algorithm != alg {
-                    continue;
-                }
-                let VerifyingKeyInner::Jwt(decoding_key) = &key.inner else {
-                    continue;
-                };
-                matched_algorithm = true;
-                let mut validation = Validation::new(jwt_alg);
-                validation.set_issuer(&[ISSUER]);
-                validation.set_audience(&[audience]);
-                validation.set_required_spec_claims(required_claims);
-                validation.leeway = LEEWAY_SECS;
-                match jsonwebtoken::decode::<T>(token, decoding_key, &validation) {
-                    Ok(data) => return Ok(data.claims),
-                    Err(error) => {
-                        if *error.kind() != jsonwebtoken::errors::ErrorKind::InvalidSignature {
-                            return Err(TokenError::Invalid(error.to_string()));
-                        }
-                        last_error = Some(error);
-                    }
-                }
-            }
-            if !matched_algorithm {
-                return Err(TokenError::Invalid(format!(
-                    "token algorithm {:?} does not match any configured key",
-                    alg.as_str()
-                )));
-            }
+        if header_map.contains_key("b64") {
             return Err(TokenError::Invalid(
-                last_error
-                    .map(|error| error.to_string())
-                    .unwrap_or_else(|| "signature verification failed".to_owned()),
+                "unsupported b64 header parameter".to_owned(),
             ));
         }
+        let alg_name = header_map
+            .get("alg")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| TokenError::Invalid("missing alg header".to_owned()))?;
+        let alg = SigningAlgorithm::from_alg_name(alg_name).ok_or_else(|| {
+            TokenError::Invalid(format!("unsupported token algorithm {alg_name:?}"))
+        })?;
 
-        // ML-DSA (FIPS 204) verification via aws-lc-rs.
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(sig_b64)
             .map_err(|_| TokenError::Invalid("invalid JWT signature encoding".to_owned()))?;
@@ -606,11 +554,9 @@ impl TurnTokenVerifier {
             if key.algorithm != alg {
                 continue;
             }
-            let VerifyingKeyInner::Pq(parsed_key) = &key.inner else {
-                continue;
-            };
             matched_algorithm = true;
-            if parsed_key
+            if key
+                .key
                 .verify_sig(signing_input.as_bytes(), &sig_bytes)
                 .is_ok()
             {
@@ -633,7 +579,7 @@ impl TurnTokenVerifier {
             .map_err(|_| TokenError::Invalid("invalid JWT payload encoding".to_owned()))?;
         let raw_claims: serde_json::Value = serde_json::from_slice(&payload_bytes)
             .map_err(|error| TokenError::Invalid(error.to_string()))?;
-        validate_pq_standard_claims(&raw_claims, audience, required_claims)?;
+        validate_standard_claims(&raw_claims, audience, required_claims)?;
         serde_json::from_value(raw_claims).map_err(|error| TokenError::Invalid(error.to_string()))
     }
 
@@ -717,7 +663,7 @@ fn parse_public_key_pems(input: &[u8]) -> Result<Vec<VerifyingKey>, TokenError> 
     Ok(keys)
 }
 
-fn validate_pq_standard_claims(
+fn validate_standard_claims(
     claims: &serde_json::Value,
     expected_audience: &str,
     required_claims: &[&str],
@@ -760,35 +706,15 @@ fn validate_pq_standard_claims(
 }
 
 fn parse_verifying_key(spki_der: &[u8]) -> Result<VerifyingKey, TokenError> {
-    for (alg, verify_alg) in [
-        (SigningAlgorithm::MlDsa65, &ML_DSA_65),
-        (SigningAlgorithm::MlDsa87, &ML_DSA_87),
-        (SigningAlgorithm::MlDsa44, &ML_DSA_44),
-    ] {
+    for &(alg, verify_alg) in VERIFY_ALGS {
         if let Ok(parsed) = ParsedPublicKey::new(verify_alg, spki_der)
             && parsed.as_der().is_ok_and(|der| der.as_ref() == spki_der)
         {
             return Ok(VerifyingKey {
                 algorithm: alg,
-                inner: VerifyingKeyInner::Pq(Arc::new(parsed)),
+                key: Arc::new(parsed),
             });
         }
-    }
-    if let Ok(parsed) = ParsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, spki_der)
-        && parsed.as_der().is_ok_and(|der| der.as_ref() == spki_der)
-    {
-        return Ok(VerifyingKey {
-            algorithm: SigningAlgorithm::Es384,
-            inner: VerifyingKeyInner::Jwt(DecodingKey::from_ec_der(spki_der)),
-        });
-    }
-    if let Ok(parsed) = ParsedPublicKey::new(&ED25519, spki_der)
-        && parsed.as_der().is_ok_and(|der| der.as_ref() == spki_der)
-    {
-        return Ok(VerifyingKey {
-            algorithm: SigningAlgorithm::EdDsa,
-            inner: VerifyingKeyInner::Jwt(DecodingKey::from_ed_der(spki_der)),
-        });
     }
     Err(TokenError::Key(
         "expected canonical ML-DSA-44/65/87, P-384 ECDSA, or Ed25519 SPKI public key".to_owned(),
@@ -812,30 +738,8 @@ pub mod testing {
         signature::{ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair},
     };
 
-    fn pem(label: &str, der: &[u8]) -> String {
-        use std::fmt::Write as _;
-        const ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut encoded = String::new();
-        for chunk in der.chunks(3) {
-            let n = chunk
-                .iter()
-                .enumerate()
-                .fold(0u32, |n, (i, byte)| n | (u32::from(*byte) << (16 - 8 * i)));
-            for i in 0..4 {
-                if i <= chunk.len() {
-                    encoded.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
-                } else {
-                    encoded.push('=');
-                }
-            }
-        }
-        let mut out = format!("-----BEGIN {label}-----\n");
-        for line in encoded.as_bytes().chunks(64) {
-            let _ = writeln!(out, "{}", std::str::from_utf8(line).expect("ascii"));
-        }
-        let _ = writeln!(out, "-----END {label}-----");
-        out
+    pub(super) fn pem(label: &str, der: &[u8]) -> String {
+        pem::encode(&pem::Pem::new(label, der))
     }
 
     /// A fresh (private PEM, public PEM) ECDSA P-384 pair.
@@ -1051,14 +955,17 @@ mod tests {
         let (ed_token, ed_claims) = ed_signer.sign(&grant(), now()).expect("sign ed25519");
         let (other_token, _) = other_signer.sign(&grant(), now()).expect("sign other");
 
-        assert_eq!(
-            jsonwebtoken::decode_header(&p384_token).unwrap().alg,
-            Algorithm::ES384
-        );
-        assert_eq!(
-            jsonwebtoken::decode_header(&ed_token).unwrap().alg,
-            Algorithm::EdDSA
-        );
+        let header_alg = |tok: &str| -> String {
+            let hdr: serde_json::Value = serde_json::from_slice(
+                &URL_SAFE_NO_PAD
+                    .decode(tok.split('.').next().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            hdr["alg"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(header_alg(&p384_token), "ES384");
+        assert_eq!(header_alg(&ed_token), "EdDSA");
 
         // Single-key verifiers only accept their own algorithm and key.
         let p384_verifier = TurnTokenVerifier::from_pem(p384_pub.as_bytes()).expect("p384 pub");
@@ -1236,28 +1143,8 @@ mod tests {
             .expect("parse p256");
         let spki = pair.public_key().as_der().expect("spki");
 
-        fn encode_pem(label: &str, der: &[u8]) -> String {
-            const ALPHABET: &[u8; 64] =
-                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut b64 = String::new();
-            for chunk in der.chunks(3) {
-                let n = chunk
-                    .iter()
-                    .enumerate()
-                    .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
-                for i in 0..4 {
-                    if i <= chunk.len() {
-                        b64.push(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize] as char);
-                    } else {
-                        b64.push('=');
-                    }
-                }
-            }
-            format!("-----BEGIN {label}-----\n{b64}\n-----END {label}-----\n")
-        }
-
-        let p256_priv = encode_pem("PRIVATE KEY", pkcs8.as_ref());
-        let p256_pub = encode_pem("PUBLIC KEY", spki.as_ref());
+        let p256_priv = testing::pem("PRIVATE KEY", pkcs8.as_ref());
+        let p256_pub = testing::pem("PUBLIC KEY", spki.as_ref());
         assert!(TurnTokenSigner::from_pem(p256_priv.as_bytes()).is_err());
         assert!(TurnTokenVerifier::from_pem(p256_pub.as_bytes()).is_err());
     }

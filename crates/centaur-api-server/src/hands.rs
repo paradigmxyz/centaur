@@ -7,9 +7,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, header},
 };
-use centaur_codemode_protocol::token::{
-    HANDS_AUDIENCE, TurnClaims, TurnTokenSigner, TurnTokenVerifier, bearer,
-};
+use centaur_codemode_protocol::token::{TurnClaims, TurnTokenVerifier, bearer};
 use centaur_hands::{HandLease, HandPool, LeaseExpiry, LeaseRequest};
 
 use crate::{ApiError, AppState};
@@ -25,17 +23,10 @@ pub struct HandsRuntime {
 }
 
 impl HandsRuntime {
-    /// Build from api-rs's turn-token signer. The lease routes accept only
-    /// tokens with the hands audience, never the Code Mode turn token.
+    /// Build with a hands-audience verifier (derived from api-rs's signing key
+    /// and optionally extended with `CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY`).
     #[must_use]
-    pub fn new(pool: Arc<HandPool>, signer: &TurnTokenSigner) -> Self {
-        Self::with_verifier(pool, signer.verifier_for(HANDS_AUDIENCE))
-    }
-
-    /// Build with an explicit hands-audience verifier (for example, extended
-    /// with a multi-key public bundle during key rotation).
-    #[must_use]
-    pub fn with_verifier(pool: Arc<HandPool>, verifier: TurnTokenVerifier) -> Self {
+    pub fn new(pool: Arc<HandPool>, verifier: TurnTokenVerifier) -> Self {
         Self { pool, verifier }
     }
 
