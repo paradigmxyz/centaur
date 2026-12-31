@@ -343,6 +343,43 @@ async fn absurd_cancellation_sweeps_use_the_cancellation_index() -> Result<(), B
     server.drop_database(database, result).await
 }
 
+#[tokio::test]
+async fn creating_an_existing_absurd_queue_locks_none_of_its_tables() -> Result<(), Box<dyn Error>>
+{
+    let Some(server) = TestServer::connect().await? else {
+        return Ok(());
+    };
+    let mut database = server.create_database().await?;
+    let result = AssertUnwindSafe(async {
+        migrate(&mut database.conn, TextSearchBackend::Postgres).await?;
+        let create_existing = "select absurd.create_queue('existing'); \
+             select absurd.create_queue('existing_parts', 'partitioned')";
+        sqlx::raw_sql(create_existing)
+            .execute(&mut database.conn)
+            .await?;
+
+        let mut tx = database.conn.begin().await?;
+        sqlx::raw_sql(create_existing).execute(&mut *tx).await?;
+        sqlx::raw_sql("select absurd.create_queue('new')")
+            .execute(&mut *tx)
+            .await?;
+        // `create index` takes a share lock and holds it until the transaction ends.
+        let locked: Vec<String> = sqlx::query_scalar(
+            "select relname::text from pg_locks join pg_class on pg_class.oid = relation \
+             where pid = pg_backend_pid() and mode = 'ShareLock' \
+             and relkind in ('r', 'p') and relname ~ '_(existing|existing_parts|new)$' \
+             order by relname",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        assert_eq!(locked, ["c_new", "e_new", "r_new", "t_new", "w_new"]);
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .catch_unwind()
+    .await;
+    server.drop_database(database, result).await
+}
+
 async fn has_keyword_index(
     conn: &mut PgConnection,
     backend: TextSearchBackend,

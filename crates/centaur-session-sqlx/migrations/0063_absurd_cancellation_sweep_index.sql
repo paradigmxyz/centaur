@@ -133,57 +133,75 @@ begin
     );
   end if;
 
-  execute format(
-    'create index if not exists %I on absurd.%I (state, available_at)',
-    ('r_' || p_queue_name) || '_sai',
-    'r_' || p_queue_name
-  );
+  -- `create index if not exists` locks the table even when the index exists, and
+  -- holding those locks on a live queue deadlocks with spawn_task and emit_event.
+  if to_regclass(format('absurd.%I', ('r_' || p_queue_name) || '_sai')) is null then
+    execute format(
+      'create index if not exists %I on absurd.%I (state, available_at)',
+      ('r_' || p_queue_name) || '_sai',
+      'r_' || p_queue_name
+    );
+  end if;
 
-  execute format(
-    'create index if not exists %I on absurd.%I (task_id)',
-    ('r_' || p_queue_name) || '_ti',
-    'r_' || p_queue_name
-  );
-
-  execute format(
-    'create index if not exists %I on absurd.%I (claim_expires_at)
-      where state = ''running''
-        and claim_expires_at is not null',
-    ('r_' || p_queue_name) || '_cei',
-    'r_' || p_queue_name
-  );
-
-  execute format(
-    'create index if not exists %I on absurd.%I (task_id)
-      where cancellation is not null',
-    ('t_' || p_queue_name) || '_ci',
-    't_' || p_queue_name
-  );
-
-  execute format(
-    'create index if not exists %I on absurd.%I (event_name)',
-    ('w_' || p_queue_name) || '_eni',
-    'w_' || p_queue_name
-  );
-
-  execute format(
-    'create index if not exists %I on absurd.%I (task_id)',
-    ('w_' || p_queue_name) || '_ti',
-    'w_' || p_queue_name
-  );
-
-  execute format(
-    'create index if not exists %I on absurd.%I (emitted_at)',
-    ('e_' || p_queue_name) || '_eai',
-    'e_' || p_queue_name
-  );
-
-  if v_storage_mode = 'partitioned' then
+  if to_regclass(format('absurd.%I', ('r_' || p_queue_name) || '_ti')) is null then
     execute format(
       'create index if not exists %I on absurd.%I (task_id)',
-      ('i_' || p_queue_name) || '_ti',
-      'i_' || p_queue_name
+      ('r_' || p_queue_name) || '_ti',
+      'r_' || p_queue_name
     );
+  end if;
+
+  if to_regclass(format('absurd.%I', ('r_' || p_queue_name) || '_cei')) is null then
+    execute format(
+      'create index if not exists %I on absurd.%I (claim_expires_at)
+        where state = ''running''
+          and claim_expires_at is not null',
+      ('r_' || p_queue_name) || '_cei',
+      'r_' || p_queue_name
+    );
+  end if;
+
+  if to_regclass(format('absurd.%I', ('t_' || p_queue_name) || '_ci')) is null then
+    execute format(
+      'create index if not exists %I on absurd.%I (task_id)
+        where cancellation is not null',
+      ('t_' || p_queue_name) || '_ci',
+      't_' || p_queue_name
+    );
+  end if;
+
+  if to_regclass(format('absurd.%I', ('w_' || p_queue_name) || '_eni')) is null then
+    execute format(
+      'create index if not exists %I on absurd.%I (event_name)',
+      ('w_' || p_queue_name) || '_eni',
+      'w_' || p_queue_name
+    );
+  end if;
+
+  if to_regclass(format('absurd.%I', ('w_' || p_queue_name) || '_ti')) is null then
+    execute format(
+      'create index if not exists %I on absurd.%I (task_id)',
+      ('w_' || p_queue_name) || '_ti',
+      'w_' || p_queue_name
+    );
+  end if;
+
+  if to_regclass(format('absurd.%I', ('e_' || p_queue_name) || '_eai')) is null then
+    execute format(
+      'create index if not exists %I on absurd.%I (emitted_at)',
+      ('e_' || p_queue_name) || '_eai',
+      'e_' || p_queue_name
+    );
+  end if;
+
+  if v_storage_mode = 'partitioned' then
+    if to_regclass(format('absurd.%I', ('i_' || p_queue_name) || '_ti')) is null then
+      execute format(
+        'create index if not exists %I on absurd.%I (task_id)',
+        ('i_' || p_queue_name) || '_ti',
+        'i_' || p_queue_name
+      );
+    end if;
 
     perform absurd.ensure_partitions(p_queue_name);
   end if;
