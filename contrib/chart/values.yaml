@@ -883,6 +883,12 @@ apiRs:
   # or invalid. See the configuration reference for setup and recovery.
   sessionEventsRetentionDays: 0
   sessionEventsRetentionSweepIntervalSecs: 300
+  # How often to delete finished workflow tasks and events past their queue's
+  # cleanup_ttl (30 days unless changed in absurd.queues), in every Absurd
+  # queue. Deleting a task removes its run history and frees its idempotency
+  # key, so the same key can start a new run. 0 disables cleanup.
+  # See the configuration reference before enabling.
+  absurdCleanupIntervalSecs: 0
   # Minimum age before proxy resources without a live Sandbox are reaped.
   sandboxOrphanSweepGraceSecs: 600
   # Cleanup worker: stop unreferenced session/warm-pool sandboxes after two

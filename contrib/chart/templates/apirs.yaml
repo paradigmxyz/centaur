@@ -440,6 +440,8 @@ spec:
               value: {{ .Values.apiRs.sessionEventsRetentionDays | default 0 | quote }}
             - name: SESSION_EVENTS_RETENTION_SWEEP_INTERVAL_SECS
               value: {{ .Values.apiRs.sessionEventsRetentionSweepIntervalSecs | quote }}
+            - name: ABSURD_CLEANUP_INTERVAL_SECS
+              value: {{ .Values.apiRs.absurdCleanupIntervalSecs | int64 | quote }}
             - name: SESSION_SANDBOX_ORPHAN_SWEEP_GRACE_SECS
               value: {{ .Values.apiRs.sandboxOrphanSweepGraceSecs | int64 | quote }}
             - name: SESSION_SANDBOX_CLEANUP_INTERVAL_SECS

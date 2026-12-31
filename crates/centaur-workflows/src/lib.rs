@@ -36,6 +36,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+mod cleanup;
 pub mod slack_button_feedback;
 pub mod slack_buttons;
 
@@ -796,6 +797,12 @@ impl WorkflowRuntime {
                 default_harness,
             }),
         })
+    }
+
+    /// Spawn the worker that deletes expired tasks and events from every Absurd
+    /// queue in the database, following each queue's stored cleanup policy.
+    pub fn spawn_absurd_cleanup(&self, interval: Duration) {
+        cleanup::spawn(self.inner.client.pool().clone(), interval);
     }
 
     pub async fn create_run(

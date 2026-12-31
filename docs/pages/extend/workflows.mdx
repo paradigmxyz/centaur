@@ -311,6 +311,10 @@ have no expiry and are not bound to the original message timestamp. The receivin
 workflow must check whether the action is still valid. For actions that should
 only happen once, use an idempotency key based on the business operation, such as
 `deploy:release-42`, rather than the click or receiving workflow execution.
+If [workflow history cleanup](/reference/configuration#workflow-history-cleanup)
+is enabled, a key is remembered only until its finished run is deleted, 30 days
+by default. A later click can then start the action again, so also record the
+action in the system it changes and check that first.
 
 Keep posting step names stable and unique. Posting uses an ordinary checkpoint
 and a stable Slack `client_msg_id`; an ambiguous Slack failure can still produce

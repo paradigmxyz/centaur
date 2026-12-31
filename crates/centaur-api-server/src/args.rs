@@ -397,6 +397,11 @@ impl Args {
         (self.server.execution_adoption_interval_secs > 0)
             .then(|| Duration::from_secs(self.server.execution_adoption_interval_secs))
     }
+
+    pub(crate) fn absurd_cleanup_interval(&self) -> Option<Duration> {
+        (self.server.absurd_cleanup_interval_secs > 0)
+            .then(|| Duration::from_secs(self.server.absurd_cleanup_interval_secs))
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -1033,6 +1038,16 @@ pub(crate) struct ServerArgs {
         default_value_t = 15
     )]
     execution_adoption_interval_secs: u64,
+    /// How often to delete finished workflow tasks and events past their Absurd
+    /// queue's stored cleanup_ttl (30 days unless changed), in every queue.
+    /// Deleting a task also frees its idempotency key.
+    /// 0 disables cleanup (the default).
+    #[arg(
+        long = "absurd-cleanup-interval-secs",
+        env = "ABSURD_CLEANUP_INTERVAL_SECS",
+        default_value_t = 0
+    )]
+    absurd_cleanup_interval_secs: u64,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -3561,6 +3576,38 @@ mod tests {
         .unwrap();
 
         assert_eq!(args.execution_adoption_interval(), None);
+    }
+
+    #[test]
+    fn absurd_cleanup_is_disabled_by_default() {
+        let args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+
+        assert_eq!(args.absurd_cleanup_interval(), None);
+    }
+
+    #[test]
+    fn absurd_cleanup_interval_enables_cleanup_above_zero() {
+        for (secs, expected) in [
+            ("0", None),
+            ("1", Some(Duration::from_secs(1))),
+            ("3600", Some(Duration::from_secs(3600))),
+        ] {
+            let args = Args::try_parse_from([
+                "centaur-api-server",
+                "--database-url",
+                "postgres://postgres:postgres@localhost/centaur",
+                "--absurd-cleanup-interval-secs",
+                secs,
+            ])
+            .unwrap();
+
+            assert_eq!(args.absurd_cleanup_interval(), expected);
+        }
     }
 
     #[test]
