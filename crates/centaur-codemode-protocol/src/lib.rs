@@ -8,7 +8,7 @@
 //! ```
 //!
 //! api-rs mints one [`token::TurnClaims`] per submitted turn, signed with an
-//! ECDSA P-384 (or legacy Ed25519 during rotation) key only api-rs holds; it
+//! ML-DSA-44/65/87, ECDSA P-384, or legacy Ed25519 key only api-rs holds; it
 //! names the principal and the tool policy the turn runs under. The brain
 //! forwards it with every Code Mode call. The executor verifies it before
 //! running anything and sends it as the `Proxy-Authorization` of every
@@ -19,9 +19,9 @@ pub mod token;
 pub mod tools;
 pub mod wire;
 
-/// PEM (PKCS#8) ECDSA P-384 (or legacy Ed25519) private key api-rs signs turn tokens with.
+/// PEM (PKCS#8) ML-DSA-44/65/87, ECDSA P-384, or legacy Ed25519 private key api-rs signs turn tokens with.
 pub const TOKEN_SIGNING_KEY_ENV: &str = "CENTAUR_CODEMODE_TOKEN_SIGNING_KEY";
-/// PEM (SPKI) ECDSA P-384 (or legacy Ed25519) public key(s) turn tokens are verified with.
+/// PEM (SPKI) ML-DSA-44/65/87, ECDSA P-384, or legacy Ed25519 public key(s) turn tokens are verified with.
 pub const TOKEN_PUBLIC_KEY_ENV: &str = "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY";
 /// Base URL of the executor, for the brain.
 pub const EXECUTOR_URL_ENV: &str = "CENTAUR_CODEMODE_EXECUTOR_URL";

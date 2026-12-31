@@ -147,13 +147,8 @@ impl CentaurIdTokenSigner {
         }
     }
 
-    fn sign_cached(
-        &self,
-        header: &mut Header,
-        claims: &CentaurIdTokenClaims<'_>,
-        now: i64,
-    ) -> Result<String, ApiError> {
-        let serialized = serde_json::to_vec(&(&*header, claims))
+    fn sign_cached(&self, claims: &CentaurIdTokenClaims<'_>, now: i64) -> Result<String, ApiError> {
+        let serialized = serde_json::to_vec(&(self.key.algorithm().as_str(), "JWT", claims))
             .map_err(|_| ApiError::internal("Centaur ID token cache key serialization failed"))?;
         let cache_key: [u8; 32] = sha2::Sha256::digest(&serialized).into();
         if let Some((_, cached)) = self
@@ -166,7 +161,7 @@ impl CentaurIdTokenSigner {
         }
         let token = self
             .key
-            .encode(header, claims)
+            .encode_with_typ(Some("JWT"), claims)
             .map_err(|_| ApiError::internal("Centaur ID token encoding failed"))?;
         let window_end = claims.iat + CENTAUR_ID_TOKEN_WINDOW;
         let mut cache = self.cache.write().unwrap_or_else(|lock| lock.into_inner());
@@ -430,9 +425,6 @@ fn append_centaur_id_tokens_with_key(
     };
     let iat = window_start(&principal, now, CENTAUR_ID_TOKEN_WINDOW);
     let exp = iat + CENTAUR_ID_TOKEN_LIFETIME;
-    let mut header = Header::new(key.key.algorithm());
-    header.typ = Some("JWT".to_owned());
-
     for target in targets {
         let claims = CentaurIdTokenClaims {
             iss: CENTAUR_ID_TOKEN_ISSUER,
@@ -446,7 +438,7 @@ fn append_centaur_id_tokens_with_key(
             iat,
             exp,
         };
-        let value = key.sign_cached(&mut header, &claims, now)?;
+        let value = key.sign_cached(&claims, now)?;
         config.secrets.push(json!({
             "source": { "type": "control_plane", "value": value },
             "inject": { "header": CENTAUR_ID_TOKEN_HEADER, "formatter": "{{ .Value }}" },
@@ -948,6 +940,38 @@ mod tests {
             crate::config::config_hash(&dummy_proxy, &json!({ "secrets": config_b.secrets }))
                 .unwrap();
         assert_eq!(hash_a, hash_b);
+
+        // ML-DSA-65 signing keys are also supported and keep config_hash stable across replicas.
+        let (pq_priv, _pq_pub) = testing::mldsa65_pair();
+        let pq_a = centaur_id_token_signing_key(Some(&pq_priv))
+            .unwrap()
+            .expect("pq a");
+        let pq_b = centaur_id_token_signing_key(Some(&pq_priv))
+            .unwrap()
+            .expect("pq b");
+        let mut pq_cfg_a = Config::default();
+        let mut pq_cfg_b = Config::default();
+        for (signer, cfg) in [(&pq_a, &mut pq_cfg_a), (&pq_b, &mut pq_cfg_b)] {
+            append_centaur_id_tokens_with_key(
+                Some(signer),
+                &targets,
+                Some(11),
+                Some(22),
+                Some("alice@example.com"),
+                false,
+                Some(("T0123456789", "C0123456789")),
+                cfg,
+                now,
+            )
+            .unwrap();
+        }
+        let pq_hash_a =
+            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": pq_cfg_a.secrets }))
+                .unwrap();
+        let pq_hash_b =
+            crate::config::config_hash(&dummy_proxy, &json!({ "secrets": pq_cfg_b.secrets }))
+                .unwrap();
+        assert_eq!(pq_hash_a, pq_hash_b);
     }
 
     #[test]
