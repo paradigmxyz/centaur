@@ -186,6 +186,20 @@ impl Args {
                     .to_owned(),
             )
         })?;
+        let mut verifier = signer.verifier_for(centaur_codemode_protocol::token::HANDS_AUDIENCE);
+        if let Some(public_pem) = std::env::var(centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV)
+            .ok()
+            .filter(|pem| !pem.trim().is_empty())
+        {
+            verifier = verifier
+                .with_public_pem(public_pem.as_bytes())
+                .map_err(|error| {
+                    ServerError::UnsupportedConfig(format!(
+                        "invalid {}: {error}",
+                        centaur_codemode_protocol::TOKEN_PUBLIC_KEY_ENV
+                    ))
+                })?;
+        }
         let iron_control_client = self.sandbox.iron_control.required_client()?;
         let proxy = self.sandbox.iron_proxy.to_config()?;
         let control_url = self.sandbox.iron_control.settings()?.control_url;
@@ -254,7 +268,10 @@ impl Args {
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
         let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
-        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), signer)))
+        Ok(Some(HandsRuntime::with_verifier(
+            Arc::new(hand_pool),
+            verifier,
+        )))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to

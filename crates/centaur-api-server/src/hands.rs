@@ -28,10 +28,14 @@ impl HandsRuntime {
     /// tokens with the hands audience, never the Code Mode turn token.
     #[must_use]
     pub fn new(pool: Arc<HandPool>, signer: &TurnTokenSigner) -> Self {
-        Self {
-            pool,
-            verifier: signer.verifier_for(HANDS_AUDIENCE),
-        }
+        Self::with_verifier(pool, signer.verifier_for(HANDS_AUDIENCE))
+    }
+
+    /// Build with an explicit hands-audience verifier (for example, extended
+    /// with a multi-key public bundle during key rotation).
+    #[must_use]
+    pub fn with_verifier(pool: Arc<HandPool>, verifier: TurnTokenVerifier) -> Self {
+        Self { pool, verifier }
     }
 
     pub fn spawn_background(&self) {

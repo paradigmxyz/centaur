@@ -363,6 +363,9 @@ spec:
             # Signs the turn token api-rs hands the brain with every nanocode
             # turn; only api-rs holds this key.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_SIGNING_KEY" "key" "token-signing-key") | indent 12 }}
+            # Public key bundle so hands lease verification accepts pre-rotation
+            # tokens while api-rs rotates onto a new signing key.
+{{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_PUBLIC_KEY" "key" "token-public-key") | indent 12 }}
 {{- end }}
 {{- if .Values.hands.enabled }}
             - name: CENTAUR_HANDS_ENABLED

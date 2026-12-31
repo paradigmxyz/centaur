@@ -338,6 +338,17 @@ impl TurnTokenVerifier {
         })
     }
 
+    /// Append one or more concatenated SPKI PEM public keys to this verifier
+    /// (for example, adding a pre-rotation public key bundle to a
+    /// signer-derived verifier).
+    pub fn with_public_pem(mut self, pem: &[u8]) -> Result<Self, TokenError> {
+        let blocks = split_public_key_pems(pem)?;
+        for (block, der) in blocks {
+            self.keys.push(parse_verifying_key(block.as_bytes(), &der)?);
+        }
+        Ok(self)
+    }
+
     fn decode_claims<T: DeserializeOwned>(
         &self,
         token: &str,
@@ -780,6 +791,26 @@ mod tests {
         assert_eq!(bundle_verifier.verify(&p384_token).unwrap(), p384_claims);
         assert_eq!(bundle_verifier.verify(&ed_token).unwrap(), ed_claims);
         assert!(bundle_verifier.verify(&other_token).is_err());
+
+        // Signer-derived hands verifier extended with the public bundle accepts
+        // pre-rotation Ed25519 hands tokens while still enforcing HANDS_AUDIENCE.
+        let (ed_hands, ed_hands_claims) = ed_signer
+            .sign_for(&grant(), now(), HANDS_AUDIENCE)
+            .expect("sign ed hands");
+        let (p384_hands, p384_hands_claims) = p384_signer
+            .sign_for(&grant(), now(), HANDS_AUDIENCE)
+            .expect("sign p384 hands");
+        let hands_verifier = p384_signer
+            .verifier_for(HANDS_AUDIENCE)
+            .with_public_pem(bundle.as_bytes())
+            .expect("hands bundle verifier");
+        assert_eq!(hands_verifier.verify(&ed_hands).unwrap(), ed_hands_claims);
+        assert_eq!(
+            hands_verifier.verify(&p384_hands).unwrap(),
+            p384_hands_claims
+        );
+        assert!(hands_verifier.verify(&ed_token).is_err());
+        assert!(hands_verifier.verify(&p384_token).is_err());
     }
 
     #[test]
