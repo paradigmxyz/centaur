@@ -557,6 +557,7 @@
         },
         "sessionEventsRetentionDays": { "type": "integer", "minimum": 0, "maximum": 3650 },
         "sessionEventsRetentionSweepIntervalSecs": { "type": "integer", "minimum": 1 },
+        "absurdCleanupIntervalSecs": { "type": "integer", "minimum": 0 },
         "sandboxOrphanSweepGraceSecs": { "type": "integer", "minimum": 1 },
         "workflowHostResources": { "type": "object" },
         "metrics": {

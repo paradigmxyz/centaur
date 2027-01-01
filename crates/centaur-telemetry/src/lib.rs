@@ -67,6 +67,7 @@ pub const ETL_BACKFILL_JOB_AGE_SECONDS: &str = "etl_backfill_job_age_seconds";
 pub const COMPANY_CONTEXT_DOCUMENTS_CHANGED_TOTAL: &str = "company_context_documents_changed_total";
 pub const COMPANY_CONTEXT_PROJECTION_LAG_SECONDS: &str = "company_context_projection_lag_seconds";
 pub const WORKFLOW_RUNS_TOTAL: &str = "workflow_runs_total";
+pub const WORKFLOW_ABSURD_CLEANUP_DELETED_TOTAL: &str = "workflow_absurd_cleanup_deleted_total";
 pub const WORKFLOW_QUEUE_TASKS: &str = "workflow_queue_tasks";
 pub const WORKFLOW_QUEUE_TASKS_BY_WORKFLOW: &str = "workflow_queue_tasks_by_workflow";
 pub const WORKFLOW_QUEUE_OLDEST_TASK_AGE_SECONDS: &str = "workflow_queue_oldest_task_age_seconds";
@@ -393,6 +394,15 @@ pub fn record_workflow_run(queue: &str, workflow_name: &str, status: &'static st
     .increment(1);
 }
 
+pub fn record_absurd_cleanup_deleted(queue: &str, kind: &'static str, count: u64) {
+    metrics::counter!(
+        WORKFLOW_ABSURD_CLEANUP_DELETED_TOTAL,
+        "queue" => queue.to_owned(),
+        "kind" => kind,
+    )
+    .increment(count);
+}
+
 pub fn set_workflow_queue_tasks(queue: &str, state: &str, value: f64) {
     metrics::gauge!(
         WORKFLOW_QUEUE_TASKS,
@@ -667,6 +677,10 @@ fn describe_metrics() {
     metrics::describe_counter!(
         WORKFLOW_RUNS_TOTAL,
         "Workflow runs by queue, workflow name, and terminal status."
+    );
+    metrics::describe_counter!(
+        WORKFLOW_ABSURD_CLEANUP_DELETED_TOTAL,
+        "Expired Absurd rows deleted by queue and kind (checkpoints or tasks)."
     );
     metrics::describe_gauge!(
         WORKFLOW_QUEUE_TASKS,
