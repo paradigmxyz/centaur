@@ -10,9 +10,10 @@ Usage: scripts/bootstrap-k8s-secrets.sh [--namespace NAMESPACE] [--force]
 
 Creates the required local-dev Kubernetes infra Secrets consumed by the Helm chart.
 When creating centaur-infra-env from scratch or with --force, requires
-OP_SERVICE_ACCOUNT_TOKEN, OP_VAULT, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET,
-and SLACKBOT_API_KEY in the shell environment. Existing Secrets are only topped
-up with newly generated optional keys when absent.
+OP_SERVICE_ACCOUNT_TOKEN, OP_VAULT, SLACK_BOT_TOKEN, SLACKBOT_API_KEY, and
+either SLACK_SIGNING_SECRET (webhook mode) or SLACK_APP_TOKEN (Socket Mode) in
+the shell environment. Existing Secrets are only topped up with newly generated
+optional keys when absent.
 
 Optional 1Password Connect bootstrap (when ironProxy.secretSource is set to
 onepassword-connect in the Helm values):
@@ -184,8 +185,11 @@ if ! secret_exists centaur-infra-env; then
   require_env OP_SERVICE_ACCOUNT_TOKEN
   require_env OP_VAULT
   require_env SLACK_BOT_TOKEN
-  require_env SLACK_SIGNING_SECRET
   require_env SLACKBOT_API_KEY
+  if [[ -z "${SLACK_SIGNING_SECRET:-}" && -z "${SLACK_APP_TOKEN:-}" ]]; then
+    echo "FATAL: either SLACK_SIGNING_SECRET (webhook mode) or SLACK_APP_TOKEN (Socket Mode) is required in the shell environment" >&2
+    exit 1
+  fi
 fi
 
 secret_key_present() {
@@ -201,6 +205,12 @@ if secret_exists centaur-infra-env; then
   if [[ -n "${OP_CONNECT_TOKEN:-}" ]]; then
     patch_data+=("\"OP_CONNECT_TOKEN\":\"$(printf '%s' "$OP_CONNECT_TOKEN" | base64 | tr -d '\n')\"")
   fi
+  if [[ -n "${SLACK_APP_TOKEN:-}" ]]; then
+    patch_data+=("\"SLACK_APP_TOKEN\":\"$(printf '%s' "$SLACK_APP_TOKEN" | base64 | tr -d '\n')\"")
+  fi
+  if [[ -n "${SLACK_SIGNING_SECRET:-}" ]]; then
+    patch_data+=("\"SLACK_SIGNING_SECRET\":\"$(printf '%s' "$SLACK_SIGNING_SECRET" | base64 | tr -d '\n')\"")
+  fi
   # GITHUB_TOKEN for the repo-cache DaemonSet. Set whenever present so it can be
   # rotated; harmless when repoCache is disabled.
   if [[ -n "${GITHUB_TOKEN:-}" ]]; then
@@ -208,6 +218,12 @@ if secret_exists centaur-infra-env; then
   fi
   # Discord ingress (discordbot) keys: added when DISCORD_BOT_TOKEN is in the env. DISCORD_* are
   # overwritten on each run (so rotation works); DISCORDBOT_API_KEY is generated once if absent.
+  if [[ -n "${SLACK_SIGNING_SECRET:-}" ]]; then
+    secret_args+=(--from-literal=SLACK_SIGNING_SECRET="$SLACK_SIGNING_SECRET")
+  fi
+  if [[ -n "${SLACK_APP_TOKEN:-}" ]]; then
+    secret_args+=(--from-literal=SLACK_APP_TOKEN="$SLACK_APP_TOKEN")
+  fi
   if [[ -n "${DISCORD_BOT_TOKEN:-}" ]]; then
     patch_data+=("\"DISCORD_BOT_TOKEN\":\"$(printf '%s' "$DISCORD_BOT_TOKEN" | base64 | tr -d '\n')\"")
     patch_data+=("\"DISCORD_PUBLIC_KEY\":\"$(printf '%s' "$DISCORD_PUBLIC_KEY" | base64 | tr -d '\n')\"")
@@ -286,7 +302,7 @@ if secret_exists centaur-infra-env; then
   fi
   if [[ "${#patch_data[@]}" -gt 0 ]]; then
     patch_json="{\"data\":{$(IFS=,; echo "${patch_data[*]}")}}"
-    kubectl -n "$NAMESPACE" patch secret centaur-infra-env --type merge -p "$patch_json" >/dev/null
+    printf '%s' "$patch_json" | kubectl -n "$NAMESPACE" patch secret centaur-infra-env --type merge --patch-file /dev/stdin >/dev/null
     echo "Updated optional keys in Secret centaur-infra-env in namespace $NAMESPACE"
   fi
   echo "Secret centaur-infra-env already exists in namespace $NAMESPACE; leaving unchanged"
@@ -305,7 +321,6 @@ else
     --from-literal=OP_SERVICE_ACCOUNT_TOKEN="$OP_SERVICE_ACCOUNT_TOKEN"
     --from-literal=OP_VAULT="$OP_VAULT"
     --from-literal=SLACK_BOT_TOKEN="$SLACK_BOT_TOKEN"
-    --from-literal=SLACK_SIGNING_SECRET="$SLACK_SIGNING_SECRET"
     --from-literal=SLACKBOT_API_KEY="$SLACKBOT_API_KEY"
     --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD"
     --from-literal=DATABASE_URL="$DATABASE_URL"
@@ -317,6 +332,12 @@ else
     --from-literal=IRON_CONTROL_SECRET_KEY_BASE="$(rand_hex)$(rand_hex)"
     --from-literal=CENTAUR_JWT_SIGNING_SECRET="$(rand_hex)$(rand_hex)"
   )
+  if [[ -n "${SLACK_SIGNING_SECRET:-}" ]]; then
+    secret_args+=(--from-literal=SLACK_SIGNING_SECRET="$SLACK_SIGNING_SECRET")
+  fi
+  if [[ -n "${SLACK_APP_TOKEN:-}" ]]; then
+    secret_args+=(--from-literal=SLACK_APP_TOKEN="$SLACK_APP_TOKEN")
+  fi
   if [[ -n "${DISCORD_BOT_TOKEN:-}" ]]; then
     secret_args+=(
       --from-literal=DISCORD_BOT_TOKEN="$DISCORD_BOT_TOKEN"

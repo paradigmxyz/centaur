@@ -3,6 +3,7 @@ import {
   createSlackbotV2,
   MAX_SLACK_WEBHOOK_BODY_BYTES,
   type ProactivityPolicy,
+  type SlackbotV2Mode,
   type SlackbotV2Options
 } from './index'
 import { createBotRegistry } from './bot-registry'
@@ -20,8 +21,10 @@ import { parseGenerativeUiLimits } from './generative-ui'
 
 const port = numberEnv('PORT', 3002)
 const apiUrl = stringEnv('CENTAUR_API_URL', 'http://127.0.0.1:8080')
+const mode = slackbotModeEnv('SLACKBOTV2_MODE')
 const botToken = requiredEnv('SLACK_BOT_TOKEN')
-const signingSecret = requiredEnv('SLACK_SIGNING_SECRET')
+const appToken = mode === 'socket' ? requiredEnv('SLACK_APP_TOKEN') : undefined
+const signingSecret = mode === 'webhook' ? requiredEnv('SLACK_SIGNING_SECRET') : optionalEnv('SLACK_SIGNING_SECRET')
 const slackApiUrl = optionalEnv('SLACK_API_URL')
 const slackApiTimeoutMs = optionalNumberEnv('SLACKBOTV2_SLACK_API_TIMEOUT_MS')
 const enabledHarnesses = parseEnabledHarnesses(process.env.SLACKBOTV2_ENABLED_HARNESSES)
@@ -115,6 +118,14 @@ const options: SlackbotV2Options = {
     'SLACKBOTV2_RENDER_RECOVERY_MAX_OBLIGATION_AGE_MS'
   ),
   sessionApiTimeoutMs: optionalNumberEnv('SLACKBOTV2_SESSION_API_TIMEOUT_MS'),
+  mode,
+  appToken,
+  onSocketModeFatal: error => {
+    log('error', 'slackbotv2_socket_mode_fatal_exit', {
+      error: error instanceof Error ? error.message : String(error)
+    })
+    process.exit(1)
+  },
   signingSecret,
   slackApiUrl,
   slackApiTimeoutMs,
@@ -138,7 +149,7 @@ if (options.postgresUrl && !options.postgresPool) {
   options.postgresPool = sharedPool
 }
 
-const { app, drain } = createSlackbotV2(options)
+const { app, drain, start } = createSlackbotV2(options)
 const botRegistry = createBotRegistry({ baseOptions: options })
 botRegistry.start()
 app.post('/api/webhooks/slack/bots/:slug', c =>
@@ -149,6 +160,9 @@ const server = Bun.serve({
   fetch: app.fetch,
   maxRequestBodySize: MAX_SLACK_WEBHOOK_BODY_BYTES
 })
+if (start) {
+  await start()
+}
 
 console.log(
   JSON.stringify({
@@ -156,6 +170,7 @@ console.log(
     level: 'info',
     event: 'slackbotv2_started',
     service: 'slackbotv2',
+    mode,
     agent_view_enabled: options.agentViewEnabled,
     activity_summary_status_enabled: options.activitySummaryStatusEnabled,
     auto_join_created_channels_enabled: options.autoJoinCreatedChannels,
@@ -237,6 +252,13 @@ function booleanEnv(name: string, fallback: boolean): boolean {
   if (['1', 'true', 'yes', 'on'].includes(value.toLowerCase())) return true
   if (['0', 'false', 'no', 'off'].includes(value.toLowerCase())) return false
   throw new Error(`${name} must be a boolean`)
+}
+
+function slackbotModeEnv(name: string): SlackbotV2Mode {
+  const value = optionalEnv(name)?.toLowerCase()
+  if (!value) return 'webhook'
+  if (value === 'webhook' || value === 'socket') return value
+  throw new Error(`${name} must be "webhook" or "socket"`)
 }
 
 function messageOverridesStrategyModeEnv(name: string): 'flags' | 'llm' {

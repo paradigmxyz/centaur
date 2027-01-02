@@ -591,6 +591,7 @@
       "type": "object",
       "properties": {
         "extraCaCertificates": { "type": "string" },
+        "mode": { "type": "string", "enum": ["webhook", "socket"] },
         "agentViewEnabled": { "type": "boolean" },
         "mcpPublicUrl": { "type": "string" },
         "responseMetadataMode": {

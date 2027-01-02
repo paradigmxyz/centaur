@@ -956,6 +956,10 @@ slackbotv2:
   # A change updates the pod checksum so the runtime reloads its trust at startup.
   extraCaCertificates: ""
   enabled: true
+  # Slack event transport: "webhook" (HTTP Events API with SLACK_SIGNING_SECRET)
+  # or "socket" (outbound Socket Mode WebSocket with SLACK_APP_TOKEN, no public
+  # ingress required).
+  mode: webhook
   replicaCount: 1
   image:
     repository: centaur-slackbotv2

@@ -18,7 +18,12 @@ import { errorMessage } from "@/lib/api";
 
 import { createBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
-import { AccessModeFields, BotEditorsField, SlackAppFields } from "../bot-slack-fields";
+import {
+  AccessModeFields,
+  BotEditorsField,
+  SlackAppFields,
+  type SlackConnectionMode,
+} from "../bot-slack-fields";
 
 function slugify(value: string): string {
   return value
@@ -56,10 +61,12 @@ function BotNew() {
   const [accessMode, setAccessMode] = useState<"everyone" | "roles">("roles");
   const [selectedRoleIds, setSelectedRoleIds] = useState<string[]>([]);
   const [selectedEditorIds, setSelectedEditorIds] = useState<string[]>([]);
+  const [slackMode, setSlackMode] = useState<SlackConnectionMode>("webhook");
   const [slackAppId, setSlackAppId] = useState("");
   const [slackBotUserId, setSlackBotUserId] = useState("");
   const [slackBotToken, setSlackBotToken] = useState("");
   const [slackSigningSecret, setSlackSigningSecret] = useState("");
+  const [slackAppToken, setSlackAppToken] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -81,6 +88,7 @@ function BotNew() {
     setError(null);
     const token = slackBotToken.trim();
     const secret = slackSigningSecret.trim();
+    const appToken = slackAppToken.trim();
     try {
       const bot = await createBot(qc, {
         name,
@@ -97,7 +105,9 @@ function BotNew() {
               slack_app_id: slackAppId.trim(),
               slack_bot_user_id: slackBotUserId.trim(),
               slack_bot_token: token,
-              slack_signing_secret: secret,
+              ...(slackMode === "socket"
+                ? { slack_app_token: appToken }
+                : { slack_signing_secret: secret }),
             }
           : {}),
         enabled: true,
@@ -109,6 +119,7 @@ function BotNew() {
     } finally {
       setSlackBotToken("");
       setSlackSigningSecret("");
+      setSlackAppToken("");
       setSubmitting(false);
     }
   }
@@ -232,17 +243,28 @@ function BotNew() {
           {connectSlackApp && (
             <div className="space-y-5 border-t pt-4">
               <p className="text-sm text-muted-foreground">
-                Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
-                <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
+                {slackMode === "socket" ? (
+                  <>
+                    Enable Socket Mode in your Slack app and generate an App-Level Token with the{" "}
+                    <code className="font-mono">connections:write</code> scope. No public webhook URL is required.
+                  </>
+                ) : (
+                  <>
+                    Point your Slack app&apos;s Event Subscriptions and Interactivity URL to{" "}
+                    <code className="font-mono">/api/webhooks/slack/bots/{slug || "slug"}</code>.
+                  </>
+                )}
               </p>
               <SlackAppFields
                 idPrefix="bot-slack"
-                values={{ slackAppId, slackBotUserId, slackBotToken, slackSigningSecret }}
+                values={{ slackMode, slackAppId, slackBotUserId, slackBotToken, slackSigningSecret, slackAppToken }}
                 onChange={(patch) => {
+                  if (patch.slackMode !== undefined) setSlackMode(patch.slackMode);
                   if (patch.slackAppId !== undefined) setSlackAppId(patch.slackAppId);
                   if (patch.slackBotUserId !== undefined) setSlackBotUserId(patch.slackBotUserId);
                   if (patch.slackBotToken !== undefined) setSlackBotToken(patch.slackBotToken);
                   if (patch.slackSigningSecret !== undefined) setSlackSigningSecret(patch.slackSigningSecret);
+                  if (patch.slackAppToken !== undefined) setSlackAppToken(patch.slackAppToken);
                 }}
               />
 

@@ -105,11 +105,17 @@ import {
 import { createFlagMessageOverridesStrategy } from './message-overrides-strategy'
 import {
   isAllowedSlackMessage,
+  isAllowedSlackPayload,
   isAllowedSlackWebhookBody,
   SlackExternalTeamIdsUnavailableError,
   parseSlackWebhookPayload,
   slackStreamRecipientUserId
 } from './slack-events'
+import {
+  createSocketModeController,
+  type SocketModeController,
+  type SocketModeEnvelope
+} from './socket-mode'
 import { isSlackStopCommand } from './stop-command'
 import {
   createSteeringReactionController,
@@ -165,6 +171,7 @@ export type {
   SlackbotV2ExecuteSessionRequest,
   SlackbotV2ExecuteSessionResponse,
   SlackbotV2Fetch,
+  SlackbotV2Mode,
   SlackbotV2Options,
   SlackbotV2ProactivityOptions,
   SlackbotV2SessionMessage,
@@ -382,8 +389,20 @@ function stickyOverrideRaw(
 }
 
 export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
+  const mode = options.mode ?? 'webhook'
+  if (mode === 'socket' && !options.appToken) {
+    throw new Error('appToken is required in socket mode')
+  }
+  if (mode === 'webhook' && !options.signingSecret) {
+    throw new Error('signingSecret is required in webhook mode')
+  }
   const userName = options.userName ?? 'centaur'
   const logger = options.logger ?? noopLogger
+  // In socket mode, keep the Chat SDK adapter in webhook mode with an internal
+  // per-process forwarding secret so it does not open a second unmanaged socket
+  // and does not require a signing secret, while still routing socket envelopes
+  // through our allowlist, metrics, raw-event hooks, and waitUntil tracking.
+  const socketForwardingSecret = mode === 'socket' ? randomUUID() : undefined
   const slack = createSlackAdapter({
     agentView: options.agentViewEnabled === true,
     // Titles come from durable session events, including recovery.
@@ -391,7 +410,15 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
     apiUrl: options.slackApiUrl,
     botToken: options.botToken,
     botUserId: options.botUserId,
-    signingSecret: options.signingSecret,
+    ...(mode === 'socket'
+      ? {
+          mode: 'webhook' as const,
+          socketForwardingSecret,
+          webhookVerifier: () => {
+            throw new Error('Webhooks are disabled in socket mode')
+          }
+        }
+      : { signingSecret: options.signingSecret }),
     streamSegmentMaxAgeMs: Number(process.env.SLACK_STREAM_SEGMENT_MAX_AGE_MS) || undefined,
     userName,
     logger
@@ -673,14 +700,203 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
     }
   })
 
+  const dispatchSlackPayload = async (input: {
+    payload: Record<string, unknown> | null
+    buildRequest: () => Request | null
+    route: string
+    retryFields: JsonObject
+    extraKeepAlive?: (promise: Promise<unknown>) => void
+  }): Promise<{
+    allowed: boolean
+    oversized?: boolean
+    response?: Response
+    unavailable?: boolean
+    workflowActionFailed?: boolean
+  }> => {
+    const { payload, buildRequest, route, retryFields, extraKeepAlive } = input
+    const webhookFields = {
+      ...slackPayloadLogFields(payload),
+      ...retryFields
+    }
+    let allowed: boolean
+    try {
+      allowed = await isAllowedSlackPayload(payload, options, logger)
+    } catch (error) {
+      if (!(error instanceof SlackExternalTeamIdsUnavailableError)) throw error
+      return { allowed: false, unavailable: true }
+    }
+    if (!allowed) {
+      return { allowed: false }
+    }
+    const request = buildRequest()
+    if (!request) {
+      return { allowed: true, oversized: true }
+    }
+    const workflowAction = isWorkflowBlockActionPayload(payload)
+    const awaitHandoff = workflowAction || shouldAwaitSlackPayloadHandoff(payload)
+    const handoffTasks: Promise<unknown>[] = []
+    const keepAlive = (promise: Promise<unknown>) => {
+      background.track(promise)
+      extraKeepAlive?.(promise)
+    }
+    const context: SlackbotV2RequestContext = { waitUntil: keepAlive }
+    const response = await requestContext.run(context, () => {
+      return chat.webhooks.slack(request, {
+        waitUntil: promise => {
+          if (awaitHandoff) {
+            background.track(promise)
+            handoffTasks.push(promise)
+          } else {
+            keepAlive(promise)
+          }
+        }
+      })
+    })
+    const channelCreatedJoinTask = response.ok && options.autoJoinCreatedChannels === true
+      ? joinSlackChannelCreatedPayload(payload, options)
+      : null
+    if (channelCreatedJoinTask) keepAlive(channelCreatedJoinTask)
+    if (awaitHandoff && response.ok) {
+      const waitStartedAtMs = nowMs()
+      const waitFields = {
+        ...webhookFields,
+        route,
+        response_status: response.status,
+        task_count: handoffTasks.length
+      }
+      traceLog(options, 'slackbotv2_webhook_handoff_wait_started', undefined, waitFields)
+      const stopPendingLog = startPendingOperationLog(
+        options,
+        'slackbotv2_webhook_handoff_wait_pending',
+        undefined,
+        waitFields,
+        waitStartedAtMs
+      )
+      let waitError: unknown
+      try {
+        await Promise.all(handoffTasks)
+      } catch (error) {
+        waitError = error
+      } finally {
+        stopPendingLog()
+        traceLog(options, 'slackbotv2_webhook_handoff_wait_complete', undefined, {
+          ...waitFields,
+          error: waitError ? errorMessage(waitError) : undefined,
+          phase_ms: elapsedMs(waitStartedAtMs)
+        })
+      }
+      if (workflowAction && (waitError || context.actionError)) {
+        return { allowed: true, response, workflowActionFailed: true }
+      }
+    }
+    const lateFileTask = response.ok ? lateSlackFiles.repairFromPayload(payload) : null
+    if (lateFileTask) keepAlive(lateFileTask)
+    return { allowed: true, response }
+  }
+
+  const handleSocketEnvelope = async (envelope: SocketModeEnvelope): Promise<void> => {
+    const startedAtMs = nowMs()
+    const route = 'socket_mode'
+    const payload = envelope.body
+    const eventType = slackPayloadEventType(payload)
+    const retryFields = socketRetryLogFields(envelope)
+    let outcome = 'success'
+    try {
+      traceLog(options, 'slackbotv2_socket_event_received', undefined, {
+        envelope_id: envelope.envelopeId,
+        route,
+        socket_event_type: envelope.eventType,
+        ...slackPayloadLogFields(payload),
+        ...retryFields
+      })
+      const result = await dispatchSlackPayload({
+        payload,
+        buildRequest: () => {
+          const serialized = JSON.stringify({
+            type: 'socket_event',
+            eventType: envelope.eventType,
+            body: envelope.body,
+            retryNum: envelope.retryNum,
+            timestamp: Date.now()
+          })
+          if (Buffer.byteLength(serialized, 'utf8') > MAX_SLACK_WEBHOOK_BODY_BYTES) {
+            logger.warn('slackbotv2_socket_event_too_large', {
+              envelope_id: envelope.envelopeId,
+              max_bytes: MAX_SLACK_WEBHOOK_BODY_BYTES,
+              route
+            })
+            return null
+          }
+          return new globalThis.Request('http://socket-mode.local/api/webhooks/slack', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-slack-socket-token': socketForwardingSecret!
+            },
+            body: serialized
+          })
+        },
+        route,
+        retryFields
+      })
+      if (result.unavailable) {
+        outcome = 'error'
+        // Omit ack() so Slack retries events_api deliveries once the allowlist recovers.
+        return
+      }
+      if (result.oversized) {
+        outcome = 'error'
+        await envelope.ack()
+        return
+      }
+      if (!result.allowed) {
+        outcome = 'ignored'
+        await envelope.ack()
+        return
+      }
+      if (result.workflowActionFailed) {
+        outcome = 'error'
+        return
+      }
+      outcome = result.response?.ok ? 'success' : 'error'
+      await envelope.ack()
+    } catch (error) {
+      outcome = 'error'
+      throw error
+    } finally {
+      slackbotMetrics.webhookRequests.inc({ event_type: eventType, outcome, route })
+      slackbotMetrics.webhookDuration.observe(
+        { event_type: eventType, outcome, route },
+        observeSeconds(startedAtMs)
+      )
+    }
+  }
+
+  const socketController: SocketModeController | undefined =
+    mode === 'socket'
+      ? createSocketModeController({
+          appToken: options.appToken!,
+          botSlug: options.botSlug,
+          disconnectStaleMs: options.socketModeDisconnectStaleMs,
+          logger,
+          onEnvelope: handleSocketEnvelope,
+          onFatal: options.onSocketModeFatal,
+          retryInitialStart: options.socketModeRetryInitialStart,
+          slackApiUrl: options.slackApiUrl
+        })
+      : undefined
+
   const app = new Hono()
-  app.get('/health', c => healthResponse(c, stateConnectionStatus))
+  app.get('/health', c => healthResponse(c, stateConnectionStatus, socketController))
   app.get('/metrics', c =>
     c.text(slackbotMetrics.expose(), 200, {
       'Content-Type': 'text/plain; version=0.0.4; charset=utf-8'
     })
   )
   const handleSlackWebhook = async (c: Context) => {
+    if (mode === 'socket') {
+      return new globalThis.Response('Webhooks are disabled in socket mode', { status: 405 })
+    }
     const webhookStartedAtMs = nowMs()
     const route = c.req.path
     let eventType = 'unverified'
@@ -700,7 +916,7 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
       // dispatch.
       try {
         await verifySlackSignature(rawBody, c.req.raw.headers, {
-          signingSecret: options.signingSecret
+          signingSecret: options.signingSecret!
         })
       } catch (error) {
         outcome = 'error'
@@ -710,97 +926,40 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
         })
         return new globalThis.Response('Invalid signature', { status: 401 })
       }
-      eventType = slackWebhookEventType(rawBody)
-      const webhookFields = {
-        ...slackWebhookLogFields(rawBody),
-        ...slackRetryLogFields(c.req.raw.headers)
-      }
+      const payload = parseSlackWebhookPayload(rawBody)
+      eventType = slackPayloadEventType(payload)
+      const retryFields = slackRetryLogFields(c.req.raw.headers)
       traceLog(options, 'slackbotv2_webhook_received', undefined, {
         body_bytes: Buffer.byteLength(rawBody, 'utf8'),
         route,
-        ...webhookFields
+        ...slackPayloadLogFields(payload),
+        ...retryFields
       })
-      let allowed: boolean
-      try {
-        allowed = await isAllowedSlackWebhookBody(rawBody, options, logger)
-      } catch (error) {
-        if (!(error instanceof SlackExternalTeamIdsUnavailableError)) throw error
-        outcome = 'error'
-        return new globalThis.Response('Slack Connect allowlist is unavailable. Please retry.', { status: 503 })
-      }
-      if (!allowed) {
-        outcome = 'ignored'
-        return new globalThis.Response('ok', { status: 200 })
-      }
-      const interaction = parseSlackWebhookPayload(rawBody)
-      const workflowAction = interaction?.type === 'block_actions'
-        && Array.isArray(interaction.actions)
-        && interaction.actions.some(action => isJsonObject(action)
-          && typeof action.action_id === 'string'
-          && action.action_id.startsWith(WORKFLOW_ACTION_PREFIX))
-      const awaitHandoff = workflowAction || shouldAwaitSlackHandoff(rawBody)
-      const handoffTasks: Promise<unknown>[] = []
-      const keepAlive = (promise: Promise<unknown>) => {
-        background.track(promise)
-        waitUntil(c, promise)
-      }
-      const context: SlackbotV2RequestContext = { waitUntil: keepAlive }
       const verifiedRequest = new globalThis.Request(c.req.raw.url, {
         body: rawBody,
         headers: c.req.raw.headers,
         method: c.req.raw.method
       })
-      const response = await requestContext.run(context, () => {
-        return chat.webhooks.slack(verifiedRequest, {
-          waitUntil: promise => {
-            if (awaitHandoff) {
-              background.track(promise)
-              handoffTasks.push(promise)
-            } else {
-              keepAlive(promise)
-            }
-          }
-        })
+      const result = await dispatchSlackPayload({
+        payload,
+        buildRequest: () => verifiedRequest,
+        route,
+        retryFields,
+        extraKeepAlive: promise => waitUntil(c, promise)
       })
-      const channelCreatedJoinTask = response.ok && options.autoJoinCreatedChannels === true
-        ? joinSlackChannelCreatedEvent(rawBody, options)
-        : null
-      if (channelCreatedJoinTask) keepAlive(channelCreatedJoinTask)
-      if (awaitHandoff && response.ok) {
-        const waitStartedAtMs = nowMs()
-        const waitFields = {
-          ...webhookFields,
-          response_status: response.status,
-          task_count: handoffTasks.length
-        }
-        traceLog(options, 'slackbotv2_webhook_handoff_wait_started', undefined, waitFields)
-        const stopPendingLog = startPendingOperationLog(
-          options,
-          'slackbotv2_webhook_handoff_wait_pending',
-          undefined,
-          waitFields,
-          waitStartedAtMs
-        )
-        let waitError: unknown
-        try {
-          await Promise.all(handoffTasks)
-        } catch (error) {
-          waitError = error
-        } finally {
-          stopPendingLog()
-          traceLog(options, 'slackbotv2_webhook_handoff_wait_complete', undefined, {
-            ...waitFields,
-            error: waitError ? errorMessage(waitError) : undefined,
-            phase_ms: elapsedMs(waitStartedAtMs)
-          })
-        }
-        if (workflowAction && (waitError || context.actionError)) {
-          outcome = 'error'
-          return new globalThis.Response('Workflow action could not be recorded. Please retry.', { status: 503 })
-        }
+      if (result.unavailable) {
+        outcome = 'error'
+        return new globalThis.Response('Slack Connect allowlist is unavailable. Please retry.', { status: 503 })
       }
-      const lateFileTask = response.ok ? lateSlackFiles.repairFromWebhook(rawBody) : null
-      if (lateFileTask) keepAlive(lateFileTask)
+      if (!result.allowed) {
+        outcome = 'ignored'
+        return new globalThis.Response('ok', { status: 200 })
+      }
+      if (result.workflowActionFailed) {
+        outcome = 'error'
+        return new globalThis.Response('Workflow action could not be recorded. Please retry.', { status: 503 })
+      }
+      const response = result.response!
       outcome = response.ok ? 'success' : 'error'
       return new globalThis.Response(await response.text(), {
         headers: response.headers,
@@ -827,7 +986,21 @@ export function createSlackbotV2(options: SlackbotV2Options): SlackbotV2 {
     scheduleRenderObligationRecovery(chat, state, options, stateConnected, steeringReactions)
   }
 
-  return { app, chat, drain: background.drain }
+  return {
+    app,
+    chat,
+    async start(): Promise<void> {
+      if (socketController) {
+        await socketController.start()
+      }
+    },
+    async drain(timeoutMs: number): Promise<number> {
+      if (socketController) {
+        await socketController.stop()
+      }
+      return background.drain(timeoutMs)
+    }
+  }
 }
 
 async function handleSlackMessageHandoff(
@@ -1560,8 +1733,7 @@ async function readBoundedWebhookBody(
   return new TextDecoder().decode(combined)
 }
 
-function slackWebhookEventType(rawBody: string): string {
-  const payload = parseSlackWebhookPayload(rawBody)
+function slackPayloadEventType(payload: Record<string, unknown> | null): string {
   if (!payload) return 'invalid_payload'
   const event = payload.event
   const rawType = isJsonObject(event) ? stringValue(event.type) : stringValue(payload.type)
@@ -1578,13 +1750,21 @@ function slackRetryLogFields(headers: Headers): JsonObject {
   }
 }
 
-function slackChannelCreatedJoinInput(rawBody: string): {
+function socketRetryLogFields(envelope: SocketModeEnvelope): JsonObject {
+  const rawNum = envelope.retryNum !== undefined ? String(envelope.retryNum) : undefined
+  const rawReason = stringValue(envelope.retryReason)
+  return {
+    slack_retry_num: rawNum && SLACK_RETRY_NUM_PATTERN.test(rawNum) ? rawNum : undefined,
+    slack_retry_reason: rawReason && SLACK_RETRY_REASON_PATTERN.test(rawReason) ? rawReason : undefined
+  }
+}
+
+function slackChannelCreatedJoinInput(payload: Record<string, unknown> | null): {
   channelId: string
   channelName?: string
   eventId?: string
   teamId?: string
 } | null {
-  const payload = slackWebhookPayload(rawBody)
   if (!payload || payload.type !== 'event_callback') return null
   const event = slackWebhookEvent(payload)
   if (!event || stringValue(event.type) !== 'channel_created') return null
@@ -1599,11 +1779,11 @@ function slackChannelCreatedJoinInput(rawBody: string): {
   }
 }
 
-function joinSlackChannelCreatedEvent(
-  rawBody: string,
+function joinSlackChannelCreatedPayload(
+  payload: Record<string, unknown> | null,
   options: SlackbotV2Options
 ): Promise<void> | null {
-  const input = slackChannelCreatedJoinInput(rawBody)
+  const input = slackChannelCreatedJoinInput(payload)
   if (!input) return null
 
   return (async () => {
@@ -1825,21 +2005,35 @@ function createDefaultState(options: SlackbotV2Options, logger: Logger): StateAd
   })
 }
 
-function healthResponse(c: Context, stateConnectionStatus: StateConnectionStatus): Response {
-  if (stateConnectionStatus.connected) {
+function healthResponse(
+  c: Context,
+  stateConnectionStatus: StateConnectionStatus,
+  socketController?: SocketModeController
+): Response {
+  const socketHealthy = !socketController || socketController.isHealthy()
+  const socketFields = socketController
+    ? { socket_mode_connected: socketController.isConnected() }
+    : {}
+  if (stateConnectionStatus.connected && socketHealthy) {
     return c.json({
       ok: true,
       service: 'slackbotv2',
-      database_connected: true
+      database_connected: true,
+      ...socketFields
     })
   }
   return c.json(
     {
       ok: false,
       service: 'slackbotv2',
-      database_connected: false,
-      database_status: 'connecting',
-      database_connect_attempts: stateConnectionStatus.attempts
+      database_connected: stateConnectionStatus.connected,
+      ...(stateConnectionStatus.connected
+        ? {}
+        : {
+            database_status: 'connecting',
+            database_connect_attempts: stateConnectionStatus.attempts
+          }),
+      ...socketFields
     },
     503
   )
@@ -4835,7 +5029,10 @@ function createLateSlackFileRepair(
     },
 
     repairFromWebhook(rawBody: string): Promise<void> | null {
-      const payload = slackWebhookPayload(rawBody)
+      return this.repairFromPayload(slackWebhookPayload(rawBody))
+    },
+
+    repairFromPayload(payload: Record<string, unknown> | null): Promise<void> | null {
       if (!payload) return null
       const event = slackWebhookEvent(payload)
       if (!event || !isLateSlackFileEvent(event, options)) return null
@@ -5108,15 +5305,24 @@ function slackTsToMs(ts: string): number {
   return Number.isFinite(seconds) ? seconds * 1000 : 0
 }
 
-function shouldAwaitSlackHandoff(rawBody: string): boolean {
-  const payload = parseSlackWebhookPayload(rawBody)
+function isWorkflowBlockActionPayload(payload: Record<string, unknown> | null): boolean {
+  return payload?.type === 'block_actions'
+    && Array.isArray(payload.actions)
+    && payload.actions.some(
+      action =>
+        isJsonObject(action)
+        && typeof action.action_id === 'string'
+        && action.action_id.startsWith(WORKFLOW_ACTION_PREFIX)
+    )
+}
+
+function shouldAwaitSlackPayloadHandoff(payload: Record<string, unknown> | null): boolean {
   const event = payload && isJsonObject(payload.event) ? payload.event : undefined
   const eventType = stringValue(event?.type)
   return payload?.type === 'event_callback' && (eventType === 'message' || eventType === 'app_mention')
 }
 
-function slackWebhookLogFields(rawBody: string): JsonObject {
-  const payload = parseSlackWebhookPayload(rawBody)
+function slackPayloadLogFields(payload: Record<string, unknown> | null): JsonObject {
   if (!payload) return { slack_payload_parse_error: true }
   const event = isJsonObject(payload.event) ? payload.event : {}
   const eventChannel = isJsonObject(event.channel) ? event.channel : {}

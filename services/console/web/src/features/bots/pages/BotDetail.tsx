@@ -21,7 +21,12 @@ import { errorMessage } from "@/lib/api";
 
 import { deleteBot, updateBot, useBot, type BotThinkingLevel } from "../api";
 import { BotModelFields } from "../bot-model-fields";
-import { AccessModeFields, BotEditorsField, SlackAppFields } from "../bot-slack-fields";
+import {
+  AccessModeFields,
+  BotEditorsField,
+  SlackAppFields,
+  type SlackConnectionMode,
+} from "../bot-slack-fields";
 
 export default function BotDetailPage() {
   const { id = "" } = useParams();
@@ -60,10 +65,13 @@ function BotDetail() {
   );
   const [enabled, setEnabled] = useState(bot.enabled);
   const hasSlackApp = Boolean(bot.slack_app_id);
+  const savedSlackMode: SlackConnectionMode | null = bot.slack_mode ?? (hasSlackApp ? "webhook" : null);
+  const [slackMode, setSlackMode] = useState<SlackConnectionMode>(savedSlackMode ?? "webhook");
   const [slackAppId, setSlackAppId] = useState(bot.slack_app_id ?? "");
   const [slackBotUserId, setSlackBotUserId] = useState(bot.slack_bot_user_id ?? "");
   const [slackBotToken, setSlackBotToken] = useState("");
   const [slackSigningSecret, setSlackSigningSecret] = useState("");
+  const [slackAppToken, setSlackAppToken] = useState("");
   const [saving, setSaving] = useState(false);
   const [savingSlack, setSavingSlack] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,12 +122,21 @@ function BotDetail() {
     setError(null);
     const token = slackBotToken.trim();
     const secret = slackSigningSecret.trim();
+    const appToken = slackAppToken.trim();
     try {
       await updateBot(qc, bot.id, {
         slack_app_id: slackAppId.trim(),
         slack_bot_user_id: slackBotUserId.trim(),
         ...(token ? { slack_bot_token: token } : {}),
-        ...(secret ? { slack_signing_secret: secret } : {}),
+        ...(slackMode === "socket"
+          ? {
+              ...(appToken ? { slack_app_token: appToken } : {}),
+              slack_signing_secret: null,
+            }
+          : {
+              ...(secret ? { slack_signing_secret: secret } : {}),
+              slack_app_token: null,
+            }),
       });
       toast.success("Slack settings updated. slackbotv2 will pick up changes automatically.");
     } catch (err) {
@@ -127,6 +144,7 @@ function BotDetail() {
     } finally {
       setSlackBotToken("");
       setSlackSigningSecret("");
+      setSlackAppToken("");
       setSavingSlack(false);
     }
   }
@@ -140,11 +158,14 @@ function BotDetail() {
         slack_bot_user_id: null,
         slack_bot_token: null,
         slack_signing_secret: null,
+        slack_app_token: null,
       });
+      setSlackMode("webhook");
       setSlackAppId("");
       setSlackBotUserId("");
       setSlackBotToken("");
       setSlackSigningSecret("");
+      setSlackAppToken("");
       toast.success("Slack app disconnected.");
     } catch (err) {
       setError(errorMessage(err));
@@ -210,9 +231,15 @@ function BotDetail() {
             <h2 className="text-base font-semibold">Slack App (optional)</h2>
             <p className="text-sm text-muted-foreground">
               {hasSlackApp ? (
-                <>
-                  Webhook path: <code className="font-mono">/api/webhooks/slack/bots/{bot.slug}</code>
-                </>
+                slackMode === "socket" ? (
+                  <>
+                    Socket Mode enabled — connects outbound via WebSocket using the app-level token (no public webhook URL required).
+                  </>
+                ) : (
+                  <>
+                    Webhook path: <code className="font-mono">/api/webhooks/slack/bots/{bot.slug}</code>
+                  </>
+                )
               ) : (
                 <>
                   No dedicated Slack app connected. Assign this bot as a default on any principal, or
@@ -239,12 +266,15 @@ function BotDetail() {
           <SlackAppFields
             idPrefix="slack"
             hasSaved={hasSlackApp}
-            values={{ slackAppId, slackBotUserId, slackBotToken, slackSigningSecret }}
+            savedMode={savedSlackMode}
+            values={{ slackMode, slackAppId, slackBotUserId, slackBotToken, slackSigningSecret, slackAppToken }}
             onChange={(patch) => {
+              if (patch.slackMode !== undefined) setSlackMode(patch.slackMode);
               if (patch.slackAppId !== undefined) setSlackAppId(patch.slackAppId);
               if (patch.slackBotUserId !== undefined) setSlackBotUserId(patch.slackBotUserId);
               if (patch.slackBotToken !== undefined) setSlackBotToken(patch.slackBotToken);
               if (patch.slackSigningSecret !== undefined) setSlackSigningSecret(patch.slackSigningSecret);
+              if (patch.slackAppToken !== undefined) setSlackAppToken(patch.slackAppToken);
             }}
           />
           <div className="flex items-center justify-between gap-2">

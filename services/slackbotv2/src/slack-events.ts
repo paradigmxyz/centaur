@@ -79,6 +79,14 @@ export async function isAllowedSlackWebhookBody(
   logger: Logger
 ): Promise<boolean> {
   const payload = parseSlackWebhookPayload(rawBody)
+  return isAllowedSlackPayload(payload, options, logger)
+}
+
+export async function isAllowedSlackPayload(
+  payload: Record<string, unknown> | null,
+  options: SlackbotV2Options,
+  logger: Logger
+): Promise<boolean> {
   if (!payload) return true
   if (isRawSlackInteraction(payload) && payload.type === 'block_actions') {
     return isAllowedSlackInteraction(payload, options, logger)
@@ -135,9 +143,19 @@ async function isAllowedSlackInteraction(
     })
     return false
   }
-  const homeTeamId = stringValue(team?.id)
+  const homeTeamId = stringValue(team?.id) ?? stringValue(options.slackHomeTeamId)
+  const actorTeamId = stringValue(user?.team_id)
+  if (!homeTeamId && actorTeamId) {
+    const actions = Array.isArray(payload.actions) ? payload.actions : []
+    const firstAction = actions.find(isJsonObject)
+    logger.warn('slackbotv2_event_ignored_interaction_home_team_unknown', {
+      action_id: firstAction ? stringValue(firstAction.action_id) : undefined,
+      actor_team_id: actorTeamId
+    })
+    return false
+  }
   const externalTeamId = externalSlackTeamIdForHome(homeTeamId, {
-    user_team: user?.team_id
+    user_team: actorTeamId
   })
   if (!externalTeamId || (await allowedExternalTeamIds(options, logger)).has(externalTeamId)) {
     return true

@@ -388,9 +388,9 @@ Use the app page to install the bot, copy the Bot User OAuth Token for
 1. Add the bot scopes required by the Slackbot features you enable.
 2. Install the app to the workspace.
 3. Store the Bot User OAuth Token as `SLACK_BOT_TOKEN`.
-4. Store the app Signing Secret as `SLACK_SIGNING_SECRET`.
-5. Enable Event Subscriptions.
-6. Set the Request URL to `https://<your-host>/api/webhooks/slack`.
+4. Choose a transport:
+   - **Webhook mode (default, `slackbotv2.mode=webhook`):** store the app Signing Secret as `SLACK_SIGNING_SECRET`, enable Event Subscriptions, and set the Request URL to `https://<your-host>/api/webhooks/slack`.
+   - **Socket Mode (`slackbotv2.mode=socket`):** enable Socket Mode on the Slack app, generate an App-Level Token (`xapp-...`) with the `connections:write` scope, and store it as `SLACK_APP_TOKEN`. No public Request URL or ingress is required.
 7. Subscribe to `app_mention` and to the message events you want Centaur to see:
    `message.channels`, `message.groups`, and `message.im`. To automatically join
    newly-created public channels, set `slackbotv2.autoJoinCreatedChannels` to

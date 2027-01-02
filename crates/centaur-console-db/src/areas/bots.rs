@@ -27,7 +27,7 @@ pub const BOT_MODEL_MAX_CHARS: usize = 128;
 
 const BOT_COLUMNS: &str = "id, slug, name, description, principal_id, system_prompt, \
     model, thinking_level, \
-    access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, \
+    access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, slack_app_token, \
     enabled, created_by_id, created_at, updated_at";
 
 #[derive(Debug)]
@@ -87,6 +87,7 @@ pub struct BotRow {
     pub slack_bot_user_id: Option<String>,
     pub slack_bot_token: Option<String>,
     pub slack_signing_secret: Option<String>,
+    pub slack_app_token: Option<String>,
     pub enabled: bool,
     pub created_by_id: Option<i64>,
     pub created_at: PrimitiveDateTime,
@@ -124,6 +125,7 @@ pub struct BotPayload {
     pub editors: Vec<BotEditorRef>,
     pub slack_app_id: Option<String>,
     pub slack_bot_user_id: Option<String>,
+    pub slack_mode: Option<String>,
     pub enabled: bool,
     #[serde(with = "crate::timestamp::primitive")]
     pub created_at: PrimitiveDateTime,
@@ -131,14 +133,15 @@ pub struct BotPayload {
     pub updated_at: PrimitiveDateTime,
 }
 
-/// Decrypted Slack credentials for `slackbotv2` to register webhook adapters.
+/// Decrypted Slack credentials for `slackbotv2` to register webhook or Socket Mode adapters.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct BotSlackRuntime {
     pub id: String,
     pub slug: String,
     pub name: String,
     pub bot_token: String,
-    pub signing_secret: String,
+    pub signing_secret: Option<String>,
+    pub app_token: Option<String>,
     pub bot_user_id: String,
     pub app_id: String,
     pub principal_id: String,
@@ -198,6 +201,7 @@ pub struct CreateBotInput {
     pub slack_bot_user_id: Option<String>,
     pub slack_bot_token: Option<String>,
     pub slack_signing_secret: Option<String>,
+    pub slack_app_token: Option<String>,
     pub enabled: bool,
 }
 
@@ -215,6 +219,7 @@ pub struct UpdateBotInput {
     pub slack_bot_user_id: Option<Option<String>>,
     pub slack_bot_token: Option<Option<String>>,
     pub slack_signing_secret: Option<Option<String>>,
+    pub slack_app_token: Option<Option<String>>,
     pub enabled: Option<bool>,
 }
 
@@ -314,6 +319,32 @@ fn validate_thinking_level(level: Option<&str>, errors: &mut FieldErrors) {
 fn require_present<T>(field: &'static str, value: &Option<T>, errors: &mut FieldErrors) {
     if value.is_none() {
         errors.add(field, "can't be blank");
+    }
+}
+
+fn validate_slack_app_token(token: Option<&str>, errors: &mut FieldErrors) {
+    if let Some(raw) = token
+        && !raw.starts_with("xapp-")
+    {
+        errors.add("slack_app_token", "must start with xapp-");
+    }
+}
+
+fn validate_slack_transport_credentials(
+    has_signing_secret: bool,
+    has_app_token: bool,
+    errors: &mut FieldErrors,
+) {
+    match (has_signing_secret, has_app_token) {
+        (false, false) => errors.add(
+            "slack_signing_secret",
+            "can't be blank unless slack_app_token is provided",
+        ),
+        (true, true) => errors.add(
+            "slack_app_token",
+            "cannot be set together with slack_signing_secret",
+        ),
+        _ => {}
     }
 }
 
@@ -491,10 +522,12 @@ pub async fn create_bot(
     let slack_bot_user_id = clean_optional(input.slack_bot_user_id);
     let slack_bot_token = clean_optional(input.slack_bot_token);
     let slack_signing_secret = clean_optional(input.slack_signing_secret);
+    let slack_app_token = clean_optional(input.slack_app_token);
     let has_slack = slack_app_id.is_some()
         || slack_bot_user_id.is_some()
         || slack_bot_token.is_some()
-        || slack_signing_secret.is_some();
+        || slack_signing_secret.is_some()
+        || slack_app_token.is_some();
 
     let mut errors = FieldErrors::new();
     validate_slug(&slug, &mut errors);
@@ -507,7 +540,12 @@ pub async fn create_bot(
         require_present("slack_app_id", &slack_app_id, &mut errors);
         require_present("slack_bot_user_id", &slack_bot_user_id, &mut errors);
         require_present("slack_bot_token", &slack_bot_token, &mut errors);
-        require_present("slack_signing_secret", &slack_signing_secret, &mut errors);
+        validate_slack_app_token(slack_app_token.as_deref(), &mut errors);
+        validate_slack_transport_credentials(
+            slack_signing_secret.is_some(),
+            slack_app_token.is_some(),
+            &mut errors,
+        );
     }
 
     let existing_slug: Option<i64> =
@@ -540,6 +578,10 @@ pub async fn create_bot(
         Some(raw) => Some(encryption::encrypt(raw).await?),
         None => None,
     };
+    let encrypted_app_token = match slack_app_token.as_deref() {
+        Some(raw) => Some(encryption::encrypt(raw).await?),
+        None => None,
+    };
 
     let now = timestamp::now();
     let mut tx = pool.begin().await?;
@@ -552,9 +594,9 @@ pub async fn create_bot(
     let row = sqlx::query_as::<_, BotRow>(sqlx::AssertSqlSafe(format!(
         "INSERT INTO public.bots (
             slug, name, description, principal_id, system_prompt, model, thinking_level,
-            access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
+            access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, slack_app_token,
             enabled, created_by_id, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          RETURNING {BOT_COLUMNS}"
     )))
     .bind(&slug)
@@ -569,6 +611,7 @@ pub async fn create_bot(
     .bind(&slack_bot_user_id)
     .bind(&encrypted_token)
     .bind(&encrypted_secret)
+    .bind(&encrypted_app_token)
     .bind(input.enabled)
     .bind(created_by)
     .bind(now)
@@ -659,16 +702,30 @@ pub async fn update_bot(
         Some(Some(raw)) if !raw.trim().is_empty() => Some(encryption::encrypt(raw.trim()).await?),
         _ => existing.slack_signing_secret.clone(),
     };
+    let slack_app_token = match input.slack_app_token {
+        Some(None) => None,
+        Some(Some(raw)) if !raw.trim().is_empty() => {
+            let trimmed = raw.trim();
+            validate_slack_app_token(Some(trimmed), &mut errors);
+            Some(encryption::encrypt(trimmed).await?)
+        }
+        _ => existing.slack_app_token.clone(),
+    };
 
     let has_slack = slack_app_id.is_some()
         || slack_bot_user_id.is_some()
         || slack_bot_token.is_some()
-        || slack_signing_secret.is_some();
+        || slack_signing_secret.is_some()
+        || slack_app_token.is_some();
     if has_slack {
         require_present("slack_app_id", &slack_app_id, &mut errors);
         require_present("slack_bot_user_id", &slack_bot_user_id, &mut errors);
         require_present("slack_bot_token", &slack_bot_token, &mut errors);
-        require_present("slack_signing_secret", &slack_signing_secret, &mut errors);
+        validate_slack_transport_credentials(
+            slack_signing_secret.is_some(),
+            slack_app_token.is_some(),
+            &mut errors,
+        );
     }
 
     let enabled = input.enabled.unwrap_or(existing.enabled);
@@ -715,9 +772,10 @@ pub async fn update_bot(
              slack_bot_user_id = $9,
              slack_bot_token = $10,
              slack_signing_secret = $11,
-             enabled = $12,
-             updated_at = $13
-         WHERE id = $14",
+             slack_app_token = $12,
+             enabled = $13,
+             updated_at = $14
+         WHERE id = $15",
     )
     .bind(&name)
     .bind(&description)
@@ -730,6 +788,7 @@ pub async fn update_bot(
     .bind(&slack_bot_user_id)
     .bind(&slack_bot_token)
     .bind(&slack_signing_secret)
+    .bind(&slack_app_token)
     .bind(enabled)
     .bind(now)
     .bind(existing.id)
@@ -790,43 +849,34 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
     let principals = load_principals_map(pool, &rows).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let (
-            Some(principal_id),
-            Some(app_id),
-            Some(bot_user_id),
-            Some(encrypted_token),
-            Some(encrypted_secret),
-        ) = (
+        let (Some(principal_id), Some(app_id), Some(bot_user_id), Some(encrypted_token)) = (
             row.principal_id,
             row.slack_app_id,
             row.slack_bot_user_id,
             row.slack_bot_token,
-            row.slack_signing_secret,
-        )
-        else {
+        ) else {
             continue;
         };
-        let bot_token = match encryption::decrypt(&encrypted_token).await {
-            Ok(token) => token,
-            Err(
-                error @ crate::Error::Crypto(
-                    centaur_crypto::CryptoError::KmsTransient(_)
-                    | centaur_crypto::CryptoError::KekUnavailable
-                    | centaur_crypto::CryptoError::LegacyKeyUnavailable,
-                ),
-            ) => return Err(error),
-            Err(_) => continue,
+        if row.slack_signing_secret.is_none() && row.slack_app_token.is_none() {
+            continue;
+        }
+        let bot_token = match decrypt_bot_secret(&encrypted_token).await? {
+            Some(token) => token,
+            None => continue,
         };
-        let signing_secret = match encryption::decrypt(&encrypted_secret).await {
-            Ok(secret) => secret,
-            Err(
-                error @ crate::Error::Crypto(
-                    centaur_crypto::CryptoError::KmsTransient(_)
-                    | centaur_crypto::CryptoError::KekUnavailable
-                    | centaur_crypto::CryptoError::LegacyKeyUnavailable,
-                ),
-            ) => return Err(error),
-            Err(_) => continue,
+        let signing_secret = match row.slack_signing_secret.as_deref() {
+            Some(encrypted) => match decrypt_bot_secret(encrypted).await? {
+                Some(secret) => Some(secret),
+                None => continue,
+            },
+            None => None,
+        };
+        let app_token = match row.slack_app_token.as_deref() {
+            Some(encrypted) => match decrypt_bot_secret(encrypted).await? {
+                Some(token) => Some(token),
+                None => continue,
+            },
+            None => None,
         };
         let principal_foreign_id =
             principal_foreign_id_for(&row.slug, principals.get(&principal_id));
@@ -836,6 +886,7 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
             name: row.name,
             bot_token,
             signing_secret,
+            app_token,
             bot_user_id,
             app_id,
             principal_id: PrincipalModel::oid(principal_id),
@@ -843,6 +894,20 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
         });
     }
     Ok(out)
+}
+
+async fn decrypt_bot_secret(encrypted: &str) -> Result<Option<String>> {
+    match encryption::decrypt(encrypted).await {
+        Ok(plaintext) => Ok(Some(plaintext)),
+        Err(
+            error @ crate::Error::Crypto(
+                centaur_crypto::CryptoError::KmsTransient(_)
+                | centaur_crypto::CryptoError::KekUnavailable
+                | centaur_crypto::CryptoError::LegacyKeyUnavailable,
+            ),
+        ) => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 async fn hydrate_bot_runtime(pool: &PgPool, row: BotRow) -> Result<BotSessionRuntime> {
@@ -1205,6 +1270,13 @@ async fn hydrate_payloads(pool: &PgPool, rows: Vec<BotRow>) -> Result<Vec<BotPay
                 access_mode: row.access_mode,
                 allowed_roles: roles_by_bot.remove(&row.id).unwrap_or_default(),
                 editors: editors_by_bot.remove(&row.id).unwrap_or_default(),
+                slack_mode: if row.slack_app_token.is_some() {
+                    Some("socket".to_owned())
+                } else if row.slack_app_id.is_some() {
+                    Some("webhook".to_owned())
+                } else {
+                    None
+                },
                 slack_app_id: row.slack_app_id,
                 slack_bot_user_id: row.slack_bot_user_id,
                 enabled: row.enabled,
@@ -1261,5 +1333,33 @@ mod tests {
         validate_model(Some("google/"), &mut invalid);
         validate_thinking_level(Some("turbo"), &mut invalid);
         assert!(!invalid.is_empty());
+    }
+
+    #[test]
+    fn validates_slack_app_token_prefix() {
+        let mut ok = FieldErrors::new();
+        validate_slack_app_token(None, &mut ok);
+        validate_slack_app_token(Some("xapp-1-A123-456-abc"), &mut ok);
+        assert!(ok.is_empty());
+
+        let mut bad = FieldErrors::new();
+        validate_slack_app_token(Some("xoxb-not-an-app-token"), &mut bad);
+        assert!(!bad.is_empty());
+
+        let mut both = FieldErrors::new();
+        validate_slack_transport_credentials(true, true, &mut both);
+        assert!(!both.is_empty());
+
+        let mut neither = FieldErrors::new();
+        validate_slack_transport_credentials(false, false, &mut neither);
+        assert!(!neither.is_empty());
+
+        let mut webhook = FieldErrors::new();
+        validate_slack_transport_credentials(true, false, &mut webhook);
+        assert!(webhook.is_empty());
+
+        let mut socket = FieldErrors::new();
+        validate_slack_transport_credentials(false, true, &mut socket);
+        assert!(socket.is_empty());
     }
 }

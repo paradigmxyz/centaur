@@ -89,16 +89,26 @@ spec:
             # ...) run the deployment's default harness.
             - name: SLACKBOTV2_DEFAULT_HARNESS
               value: {{ .Values.sandbox.harnessEngine | quote }}
+            - name: SLACKBOTV2_MODE
+              value: {{ .Values.slackbotv2.mode | default "webhook" | quote }}
             - name: SLACK_BOT_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sSLACK_BOT_TOKEN" .Values.secretManager.envPrefix }}
+{{- if eq (.Values.slackbotv2.mode | default "webhook") "socket" }}
+            - name: SLACK_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "centaur.secretEnvName" . }}
+                  key: {{ printf "%sSLACK_APP_TOKEN" .Values.secretManager.envPrefix }}
+{{- else }}
             - name: SLACK_SIGNING_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sSLACK_SIGNING_SECRET" .Values.secretManager.envPrefix }}
+{{- end }}
             - name: SLACKBOT_API_KEY
               valueFrom:
                 secretKeyRef:

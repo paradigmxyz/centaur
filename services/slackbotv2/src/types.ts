@@ -141,6 +141,8 @@ export type SlackbotV2BlockActionPayload = {
   value?: string
 }
 
+export type SlackbotV2Mode = 'webhook' | 'socket'
+
 export type SlackbotV2Options = {
   allowedExternalTeamIds?: readonly string[]
   apiKey?: string
@@ -227,7 +229,17 @@ export type SlackbotV2Options = {
   renderRecoveryThreadTimeoutMs?: number
   /** Deadline for Centaur session API HTTP calls made during Slack handoff. */
   sessionApiTimeoutMs?: number
-  signingSecret: string
+  /** Connection mode: 'webhook' (default) or 'socket'. */
+  mode?: SlackbotV2Mode
+  /** Slack App-Level Token (xapp-..., connections:write). Required in socket mode. */
+  appToken?: string
+  /** Optional grace window before a disconnected socket marks /health 503. */
+  socketModeDisconnectStaleMs?: number
+  /** Retry transient initial Socket Mode start failures in the background (used for named bots). */
+  socketModeRetryInitialStart?: boolean
+  /** Invoked when Socket Mode hits an unrecoverable auth error after starting. */
+  onSocketModeFatal?: (error: unknown) => void
+  signingSecret?: string
   slackApiUrl?: string
   /** Bot workspace team ID resolved once from Slack's auth.test response. */
   slackHomeTeamId?: string
@@ -331,9 +343,11 @@ export type ProactiveClassifier = (
 export type SlackbotV2 = {
   app: Hono
   chat: Chat
+  /** Starts Socket Mode when configured; no-op in webhook mode. */
+  start?(): Promise<void>
   /**
-   * Waits up to `timeoutMs` for in-flight webhook handoffs and replies.
-   * Resolves to how many are still running.
+   * Stops Socket Mode (if active) and waits up to `timeoutMs` for in-flight
+   * handoffs and replies. Resolves to how many are still running.
    */
   drain(timeoutMs: number): Promise<number>
 }
