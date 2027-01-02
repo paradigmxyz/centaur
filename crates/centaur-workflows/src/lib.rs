@@ -36,6 +36,7 @@ use tokio::{
 };
 use tracing::{info, warn};
 
+mod cleanup;
 pub mod slack_button_feedback;
 pub mod slack_buttons;
 
@@ -796,6 +797,13 @@ impl WorkflowRuntime {
                 default_harness,
             }),
         })
+    }
+
+    /// Spawn the background worker that prunes expired terminal checkpoints
+    /// across all Absurd queues and expired terminal tasks from operational
+    /// queues (`centaur_workflow_schedules` and `company_context*`).
+    pub fn spawn_absurd_cleanup(&self, interval: Duration) {
+        cleanup::spawn(self.inner.client.pool().clone(), interval);
     }
 
     pub async fn create_run(

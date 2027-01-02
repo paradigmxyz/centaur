@@ -126,6 +126,7 @@ Sandbox lifecycle:
 | `apiRs.sandboxMaxLifetimeSecs` / `SESSION_SANDBOX_MAX_LIFETIME_SECS` | Helm value, default `259200` (72 hours). | Restart-surviving sandbox deletion backstop. The reaper stops any non-terminal sandbox older than this, whether it is running or suspended. A warm-pool sandbox's age counts from when a session claims it, and a sandbox whose session has a queued or running execution is skipped until that turn ends, unless the turn itself has run longer than this. Set `0` to disable max-lifetime reaping. |
 | `apiRs.sessionEventsRetentionDays` / `SESSION_EVENTS_RETENTION_DAYS` | Helm value, default `0` (disabled); range `0` through `3650`. | Deletes only `session.output.line` events older than this many days, once their execution also completed before the cutoff. Other session event types are preserved. Events without an execution expire by event age alone. Requires the [manual retention index](#stdout-event-retention). Sweeps skip deletion when the index is missing or invalid. |
 | `apiRs.sessionEventsRetentionSweepIntervalSecs` / `SESSION_EVENTS_RETENTION_SWEEP_INTERVAL_SECS` | Helm value, default `300`. | How often api-rs runs a session-event retention sweep when retention is enabled. |
+| `apiRs.absurdCleanupIntervalSecs` / `ABSURD_CLEANUP_INTERVAL_SECS` | Helm value, default `3600` (1 hour). | How often api-rs prunes expired Absurd checkpoints (7 days on all queues) and finished operational tasks (7 days on `centaur_workflow_schedules`, 30 days on `company_context*`). `centaur_workflows` tasks, runs, and idempotency keys are preserved. Set `0` to disable. |
 | `apiRs.sandboxReapIntervalSecs` / `SESSION_SANDBOX_REAP_INTERVAL_SECS` | Helm value, default `300`. | How often api-rs sweeps observed sandboxes for max-lifetime expiry and orphaned proxy resources. |
 | `apiRs.sandboxOrphanSweepGraceSecs` / `SESSION_SANDBOX_ORPHAN_SWEEP_GRACE_SECS` | Helm value, default `600`. | Minimum age of an iron-proxy resource with no live Sandbox before the orphan sweep may delete it. |
 | `apiRs.activitySummary.reasoningEffort` / `SESSION_ACTIVITY_SUMMARY_REASONING_EFFORT` | Helm value, default `low`. | Reasoning effort sent with the activity-summary call. The output budget is small, so a server that resolves an absent effort to its highest level spends the whole budget reasoning and returns an `incomplete` response with no message. Set empty to omit the parameter for a server that rejects it. |
@@ -327,6 +328,24 @@ Each retention sweep checks the index. If it is missing or invalid, the worker
 logs `session_events_retention_skipped` and deletes nothing. API-RS stays
 available. After the index is repaired, the next sweep can proceed without
 another restart. Setting retention back to `0` disables the worker.
+
+### Absurd Queue Cleanup
+
+API-RS runs a bounded Absurd cleanup worker every `apiRs.absurdCleanupIntervalSecs`
+seconds (`3600` by default; `0` disables it):
+
+- **Checkpoints (`absurd.c_*`)**: deleted on all queues for `completed` and
+  `cancelled` tasks older than 7 days. Active (`pending`, `running`,
+  `sleeping`) and `failed` tasks keep their checkpoints.
+- **Operational tasks (`absurd.t_*`, `r_*`, `c_*`, `w_*`)**: deleted for
+  terminal tasks older than 7 days on `centaur_workflow_schedules` and 30 days on
+  `company_context`, `company_context_slack`, and `company_context_slack_threads`.
+- **Workflow history (`centaur_workflows`)**: task rows, run rows, Console
+  history, and idempotency keys are preserved; only finished checkpoints are pruned.
+
+Each batch uses the queue's UUIDv7 `task_id` primary key to avoid full-table
+scans, takes a per-queue advisory lock so multiple replicas do not contend, and
+caps work per sweep so large backlogs drain gradually.
 
 ## Local Scripts
 

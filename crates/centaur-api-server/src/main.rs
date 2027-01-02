@@ -327,6 +327,9 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     if let Some(console_db) = args.console_write_db() {
         spawn_slack_channel_catalog_refresh(console_db);
     }
+    if let Some(interval) = args.absurd_cleanup_interval() {
+        workflows.spawn_absurd_cleanup(interval);
+    }
     let workflows = Some(workflows);
 
     let hands = args
