@@ -353,17 +353,6 @@ spec:
         - protocol: TCP
           port: {{ .Values.brain.port }}
 {{- end }}
-{{- if .Values.hands.enabled }}
-    # Hand pods' iron-proxy management API: api-rs waits for the lease
-    # principal to be acknowledged before it returns a hand.
-    - to:
-        - podSelector:
-            matchLabels:
-              centaur.ai/workload: hand
-      ports:
-        - protocol: TCP
-          port: 9092
-{{- end }}
     # Code Mode sandboxes (centaur.ai/workload=codemode, created by api-rs) serve
     # the connector HTTP API on a fixed port. api-rs calls them directly: their
     # outbound traffic goes through their own paired iron-proxy, not this one.
@@ -686,10 +675,10 @@ spec:
 {{- end }}
 # Hand pods are single-use Linux boxes driven from Code Mode cells. Ingress is
 # the tool HTTP server on :7070 from the Code Mode executor (tools.hand.*
-# calls), the iron-proxy management API from
-# api-rs (the lease principal barrier), and the readiness probe ports. Egress
-# is the public internet only (private, CGNAT, and link-local ranges denied,
-# plus the IPv4 entries of ironProxy.upstreamDenyCidrs), and DNS and proxy-sync.
+# calls) and the hand's readiness probe on :7071. Egress is DNS, the shared
+# multi-tenant codemode-iron-proxy on :8080 (via the hand's built-in loopback
+# proxy), and the public internet (private, CGNAT, and link-local ranges denied,
+# plus the IPv4 entries of ironProxy.upstreamDenyCidrs).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -711,22 +700,11 @@ spec:
       ports:
         - protocol: TCP
           port: 7070
-    # api-rs waits for the proxy to acknowledge the lease principal before it
-    # returns the hand.
-    - from:
-        - podSelector:
-            matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "api-rs") | nindent 14 }}
-      ports:
-        - protocol: TCP
-          port: 9092
-    # Kubelet probes originate from the node, not a pod, so the probe ports
-    # are open: the hand's /healthz and the iron-proxy sidecar's health port.
+    # Kubelet probes originate from the node, not a pod, so the hand's /healthz
+    # probe port is open.
     - ports:
         - protocol: TCP
           port: 7071
-        - protocol: TCP
-          port: 9090
   egress:
     - to:
         - namespaceSelector:
@@ -737,24 +715,15 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # The iron-proxy sidecar pulls its principal configuration from proxy-sync.
+    # The hand's built-in loopback proxy forwards HTTP(S) egress to the shared
+    # multi-tenant iron-proxy with the turn token.
     - to:
         - podSelector:
             matchLabels:
-{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "proxy-sync") | nindent 14 }}
+{{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
       ports:
         - protocol: TCP
-          port: {{ .Values.proxySync.port }}
-{{- if eq .Values.ironProxy.secretSource "onepassword-connect" }}
-    # The iron-proxy sidecar resolves 1password_connect secret sources.
-    - to:
-        - podSelector:
-            matchLabels:
-              app: {{ include "centaur.onepasswordConnectAppName" . | quote }}
-      ports:
-        - protocol: TCP
-          port: {{ include "centaur.onepasswordConnectPort" . }}
-{{- end }}
+          port: 8080
     # Everything else is direct public egress without credentials.
     - to:
         - ipBlock:
@@ -789,12 +758,6 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-iron-proxy") | nindent 14 }}
-{{- end }}
-{{- if .Values.hands.enabled }}
-        # A hand's iron-proxy sidecar resolves 1password_connect sources too.
-        - podSelector:
-            matchLabels:
-              centaur.ai/workload: hand
 {{- end }}
       ports:
         - protocol: TCP

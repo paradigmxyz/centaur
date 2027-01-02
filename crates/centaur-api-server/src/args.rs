@@ -168,7 +168,6 @@ impl Args {
     pub(crate) async fn hands_runtime(
         &self,
         pool: PgPool,
-        bootstrap_principal: &str,
         signer: Option<&TurnTokenSigner>,
     ) -> Result<Option<HandsRuntime>, ServerError> {
         if !self.hands.enabled {
@@ -200,13 +199,14 @@ impl Args {
                     ))
                 })?;
         }
-        let iron_control_client = self.sandbox.iron_control.required_client()?;
-        let proxy = self.sandbox.iron_proxy.to_config()?;
-        let control_url = self.sandbox.iron_control.settings()?.control_url;
+        let ca_cert_secret_name =
+            clean_optional_value(self.sandbox.iron_proxy.ca.cert_secret_name.as_deref())
+                .unwrap_or_else(|| "centaur-firewall-ca".to_owned());
+        let ca_cert_secret_key = self.sandbox.iron_proxy.ca.cert_secret_key.clone();
+        let egress_proxy_url = clean_optional_value(self.hands.egress_proxy_url.as_deref());
         let kube = self.sandbox.kube_client().await?;
         let infra = KubernetesHandInfra::new(
             kube,
-            iron_control_client,
             HandK8sConfig {
                 // Hand pods live with the release: its RBAC and
                 // NetworkPolicies are namespace scoped.
@@ -222,23 +222,9 @@ impl Args {
                     .filter(|secret| !secret.is_empty())
                     .map(str::to_owned)
                     .collect(),
-                iron_proxy_image: proxy.image.clone(),
-                iron_proxy_image_pull_policy: proxy.image_pull_policy.clone(),
-                // Hand code drives its own sidecar, so the sidecar has the
-                // hands' own bound, independent of other iron-proxies.
-                iron_proxy_resources: resource_requirements(
-                    self.hands.resources_proxy_json.as_deref(),
-                    "CENTAUR_HANDS_RESOURCES_PROXY",
-                )?,
-                iron_proxy_env_from: proxy.env_from.clone(),
-                iron_proxy_extra_env: proxy.extra_env.clone(),
-                iron_proxy_upstream_deny_cidrs: proxy.upstream_deny_cidrs.clone(),
-                ca_cert_secret_name: proxy.ca_cert_secret_name.clone(),
-                ca_cert_secret_key: proxy.ca_cert_secret_key.clone(),
-                ca_key_secret_name: proxy.ca_key_secret_name.clone(),
-                ca_key_secret_key: proxy.ca_key_secret_key.clone(),
-                control_url,
-                bootstrap_principal: bootstrap_principal.to_owned(),
+                ca_cert_secret_name,
+                ca_cert_secret_key,
+                egress_proxy_url,
                 resources: resource_requirements(
                     self.hands.resources_json.as_deref(),
                     "CENTAUR_HANDS_RESOURCES",
@@ -268,7 +254,11 @@ impl Args {
         );
         let infra: Arc<dyn HandInfra> = Arc::new(infra);
         let hand_pool = HandPool::new(Arc::new(PgHandStore::new(pool)), infra, config);
-        Ok(Some(HandsRuntime::new(Arc::new(hand_pool), verifier)))
+        Ok(Some(HandsRuntime::new(
+            Arc::new(hand_pool),
+            verifier,
+            signer.clone(),
+        )))
     }
 
     /// The image Code Mode sandboxes run. Missing or blank falls back to
@@ -1080,13 +1070,13 @@ struct HandsArgs {
         env = "CENTAUR_HANDS_RESOURCES"
     )]
     resources_json: Option<String>,
-    /// Hand iron-proxy sidecar resources as JSON.
+    /// Shared multi-tenant iron-proxy URL for hands and workflow pods.
     #[arg(
-        id = "hands_resources_proxy",
-        long = "hands-resources-proxy",
-        env = "CENTAUR_HANDS_RESOURCES_PROXY"
+        id = "egress_proxy_url",
+        long = "egress-proxy-url",
+        env = "CENTAUR_EGRESS_PROXY_URL"
     )]
-    resources_proxy_json: Option<String>,
+    egress_proxy_url: Option<String>,
     /// Extra environment variables rendered onto the hand container, as a JSON
     /// object of string key/value pairs.
     #[arg(
@@ -2533,15 +2523,15 @@ struct IronProxyArgs {
         env = "KUBERNETES_IRON_PROXY_RESOURCES"
     )]
     resources_json: Option<String>,
-    /// Extra environment variables for iron-proxy containers (per-sandbox and
-    /// hand sidecars) as a JSON array of Kubernetes `EnvVar` objects.
+    /// Extra environment variables for per-sandbox iron-proxy containers as a
+    /// JSON array of Kubernetes `EnvVar` objects.
     #[arg(
         long = "kubernetes-iron-proxy-extra-env",
         env = "KUBERNETES_IRON_PROXY_EXTRA_ENV"
     )]
     iron_proxy_extra_env_json: Option<String>,
-    /// Extra `envFrom` sources for iron-proxy containers (per-sandbox and hand
-    /// sidecars) as a JSON array of Kubernetes `EnvFromSource` objects.
+    /// Extra `envFrom` sources for per-sandbox iron-proxy containers as a
+    /// JSON array of Kubernetes `EnvFromSource` objects.
     #[arg(
         long = "kubernetes-iron-proxy-env-from",
         env = "KUBERNETES_IRON_PROXY_ENV_FROM"

@@ -588,13 +588,14 @@ impl Tool for CentaurTool {
                     )));
                 }
             };
-            let hand = (self.kind == Kind::Execute)
-                .then(|| {
-                    self.hands
-                        .as_ref()
-                        .and_then(|hands| hands.target_for(running.hands_token.as_ref()))
-                })
-                .flatten();
+            let hand = if self.kind == Kind::Execute {
+                match self.hands.as_ref() {
+                    Some(hands) => hands.target_for_cell(running.hands_token.as_ref()).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
             let traceparent = self
                 .tracer
                 .as_deref()
@@ -1148,7 +1149,11 @@ pub(crate) mod tests {
         assert!(seen[0].2.get("hand").is_none(), "{:?}", seen[0].2);
         assert_eq!(
             seen[1].2["hand"],
-            json!({"url": "http://hand.test:7070", "token": "hand-secret"})
+            json!({
+                "url": "http://hand.test:7070",
+                "token": "hand-secret",
+                "egress_token": "hand-egress-secret"
+            })
         );
     }
 
@@ -1174,6 +1179,7 @@ pub(crate) mod tests {
         both.hand = Some(HandTarget {
             url: "http://hand.test:7070".into(),
             token: "hand-secret".into(),
+            egress_token: Some("hand-egress-secret".into()),
         });
 
         let default_res = cm

@@ -94,7 +94,7 @@ const CONTEXT_RETRY: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const CONTEXT_LOADING: &str = "Console permissions are still loading";
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct ExecRequest {
     pub code: String,
     /// Connectors the cell may use; `None` means every loaded connector.
@@ -121,6 +121,11 @@ pub struct ExecRequest {
     /// Set only by the authenticated executor, never from an unauthenticated body.
     #[serde(skip)]
     pub hand: Option<HandTarget>,
+    /// Verified turn token forwarded to the hand via `x-centaur-egress-token`
+    /// so its loopback proxy can authenticate to the shared multi-tenant
+    /// `iron-proxy`. Set only by the authenticated executor.
+    #[serde(skip)]
+    pub hand_egress_token: Option<Arc<str>>,
     /// Per-cell files root, in place of the engine's `--files-dir` (used by
     /// `serve-executor` to give each cell an isolated ephemeral scratch dir).
     #[serde(skip)]
@@ -130,6 +135,27 @@ pub struct ExecRequest {
     /// `as_of = true` in their manifest are visible or callable.
     #[serde(skip)]
     pub as_of: Option<String>,
+}
+
+impl std::fmt::Debug for ExecRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ExecRequest")
+            .field("code", &self.code)
+            .field("tools", &self.tools)
+            .field("policy", &self.policy)
+            .field("trace", &self.trace)
+            .field("egress", &self.egress)
+            .field("context", &self.context)
+            .field("hand", &self.hand)
+            .field(
+                "hand_egress_token",
+                &self.hand_egress_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field("files", &self.files)
+            .field("as_of", &self.as_of)
+            .finish()
+    }
 }
 
 /// The HTTP clients a cell's connectors use: one for requests, one
@@ -233,7 +259,9 @@ pub struct Engine {
     /// HTTP/1-only, for websocket upgrades; same proxy and trust roots.
     ws_http: reqwest::Client,
     /// Direct in-cluster client for hand tool calls; never routed through the
-    /// egress iron-proxy because each hand pod has its own sidecar.
+    /// egress iron-proxy because hands accept authenticated control calls
+    /// directly and proxy their own outbound traffic via their loopback
+    /// forwarder.
     hand_http: reqwest::Client,
     context_file: Option<PathBuf>,
     /// Console permissions, used only when the context file is absent (`serve`
@@ -397,6 +425,7 @@ impl Engine {
             ws_http: egress.ws_http,
             hand_http: self.hand_http.clone(),
             hand: request.hand.clone(),
+            hand_egress_token: request.hand_egress_token.clone(),
             files: request.files.clone().or_else(|| self.files.clone()),
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -777,6 +806,7 @@ struct Cell {
     ws_http: reqwest::Client,
     hand_http: reqwest::Client,
     hand: Option<HandTarget>,
+    hand_egress_token: Option<Arc<str>>,
     files: Option<Files>,
     logs: Mutex<Vec<String>>,
     calls: Mutex<Vec<Call>>,
@@ -1119,8 +1149,9 @@ impl Cell {
         result
     }
 
-    /// Forward `tools.hand.<name>(args)` to the cell's hand, directly: the
-    /// hand has its own credential sidecar, so this skips the egress proxy.
+    /// Forward `tools.hand.<name>(args)` directly to the cell's hand, passing
+    /// the verified turn token via `x-centaur-egress-token` so the hand's
+    /// loopback proxy can authenticate to the shared multi-tenant `iron-proxy`.
     /// `pull_file` and `push_file` stream files between the hand's workspace
     /// and the cell's `Files` directory; other calls hit `POST /tools/{name}`.
     async fn call_hand(
@@ -1158,19 +1189,19 @@ impl Cell {
         let deadline = self.deadline.get().min(started + TOOL_TIMEOUT);
         let url = format!("{}/tools/{function}", hand.url.trim_end_matches('/'));
         let call = async {
-            let mut response = self
+            let mut req = self
                 .hand_http
                 .post(&url)
                 .bearer_auth(&hand.token)
-                .header("content-type", "application/json")
-                .body(args)
-                .send()
-                .await
-                .map_err(|error| {
-                    let message = transport(error);
-                    self.record_request(id, "POST", &url, started, Err(&message));
-                    ExecError::new(format!("{label}: {message}"))
-                })?;
+                .header("content-type", "application/json");
+            if let Some(token) = &self.hand_egress_token {
+                req = req.header("x-centaur-egress-token", token.as_ref());
+            }
+            let mut response = req.body(args).send().await.map_err(|error| {
+                let message = transport(error);
+                self.record_request(id, "POST", &url, started, Err(&message));
+                ExecError::new(format!("{label}: {message}"))
+            })?;
             let status = response.status();
             self.record_request(id, "POST", &url, started, Ok(status.as_u16()));
             let body = body_within(&mut response, MAX_RESULT_BYTES)
@@ -2581,6 +2612,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                hand_egress_token: None,
                 files: None,
                 as_of: None,
             })
@@ -2953,6 +2985,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                hand_egress_token: None,
                 files: None,
                 as_of: None,
             })
@@ -3018,6 +3051,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                hand_egress_token: None,
                 files: None,
                 as_of: None,
             })
@@ -3245,6 +3279,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
             hand: None,
+            hand_egress_token: None,
             files: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -3390,6 +3425,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             ws_http: engine.ws_http.clone(),
             hand_http: engine.hand_http.clone(),
             hand: None,
+            hand_egress_token: None,
             files: None,
             logs: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
@@ -3483,6 +3519,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
             egress: None,
             context: None,
             hand: None,
+            hand_egress_token: None,
             files: None,
             as_of: None,
         };
@@ -3530,8 +3567,9 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         .await;
         assert!(!missing_call.ok);
 
-        // Fake hand HTTP server checking bearer auth and echoing input.
+        // Fake hand HTTP server checking bearer auth, egress token header, and echoing input.
         let expected_token = "hand-secret-bearer";
+        let expected_egress_token = "turn-egress-jwt";
         let app = Router::new().route(
             "/tools/{name}",
             post(
@@ -3546,6 +3584,16 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                         return (
                             StatusCode::UNAUTHORIZED,
                             AxumJson(serde_json::json!({"error": "unauthorized"})),
+                        );
+                    }
+                    let egress_header = headers
+                        .get("x-centaur-egress-token")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if egress_header != expected_egress_token {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            AxumJson(serde_json::json!({"error": format!("unexpected egress token: {egress_header}")})),
                         );
                     }
                     if name == "exec_command" {
@@ -3574,6 +3622,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         let hand = HandTarget {
             url: format!("http://{addr}"),
             token: expected_token.to_owned(),
+            egress_token: None,
         };
         // Even with a broken egress proxy configured on the cell, hand calls
         // go directly to the hand pod.
@@ -3600,6 +3649,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: Some(broken_proxy),
                 context: None,
                 hand: Some(hand),
+                hand_egress_token: Some(Arc::from(expected_egress_token)),
                 files: None,
                 as_of: None,
             })
@@ -3671,6 +3721,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         let hand = HandTarget {
             url: format!("http://{addr}"),
             token: "tok".to_owned(),
+            egress_token: None,
         };
         let exec_task = tokio::spawn(async move {
             engine
@@ -3682,6 +3733,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                     egress: None,
                     context: None,
                     hand: Some(hand),
+                    hand_egress_token: None,
                     files: None,
                     as_of: None,
                 })
@@ -3794,6 +3846,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
         let hand = HandTarget {
             url: format!("http://{addr}"),
             token: expected_token.to_owned(),
+            egress_token: None,
         };
 
         // Without files capability, pull_file and push_file fail clearly.
@@ -3808,6 +3861,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: Some(hand.clone()),
+                hand_egress_token: None,
                 files: None,
                 as_of: None,
             })
@@ -3836,6 +3890,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: Some(hand),
+                hand_egress_token: None,
                 files: Some(cell_files),
                 as_of: None,
             })
@@ -3929,6 +3984,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                hand_egress_token: None,
                 files: None,
                 as_of: None,
             })
@@ -3951,6 +4007,7 @@ export async function realm(args: {}, ctx: Ctx): Promise<{ marker: string; json:
                 egress: None,
                 context: None,
                 hand: None,
+                hand_egress_token: None,
                 files: None,
                 as_of: Some(cutoff.to_owned()),
             })

@@ -104,6 +104,9 @@ impl HandPool {
         });
 
         tokio::spawn(async move {
+            if let Err(error) = self.retire_legacy_sidecar_hands().await {
+                warn!(%error, "startup retirement of legacy sidecar hands failed");
+            }
             let mut tick = interval(self.config.sweep_interval);
             tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
             loop {
@@ -113,6 +116,23 @@ impl HandPool {
                 }
             }
         });
+    }
+
+    /// Retire any pre-upgrade sidecar hand rows (`iron_proxy_id IS NOT NULL`)
+    /// and delete their pods and Secrets so `claim_ready` never hands out a
+    /// pre-upgrade hand stuck on the bootstrap principal.
+    pub async fn retire_legacy_sidecar_hands(&self) -> HandsResult<usize> {
+        let retired = self.store.retire_legacy_sidecar_hands().await?;
+        let count = retired.len();
+        for hand in &retired {
+            info!(
+                hand_id = %hand.id,
+                iron_proxy_id = ?hand.iron_proxy_id,
+                "retiring legacy sidecar hand"
+            );
+            self.finish_delete(hand).await;
+        }
+        Ok(count)
     }
 
     /// Lease a hand to the thread named by the request. A lease belongs to one
@@ -165,7 +185,10 @@ impl HandPool {
             .await?
             .ok_or(HandsError::NotFound)?;
         let expires_at = extended.lease_expires_at.ok_or(HandsError::NotFound)?;
-        Ok(LeaseExpiry { expires_at })
+        Ok(LeaseExpiry {
+            expires_at,
+            egress_token: None,
+        })
     }
 
     /// Bring the pool back to its target and promote warming hands whose pods
@@ -196,6 +219,7 @@ impl HandPool {
     /// resources. `Unknown` observations are skipped until a later sweep; only
     /// confirmed `Gone` leads to destruction.
     pub async fn sweep_once(&self) -> HandsResult<()> {
+        self.retire_legacy_sidecar_hands().await?;
         let now = OffsetDateTime::now_utc();
         let rows = self.store.list_all().await?;
         self.reconcile_warming(&rows, Some(now - self.config.warming_timeout))
@@ -287,6 +311,11 @@ impl HandPool {
         hand: HandBox,
         request: &LeaseRequest<'_>,
     ) -> HandsResult<ThreadHand> {
+        if hand.iron_proxy_id.is_some() {
+            info!(hand_id = %hand.id, "retiring legacy sidecar thread hand");
+            self.retire(&hand, &hand.state).await?;
+            return Ok(ThreadHand::Free);
+        }
         if hand.state == "binding" {
             let stale = hand.updated_at < OffsetDateTime::now_utc() - self.config.bind_timeout;
             if stale {
@@ -370,24 +399,17 @@ impl HandPool {
 
     async fn create_warming(&self) -> HandsResult<HandBox> {
         let id = new_hand_id();
-        // The row exists before the proxy, Secret, or pod. Everything without a
-        // row is therefore an orphan, and a row that never learned its proxy
-        // id finds the proxy by the hand's label when it is deleted.
+        // The row exists before the Secret or pod. Everything without a row is
+        // therefore an orphan.
         let creating = self.store.insert_creating(&id).await?;
-        let proxy_id = match self.infra.create_hand(&id).await {
-            Ok(proxy_id) => proxy_id,
-            Err(error) => {
-                self.retire(&creating, "creating").await?;
-                return Err(error);
-            }
-        };
+        if let Err(error) = self.infra.create_hand(&id).await {
+            self.retire(&creating, "creating").await?;
+            return Err(error);
+        }
         // A sweep that already retired the row owns its resources now.
-        self.store
-            .mark_warming(&id, &proxy_id)
-            .await?
-            .ok_or_else(|| {
-                HandsError::Backend("hand row left creating while its pod was starting".to_owned())
-            })
+        self.store.mark_warming(&id).await?.ok_or_else(|| {
+            HandsError::Backend("hand row left creating while its pod was starting".to_owned())
+        })
     }
 
     /// Wait (bounded) for a cold-created hand's pod to be ready, and mark it
@@ -426,7 +448,7 @@ impl HandPool {
     }
 
     async fn bind_claimed(&self, hand: HandBox, claim: &LeaseClaim) -> HandsResult<HandLease> {
-        if let Err(error) = self.infra.bind_principal(&hand, &claim.principal).await {
+        if let Err(error) = self.infra.mark_pod_leased(&hand.id).await {
             self.retire(&hand, "binding").await?;
             return Err(error);
         }
@@ -463,6 +485,7 @@ impl HandPool {
             principal: principal.to_owned(),
             url: format!("http://{host}:7070"),
             token,
+            egress_token: None,
             expires_at,
         })
     }
@@ -495,11 +518,7 @@ impl HandPool {
     /// Delete a `deleting` row's resources and then the row. A failed resource
     /// deletion keeps the row so the sweeper retries it.
     async fn finish_delete(&self, hand: &HandBox) {
-        if let Err(error) = self
-            .infra
-            .delete_hand(&hand.id, hand.iron_proxy_id.as_deref())
-            .await
-        {
+        if let Err(error) = self.infra.delete_hand(&hand.id).await {
             warn!(hand_id = %hand.id, %error, "failed to delete hand resources; will retry");
             return;
         }
@@ -589,7 +608,7 @@ mod tests {
             id: id.to_owned(),
             state: state.to_owned(),
             pod_ip: pod_ip.map(ToOwned::to_owned),
-            iron_proxy_id: Some(format!("prx_{id}")),
+            iron_proxy_id: None,
             lease_id: matches!(state, "binding" | "leased").then(|| format!("hls_{id}")),
             thread_key: matches!(state, "binding" | "leased").then(|| "thread:old".to_owned()),
             principal: matches!(state, "binding" | "leased").then(|| "prn_old".to_owned()),
@@ -617,16 +636,14 @@ mod tests {
         }
 
         async fn insert_creating(&self, id: &str) -> HandsResult<HandBox> {
-            let mut hand = hand(id, "creating", None);
-            hand.iron_proxy_id = None;
+            let hand = hand(id, "creating", None);
             self.hands().push(hand.clone());
             Ok(hand)
         }
 
-        async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>> {
+        async fn mark_warming(&self, id: &str) -> HandsResult<Option<HandBox>> {
             Ok(self.transition(id, "creating", None, |hand| {
                 hand.state = "warming".to_owned();
-                hand.iron_proxy_id = Some(proxy_id.to_owned());
             }))
         }
 
@@ -652,7 +669,10 @@ mod tests {
             }) {
                 return Err(HandsError::ThreadBusy);
             }
-            let Some(hand) = hands.iter_mut().find(|hand| hand.state == "ready") else {
+            let Some(hand) = hands
+                .iter_mut()
+                .find(|hand| hand.state == "ready" && hand.iron_proxy_id.is_none())
+            else {
                 return Ok(None);
             };
             hand.state = "binding".to_owned();
@@ -726,6 +746,20 @@ mod tests {
             }))
         }
 
+        async fn retire_legacy_sidecar_hands(&self) -> HandsResult<Vec<HandBox>> {
+            let now = OffsetDateTime::now_utc();
+            let mut hands = self.hands();
+            let mut retired = Vec::new();
+            for hand in hands.iter_mut() {
+                if hand.iron_proxy_id.is_some() && hand.state != "deleting" {
+                    hand.state = "deleting".to_owned();
+                    hand.updated_at = now;
+                    retired.push(hand.clone());
+                }
+            }
+            Ok(retired)
+        }
+
         async fn delete_deleting(&self, id: &str) -> HandsResult<bool> {
             let mut hands = self.hands();
             let before = hands.len();
@@ -741,11 +775,11 @@ mod tests {
 
     #[derive(Default)]
     struct FakeInfraState {
-        proxies: Vec<String>,
+        created: Vec<String>,
         delete_attempts: Vec<String>,
         deleted: Vec<String>,
         delete_failures: BTreeMap<String, usize>,
-        bound: Vec<(String, String)>,
+        leased_pods: Vec<String>,
         fail_bind: BTreeSet<String>,
         observation: BTreeMap<String, HandObservation>,
         missing_tokens: BTreeSet<String>,
@@ -775,9 +809,9 @@ mod tests {
 
     #[async_trait]
     impl HandInfra for FakeInfra {
-        async fn create_hand(&self, id: &str) -> HandsResult<String> {
-            self.state().proxies.push(id.to_owned());
-            Ok(format!("prx_{id}"))
+        async fn create_hand(&self, id: &str) -> HandsResult<()> {
+            self.state().created.push(id.to_owned());
+            Ok(())
         }
 
         async fn observe_hand(&self, id: &str) -> HandObservation {
@@ -790,13 +824,13 @@ mod tests {
                 })
         }
 
-        async fn bind_principal(&self, hand: &HandBox, principal: &str) -> HandsResult<()> {
-            if self.state().fail_bind.contains(&hand.id) {
-                return Err(HandsError::Backend("proxy did not acknowledge".to_owned()));
+        async fn mark_pod_leased(&self, id: &str) -> HandsResult<()> {
+            if self.state().fail_bind.contains(id) {
+                return Err(HandsError::Backend(
+                    "pod annotation patch failed".to_owned(),
+                ));
             }
-            self.state()
-                .bound
-                .push((hand.id.clone(), principal.to_owned()));
+            self.state().leased_pods.push(id.to_owned());
             Ok(())
         }
 
@@ -807,7 +841,7 @@ mod tests {
             Ok(format!("hand-token-{id}"))
         }
 
-        async fn delete_hand(&self, id: &str, _proxy_id: Option<&str>) -> HandsResult<()> {
+        async fn delete_hand(&self, id: &str) -> HandsResult<()> {
             let mut state = self.state();
             state.delete_attempts.push(id.to_owned());
             if let Some(remaining) = state.delete_failures.get_mut(id)
@@ -848,13 +882,13 @@ mod tests {
             self.store.hands()
         }
         fn infra_created(&self) -> Vec<String> {
-            self.infra.state().proxies.clone()
+            self.infra.state().created.clone()
         }
         fn infra_deleted(&self) -> Vec<String> {
             self.infra.state().deleted.clone()
         }
-        fn infra_bound(&self) -> Vec<(String, String)> {
-            self.infra.state().bound.clone()
+        fn infra_leased_pods(&self) -> Vec<String> {
+            self.infra.state().leased_pods.clone()
         }
     }
 
@@ -919,9 +953,9 @@ mod tests {
             "a checkout counts as use and extends the lease"
         );
         assert_eq!(
-            pool.infra_bound(),
-            vec![(first.hand_id.clone(), "prn_channel".to_owned())],
-            "a hand is bound once, to the principal only"
+            pool.infra_leased_pods(),
+            vec![first.hand_id.clone()],
+            "a hand pod is marked leased once"
         );
         assert!(pool.infra_deleted().is_empty());
     }
@@ -948,7 +982,7 @@ mod tests {
                 .any(|deleted| deleted == &first.hand_id)
         );
         assert_eq!(pool.store_hands().len(), 1);
-        assert_eq!(pool.infra_bound().len(), 2, "never a rebind");
+        assert_eq!(pool.infra_leased_pods().len(), 2, "never a rebind");
     }
 
     #[tokio::test]
@@ -1159,5 +1193,46 @@ mod tests {
         assert_eq!(pool.infra_created().len(), 1, "one more, not two");
         let pooled = ["creating", "warming", "ready"];
         assert_eq!(pool.store.count(&pooled), 2);
+    }
+
+    #[tokio::test]
+    async fn legacy_sidecar_hands_are_never_claimed_and_retired_on_startup() {
+        let store = FakeStore::default();
+        let mut legacy_ready = hand("hnd_legacy_ready", "ready", Some("10.0.0.10"));
+        legacy_ready.iron_proxy_id = Some("prx_legacy_1".to_owned());
+        let mut legacy_leased = hand("hnd_legacy_leased", "leased", Some("10.0.0.11"));
+        legacy_leased.iron_proxy_id = Some("prx_legacy_2".to_owned());
+        let modern_ready = hand("hnd_modern", "ready", Some("10.0.0.12"));
+
+        store.insert_raw(legacy_ready);
+        store.insert_raw(legacy_leased);
+        store.insert_raw(modern_ready);
+
+        let pool = pool(store, FakeInfra::default(), 10);
+
+        // Even before startup cleanup runs, claim_ready skips legacy sidecar rows.
+        let leased = pool
+            .lease(request("thread:new", "prn_channel"))
+            .await
+            .expect("lease modern hand");
+        assert_eq!(leased.hand_id, "hnd_modern");
+
+        // Startup cleanup retires all legacy rows and deletes their pods/Secrets.
+        let retired = pool
+            .retire_legacy_sidecar_hands()
+            .await
+            .expect("retire legacy");
+        assert_eq!(retired, 2);
+
+        let mut deleted = pool.infra_deleted();
+        deleted.sort();
+        assert_eq!(deleted, vec!["hnd_legacy_leased", "hnd_legacy_ready"]);
+
+        let remaining: Vec<String> = pool
+            .store_hands()
+            .iter()
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(remaining, vec!["hnd_modern"]);
     }
 }

@@ -274,6 +274,7 @@ async fn run(cli: Cli) -> Result<()> {
                     egress: None,
                     context: None,
                     hand: None,
+                    hand_egress_token: None,
                     files: None,
                     as_of: common.as_of.clone(),
                 })

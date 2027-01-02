@@ -39,6 +39,10 @@ const LEASE_TIMEOUT: Duration = Duration::from_secs(120);
 const TOUCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Extend a cached lease at most once a minute.
 const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
+/// Refresh the cached principal-only egress token synchronously once it is
+/// within 15 minutes of its 1-hour expiry, so long-idle threads never send an
+/// expired egress token on their first cell back.
+const EGRESS_REFRESH_AFTER: Duration = Duration::from_secs(45 * 60);
 
 const SERVICE: http::Service = http::Service {
     name: "The hand service",
@@ -125,8 +129,8 @@ impl Hands {
     }
 }
 
-/// A live lease from api-rs. `token` is the hand's bearer and is never logged
-/// or returned to the model.
+/// A live lease from api-rs. `token` and `egress_token` are never logged or
+/// returned to the model.
 #[derive(Clone, Deserialize)]
 struct Lease {
     lease_id: String,
@@ -135,7 +139,15 @@ struct Lease {
     url: String,
     token: String,
     #[serde(default)]
+    egress_token: Option<String>,
+    #[serde(default)]
     expires_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TouchReply {
+    #[serde(default)]
+    egress_token: Option<String>,
 }
 
 struct CachedLease {
@@ -143,6 +155,7 @@ struct CachedLease {
     principal: String,
     target: HandTarget,
     touched: Instant,
+    egress_refreshed: Instant,
 }
 
 /// One thread's cached hand lease.
@@ -195,6 +208,42 @@ impl ThreadHands {
         Some(target)
     }
 
+    /// Like [`Self::target_for`], but synchronously refreshes the cached
+    /// principal-only egress token via `touch` if it has aged past
+    /// `EGRESS_REFRESH_AFTER` (for example after a long-idle conversation).
+    pub async fn target_for_cell(
+        self: &Arc<Self>,
+        hands_token: Option<&HandsToken>,
+    ) -> Option<HandTarget> {
+        let token = hands_token.filter(|token| token.live())?;
+        let stale_lease_id = {
+            let cached = self.cached();
+            cached
+                .as_ref()
+                .filter(|cached| cached.principal == token.principal)
+                .filter(|cached| {
+                    cached.target.egress_token.is_some()
+                        && cached.egress_refreshed.elapsed() >= EGRESS_REFRESH_AFTER
+                })
+                .map(|cached| cached.lease_id.clone())
+        };
+        if let Some(lease_id) = stale_lease_id {
+            let thread = Arc::clone(self);
+            let bearer = token.token.clone();
+            let task = self
+                .hands
+                .runtime
+                .spawn(async move { thread.touch(&lease_id, &bearer).await });
+            let _ = AbortOnDrop(task).await;
+            let cached = self.cached();
+            return cached
+                .as_ref()
+                .filter(|cached| cached.principal == token.principal)
+                .map(|cached| cached.target.clone());
+        }
+        self.target_for(Some(token))
+    }
+
     async fn checkout(&self, token: &HandsToken) -> Result<String, String> {
         let lease = self.lease(&token.token).await?;
         if lease.principal != token.principal {
@@ -212,14 +261,17 @@ impl ThreadHands {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err("The hand lease returned an unsupported hand URL.".to_owned());
         }
+        let now = Instant::now();
         *self.cached() = Some(CachedLease {
             lease_id: lease.lease_id.clone(),
             principal: lease.principal.clone(),
             target: HandTarget {
                 url,
                 token: lease.token.clone(),
+                egress_token: lease.egress_token.clone(),
             },
-            touched: Instant::now(),
+            touched: now,
+            egress_refreshed: now,
         });
         info!(
             thread_key = %self.thread_key,
@@ -279,7 +331,20 @@ impl ThreadHands {
         )
         .await
         {
-            Ok(Reply::Ok(_)) => {}
+            Ok(Reply::Ok(value)) => {
+                if let Ok(reply) = serde_json::from_value::<TouchReply>(value)
+                    && let Some(egress_token) = reply.egress_token
+                {
+                    let mut cached = self.cached();
+                    if let Some(cached) =
+                        cached.as_mut().filter(|cached| cached.lease_id == lease_id)
+                    {
+                        cached.target.egress_token = Some(egress_token);
+                        cached.touched = Instant::now();
+                        cached.egress_refreshed = Instant::now();
+                    }
+                }
+            }
             Ok(Reply::Status(StatusCode::NOT_FOUND, _)) => {
                 warn!(thread_key = %self.thread_key, lease_id, "hand lease expired; forgetting it");
                 let mut cached = self.cached();
@@ -456,6 +521,7 @@ pub(crate) mod tests {
             "principal": principal,
             "url": "http://hand.test:7070/",
             "token": "hand-secret",
+            "egress_token": "hand-egress-secret",
             "expires_at": "2099-01-01T00:00:00Z"
         })
     }
@@ -517,6 +583,7 @@ pub(crate) mod tests {
         let target = thread.target_for(Some(&token)).expect("cached hand");
         assert_eq!(target.url, "http://hand.test:7070");
         assert_eq!(target.token, "hand-secret");
+        assert_eq!(target.egress_token.as_deref(), Some("hand-egress-secret"));
         for other in [
             None,
             Some(hands_token("prn_a", now_secs() - 10)),
