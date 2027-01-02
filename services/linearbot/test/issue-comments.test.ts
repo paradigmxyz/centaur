@@ -52,6 +52,7 @@ describe("parseIssueCommentWebhook", () => {
     expect(parseIssueCommentWebhook(commentPayload())).toEqual({
       authorId: "user-1",
       authorName: "Ada Lovelace",
+      actorType: undefined,
       body: "actually, hold off on this",
       commentId: "comment-9",
       createdAt: "2026-06-12T00:00:00.000Z",
@@ -66,6 +67,24 @@ describe("parseIssueCommentWebhook", () => {
       parseIssueCommentWebhook(commentPayload({ parentId: "comment-root" }))
         ?.parentId,
     ).toBe("comment-root");
+  });
+
+  it("preserves the webhook actor type for synchronized comments", () => {
+    const event = parseIssueCommentWebhook(
+      JSON.stringify({
+        action: "create",
+        type: "Comment",
+        actor: { id: "slack-sync", type: "Integration" },
+        data: {
+          id: "comment-9",
+          body: "@centaur please help",
+          issueId: "issue-1",
+          user: { id: "user-1", name: "Ada Lovelace" },
+        },
+      }),
+    );
+
+    expect(event?.actorType).toBe("Integration");
   });
 
   it("rejects non-comment, non-create, and malformed payloads", () => {

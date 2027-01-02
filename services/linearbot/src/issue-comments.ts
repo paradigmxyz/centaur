@@ -11,6 +11,7 @@ import { isJsonObject, stringValue } from "./utils";
 
 /** A comment-created webhook, reduced to the fields the forwarder needs. */
 export type IssueCommentEvent = {
+  actorType?: string;
   authorId: string;
   authorName: string;
   body: string;
@@ -44,9 +45,11 @@ export function parseIssueCommentWebhook(
   const commentId = stringValue(data.id);
   const body = typeof data.body === "string" ? data.body : "";
   const user = isJsonObject(data.user) ? data.user : undefined;
+  const actor = isJsonObject(payload.actor) ? payload.actor : undefined;
   const authorId = stringValue(user?.id);
   if (!issueId || !commentId || !authorId || !body.trim()) return null;
   return {
+    actorType: stringValue(actor?.type),
     authorId,
     authorName: stringValue(user?.name) ?? "unknown",
     body,

@@ -22,7 +22,8 @@ control plane is unchanged (`linear:…` thread keys flow through identically).
   to the final answer above a collapsed **Chain of thought** section. A 👀 reaction acks the
   triggering comment while the bot works, settling to ✅ / ❌. A mention is encoded by Linear as the
   bot profile's plain URL in the markdown body, so detection matches that (with the user id and a
-  typed `@name` as fallbacks).
+  typed `@name` as fallbacks). Mentions created by Linear integrations are ignored, so a synced
+  Slack message does not start a second turn.
 - **Plain comments in a thread the bot is already active in** (no mention) are appended to that
   thread's session as append-only context — no execution, no reply — so a follow-up like "actually,
   hold off" is seen by the next turn. The bot's own comments are skipped (loop guard) and inactive
