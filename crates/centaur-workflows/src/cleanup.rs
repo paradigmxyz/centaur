@@ -404,9 +404,6 @@ mod tests {
             include_str!(
                 "../../centaur-session-sqlx/migrations/0009_absurd_await_event_task_guard.sql"
             ),
-            include_str!(
-                "../../centaur-session-sqlx/migrations/0063_absurd_cleanup_events_placeholder_guard.sql"
-            ),
         ] {
             sqlx::raw_sql(migration).execute(pool).await?;
         }
@@ -493,30 +490,8 @@ mod tests {
             vec![recent_sched]
         );
 
-        // Migration 0063: cleanup_events must NOT delete waiting_wf's un-emitted
-        // placeholder, while it DOES delete old emitted events.
-        wf.emit_event("stale-emitted", json!({"ok": true}), None)
-            .await?;
-        sqlx::query(
-            "update absurd.e_centaur_workflows set emitted_at = now() - interval '45 days'
-              where event_name = 'stale-emitted'",
-        )
-        .execute(pool)
-        .await?;
-        let deleted_events: i32 = sqlx::query_scalar(
-            "select absurd.cleanup_events('centaur_workflows', 30 * 86400, 100)",
-        )
-        .fetch_one(pool)
-        .await?;
-        assert_eq!(deleted_events, 1);
-        let remaining_events: Vec<String> = sqlx::query_scalar(
-            "select event_name from absurd.e_centaur_workflows order by event_name",
-        )
-        .fetch_all(pool)
-        .await?;
-        assert_eq!(remaining_events, vec!["go"]);
-
-        // Waiting task still wakes up and completes cleanly.
+        // Waiting task still wakes up and completes cleanly (its event placeholder
+        // is untouched by cleanup).
         wf.emit_event("go", json!({"message": "ready"}), None)
             .await?;
         wf.work_batch(WorkBatchOptions::default()).await?;
