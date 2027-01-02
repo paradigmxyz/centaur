@@ -55,13 +55,17 @@ pub struct HandLease {
     pub principal: String,
     pub url: String,
     pub token: String,
+    /// Principal-only, egress-only token minted by `api-rs` for the hand's
+    /// loopback proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_token: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
 }
 
 impl fmt::Debug for HandLease {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The token is the lease credential; never log it.
+        // Tokens are lease/egress credentials; never log them.
         formatter
             .debug_struct("HandLease")
             .field("lease_id", &self.lease_id)
@@ -80,11 +84,23 @@ pub fn new_hand_id() -> String {
     format!("hnd_{}", &uuid[..12])
 }
 
-/// The answer to a lease touch: the lease's new expiry.
-#[derive(Clone, Debug, Serialize)]
+/// The answer to a lease touch: the lease's new expiry and refreshed
+/// principal-only egress token.
+#[derive(Clone, Serialize)]
 pub struct LeaseExpiry {
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_token: Option<String>,
+}
+
+impl fmt::Debug for LeaseExpiry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LeaseExpiry")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// A new lease id (`hls_<uuid simple>`).
@@ -100,8 +116,8 @@ pub fn pod_name_for_hand(id: &str) -> String {
     format!("hand-{}", id.replace('_', "-"))
 }
 
-/// The per-hand Secret name. It holds the hand token and the sidecar's proxy
-/// material, and is deleted with the hand.
+/// The per-hand Secret name. It holds the hand bearer token and is deleted
+/// with the hand.
 #[must_use]
 pub fn secret_name_for_hand(id: &str) -> String {
     format!("{}-secret", pod_name_for_hand(id))
@@ -119,10 +135,18 @@ mod tests {
             principal: "prn_test".to_owned(),
             url: "http://127.0.0.1:7070".to_owned(),
             token: "hand-secret-token".to_owned(),
+            egress_token: Some("hand-egress-jwt".to_owned()),
             expires_at: OffsetDateTime::now_utc(),
         };
         let debug = format!("{lease:?}");
         assert!(debug.contains("hls_test"));
         assert!(!debug.contains("hand-secret-token"));
+        assert!(!debug.contains("hand-egress-jwt"));
+
+        let expiry = LeaseExpiry {
+            expires_at: OffsetDateTime::now_utc(),
+            egress_token: Some("hand-egress-jwt".to_owned()),
+        };
+        assert!(!format!("{expiry:?}").contains("hand-egress-jwt"));
     }
 }

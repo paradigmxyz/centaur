@@ -60,8 +60,8 @@ ironProxy:
   secretTtl: 10m
   # Requests/limits for each per-sandbox iron-proxy pod (k8s resources map).
   resources: {}
-  # Extra environment variables for all iron-proxy containers (per-sandbox,
-  # hand sidecar, and Code Mode tenancy): strings or Kubernetes valueFrom
+  # Extra environment variables for all iron-proxy containers (per-sandbox
+  # and Code Mode tenancy): strings or Kubernetes valueFrom
   # objects (same shape as apiRs.extraEnv). Use valueFrom.secretKeyRef to
   # mount specific secret keys without exposing the entire infra Secret.
   # extraEnv:
@@ -348,8 +348,7 @@ hands:
     tag: latest
   # Ready hands kept warm. A cold checkout creates one and waits for it.
   poolSize: 2
-  # Kubernetes ResourceRequirements for the hand container and for its
-  # iron-proxy sidecar.
+  # Kubernetes ResourceRequirements for the hand container.
   resources:
     hand:
       requests:
@@ -358,17 +357,11 @@ hands:
       limits:
         cpu: "2"
         memory: 4Gi
-    proxy:
-      requests:
-        cpu: 100m
-        memory: 128Mi
-      limits:
-        cpu: "1"
-        memory: 512Mi
   # Environment for the hand container; the daemon's and proxy's own variables
   # are refused. Placeholders only, never secrets: for GitHub, set
   #   GITHUB_TOKEN: "GITHUB_TOKEN"
-  # and the sidecar swaps it for the principal's credential on the wire.
+  # and the shared multi-tenant iron-proxy swaps it for the principal's
+  # credential on the wire.
   extraEnv: {}
   # How long a thread's hand lives without use.
   leaseSeconds: 259200

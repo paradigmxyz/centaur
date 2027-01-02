@@ -35,10 +35,10 @@ pub trait HandStore: Send + Sync {
     async fn list_all(&self) -> HandsResult<Vec<HandBox>>;
     /// The thread's `binding` or `leased` row; at most one by construction.
     async fn find_thread_live(&self, thread_key: &str) -> HandsResult<Option<HandBox>>;
-    /// Insert the authoritative row before any proxy, Secret, or pod exists.
+    /// Insert the authoritative row before any Secret or pod exists.
     async fn insert_creating(&self, id: &str) -> HandsResult<HandBox>;
-    /// `creating -> warming` once the proxy and pod exist, recording the proxy.
-    async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>>;
+    /// `creating -> warming` once the Secret and pod exist.
+    async fn mark_warming(&self, id: &str) -> HandsResult<Option<HandBox>>;
     /// `warming -> ready` with the pod's IP.
     async fn mark_ready(&self, id: &str, pod_ip: &str) -> HandsResult<Option<HandBox>>;
     /// `ready -> binding` for the oldest ready hand.
@@ -71,6 +71,10 @@ pub trait HandStore: Send + Sync {
         expected_state: &str,
         lease_id: Option<&str>,
     ) -> HandsResult<Option<HandBox>>;
+    /// Transition any pre-upgrade sidecar hand rows (`iron_proxy_id IS NOT NULL`)
+    /// not already in `deleting` into `deleting`, returning the rows this call
+    /// retired so the caller can delete their pods and Secrets.
+    async fn retire_legacy_sidecar_hands(&self) -> HandsResult<Vec<HandBox>>;
     /// Delete the row only after its resources are gone.
     async fn delete_deleting(&self, id: &str) -> HandsResult<bool>;
 }
@@ -124,17 +128,16 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
-    async fn mark_warming(&self, id: &str, proxy_id: &str) -> HandsResult<Option<HandBox>> {
+    async fn mark_warming(&self, id: &str) -> HandsResult<Option<HandBox>> {
         Ok(sqlx::query_as::<_, HandBox>(
             r#"
             update hand_boxes
-            set state = 'warming', iron_proxy_id = $2, updated_at = now()
+            set state = 'warming', updated_at = now()
             where id = $1 and state = 'creating'
             returning *
             "#,
         )
         .bind(id)
-        .bind(proxy_id)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -166,6 +169,7 @@ impl HandStore for PgHandStore {
             where id = (
                 select id from hand_boxes
                 where state = 'ready'
+                  and iron_proxy_id is null
                 order by created_at
                 for update skip locked
                 limit 1
@@ -274,6 +278,19 @@ impl HandStore for PgHandStore {
         .await?)
     }
 
+    async fn retire_legacy_sidecar_hands(&self) -> HandsResult<Vec<HandBox>> {
+        Ok(sqlx::query_as::<_, HandBox>(
+            r#"
+            update hand_boxes
+            set state = 'deleting', updated_at = now()
+            where iron_proxy_id is not null and state <> 'deleting'
+            returning *
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn delete_deleting(&self, id: &str) -> HandsResult<bool> {
         let result = sqlx::query("delete from hand_boxes where id = $1 and state = 'deleting'")
             .bind(id)
@@ -340,7 +357,7 @@ mod tests {
     async fn ready_hand(store: &PgHandStore, id: &str) -> HandBox {
         store.insert_creating(id).await.expect("insert creating");
         store
-            .mark_warming(id, &format!("prx_{id}"))
+            .mark_warming(id)
             .await
             .expect("mark warming")
             .expect("creating row");
@@ -384,11 +401,11 @@ mod tests {
             "creating cannot skip warming"
         );
         let warming = store
-            .mark_warming("hnd_life", "prx_life")
+            .mark_warming("hnd_life")
             .await
             .unwrap()
             .expect("creating row");
-        assert_eq!(warming.iron_proxy_id.as_deref(), Some("prx_life"));
+        assert_eq!(warming.iron_proxy_id, None);
         assert!(
             store.claim_ready(&claim).await.unwrap().is_none(),
             "a warming hand is not claimable"

@@ -118,6 +118,11 @@ pub struct TurnClaims {
     pub tools: ToolPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<String>,
+    /// When `true`, this token authorizes only multi-tenant egress proxy
+    /// credential injection (for example from a hand's loopback proxy) and must
+    /// never execute Code Mode cells or receive internal `api-rs` tokens.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub egress_only: bool,
     pub iat: i64,
     pub exp: i64,
 }
@@ -399,8 +404,41 @@ impl TurnTokenSigner {
             execution_id: grant.execution_id.clone(),
             tools: grant.tools.clone(),
             as_of: grant.as_of.clone(),
+            egress_only: false,
             iat: now,
             exp: now + TTL_SECS,
+        };
+        let token = self.signing.encode(&claims)?;
+        Ok((token, claims))
+    }
+
+    /// Mint a principal-only, egress-only token for a hand's loopback proxy,
+    /// valid from `now_unix` (unix seconds) for [`TTL_SECS`].
+    ///
+    /// Carries only `principal` (`sub`) with `fallback_principal = None`,
+    /// `requester = None`, `as_of = None`, an empty tool allowlist, and
+    /// `egress_only = true`, so it can never execute Code Mode cells or carry
+    /// per-user credentials into a shared-channel hand.
+    pub fn sign_egress_only(
+        &self,
+        principal: &str,
+        thread_key: &str,
+        execution_id: &str,
+        now_unix: i64,
+    ) -> Result<(String, TurnClaims), TokenError> {
+        let claims = TurnClaims {
+            iss: ISSUER.to_owned(),
+            aud: AUDIENCE.to_owned(),
+            sub: principal.to_owned(),
+            fallback_principal: None,
+            requester: None,
+            thread_key: thread_key.to_owned(),
+            execution_id: execution_id.to_owned(),
+            tools: ToolPolicy::from_allowlist(Vec::new()),
+            as_of: None,
+            egress_only: true,
+            iat: now_unix,
+            exp: now_unix + TTL_SECS,
         };
         let token = self.signing.encode(&claims)?;
         Ok((token, claims))
@@ -1111,5 +1149,36 @@ mod tests {
         let p256_pub = testing::pem("PUBLIC KEY", spki.as_ref());
         assert!(TurnTokenSigner::from_pem(p256_priv.as_bytes()).is_err());
         assert!(TurnTokenVerifier::from_pem(p256_pub.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn sign_egress_only_mints_principal_only_token() {
+        let (private, public) = testing::pair();
+        let signer = TurnTokenSigner::from_pem(private.as_bytes()).expect("signer");
+        let verifier = TurnTokenVerifier::from_pem(public.as_bytes()).expect("verifier");
+
+        let issued = now();
+        let (token, claims) = signer
+            .sign_egress_only("prn_channel", "slack:T1:C1:1.2", "exe_hand", issued)
+            .expect("sign_egress_only");
+
+        assert!(claims.egress_only);
+        assert_eq!(claims.aud, AUDIENCE);
+        assert_eq!(claims.sub, "prn_channel");
+        assert_eq!(claims.fallback_principal, None);
+        assert_eq!(claims.requester, None);
+        assert_eq!(claims.as_of, None);
+        assert_eq!(claims.tools, ToolPolicy::from_allowlist(Vec::new()));
+        assert!(!claims.tools.allows("slack"));
+        assert_eq!(claims.exp - claims.iat, TTL_SECS);
+
+        let verified = verifier.verify(&token).expect("verify egress_only token");
+        assert_eq!(verified, claims);
+
+        // Normal turn tokens default egress_only to false and omit it on the wire.
+        let (_, normal_claims) = signer.sign(&grant(), issued).expect("sign normal");
+        assert!(!normal_claims.egress_only);
+        let serialized = serde_json::to_string(&normal_claims).expect("serialize");
+        assert!(!serialized.contains("egress_only"), "{serialized}");
     }
 }

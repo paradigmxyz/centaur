@@ -328,13 +328,26 @@ async fn the_turn_token_decides_policy_and_context() {
     assert!(load["brief"].as_str().unwrap().contains("get(args"));
 }
 
-/// The request's hand reaches the cell; the engine tests cover the calls.
+/// The request's hand reaches the cell and receives only its verified
+/// principal-only `egress_token` in `x-centaur-egress-token` — never `turn.raw`.
 #[tokio::test]
 async fn exec_gives_the_cell_the_requests_hand() {
     let fx = executor().await;
     let token = fx.token("prn_hand", ToolPolicy::default());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (egress_token, _) = fx
+        .signer
+        .sign_egress_only("prn_hand", "slack:T1:C1:prn_hand", "exe_1", now)
+        .unwrap();
     let code = "return typeof tools.hand;";
-    let hand = json!({ "url": "http://127.0.0.1:1", "token": "hand-tok-1" });
+    let hand = json!({
+        "url": "http://127.0.0.1:1",
+        "token": "hand-tok-1",
+        "egress_token": egress_token,
+    });
     for (body, expected) in [
         (json!({ "code": code, "cell_id": "c1" }), "undefined"),
         (
@@ -345,6 +358,139 @@ async fn exec_gives_the_cell_the_requests_hand() {
         let (status, response) = fx.post("/v1/exec", Some(&token), body).await;
         assert_eq!(status, 200, "{response}");
         assert_eq!(response["result"], expected, "{response}");
+    }
+
+    // Spin up a fake hand server and verify x-centaur-egress-token carries only
+    // the principal-only egress token (never the full turn token).
+    type SeenHandHeaders = Arc<Mutex<Vec<(String, Option<String>)>>>;
+    let seen_headers: SeenHandHeaders = Arc::default();
+    let seen_for_srv = Arc::clone(&seen_headers);
+    let hand_app = Router::new().route(
+        "/tools/{name}",
+        axum::routing::post(move |request: Request| {
+            let seen = Arc::clone(&seen_for_srv);
+            async move {
+                let auth = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let egress = request
+                    .headers()
+                    .get("x-centaur-egress-token")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                seen.lock().unwrap().push((auth, egress));
+                axum::Json(json!({ "success": true, "output": "ok" }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hand_addr = listener.local_addr().unwrap();
+    let hand_server = tokio::spawn(async move { axum::serve(listener, hand_app).await.unwrap() });
+
+    // 1. Valid principal-only egress_token is forwarded.
+    let (status, response) = fx
+        .post(
+            "/v1/exec",
+            Some(&token),
+            json!({
+                "code": "return await tools.hand.exec_command({ cmd: 'echo hi' });",
+                "cell_id": "c3",
+                "hand": {
+                    "url": format!("http://{hand_addr}"),
+                    "token": "hand-tok-2",
+                    "egress_token": egress_token,
+                },
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["ok"], true, "{response}");
+
+    // 2. Passing a full turn token (not egress_only) as hand.egress_token is NOT forwarded.
+    let (status, response) = fx
+        .post(
+            "/v1/exec",
+            Some(&token),
+            json!({
+                "code": "return await tools.hand.exec_command({ cmd: 'echo hi2' });",
+                "cell_id": "c4",
+                "hand": {
+                    "url": format!("http://{hand_addr}"),
+                    "token": "hand-tok-2",
+                    "egress_token": token,
+                },
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["ok"], true, "{response}");
+
+    // 3. When as_of is set on the turn token, the hand is stripped completely.
+    let (as_of_token, _) = fx
+        .signer
+        .sign(
+            &TurnGrant {
+                principal: "prn_hand".to_owned(),
+                fallback_principal: None,
+                requester: None,
+                thread_key: "slack:T1:C1:prn_hand".to_owned(),
+                execution_id: "exe_as_of".to_owned(),
+                tools: ToolPolicy::default(),
+                as_of: Some("2026-06-01T00:00:00Z".to_owned()),
+            },
+            now,
+        )
+        .unwrap();
+    let (status, response) = fx
+        .post(
+            "/v1/exec",
+            Some(&as_of_token),
+            json!({
+                "code": "return typeof tools.hand;",
+                "cell_id": "c5",
+                "hand": {
+                    "url": format!("http://{hand_addr}"),
+                    "token": "hand-tok-2",
+                    "egress_token": egress_token,
+                },
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["result"], "undefined", "{response}");
+
+    assert_eq!(
+        seen_headers.lock().unwrap().as_slice(),
+        &[
+            ("Bearer hand-tok-2".to_owned(), Some(egress_token)),
+            ("Bearer hand-tok-2".to_owned(), None),
+        ]
+    );
+    hand_server.abort();
+}
+
+#[tokio::test]
+async fn egress_only_tokens_are_rejected_with_403_on_executor_routes() {
+    let fx = executor().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (egress_token, _) = fx
+        .signer
+        .sign_egress_only("prn_hand", "slack:T1:C1:1.2", "exe_hand", now)
+        .unwrap();
+
+    for (path, body) in [
+        ("/v1/exec", json!({ "code": "return 1;", "cell_id": "c1" })),
+        ("/v1/search", json!({ "query": "demo" })),
+        ("/v1/load", json!({ "tool": "demo" })),
+    ] {
+        let (status, body) = fx.post(path, Some(&egress_token), body).await;
+        assert_eq!(status, 403, "{path} returned {status}: {body}");
     }
 }
 

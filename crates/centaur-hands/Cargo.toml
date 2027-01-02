@@ -9,11 +9,9 @@ description = "Warm pool and lease control plane for Centaur hands"
 
 [dependencies]
 async-trait.workspace = true
-centaur-iron-control.workspace = true
 centaur-sandbox-core.workspace = true
 k8s-openapi.workspace = true
 kube.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx.workspace = true

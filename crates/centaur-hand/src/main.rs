@@ -40,6 +40,17 @@ struct Cli {
         value_name = "PATH"
     )]
     workspace: PathBuf,
+    /// Shared multi-tenant iron-proxy URL to forward loopback proxy traffic to.
+    #[arg(long, env = "CENTAUR_HAND_EGRESS_PROXY", value_name = "URL")]
+    egress_proxy: Option<String>,
+    /// Loopback address for the built-in HTTP proxy forwarder.
+    #[arg(
+        long,
+        env = "CENTAUR_HAND_PROXY_LISTEN",
+        default_value = "127.0.0.1:8080",
+        value_name = "ADDR"
+    )]
+    proxy_listen: SocketAddr,
 }
 
 #[tokio::main]
@@ -50,11 +61,17 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    let egress_proxy = cli
+        .egress_proxy
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
     let config = centaur_hand::Config {
         listen: cli.listen,
         health_listen: cli.health_listen,
         token_file: cli.token_file,
         workspace: cli.workspace,
+        egress_proxy,
+        proxy_listen: cli.proxy_listen,
     };
     let mut hand = centaur_hand::start(config).await?;
     tokio::select! {

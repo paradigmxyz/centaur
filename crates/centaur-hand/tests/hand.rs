@@ -14,6 +14,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with_proxy(None).await
+    }
+
+    async fn start_with_proxy(egress_proxy: Option<String>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let workspace = dir.path().join("workspace");
         let token_file = dir.path().join("token");
@@ -25,6 +29,8 @@ impl Fixture {
             health_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             token_file,
             workspace: workspace.clone(),
+            egress_proxy,
+            proxy_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
         })
         .await
         .expect("start hand daemon");
@@ -560,4 +566,218 @@ async fn files_endpoint_streams_and_enforces_workspace_containment() {
         .unwrap();
     assert_eq!(oversized_resp.status(), 413);
     assert!(!fixture.workspace.join("never-created").exists());
+}
+
+#[tokio::test]
+async fn loopback_proxy_requires_egress_token_and_forwards_bearer_auth() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let recorded_heads: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded_for_server = Arc::clone(&recorded_heads);
+
+    // Mock upstream multi-tenant iron-proxy speaking both CONNECT tunnels and
+    // absolute-form plain HTTP proxy requests.
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let recorded = Arc::clone(&recorded_for_server);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                recorded.lock().unwrap().push(head.clone());
+
+                if head.starts_with("CONNECT ") {
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    // Echo tunneled bytes back to prove bidirectional copy.
+                    let mut tunnel_buf = [0u8; 1024];
+                    if let Ok(n) = stream.read(&mut tunnel_buf).await
+                        && n > 0
+                    {
+                        let _ = stream.write_all(b"echo:").await;
+                        let _ = stream.write_all(&tunnel_buf[..n]).await;
+                    }
+                    let _ = stream.shutdown().await;
+                } else {
+                    let body = "proxied-http-ok";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let fixture = Fixture::start_with_proxy(Some(format!("http://{upstream_addr}"))).await;
+    let proxy_addr = fixture.hand.proxy().expect("loopback proxy bound");
+
+    // 1. Before any egress token is set, the loopback proxy rejects requests with 503.
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        conn.write_all(b"GET http://example.test/no-token HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 503 "),
+            "expected 503 without egress token, got: {resp}"
+        );
+        assert!(
+            recorded_heads.lock().unwrap().is_empty(),
+            "upstream should not be contacted without an egress token"
+        );
+    }
+
+    // 2. Unauthenticated POST /tools/... with x-centaur-egress-token must not set the token.
+    let unauth = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .header(centaur_hand::EGRESS_TOKEN_HEADER, "spoofed-token")
+        .json(&json!({"cmd": "echo nope"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // 3. Authenticated POST /tools/... with x-centaur-egress-token sets the token.
+    let authed = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .bearer_auth(&fixture.token)
+        .header(centaur_hand::EGRESS_TOKEN_HEADER, "turn-token-v1")
+        .json(&json!({"cmd": "echo ok"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(authed.status(), 200);
+
+    // 4. Absolute-form http:// request strips client Proxy-Authorization and injects Bearer token.
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        conn.write_all(
+            b"GET http://example.test/plain HTTP/1.1\r\nHost: example.test\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        assert!(resp.ends_with("proxied-http-ok"), "{resp}");
+    }
+
+    // 5. CONNECT tunnel strips client Proxy-Authorization, injects Bearer token, and relays bytes.
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        conn.write_all(
+            b"CONNECT secure.example.test:443 HTTP/1.1\r\nHost: secure.example.test:443\r\nProxy-Authorization: Bearer client-forged\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut established = vec![0u8; 64];
+        let n = conn.read(&mut established).await.unwrap();
+        let established_str = String::from_utf8_lossy(&established[..n]);
+        assert!(
+            established_str.starts_with("HTTP/1.1 200 Connection Established"),
+            "{established_str}"
+        );
+        conn.write_all(b"hello-tunnel").await.unwrap();
+        let mut echoed = String::new();
+        conn.read_to_string(&mut echoed).await.unwrap();
+        assert_eq!(echoed, "echo:hello-tunnel");
+    }
+
+    // 6. Updating the token via another tool call rotates Proxy-Authorization.
+    let rotated = fixture
+        .client
+        .post(format!("{}/tools/exec_command", fixture.base_url()))
+        .bearer_auth(&fixture.token)
+        .header(centaur_hand::EGRESS_TOKEN_HEADER, "turn-token-v2")
+        .json(&json!({"cmd": "echo ok2"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), 200);
+    {
+        let mut conn = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        conn.write_all(b"GET http://example.test/rotated HTTP/1.1\r\nHost: example.test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    }
+
+    let seen = recorded_heads.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(seen[0].starts_with("GET http://example.test/plain HTTP/1.1\r\n"));
+    assert!(!seen[0].contains("Basic c2VjcmV0"), "{}", seen[0]);
+    assert!(
+        seen[0].contains("Proxy-Authorization: Bearer turn-token-v1\r\n"),
+        "{}",
+        seen[0]
+    );
+    assert!(seen[1].starts_with("CONNECT secure.example.test:443 HTTP/1.1\r\n"));
+    assert!(!seen[1].contains("client-forged"), "{}", seen[1]);
+    assert!(
+        seen[1].contains("Proxy-Authorization: Bearer turn-token-v1\r\n"),
+        "{}",
+        seen[1]
+    );
+    assert!(seen[2].starts_with("GET http://example.test/rotated HTTP/1.1\r\n"));
+    assert!(
+        seen[2].contains("Proxy-Authorization: Bearer turn-token-v2\r\n"),
+        "{}",
+        seen[2]
+    );
+
+    upstream_task.abort();
+}
+
+#[tokio::test]
+async fn start_rejects_non_loopback_proxy_listen() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let token_file = dir.path().join("token");
+    std::fs::write(
+        &token_file,
+        "test-hand-token
+",
+    )
+    .unwrap();
+
+    let result = centaur_hand::start(Config {
+        listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        health_listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+        token_file,
+        workspace,
+        egress_proxy: Some("http://127.0.0.1:8080".to_owned()),
+        proxy_listen: SocketAddr::from(([0, 0, 0, 0], 0)),
+    })
+    .await;
+    assert!(result.is_err(), "non-loopback proxy_listen must fail");
+    let message = result.err().unwrap().to_string();
+    assert!(message.contains("loopback"), "{message}");
 }

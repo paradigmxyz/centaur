@@ -29,6 +29,10 @@ pub const LOAD_PATH: &str = "/v1/load";
 pub struct HandTarget {
     pub url: String,
     pub token: String,
+    /// Principal-only, egress-only token minted by `api-rs` during hand
+    /// checkout or lease touch for the hand's loopback proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_token: Option<String>,
 }
 
 impl fmt::Debug for HandTarget {
@@ -37,6 +41,10 @@ impl fmt::Debug for HandTarget {
             .debug_struct("HandTarget")
             .field("url", &self.url)
             .field("token", &"[redacted]")
+            .field(
+                "egress_token",
+                &self.egress_token.as_ref().map(|_| "[redacted]"),
+            )
             .finish()
     }
 }
@@ -74,10 +82,12 @@ mod tests {
         let target = HandTarget {
             url: "http://10.0.0.5:7070".to_owned(),
             token: "secret-hand-token".to_owned(),
+            egress_token: Some("secret-egress-jwt".to_owned()),
         };
         let debug = format!("{target:?}");
         assert!(debug.contains("http://10.0.0.5:7070"));
         assert!(!debug.contains("secret-hand-token"));
+        assert!(!debug.contains("secret-egress-jwt"));
 
         let without = ExecRequest {
             code: "return 1".to_owned(),

@@ -28,6 +28,8 @@ disconnects mid-call stops that call and the process it started.
 | `CENTAUR_HAND_HEALTH_LISTEN` | `0.0.0.0:7071` | Readiness address. |
 | `CENTAUR_HAND_TOKEN_FILE` | `/var/run/centaur-hand/token` | The per-hand bearer, read once and never logged. The daemon refuses to start without it. |
 | `CENTAUR_HAND_WORKSPACE` | `/home/agent/workspace` | Where tools run. |
+| `CENTAUR_HAND_EGRESS_PROXY` | _(unset)_ | Shared multi-tenant `iron-proxy` URL; enables the built-in loopback proxy forwarder. |
+| `CENTAUR_HAND_PROXY_LISTEN` | `127.0.0.1:8080` | Loopback address for the built-in HTTP proxy forwarder. |
 
 Everything else comes from the pod spec, `hands.extraEnv` included. When
 `/etc/centaur-hand/ca.crt` is mounted, `/entrypoint.sh` points
@@ -42,7 +44,8 @@ derived image so the hand's commits are attributed the way you want.
 Git rewrites GitHub SSH URLs to HTTPS and uses `gh auth git-credential`. For
 private clones, pushes, and `gh`, set `GITHUB_TOKEN` in `hands.extraEnv` to the
 principal's iron-proxy replace placeholder (by convention the literal
-`GITHUB_TOKEN`, never a real token); the hand's sidecar swaps it on the wire.
+`GITHUB_TOKEN`, never a real token); the shared multi-tenant `iron-proxy` swaps
+it on the wire.
 
 ## Extending the image
 

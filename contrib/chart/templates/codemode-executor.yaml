@@ -349,9 +349,9 @@ spec:
 {{- end }}
 ---
 # The tenancy iron-proxy injects principals' credentials: reachable from the
-# executor only. It fetches tenant configuration from proxy-sync, forwards
-# connector calls to api-rs and company context, and reaches public HTTPS
-# upstreams as per-sandbox iron-proxy pods do.
+# executor (and from hand pods when hands are enabled). It fetches tenant
+# configuration from proxy-sync, forwards connector calls to api-rs and company
+# context, and reaches public HTTPS upstreams as per-sandbox iron-proxy pods do.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -368,6 +368,13 @@ spec:
         - podSelector:
             matchLabels:
 {{ include "centaur.componentSelectorLabels" (dict "root" . "component" "codemode-executor") | nindent 14 }}
+{{- if .Values.hands.enabled }}
+        # Hand pods forward outbound HTTP(S) through their loopback proxy with
+        # the verified turn token.
+        - podSelector:
+            matchLabels:
+              centaur.ai/workload: hand
+{{- end }}
       ports:
         - protocol: TCP
           port: 8080
@@ -436,4 +443,6 @@ spec:
       ports:
         - protocol: TCP
           port: 443
+        - protocol: TCP
+          port: 80
 {{- end }}

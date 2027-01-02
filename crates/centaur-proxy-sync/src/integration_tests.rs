@@ -1233,6 +1233,24 @@ async fn tenant_config_serves_a_principal_without_a_proxy() {
         vec!["api.internal", "hoisted.example.com", "own.example.com"]
     );
     assert_ne!(with_requester["config_hash"], body["config_hash"]);
+
+    // An egress_only token (minted for hands) gets only the principal's external
+    // credentials and omits the internal api-rs sandbox token.
+    let (egress_token, _) = f
+        .turn_signer
+        .sign_egress_only(
+            &centaur_console_db::oid("prn", principal),
+            "slack:T1:D12345:1.2",
+            "exe_hand",
+            now(),
+        )
+        .unwrap();
+    let (status, egress_body) = f
+        .codemode(Some(CODEMODE_SYNC_TOKEN), Some(&egress_token), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{egress_body}");
+    assert_eq!(secret_hosts(&egress_body), vec!["own.example.com"]);
+    assert_ne!(egress_body["config_hash"], body["config_hash"]);
 }
 
 #[tokio::test]

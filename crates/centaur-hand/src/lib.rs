@@ -8,10 +8,16 @@
 //! - `GET /files?path=...` and `PUT /files?path=...` on the same listener,
 //!   streaming files out of or into the workspace;
 //! - `GET /healthz` on `CENTAUR_HAND_HEALTH_LISTEN` (`0.0.0.0:7071`), bound
-//!   only once the tool listener is serving.
+//!   only once the tool listener (and optional loopback proxy) is serving;
+//! - an optional loopback HTTP proxy forwarder on `CENTAUR_HAND_PROXY_LISTEN`
+//!   (`127.0.0.1:8080`) when `CENTAUR_HAND_EGRESS_PROXY` is set, forwarding to
+//!   the shared multi-tenant `iron-proxy` with the turn token delivered via the
+//!   `x-centaur-egress-token` header on `POST /tools/{name}`.
 //!
 //! Workspace process state (`exec_command` sessions polled by `write_stdin`)
 //! lives in this daemon and persists across calls and turns.
+
+mod proxy;
 
 use std::{
     collections::HashMap,
@@ -23,7 +29,7 @@ use std::{
     path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     task::{Context as TaskContext, Poll},
@@ -81,6 +87,9 @@ const FILE_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fixed session id passed to standalone workspace tools so every call sees
 /// the same process sessions.
 const HAND_SESSION_ID: &str = "centaur-hand";
+/// Header carrying the verified turn token used by the built-in loopback proxy
+/// when authenticating to the shared multi-tenant `iron-proxy`.
+pub const EGRESS_TOKEN_HEADER: &str = "x-centaur-egress-token";
 
 /// Everything the daemon needs to serve one hand.
 #[derive(Clone, Debug)]
@@ -93,6 +102,11 @@ pub struct Config {
     pub token_file: PathBuf,
     /// Directory the workspace tools run in.
     pub workspace: PathBuf,
+    /// Shared multi-tenant `iron-proxy` URL (e.g. `http://codemode-iron-proxy:8080`).
+    /// When set, the daemon starts its built-in loopback proxy forwarder.
+    pub egress_proxy: Option<String>,
+    /// Loopback address for the built-in HTTP proxy forwarder, normally `127.0.0.1:8080`.
+    pub proxy_listen: SocketAddr,
 }
 
 struct RegisteredTool {
@@ -102,6 +116,7 @@ struct RegisteredTool {
 
 struct AppState {
     token: String,
+    egress_token: Arc<RwLock<Option<String>>>,
     workspace_given: PathBuf,
     workspace_root: PathBuf,
     /// Pinned directory descriptor for `workspace_root`; every `/files`
@@ -117,10 +132,11 @@ struct AppState {
 
 /// A running hand daemon.
 ///
-/// Dropping this stops the HTTP and health listeners.
+/// Dropping this stops the HTTP, health, and loopback proxy listeners.
 pub struct RunningHand {
     listen: SocketAddr,
     health: SocketAddr,
+    proxy: Option<SocketAddr>,
     tasks: Vec<JoinHandle<()>>,
     stopped: oneshot::Receiver<String>,
 }
@@ -136,6 +152,12 @@ impl RunningHand {
     #[must_use]
     pub const fn health(&self) -> SocketAddr {
         self.health
+    }
+
+    /// The bound loopback HTTP proxy address, when `egress_proxy` is configured.
+    #[must_use]
+    pub const fn proxy(&self) -> Option<SocketAddr> {
+        self.proxy
     }
 
     /// Wait until the HTTP server stops, and return why.
@@ -200,9 +222,19 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         .into_source()
         .create(env, None);
 
+    let upstream_proxy = config
+        .egress_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(proxy::UpstreamProxy::parse)
+        .transpose()?;
+
+    let egress_token: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(None));
     let tools = register_tools(executor.tools());
     let state = Arc::new(AppState {
         token,
+        egress_token: Arc::clone(&egress_token),
         workspace_given,
         workspace_root,
         workspace_fd,
@@ -217,6 +249,28 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         .with_context(|| format!("bind hand listener on {}", config.listen))?;
     let listen_addr = listener.local_addr()?;
 
+    let mut tasks = Vec::new();
+    let proxy_addr = if let Some(upstream) = upstream_proxy {
+        if !config.proxy_listen.ip().is_loopback() {
+            bail!(
+                "loopback proxy listen address must be a loopback IP, got {}",
+                config.proxy_listen
+            );
+        }
+        let proxy_listener = TcpListener::bind(config.proxy_listen)
+            .await
+            .with_context(|| format!("bind loopback proxy listener on {}", config.proxy_listen))?;
+        let addr = proxy_listener.local_addr()?;
+        tasks.push(tokio::spawn(proxy::serve_proxy(
+            proxy_listener,
+            upstream,
+            egress_token,
+        )));
+        Some(addr)
+    } else {
+        None
+    };
+
     let (stopped_tx, stopped_rx) = oneshot::channel();
     let app = router(state);
     let server_task = tokio::spawn(async move {
@@ -227,24 +281,28 @@ pub async fn start(config: Config) -> Result<RunningHand> {
         warn!(%reason, "hand server stopped");
         let _ = stopped_tx.send(reason);
     });
+    tasks.push(server_task);
 
-    // Last: the readiness probe answers only once the tool server is bound.
+    // Last: the readiness probe answers only once the tool server (and
+    // optional loopback proxy) is bound.
     let health_listener = TcpListener::bind(config.health_listen)
         .await
         .with_context(|| format!("bind health listener on {}", config.health_listen))?;
     let health_addr = health_listener.local_addr()?;
-    let health_task = tokio::spawn(serve_health(health_listener));
+    tasks.push(tokio::spawn(serve_health(health_listener)));
 
     info!(
         listen = %listen_addr,
         health = %health_addr,
+        proxy = ?proxy_addr,
         workspace = %config.workspace.display(),
         "centaur-hand serving"
     );
     Ok(RunningHand {
         listen: listen_addr,
         health: health_addr,
-        tasks: vec![health_task, server_task],
+        proxy: proxy_addr,
+        tasks,
         stopped: stopped_rx,
     })
 }
@@ -289,8 +347,17 @@ fn bearer(value: &str) -> Option<&str> {
 async fn call_tool(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
+    headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if let Some(egress_token) = headers
+        .get(EGRESS_TOKEN_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.bytes().any(|b| b.is_ascii_control()))
+    {
+        *state.egress_token.write().expect("egress token lock") = Some(egress_token.to_owned());
+    }
     let Some(entry) = state.tools.get(&name) else {
         return (
             StatusCode::NOT_FOUND,

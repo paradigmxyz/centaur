@@ -163,6 +163,10 @@ async fn require_turn(State(state): State<AppState>, mut request: Request, next:
         return refused("missing turn token");
     };
     match state.verifier.verify(&raw) {
+        Ok(claims) if claims.egress_only => {
+            tracing::info!(principal = %claims.sub, "refused an egress-only token");
+            forbidden("egress-only tokens cannot execute Code Mode")
+        }
         Ok(claims) => {
             request.extensions_mut().insert(Turn {
                 raw: raw.into(),
@@ -179,6 +183,10 @@ async fn require_turn(State(state): State<AppState>, mut request: Request, next:
 
 fn refused(message: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({ "error": message }))).into_response()
+}
+
+fn forbidden(message: &str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({ "error": message }))).into_response()
 }
 
 fn busy() -> Response {
@@ -254,6 +262,39 @@ async fn exec(
         .and_then(|value| value.to_str().ok())
         .and_then(TraceParent::parse)
         .map(|trace| trace.with_session(&turn.claims.thread_key, &turn.claims.execution_id));
+    let hand = if turn.claims.as_of.is_some() {
+        None
+    } else {
+        request.hand
+    };
+    // Forward only a verified, principal-only `egress_only` token minted for
+    // this hand — never `turn.raw`, which carries per-user requester/fallback
+    // claims and Code Mode execution privileges.
+    let hand_egress_token = match hand
+        .as_ref()
+        .and_then(|hand| hand.egress_token.as_deref())
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        Some(raw) => match state.verifier.verify(raw) {
+            Ok(claims)
+                if claims.egress_only
+                    && claims.sub == turn.claims.sub
+                    && claims.requester.is_none()
+                    && claims.fallback_principal.is_none() =>
+            {
+                Some(Arc::from(raw))
+            }
+            Ok(_) | Err(_) => {
+                tracing::warn!(
+                    principal = %turn.claims.sub,
+                    "ignoring invalid or non-egress-only hand egress token"
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let response = state
         .engine
         .exec(ExecRequest {
@@ -263,11 +304,8 @@ async fn exec(
             trace,
             egress: Some(egress),
             context: Some(context.to_string()),
-            hand: if turn.claims.as_of.is_some() {
-                None
-            } else {
-                request.hand
-            },
+            hand,
+            hand_egress_token,
             files: Some(files),
             as_of: turn.claims.as_of.clone(),
         })

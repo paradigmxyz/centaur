@@ -360,6 +360,11 @@ spec:
               value: {{ printf "http://%s:%v" (include "centaur.componentName" (dict "root" . "component" "brain")) .Values.brain.port | quote }}
 {{- end }}
 {{- if .Values.brain.enabled }}
+{{- if not (hasKey .Values.apiRs.extraEnv "CENTAUR_EGRESS_PROXY_URL") }}
+            # Shared multi-tenant iron-proxy for hands and workflow pods.
+            - name: CENTAUR_EGRESS_PROXY_URL
+              value: {{ printf "http://%s:8080" (include "centaur.codemodeIronProxyName" .) | quote }}
+{{- end }}
             # Signs the turn token api-rs hands the brain with every nanocode
             # turn; only api-rs holds this key.
 {{ include "centaur.codemodeSecretEnv" (dict "root" . "name" "CENTAUR_CODEMODE_TOKEN_SIGNING_KEY" "key" "token-signing-key") | indent 12 }}
@@ -376,8 +381,6 @@ spec:
               value: {{ .Values.hands.poolSize | quote }}
             - name: CENTAUR_HANDS_RESOURCES
               value: {{ toJson (.Values.hands.resources.hand | default dict) | quote }}
-            - name: CENTAUR_HANDS_RESOURCES_PROXY
-              value: {{ toJson (.Values.hands.resources.proxy | default dict) | quote }}
             - name: CENTAUR_HANDS_EXTRA_ENV
               value: {{ toJson (.Values.hands.extraEnv | default dict) | quote }}
             - name: CENTAUR_HANDS_LEASE_SECONDS

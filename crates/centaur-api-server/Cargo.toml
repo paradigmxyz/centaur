@@ -62,6 +62,7 @@ urlencoding.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+centaur-codemode-protocol = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 tower.workspace = true
 
