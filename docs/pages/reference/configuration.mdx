@@ -334,9 +334,9 @@ another restart. Setting retention back to `0` disables the worker.
 API-RS runs a bounded Absurd cleanup worker every `apiRs.absurdCleanupIntervalSecs`
 seconds (`3600` by default; `0` disables it):
 
-- **Checkpoints (`absurd.c_*`)**: deleted on all queues for terminal tasks
-  (`completed`, `failed`, `cancelled`) older than 7 days. Active (`pending`,
-  `running`, `sleeping`) tasks are never touched.
+- **Checkpoints (`absurd.c_*`)**: deleted on all queues for `completed` and
+  `cancelled` tasks older than 7 days. Active (`pending`, `running`,
+  `sleeping`) and `failed` tasks keep their checkpoints.
 - **Operational tasks (`absurd.t_*`, `r_*`, `c_*`, `w_*`)**: deleted for
   terminal tasks older than 7 days on `centaur_workflow_schedules` and 30 days on
   `company_context`, `company_context_slack`, and `company_context_slack_threads`.

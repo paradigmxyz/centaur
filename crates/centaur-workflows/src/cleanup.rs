@@ -11,6 +11,10 @@ use crate::{WORKFLOW_SCHEDULE_QUEUE, WorkflowRuntimeError};
 /// `absurd.create_queue` calls.
 const INITIAL_SWEEP_DELAY: Duration = Duration::from_secs(60);
 
+/// Per-batch statement timeout so a slow sweep cannot monopolize a pool
+/// connection.
+const BATCH_STATEMENT_TIMEOUT_MS: &str = "30000";
+
 /// Checkpoint rows deleted per transaction and maximum batches per queue per
 /// sweep (up to 100k checkpoint rows per sweep).
 const CHECKPOINT_BATCH_SIZE: i64 = 5_000;
@@ -176,9 +180,12 @@ async fn sweep_queue_with_limits(
     Ok(())
 }
 
-/// Delete one batch of checkpoints belonging to terminal tasks older than
-/// `cutoff`. Uses `c_<queue>`'s leading `task_id` primary key with
-/// `absurd.uuidv7_floor` so each batch is bounded by `limit` with no full scan.
+/// Delete one batch of checkpoints belonging to completed or cancelled tasks
+/// older than `cutoff`. Failed tasks keep their checkpoints so in-place
+/// `absurd.retry_task` never repeats already-completed steps.
+///
+/// Uses `c_<queue>`'s leading `task_id` primary key with `absurd.uuidv7_floor`
+/// so each batch is bounded by `limit` with no full scan.
 async fn cleanup_checkpoints_batch(
     pool: &PgPool,
     queue: &str,
@@ -189,6 +196,7 @@ async fn cleanup_checkpoints_batch(
     if !try_lock_queue(&mut tx, queue).await? {
         return Ok(None);
     }
+    set_batch_statement_timeout(&mut tx).await?;
     let query = format!(
         r#"with to_delete as (
             select c.task_id, c.checkpoint_name
@@ -196,7 +204,7 @@ async fn cleanup_checkpoints_batch(
               join absurd."t_{queue}" t on t.task_id = c.task_id
              where c.task_id < absurd.uuidv7_floor($1)
                and c.updated_at < $1
-               and t.state in ('completed', 'failed', 'cancelled')
+               and t.state in ('completed', 'cancelled')
              order by c.task_id, c.checkpoint_name
              limit $2
         ),
@@ -221,9 +229,10 @@ async fn cleanup_checkpoints_batch(
 /// Delete one batch of expired terminal tasks (and their runs, checkpoints,
 /// and waits) from an operational queue.
 ///
-/// Uses `t_<queue>`'s UUIDv7 primary key (`task_id < absurd.uuidv7_floor($1)`)
-/// to avoid full-table scans on multi-million-row queues, and deletes `r_`
-/// before `w_` to match `absurd.create_queue`'s lock order.
+/// Locks candidate rows in `t_<queue>` with `FOR UPDATE OF t SKIP LOCKED` so
+/// a concurrent `absurd.retry_task` cannot revive a task mid-delete, then
+/// deletes sequentially in `r_` -> `c_` -> `w_` -> `t_` order to guarantee
+/// lock-order compatibility with `absurd.create_queue`.
 async fn cleanup_tasks_batch(
     pool: &PgPool,
     queue: &str,
@@ -234,50 +243,63 @@ async fn cleanup_tasks_batch(
     if !try_lock_queue(&mut tx, queue).await? {
         return Ok(None);
     }
-    let query = format!(
-        r#"with to_delete as (
-            select t.task_id
-              from absurd."t_{queue}" t
-              left join absurd."r_{queue}" r on r.run_id = t.last_attempt_run
-             where t.task_id < absurd.uuidv7_floor($1)
-               and t.state in ('completed', 'failed', 'cancelled')
-               and coalesce(
-                     case
-                       when t.state = 'completed' then r.completed_at
-                       when t.state = 'failed' then r.failed_at
-                       when t.state = 'cancelled' then t.cancelled_at
-                     end,
-                     t.enqueue_at
-                   ) < $1
-             order by t.task_id
-             limit $2
-        ),
-        del_runs as (
-            delete from absurd."r_{queue}" r
-             where r.task_id in (select task_id from to_delete)
-        ),
-        del_checkpoints as (
-            delete from absurd."c_{queue}" c
-             where c.task_id in (select task_id from to_delete)
-        ),
-        del_waits as (
-            delete from absurd."w_{queue}" w
-             where w.task_id in (select task_id from to_delete)
-        ),
-        del_tasks as (
-            delete from absurd."t_{queue}" t
-             where t.task_id in (select task_id from to_delete)
-             returning 1
-        )
-        select count(*) from del_tasks"#
+    set_batch_statement_timeout(&mut tx).await?;
+    let select_query = format!(
+        r#"select t.task_id::text
+             from absurd."t_{queue}" t
+             left join absurd."r_{queue}" r on r.run_id = t.last_attempt_run
+            where t.task_id < absurd.uuidv7_floor($1)
+              and t.state in ('completed', 'failed', 'cancelled')
+              and coalesce(
+                    case
+                      when t.state = 'completed' then r.completed_at
+                      when t.state = 'failed' then r.failed_at
+                      when t.state = 'cancelled' then t.cancelled_at
+                    end,
+                    t.enqueue_at
+                  ) < $1
+            order by t.task_id
+            limit $2
+              for update of t skip locked"#
     );
-    let deleted: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+    let task_ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(select_query))
         .bind(cutoff)
         .bind(limit)
-        .fetch_one(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+    if task_ids.is_empty() {
+        tx.commit().await?;
+        return Ok(Some(0));
+    }
+
+    for table_prefix in ["r_", "c_", "w_"] {
+        let delete_query = format!(
+            r#"delete from absurd."{table_prefix}{queue}" where task_id = any($1::uuid[])"#
+        );
+        sqlx::query(sqlx::AssertSqlSafe(delete_query))
+            .bind(&task_ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let delete_tasks_query =
+        format!(r#"delete from absurd."t_{queue}" where task_id = any($1::uuid[])"#);
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(delete_tasks_query))
+        .bind(&task_ids)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     tx.commit().await?;
-    Ok(Some(deleted))
+    Ok(Some(deleted as i64))
+}
+
+async fn set_batch_statement_timeout(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), WorkflowRuntimeError> {
+    sqlx::query("select set_config('statement_timeout', $1, true)")
+        .bind(BATCH_STATEMENT_TIMEOUT_MS)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 async fn try_lock_queue(
@@ -397,11 +419,13 @@ mod tests {
             .execute(pool)
             .await?;
 
-        // 1. centaur_workflows: prune old terminal checkpoints, keep ALL tasks,
-        //    runs, idempotency keys, recent checkpoints, and sleeping checkpoints.
+        // 1. centaur_workflows: prune old completed/cancelled checkpoints, keep
+        //    ALL tasks, runs, idempotency keys, failed checkpoints, recent
+        //    checkpoints, and sleeping checkpoints.
         let wf = create_queue(pool, WORKFLOW_QUEUE).await?;
         let old_wf = finish_task(&wf, "deploy:release-42", 45).await?;
         let recent_wf = finish_task(&wf, "deploy:release-43", 3).await?;
+        let failed_wf = fail_task(&wf, "deploy:failed-1", 45).await?;
         let waiting_wf = wf.spawn("wait", json!({}), Default::default()).await?;
         wf.work_batch(WorkBatchOptions::default()).await?;
         let waiting_wf_id = age_task(pool, WORKFLOW_QUEUE, &waiting_wf.task_id, 45).await?;
@@ -412,19 +436,28 @@ mod tests {
         let recent_sched = finish_task(&sched, "sched:recent", 3).await?;
 
         // 3. company_context: prune tasks >30d, prune checkpoints >7d.
+        //    A failed task locked by a concurrent retry_task is skipped cleanly.
         let cc = create_queue(pool, "company_context").await?;
         finish_task(&cc, "cc:old", 35).await?;
+        let retrying_cc = fail_task(&cc, "cc:retrying", 35).await?;
         let mid_cc = finish_task(&cc, "cc:mid", 14).await?;
         let recent_cc = finish_task(&cc, "cc:recent", 3).await?;
 
-        assert_eq!(row_counts(pool, WORKFLOW_QUEUE).await?, (3, 3, 3, 1));
+        assert_eq!(row_counts(pool, WORKFLOW_QUEUE).await?, (4, 4, 4, 1));
         assert_eq!(
             row_counts(pool, WORKFLOW_SCHEDULE_QUEUE).await?,
             (2, 2, 2, 0)
         );
-        assert_eq!(row_counts(pool, "company_context").await?, (3, 3, 3, 0));
+        assert_eq!(row_counts(pool, "company_context").await?, (4, 4, 4, 0));
 
-        // While another replica holds a queue's advisory lock, sweep skips it.
+        // Simulate a concurrent absurd.retry_task locking retrying_cc, while
+        // another replica holds the schedules advisory lock.
+        let mut retry_tx = pool.begin().await?;
+        sqlx::query("select * from absurd.retry_task('company_context', $1::uuid)")
+            .bind(&retrying_cc)
+            .execute(&mut *retry_tx)
+            .await?;
+
         let mut replica = pool.begin().await?;
         sqlx::query(
             "select pg_advisory_xact_lock(hashtextextended('centaur:absurd-cleanup:centaur_workflow_schedules', 0))",
@@ -437,9 +470,18 @@ mod tests {
             (2, 2, 2, 0)
         );
         replica.rollback().await?;
+        retry_tx.commit().await?;
 
-        // centaur_workflows kept all 3 tasks + runs, deleted only old_wf's checkpoint.
-        assert_eq!(row_counts(pool, WORKFLOW_QUEUE).await?, (3, 3, 2, 1));
+        // centaur_workflows kept all 4 tasks + runs, deleted only old_wf's
+        // checkpoint (recent_wf, waiting_wf, and failed_wf keep theirs).
+        assert_eq!(row_counts(pool, WORKFLOW_QUEUE).await?, (4, 4, 3, 1));
+        let failed_cp_count: i64 = sqlx::query_scalar(
+            "select count(*) from absurd.c_centaur_workflows where task_id = $1::uuid",
+        )
+        .bind(&failed_wf)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(failed_cp_count, 1);
         // Idempotency key of old_wf is still preserved!
         let dedup = wf
             .spawn(
@@ -455,10 +497,11 @@ mod tests {
         assert!(!dedup.created);
         assert_ne!(recent_wf, old_wf);
 
-        // company_context deleted cc:old (>30d), kept cc:mid (14d) without its
-        // checkpoint (>7d), and kept cc:recent (3d) with its checkpoint.
-        assert_eq!(row_counts(pool, "company_context").await?, (2, 2, 1, 0));
-        let mut kept_cc = vec![mid_cc, recent_cc];
+        // company_context deleted cc:old (>30d), skipped retrying_cc (now
+        // pending with 2 runs and its checkpoint intact!), kept cc:mid (14d)
+        // without its checkpoint (>7d), and kept cc:recent (3d) with its checkpoint.
+        assert_eq!(row_counts(pool, "company_context").await?, (3, 4, 2, 0));
+        let mut kept_cc = vec![retrying_cc, mid_cc, recent_cc];
         kept_cc.sort();
         assert_eq!(task_ids(pool, "company_context").await?, kept_cc);
 
@@ -578,7 +621,36 @@ mod tests {
             ctx.await_event::<Value>("go", AwaitEventOptions::default())
                 .await
         })?;
+        client.register_task("fail_after_step", |_: Value, ctx| async move {
+            ctx.step("side_effect", || async { Ok(json!("committed")) })
+                .await?;
+            Err::<Value, _>(crate::absurd_error(WorkflowRuntimeError::BadRequest(
+                "boom".to_owned(),
+            )))
+        })?;
         Ok(client)
+    }
+
+    /// Run a task that commits one checkpoint and then fails permanently, then
+    /// rewrite its UUIDv7 `task_id` and timestamps back by `days_ago`.
+    async fn fail_task(
+        client: &Client,
+        idempotency_key: &str,
+        days_ago: i64,
+    ) -> Result<String, Box<dyn Error>> {
+        let task = client
+            .spawn(
+                "fail_after_step",
+                json!({}),
+                SpawnOptions {
+                    idempotency_key: Some(idempotency_key.to_owned()),
+                    max_attempts: Some(1),
+                    ..SpawnOptions::default()
+                },
+            )
+            .await?;
+        client.work_batch(WorkBatchOptions::default()).await?;
+        age_task(client.pool(), client.queue_name(), &task.task_id, days_ago).await
     }
 
     /// Run a one-step task to completion and rewrite its UUIDv7 `task_id` and
