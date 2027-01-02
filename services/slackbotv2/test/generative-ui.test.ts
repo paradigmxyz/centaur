@@ -7,6 +7,7 @@ import {
   generativeUiCatalog,
   generativeUiCatalogPrompt,
   GenerativeUiSpecError,
+  jsonErrorOffset,
   parseGenerativeUiLimits,
   parseGenerativeUiSpec,
   stripGenerativeUiBlocks
@@ -94,6 +95,40 @@ describe('parseGenerativeUiSpec', () => {
     expect(() => parseGenerativeUiSpec('{"op":"add","path":"/root","value":"a"}\nnot json')).toThrow(
       /line 2/
     )
+  })
+
+  test('reports where malformed JSON failed without echoing the content', () => {
+    const block = '{\n  "root": "card",\n  "elements": {"card": {"type": "Card",}}\n}'
+    try {
+      parseGenerativeUiSpec(block)
+      throw new Error('expected a parse failure')
+    } catch (error) {
+      const issues = (error as GenerativeUiSpecError).issues
+      expect(issues).toHaveLength(1)
+      expect(issues[0]).toEndWith('at line 3, column 40 (offset 59): unexpected "}"')
+      expect(issues[0]).not.toContain('Card')
+    }
+    expect(() => parseGenerativeUiSpec('{"op":"add","path":"/root","value":"a"}\n{"op": add}')).toThrow(
+      /line 2: .* at line 1, column 8 \(offset 7\): unexpected "a"/
+    )
+  })
+})
+
+describe('jsonErrorOffset', () => {
+  test('finds the first syntax error', () => {
+    expect(jsonErrorOffset('{"a": [1, 2,]}')).toBe(12)
+    expect(jsonErrorOffset('{"a": "b"')).toBe(9)
+    expect(jsonErrorOffset('{"a": "x\ny"}')).toBe(8)
+    expect(jsonErrorOffset('{"a": 01}')).toBe(7)
+    expect(jsonErrorOffset('{"a": 1} x')).toBe(9)
+    expect(jsonErrorOffset("{'a': 1}")).toBe(1)
+  })
+
+  test('accepts everything JSON.parse accepts', () => {
+    for (const text of ['{}', '[]', '{"a": [1, -2.5e+3, true, false, null, "\\u00e9\\n"]}', ' "s" ', '0']) {
+      expect(() => JSON.parse(text)).not.toThrow()
+      expect(jsonErrorOffset(text)).toBeUndefined()
+    }
   })
 })
 
