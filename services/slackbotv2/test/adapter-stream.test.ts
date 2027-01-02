@@ -7,9 +7,11 @@ type StreamCall = { method: string; body: Record<string, string>; text: string }
 // Exercise the real adapter and Web API stream buffer against a stateful HTTP
 // endpoint. Rejected calls do not change visible content, just as an API error
 // must not be counted as confirmed delivery by the renderer.
-function streamFixture(reject?: (call: StreamCall) => string | undefined, streamSegmentMaxAgeMs?: number) {
+function streamFixture(reject?: (call: StreamCall) => string | undefined, streamSegmentMaxAgeMs?: number, expireAfterMs?: number) {
   const calls: StreamCall[] = []
   const messages = new Map<string, { text: string; stopped: boolean }>()
+  // Slack ends a native stream a few minutes after it starts; expireAfterMs models that.
+  const startedAt = new Map<string, number>()
   const server = Bun.serve({ port: 0, async fetch(request) {
     const method = new URL(request.url).pathname.split('/').at(-1)!
     const body = Object.fromEntries(new URLSearchParams(await request.text()))
@@ -23,11 +25,13 @@ function streamFixture(reject?: (call: StreamCall) => string | undefined, stream
     if (method === 'chat.startStream') {
       const ts = `100.${messages.size + 1}`
       messages.set(ts, { text, stopped: false })
+      startedAt.set(ts, Date.now())
       return Response.json({ ok: true, ts })
     }
     if (method === 'chat.appendStream' || method === 'chat.stopStream') {
       const message = messages.get(body.ts!)
-      if (!message || message.stopped) return Response.json({ ok: false, error: 'message_not_in_streaming_state' })
+      const expired = expireAfterMs !== undefined && Date.now() - startedAt.get(body.ts!)! > expireAfterMs
+      if (!message || message.stopped || expired) return Response.json({ ok: false, error: 'message_not_in_streaming_state' })
       message.text += text
       if (method === 'chat.stopStream') message.stopped = true
       return Response.json({ ok: true, ts: body.ts })
@@ -316,5 +320,28 @@ it('continues native text after Slack rejects structured progress', async () => 
     expect(delivered.join('')).toBe('Final answer after unsupported progress.')
   } finally {
     await server.stop(true)
+  }
+})
+
+it.each([false, true])('keeps a reply alive through a silent step longer than Slack\'s stream lifetime (answer streamed first: %s)', async (earlyText) => {
+  // Rotate at 60ms; Slack (the fixture) expires a stream 150ms after it starts.
+  // The source then goes quiet for 400ms, as during a long test run or a
+  // reviewer subagent, and only then completes its task and answers.
+  const fixture = streamFixture(undefined, 60, 150)
+  try {
+    const result = await fixture.adapter.stream('slack:CCHANNEL:100', (async function* () {
+      if (earlyText) yield 'Starting the review.\n\n'
+      yield { type: 'task_update' as const, id: 'long-task', title: 'Running tests', status: 'in_progress' as const }
+      await Bun.sleep(400)
+      yield { type: 'task_update' as const, id: 'long-task', title: 'Running tests', status: 'complete' as const }
+      yield 'All tests pass.\n\n'
+    })(), { ...streamOptions, stopBlocks: [footer] })
+    const messages = [...fixture.messages.values()]
+    expect(messages.every(message => message.stopped)).toBe(true)
+    expect(messages.map(message => message.text).join('')).toContain('All tests pass.')
+    if (earlyText) expect(messages.map(message => message.text).join('')).toContain('Starting the review.')
+    expect(result?.messageIds?.length).toBeGreaterThan(1)
+  } finally {
+    await fixture.close()
   }
 })
