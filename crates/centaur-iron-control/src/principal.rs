@@ -41,6 +41,7 @@ const GITHUB_THREAD_PREFIXES: &[&str] = &[
 const LINEAR_ISSUE_KIND: &str = "linear_issue";
 const TEAMS_USER_KIND: &str = "teams_user";
 const TEAMS_CONVERSATION_KIND: &str = "teams_conversation";
+const EXTERNAL_CONVERSATION_KIND: &str = "external_conversation";
 
 /// The principal a session resolves to, as a stable upsert key plus identity
 /// fields and extensible labels.
@@ -115,6 +116,25 @@ pub fn derive_principal_with_slack_team(
     actor_user_id: Option<&str>,
     slack_team_id: Option<&str>,
     conversation_name: Option<&str>,
+) -> Result<PrincipalRef, PrincipalDerivationError> {
+    derive_principal_with_options(
+        thread_key,
+        actor_user_id,
+        slack_team_id,
+        conversation_name,
+        &[],
+    )
+}
+
+/// Resolve the principal for a thread, additionally grouping threads under
+/// operator-configured `conversation_prefixes` (such as `"lark:"`) onto one
+/// shared principal per conversation segment.
+pub(crate) fn derive_principal_with_options(
+    thread_key: &str,
+    actor_user_id: Option<&str>,
+    slack_team_id: Option<&str>,
+    conversation_name: Option<&str>,
+    conversation_prefixes: &[String],
 ) -> Result<PrincipalRef, PrincipalDerivationError> {
     let display_name = conversation_name
         .map(str::trim)
@@ -243,6 +263,32 @@ pub fn derive_principal_with_slack_team(
             slack_channel_id: Some(conversation_id.to_owned()),
             slack_team_id: team_id.map(ToOwned::to_owned),
             labels: BTreeMap::new(),
+        });
+    }
+
+    if let Some((platform, conversation_id)) =
+        parse_external_conversation(thread_key, conversation_prefixes)
+    {
+        let mut labels = BTreeMap::new();
+        labels.insert("external_platform".to_owned(), platform.to_owned());
+        labels.insert(
+            "external_conversation_id".to_owned(),
+            conversation_id.to_owned(),
+        );
+        return Ok(PrincipalRef {
+            foreign_id: format!(
+                "{}-conversation-{}",
+                slugify(platform),
+                slugify(conversation_id)
+            ),
+            name: display_name
+                .map(|name| format!("{platform} Conversation {name}"))
+                .unwrap_or_else(|| format!("{platform} Conversation {conversation_id}")),
+            kind: Some(EXTERNAL_CONVERSATION_KIND.to_owned()),
+            slack_user_id: None,
+            slack_channel_id: None,
+            slack_team_id: None,
+            labels,
         });
     }
 
@@ -445,6 +491,25 @@ fn parse_teams_adapter_segments(thread_key: &str) -> Option<(String, String, Opt
         })
         .unwrap_or((conversation_id, None));
     Some((conversation_id, service_url, thread_id))
+}
+
+/// The platform name and conversation id from a `<platform>:<conversation_id>[:…]`
+/// thread key matching one of the operator-configured conversation prefixes.
+fn parse_external_conversation<'a>(
+    thread_key: &'a str,
+    prefixes: &'a [String],
+) -> Option<(&'a str, &'a str)> {
+    let prefix = prefixes
+        .iter()
+        .find(|prefix| !prefix.is_empty() && thread_key.starts_with(prefix.as_str()))?;
+    let rest = thread_key.strip_prefix(prefix.as_str())?;
+    let conversation_id = rest
+        .split(':')
+        .next()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let platform = prefix.trim_end_matches(':');
+    (!platform.is_empty()).then_some((platform, conversation_id))
 }
 
 /// Slack direct-message conversation ids start with ``D``.
@@ -951,5 +1016,63 @@ mod tests {
         assert_eq!(payload["labels"]["managed-by"], "centaur");
         assert!(payload["labels"].get("kind").is_none());
         assert!(payload["labels"].get("slack_channel_id").is_none());
+    }
+
+    // Validates configured external conversation prefixes group threads by conversation id, respect display names, fall back on missing ids or unregistered prefixes, and never override built-in platforms.
+    #[test]
+    fn external_conversation_prefixes_group_threads_and_preserve_builtins() {
+        let prefixes = vec!["lark:".to_owned(), "slack:".to_owned()];
+
+        let thread_a =
+            derive_principal_with_options("lark:oc_group_1:om_root_1", None, None, None, &prefixes)
+                .unwrap();
+        let thread_b = derive_principal_with_options(
+            "lark:oc_group_1:om_root_2",
+            None,
+            None,
+            Some("Eng Ops"),
+            &prefixes,
+        )
+        .unwrap();
+        assert_eq!(thread_a.foreign_id, "lark-conversation-oc-group-1");
+        assert_eq!(thread_a.foreign_id, thread_b.foreign_id);
+        assert_eq!(thread_a.name, "lark Conversation oc_group_1");
+        assert_eq!(thread_b.name, "lark Conversation Eng Ops");
+        assert_eq!(thread_a.kind.as_deref(), Some("external_conversation"));
+        assert_eq!(
+            thread_a.labels.get("external_platform").map(String::as_str),
+            Some("lark")
+        );
+        assert_eq!(
+            thread_a
+                .labels
+                .get("external_conversation_id")
+                .map(String::as_str),
+            Some("oc_group_1")
+        );
+
+        let dm_root =
+            derive_principal_with_options("lark:oc_dm_1:", None, None, None, &prefixes).unwrap();
+        let dm_epoch =
+            derive_principal_with_options("lark:oc_dm_1:dm-1", None, None, None, &prefixes)
+                .unwrap();
+        assert_eq!(dm_root.foreign_id, "lark-conversation-oc-dm-1");
+        assert_eq!(dm_root.foreign_id, dm_epoch.foreign_id);
+
+        let empty_id =
+            derive_principal_with_options("lark::om_root_1", None, None, None, &prefixes).unwrap();
+        assert_eq!(empty_id.kind, None);
+        assert_eq!(empty_id.foreign_id, "thread-lark-om-root-1");
+
+        let unregistered =
+            derive_principal_with_options("telegram:1001:42", None, None, None, &prefixes).unwrap();
+        assert_eq!(unregistered.kind, None);
+        assert_eq!(unregistered.foreign_id, "thread-telegram-1001-42");
+
+        let slack =
+            derive_principal_with_options("slack:T123:C456:1.2", None, None, None, &prefixes)
+                .unwrap();
+        assert_eq!(slack.kind.as_deref(), Some("slack_channel"));
+        assert_eq!(slack.foreign_id, "slack-channel-t123-c456");
     }
 }

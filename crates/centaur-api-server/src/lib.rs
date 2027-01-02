@@ -1150,6 +1150,67 @@ mod tests {
         assert!(body.get("linear").is_none());
     }
 
+    // Validates an extra ingress configured via CENTAUR_EXTRA_INGRESSES can access its own prefix on /api/session/* and is forbidden from other prefixes.
+    #[tokio::test]
+    async fn extra_ingress_router_scopes_session_access_to_configured_prefixes() {
+        let env = std::collections::BTreeMap::from([
+            ("CENTAUR_JWT_SIGNING_SECRET", "test-secret"),
+            ("LARKBOT_API_KEY", "lark-key"),
+            (
+                "CENTAUR_EXTRA_INGRESSES",
+                r#"[{"identity":"larkbot","env_var":"LARKBOT_API_KEY","platform_prefixes":["lark:"],"principal_scope":"conversation"}]"#,
+            ),
+        ]);
+        let auth =
+            ApiAuthConfig::from_lookup(|name| env.get(name).map(|value| (*value).to_owned()))
+                .unwrap();
+        let state = AppState::unready(auth);
+        let pool =
+            PgPool::connect_lazy("postgres://postgres:postgres@localhost/centaur_test").unwrap();
+        state.mark_ready(
+            centaur_session_runtime::SessionRuntime::new(
+                PgSessionStore::new(pool),
+                SandboxRuntime::backend(Arc::new(TestBackend::default()), SandboxSpec::new("test")),
+                TestSessionPrincipalRegistrar,
+            ),
+            None,
+            None,
+            None,
+        );
+        let app = build_router_with_app_state(state);
+
+        let allowed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/session/lark%3Aoc_group_1%3Aom_root_1")
+                    .header(header::AUTHORIZATION, "Bearer lark-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+
+        for forbidden_uri in [
+            "/api/session/slack%3AC123%3A123.456",
+            "/api/session/larkx%3Aoc_group_1%3Aom_root_1",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(forbidden_uri)
+                        .header(header::AUTHORIZATION, "Bearer lark-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{forbidden_uri}");
+        }
+    }
+
     #[derive(Default)]
     struct TestBackend {
         next_id: AtomicU64,
