@@ -61,6 +61,8 @@ describe('configured model selection', () => {
       ['use claude', 'claude-opus-5-6'],
       ['using claude:', 'claude-opus-5-6'],
       ['use opus 5.5', 'claude-opus-5-5'],
+      ['use sonnet', 'claude-sonnet-5-6'],
+      ['use sonnet 5.5', 'claude-sonnet-5-5'],
       ['switch to codex 5.5', 'gpt-5.5'],
       ['switch to codex5.5', 'gpt-5.5'],
       ['use gpt 5.5 pro', 'gpt-5.5-pro'],
@@ -89,6 +91,7 @@ describe('configured model selection', () => {
     expect(modelSelectionNames('gpt-6.1-sol')).not.toContain('sol')
     expect(modelSelectionNames('gpt-6-astra')).not.toContain('astra')
     expect(modelSelectionNames('gpt-6.2-astra')).not.toContain('astra')
+    expect(modelSelectionNames('claude-sonnet-5-5')).not.toContain('sonnet')
   })
 
   test('exposes configured aliases to the classifier without hardcoded trigger words', async () => {
