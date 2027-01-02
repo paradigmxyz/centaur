@@ -88,19 +88,18 @@ pub(crate) fn spawn(pool: PgPool, sweep_interval: Duration) {
 /// Prune expired terminal checkpoints from every queue in `absurd.queues`, and
 /// prune expired terminal tasks/runs from operational queues only.
 async fn sweep_once(pool: &PgPool) -> Result<(), WorkflowRuntimeError> {
-    let queues: Vec<(String, String)> =
-        sqlx::query_as("select queue_name, storage_mode from absurd.queues order by queue_name")
+    let queues: Vec<String> =
+        sqlx::query_scalar("select queue_name from absurd.queues order by queue_name")
             .fetch_all(pool)
             .await?;
     let now = Utc::now();
-    for (queue, storage_mode) in queues {
+    for queue in queues {
         if !is_valid_queue_name(&queue) {
             warn!(queue, "skipping absurd cleanup for invalid queue name");
             continue;
         }
         let policy = policy_for_queue(&queue);
-        let partitioned = storage_mode == "partitioned";
-        if let Err(error) = sweep_queue(pool, &queue, partitioned, policy, now).await {
+        if let Err(error) = sweep_queue(pool, &queue, policy, now).await {
             warn!(%error, queue, "absurd queue cleanup failed");
         }
     }
@@ -110,14 +109,12 @@ async fn sweep_once(pool: &PgPool) -> Result<(), WorkflowRuntimeError> {
 async fn sweep_queue(
     pool: &PgPool,
     queue: &str,
-    partitioned: bool,
     policy: QueueCleanupPolicy,
     now: DateTime<Utc>,
 ) -> Result<(), WorkflowRuntimeError> {
     sweep_queue_with_limits(
         pool,
         queue,
-        partitioned,
         policy,
         now,
         TASK_BATCH_SIZE,
@@ -129,7 +126,6 @@ async fn sweep_queue(
 async fn sweep_queue_with_limits(
     pool: &PgPool,
     queue: &str,
-    partitioned: bool,
     policy: QueueCleanupPolicy,
     now: DateTime<Utc>,
     task_batch_size: i64,
@@ -139,8 +135,7 @@ async fn sweep_queue_with_limits(
     if let Some(task_ttl_secs) = policy.task_ttl_secs {
         let cutoff = now - chrono::Duration::seconds(task_ttl_secs);
         for _ in 0..MAX_BATCHES_PER_QUEUE {
-            let Some(deleted) =
-                cleanup_tasks_batch(pool, queue, partitioned, cutoff, task_batch_size).await?
+            let Some(deleted) = cleanup_tasks_batch(pool, queue, cutoff, task_batch_size).await?
             else {
                 return Ok(());
             };
@@ -224,7 +219,7 @@ async fn cleanup_checkpoints_batch(
 }
 
 /// Delete one batch of expired terminal tasks (and their runs, checkpoints,
-/// waits, and partitioned idempotency rows) from an operational queue.
+/// and waits) from an operational queue.
 ///
 /// Uses `t_<queue>`'s UUIDv7 primary key (`task_id < absurd.uuidv7_floor($1)`)
 /// to avoid full-table scans on multi-million-row queues, and deletes `r_`
@@ -232,7 +227,6 @@ async fn cleanup_checkpoints_batch(
 async fn cleanup_tasks_batch(
     pool: &PgPool,
     queue: &str,
-    partitioned: bool,
     cutoff: DateTime<Utc>,
     limit: i64,
 ) -> Result<Option<i64>, WorkflowRuntimeError> {
@@ -240,17 +234,6 @@ async fn cleanup_tasks_batch(
     if !try_lock_queue(&mut tx, queue).await? {
         return Ok(None);
     }
-    let idempotency_cte = if partitioned {
-        format!(
-            r#",
-        del_idempotency as (
-            delete from absurd."i_{queue}" i
-             where i.task_id in (select task_id from to_delete)
-        )"#
-        )
-    } else {
-        String::new()
-    };
     let query = format!(
         r#"with to_delete as (
             select t.task_id
@@ -280,7 +263,7 @@ async fn cleanup_tasks_batch(
         del_waits as (
             delete from absurd."w_{queue}" w
              where w.task_id in (select task_id from to_delete)
-        ){idempotency_cte},
+        ),
         del_tasks as (
             delete from absurd."t_{queue}" t
              where t.task_id in (select task_id from to_delete)
@@ -517,32 +500,14 @@ mod tests {
             )
         );
         let policy = policy_for_queue("company_context_slack");
-        sweep_queue_with_limits(
-            pool,
-            "company_context_slack",
-            false,
-            policy,
-            Utc::now(),
-            1,
-            1,
-        )
-        .await?;
+        sweep_queue_with_limits(pool, "company_context_slack", policy, Utc::now(), 1, 1).await?;
         // 20 tasks deleted by task pass; the 1 remaining task's checkpoint is
         // also pruned by the checkpoint pass.
         assert_eq!(
             row_counts(pool, "company_context_slack").await?,
             (1, 1, 0, 0)
         );
-        sweep_queue_with_limits(
-            pool,
-            "company_context_slack",
-            false,
-            policy,
-            Utc::now(),
-            1,
-            1,
-        )
-        .await?;
+        sweep_queue_with_limits(pool, "company_context_slack", policy, Utc::now(), 1, 1).await?;
         assert_eq!(
             row_counts(pool, "company_context_slack").await?,
             (0, 0, 0, 0)
@@ -567,7 +532,6 @@ mod tests {
             sweep_queue(
                 &sweep_pool,
                 "company_context_slack_threads",
-                false,
                 policy,
                 Utc::now(),
             )
