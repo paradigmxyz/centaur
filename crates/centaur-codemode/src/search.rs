@@ -41,18 +41,17 @@ pub struct Document {
 }
 
 impl Document {
-    /// The text indexed for this function: the callable name, both names and
-    /// the connector description, the JSDoc and the signature.
-    fn text(&self) -> String {
-        let Self {
-            connector,
-            description,
-            function,
-            signature,
-            doc,
-            ..
-        } = self;
-        format!("{connector}.{function} {connector} {description} {function} {doc} {signature}")
+    /// Tokenize the indexed fields for this function directly without
+    /// allocating an intermediate concatenated string.
+    fn tokenize_into(&self, tokens: &mut Vec<String>) {
+        // Matches "{connector}.{function} {connector} {description} {function} {doc} {signature}".
+        tokenize_into(&self.connector, tokens);
+        tokenize_into(&self.function, tokens);
+        tokenize_into(&self.connector, tokens);
+        tokenize_into(&self.description, tokens);
+        tokenize_into(&self.function, tokens);
+        tokenize_into(&self.doc, tokens);
+        tokenize_into(&self.signature, tokens);
     }
 
     /// The first non-empty JSDoc line, which is what a search result shows.
@@ -92,44 +91,53 @@ pub struct Index {
 
 #[derive(Clone, Debug)]
 struct Term {
-    idf: f32,
-    /// `(document index, term weight)`.
+    /// `(document index, idf * term weight)`.
     postings: Vec<(usize, f32)>,
 }
 
 impl Index {
     pub fn new(documents: Vec<Document>) -> Self {
-        let tokens = documents
-            .iter()
-            .map(|document| tokenize(&document.text()))
-            .collect::<Vec<_>>();
+        let mut doc_tokens = Vec::with_capacity(documents.len());
+        let mut total = 0usize;
+        for document in &documents {
+            let mut tokens = Vec::new();
+            document.tokenize_into(&mut tokens);
+            total += tokens.len();
+            doc_tokens.push(tokens);
+        }
         let mut terms = HashMap::<String, Term>::new();
-        if !tokens.is_empty() {
-            let total = tokens.iter().map(Vec::len).sum::<usize>();
-            let average_length = total as f32 / tokens.len() as f32;
-            for (index, tokens) in tokens.iter().enumerate() {
-                let mut frequencies = HashMap::<&str, usize>::new();
+        if !doc_tokens.is_empty() {
+            let average_length = total as f32 / doc_tokens.len() as f32;
+            let mut frequencies = HashMap::<&str, usize>::new();
+            for (index, tokens) in doc_tokens.iter().enumerate() {
+                frequencies.clear();
                 for token in tokens {
-                    *frequencies.entry(token).or_default() += 1;
+                    *frequencies.entry(token.as_str()).or_default() += 1;
                 }
-                for (token, frequency) in frequencies {
+                let normalization = 1.0 - B + B * (tokens.len() as f32 / average_length);
+                let k1_norm = K1 * normalization;
+                for (&token, &frequency) in &frequencies {
                     let frequency = frequency as f32;
-                    let normalization = 1.0 - B + B * (tokens.len() as f32 / average_length);
-                    let weight = frequency * (K1 + 1.0) / (frequency + K1 * normalization);
-                    terms
-                        .entry(token.to_owned())
-                        .or_insert_with(|| Term {
-                            idf: 0.0,
-                            postings: Vec::new(),
-                        })
-                        .postings
-                        .push((index, weight));
+                    let weight = frequency * (K1 + 1.0) / (frequency + k1_norm);
+                    if let Some(term) = terms.get_mut(token) {
+                        term.postings.push((index, weight));
+                    } else {
+                        terms.insert(
+                            token.to_owned(),
+                            Term {
+                                postings: vec![(index, weight)],
+                            },
+                        );
+                    }
                 }
             }
+            let doc_count = documents.len() as f32;
             for term in terms.values_mut() {
                 let frequency = term.postings.len() as f32;
-                term.idf =
-                    (1.0 + (documents.len() as f32 - frequency + 0.5) / (frequency + 0.5)).ln();
+                let idf = (1.0 + (doc_count - frequency + 0.5) / (frequency + 0.5)).ln();
+                for (_, weight) in &mut term.postings {
+                    *weight *= idf;
+                }
             }
         }
         Self { documents, terms }
@@ -139,15 +147,26 @@ impl Index {
     /// visibility and its own limit, so a filtered result can still fill up
     /// from the remaining documents.
     pub fn ranked(&self, query: &str) -> Vec<(usize, f32)> {
-        let mut scores = HashMap::<usize, f32>::new();
+        if self.documents.is_empty() {
+            return Vec::new();
+        }
+        let mut scores = vec![0.0f32; self.documents.len()];
+        let mut touched = Vec::new();
         for token in tokenize(query) {
             if let Some(term) = self.terms.get(&token) {
-                for &(index, weight) in &term.postings {
-                    *scores.entry(index).or_default() += term.idf * weight;
+                for &(index, weighted) in &term.postings {
+                    let slot = &mut scores[index];
+                    if *slot == 0.0 {
+                        touched.push(index);
+                    }
+                    *slot += weighted;
                 }
             }
         }
-        let mut results = scores.into_iter().collect::<Vec<_>>();
+        let mut results = touched
+            .into_iter()
+            .map(|index| (index, scores[index]))
+            .collect::<Vec<_>>();
         results.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         results
     }
@@ -161,13 +180,18 @@ impl Index {
 /// starts (`searchOrganizations`, `HTTPServer`).
 pub fn tokenize(input_text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
+    tokenize_into(input_text, &mut tokens);
+    tokens
+}
+
+fn tokenize_into(input_text: &str, tokens: &mut Vec<String>) {
     let mut token = String::new();
     let mut previous = None;
     let mut characters = input_text.chars().peekable();
 
     while let Some(character) = characters.next() {
         if !character.is_alphanumeric() {
-            push_search_token(&mut tokens, &mut token);
+            push_search_token(tokens, &mut token);
             previous = None;
             continue;
         }
@@ -177,13 +201,16 @@ pub fn tokenize(input_text: &str) -> Vec<String> {
             && (previous.is_some_and(char::is_lowercase)
                 || characters.peek().is_some_and(|next| next.is_lowercase()));
         if starts_word {
-            push_search_token(&mut tokens, &mut token);
+            push_search_token(tokens, &mut token);
         }
-        token.extend(character.to_lowercase());
+        if character.is_ascii() {
+            token.push(character.to_ascii_lowercase());
+        } else {
+            token.extend(character.to_lowercase());
+        }
         previous = Some(character);
     }
-    push_search_token(&mut tokens, &mut token);
-    tokens
+    push_search_token(tokens, &mut token);
 }
 
 fn push_search_token(tokens: &mut Vec<String>, token: &mut String) {
