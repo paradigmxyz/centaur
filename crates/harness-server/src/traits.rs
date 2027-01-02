@@ -89,6 +89,12 @@ pub trait HarnessServer {
     fn validate_model(&self, _model: &str) -> std::result::Result<(), String> {
         Ok(())
     }
+    /// Combines a turn's requested model with its provider override. Most
+    /// harnesses fix the provider at thread start, so the model is unchanged
+    /// by default.
+    fn model_for_turn(&self, model: String, _provider: Option<&str>) -> String {
+        model
+    }
     fn stdin_for_turn(&self, input: &[UserInput]) -> Result<Vec<u8>>;
     /// Whether a steer is written to the running harness as it arrives
     /// (`stdin_for_steer`), for the harness to fold into its work and answer

@@ -147,11 +147,12 @@ pub(crate) fn run_blocks_app_server<H: HarnessServer>(harness: &H) -> Result<()>
                 input,
                 client_user_message_id,
                 model,
-                // Provider selection only applies to the codex harness; the
+                // Provider selection applies to the codex harness and to
+                // harnesses that address models as `provider/id` (Pi); the
                 // emulated (claude/amp) app-server fixes its provider at thread
                 // start from session params. Reasoning effort is applied by
                 // per turn by harnesses that support it.
-                provider: _,
+                provider,
                 reasoning,
                 trace_context,
             }) => {
@@ -160,7 +161,7 @@ pub(crate) fn run_blocks_app_server<H: HarnessServer>(harness: &H) -> Result<()>
                     crate::otel::harness_name(harness.kind()),
                 );
                 if let Some(model) = model {
-                    state.model = model;
+                    state.model = harness.model_for_turn(model, provider.as_deref());
                 }
                 if trace_context.thread_key.is_some() {
                     state.thread_key.clone_from(&trace_context.thread_key);
