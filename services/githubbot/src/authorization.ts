@@ -24,6 +24,21 @@ export const DEFAULT_ALLOWED_AUTHOR_ASSOCIATIONS = [
 
 const ALLOW_ALL = "*";
 
+export type CommentAuthorizationResult = {
+  allowed: boolean;
+  association?: string;
+  verifiedViaApi: boolean;
+};
+
+type CommentLookupTarget = {
+  kind: "issue_comment" | "review_comment";
+  owner: string;
+  repo: string;
+  commentId: number;
+  authorId?: number;
+  authorLogin?: string;
+};
+
 /** Pull `author_association` out of the adapter's raw comment message. */
 export function authorAssociationFromRaw(raw: unknown): string | undefined {
   if (!raw || typeof raw !== "object") return undefined;
@@ -60,6 +75,185 @@ export function isCommentAuthorAllowed(
   const association = authorAssociationFromRaw(raw);
   if (!association) return false;
   return allowed.includes(association.toUpperCase());
+}
+
+function commentLookupTargetFromRaw(raw: unknown): CommentLookupTarget | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as {
+    type?: unknown;
+    comment?: unknown;
+    repository?: unknown;
+  };
+  if (record.type !== "issue_comment" && record.type !== "review_comment") {
+    return null;
+  }
+  if (!record.comment || typeof record.comment !== "object") return null;
+  if (!record.repository || typeof record.repository !== "object") return null;
+
+  const comment = record.comment as { id?: unknown; user?: unknown };
+  const commentId =
+    typeof comment.id === "number" &&
+    Number.isSafeInteger(comment.id) &&
+    comment.id > 0
+      ? comment.id
+      : undefined;
+  if (commentId === undefined) return null;
+
+  const repository = record.repository as {
+    name?: unknown;
+    owner?: unknown;
+  };
+  const ownerObj =
+    repository.owner && typeof repository.owner === "object"
+      ? (repository.owner as { login?: unknown })
+      : undefined;
+  const owner =
+    typeof ownerObj?.login === "string" && ownerObj.login.trim()
+      ? ownerObj.login.trim()
+      : undefined;
+  const repo =
+    typeof repository.name === "string" && repository.name.trim()
+      ? repository.name.trim()
+      : undefined;
+  if (!owner || !repo) return null;
+
+  const user =
+    comment.user && typeof comment.user === "object"
+      ? (comment.user as { id?: unknown; login?: unknown })
+      : undefined;
+  const authorId =
+    typeof user?.id === "number" && Number.isSafeInteger(user.id)
+      ? user.id
+      : undefined;
+  const authorLogin =
+    typeof user?.login === "string" && user.login.trim()
+      ? user.login.trim()
+      : undefined;
+  if (authorId === undefined && authorLogin === undefined) return null;
+
+  return {
+    kind: record.type,
+    owner,
+    repo,
+    commentId,
+    ...(authorId !== undefined ? { authorId } : {}),
+    ...(authorLogin !== undefined ? { authorLogin } : {}),
+  };
+}
+
+/**
+ * Authorizes a comment author using the webhook's `author_association`, and
+ * when that value is outside the allowlist, verifies the exact comment and
+ * author through GitHub's REST API before denying.
+ *
+ * GitHub webhooks can occasionally report `CONTRIBUTOR` for an organization
+ * member even when the REST API reports `MEMBER` for the same comment. Fails
+ * closed on missing metadata, mismatched comment/author, or lookup errors.
+ */
+export async function verifyCommentAuthorAllowed(
+  octokit: GitHubAdapter["octokit"],
+  raw: unknown,
+  options: Pick<GithubbotOptions, "allowedAuthorAssociations">,
+): Promise<CommentAuthorizationResult> {
+  const allowed = resolveAllowedAuthorAssociations(
+    options.allowedAuthorAssociations,
+  );
+  const webhookAssociation = authorAssociationFromRaw(raw);
+  if (allowed.includes(ALLOW_ALL)) {
+    return {
+      allowed: true,
+      association: webhookAssociation,
+      verifiedViaApi: false,
+    };
+  }
+  if (
+    webhookAssociation &&
+    allowed.includes(webhookAssociation.toUpperCase())
+  ) {
+    return {
+      allowed: true,
+      association: webhookAssociation,
+      verifiedViaApi: false,
+    };
+  }
+
+  const target = commentLookupTargetFromRaw(raw);
+  if (!target) {
+    return {
+      allowed: false,
+      association: webhookAssociation,
+      verifiedViaApi: false,
+    };
+  }
+
+  try {
+    const response =
+      target.kind === "review_comment"
+        ? await octokit.rest.pulls.getReviewComment({
+            owner: target.owner,
+            repo: target.repo,
+            comment_id: target.commentId,
+          })
+        : await octokit.rest.issues.getComment({
+            owner: target.owner,
+            repo: target.repo,
+            comment_id: target.commentId,
+          });
+    const data = response?.data as
+      | {
+          id?: unknown;
+          author_association?: unknown;
+          user?: { id?: unknown; login?: unknown } | null;
+        }
+      | undefined;
+    if (!data || data.id !== target.commentId) {
+      return {
+        allowed: false,
+        association: webhookAssociation,
+        verifiedViaApi: true,
+      };
+    }
+    if (target.authorId !== undefined && data.user?.id !== target.authorId) {
+      return {
+        allowed: false,
+        association: webhookAssociation,
+        verifiedViaApi: true,
+      };
+    }
+    if (
+      target.authorLogin !== undefined &&
+      (typeof data.user?.login !== "string" ||
+        data.user.login.toLowerCase() !== target.authorLogin.toLowerCase())
+    ) {
+      return {
+        allowed: false,
+        association: webhookAssociation,
+        verifiedViaApi: true,
+      };
+    }
+    const verifiedAssociation =
+      typeof data.author_association === "string"
+        ? data.author_association
+        : undefined;
+    if (!verifiedAssociation) {
+      return {
+        allowed: false,
+        association: webhookAssociation,
+        verifiedViaApi: true,
+      };
+    }
+    return {
+      allowed: allowed.includes(verifiedAssociation.toUpperCase()),
+      association: verifiedAssociation,
+      verifiedViaApi: true,
+    };
+  } catch {
+    return {
+      allowed: false,
+      association: webhookAssociation,
+      verifiedViaApi: false,
+    };
+  }
 }
 
 /**
