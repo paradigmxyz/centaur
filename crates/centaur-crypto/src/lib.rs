@@ -5,10 +5,12 @@
 //!
 //! Legacy Active Record JSON envelopes (`{...}`) remain transparently readable.
 
+pub mod aws_kms;
 pub mod cipher;
 pub mod gcp_kms;
 
 pub use active_record_encryption::ActiveRecordEncryption;
+pub use aws_kms::{AwsKmsKekProvider, validate_aws_kms_key_arn};
 pub use cipher::{PinnedDek, SecretCipher};
 pub use gcp_kms::{GcpKmsKekProvider, validate_gcp_kms_key_name};
 pub use zeroize::Zeroizing;

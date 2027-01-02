@@ -221,6 +221,6 @@ spec:
         - protocol: TCP
           port: 443
 {{- if .Values.encryption.kms.enabled }}
-    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+    {{- include "centaur.kmsMetadataEgress" . | nindent 4 }}
 {{- end }}
 {{- end }}

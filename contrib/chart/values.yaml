@@ -8,7 +8,7 @@ secretManager:
   envPrefix: ""
   existingSecretName: centaur-infra-env
 
-# Database column encryption (Google Cloud KMS / Cloud HSM envelope encryption).
+# Database column encryption (GCP Cloud KMS / Cloud HSM or AWS KMS envelope encryption).
 # Two-phase rollout:
 #   1. Set kms.enabled=true, kms.keyName=..., kms.writeV2=false so all 4
 #      services can read v2.kms.* envelopes.
@@ -17,8 +17,9 @@ secretManager:
 encryption:
   kms:
     enabled: false
-    # Immutable GCP Cloud KMS CryptoKey resource path (non-secret):
-    # projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>
+    # Immutable KMS key identifier (non-secret):
+    # - GCP Cloud KMS: projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>
+    # - AWS KMS:       arn:<partition>:kms:<region>:<account-id>:key/<key-id>
     keyName: ""
     writeV2: false
   legacyEnvFallback: true

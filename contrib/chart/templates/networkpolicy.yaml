@@ -321,7 +321,7 @@ spec:
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
 {{- if .Values.encryption.kms.enabled }}
-    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+    {{- include "centaur.kmsMetadataEgress" . | nindent 4 }}
 {{- end }}
     # Per-sandbox iron-proxy listeners (HTTP proxy + postgres + management API).
     - to:

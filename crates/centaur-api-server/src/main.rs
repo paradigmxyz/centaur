@@ -50,7 +50,7 @@ async fn main() -> Result<(), ServerError> {
         })?;
         cipher.verify_kms_auth().await.map_err(|error| {
             ServerError::Io(std::io::Error::other(format!(
-                "failed to verify Cloud KMS workload identity authentication: {error}"
+                "failed to verify KMS authentication: {error}"
             )))
         })?;
     }
