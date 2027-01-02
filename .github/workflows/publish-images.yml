@@ -127,6 +127,11 @@ jobs:
             context: .
             dockerfile: services/teamsbot/Dockerfile
             target: ""
+          - service: workflow-python
+            image: centaur-workflow-python
+            context: .
+            dockerfile: services/workflow-python/Dockerfile
+            target: ""
           - service: agent
             image: centaur-agent
             context: .

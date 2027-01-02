@@ -35,7 +35,7 @@ build:
       just _build-all-sequential
     else
       pids=()
-      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-hand _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-agent; do
+      for recipe in _build-api-rs _build-company-context _build-proxy-sync _build-codemode _build-hand _build-token-broker _build-brain _build-iron-proxy _build-slackbotv2 _build-linearbot _build-discordbot _build-githubbot _build-teamsbot _build-workflow-python _build-agent; do
         just "$recipe" &
         pids+=("$!")
       done
@@ -60,6 +60,7 @@ _build-all-sequential:
     just _build-discordbot
     just _build-githubbot
     just _build-teamsbot
+    just _build-workflow-python
     just _build-agent
 
 build-one service:
@@ -132,7 +133,7 @@ _build-agent:
 
 # The Python workflow host ships in the agent image, where workflows run.
 _build-workflow-python:
-    just _build-agent
+    {{docker_build}} -t centaur-workflow-python:latest -f services/workflow-python/Dockerfile .
 
 # Push locally-built images to the local registry under library/ so k3s pulls
 # them via its docker.io mirror. Used by `just up k3s`. Only changed layers are
@@ -140,7 +141,7 @@ _build-workflow-python:
 _push-registry:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-workflow-python centaur-agent; do
       target="{{registry}}/library/${img}:latest"
       echo "pushing ${img}:latest -> ${target}..."
       docker tag "${img}:latest" "${target}"
@@ -153,7 +154,7 @@ _push-registry:
 _import-k3s:
     #!/usr/bin/env bash
     set -euo pipefail
-    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-agent; do
+    for img in centaur-api-rs centaur-company-context centaur-proxy-sync centaur-codemode centaur-hand centaur-token-broker centaur-brain centaur-iron-proxy centaur-slackbotv2 centaur-linearbot centaur-discordbot centaur-githubbot centaur-teamsbot centaur-workflow-python centaur-agent; do
       echo "importing ${img}:latest into k3s containerd..."
       docker save "${img}:latest" | {{k3s_ctr}} images import -
     done
@@ -203,6 +204,7 @@ deploy:
           --set discordbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-discordbot
           --set githubbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-githubbot
           --set teamsbot.image.repository=ghcr.io/paradigmxyz/centaur/centaur-teamsbot
+          --set workflowDiscovery.image.repository=ghcr.io/paradigmxyz/centaur/centaur-workflow-python
           --set sandbox.image.repository=ghcr.io/paradigmxyz/centaur/centaur-agent
         )
         ;;

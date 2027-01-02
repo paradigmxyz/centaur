@@ -54,6 +54,7 @@ pub(crate) struct CentaurIdTokenTarget {
 /// The `sandbox_id` and `binding` claim a Code Mode tenant token carries in
 /// place of a proxy.
 pub(crate) const CODEMODE_SANDBOX_ID: &str = "codemode";
+pub(crate) const MCP_CODEMODE_SANDBOX_ID: &str = "mcp-codemode";
 pub(crate) const CODEMODE_SYNC_BINDING: &str = "codemode";
 /// The Code Mode tenant token's lifetime; api-rs accepts a `codemode` binding
 /// for at most this long.
@@ -432,13 +433,18 @@ pub(crate) async fn append_codemode_sandbox_token(
     proxy: &ProxyRecord,
     config: &mut Config,
     now: i64,
+    is_mcp_codemode: bool,
 ) -> Result<(), ApiError> {
     let Some(principal_id) = proxy.principal_id else {
         return Ok(());
     };
     let iat = window_start(&oid("prn", principal_id), now, CODEMODE_TOKEN_WINDOW);
     let token = SandboxToken {
-        sandbox_id: CODEMODE_SANDBOX_ID,
+        sandbox_id: if is_mcp_codemode {
+            MCP_CODEMODE_SANDBOX_ID
+        } else {
+            CODEMODE_SANDBOX_ID
+        },
         proxy_id: String::new(),
         binding: Some(CODEMODE_SYNC_BINDING),
         requester: proxy.requester_principal_id.map(|id| oid("prn", id)),
@@ -490,7 +496,7 @@ async fn sandbox_secret(
         capabilities.push("workflows.write");
     }
     capabilities.extend(SANDBOX_API_CAPABILITIES);
-    if grants_sandbox_subagents(proxy.is_mcp_codemode(), token.binding) {
+    if grants_sandbox_subagents(proxy.is_mcp_codemode(), token.binding, token.sandbox_id) {
         capabilities.push("sandbox.subagents");
     }
     if proxy.console_delegate() {
@@ -523,8 +529,13 @@ async fn sandbox_secret(
     })))
 }
 
-fn grants_sandbox_subagents(is_mcp_codemode: bool, binding: Option<&'static str>) -> bool {
-    binding.is_none() && is_mcp_codemode
+fn grants_sandbox_subagents(
+    is_mcp_codemode: bool,
+    binding: Option<&'static str>,
+    sandbox_id: &str,
+) -> bool {
+    (binding.is_none() && is_mcp_codemode)
+        || (binding == Some(CODEMODE_SYNC_BINDING) && sandbox_id == MCP_CODEMODE_SANDBOX_ID)
 }
 
 /// Host-only rules: the sandbox token is the default credential for every
@@ -555,10 +566,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CENTAUR_ID_TOKEN_ISSUER, CODEMODE_SYNC_BINDING, CODEMODE_TOKEN_LIFETIME,
-        CODEMODE_TOKEN_WINDOW, SANDBOX_API_CAPABILITIES, append_centaur_id_tokens_with_key,
-        centaur_id_token_signing_key, grants_sandbox_subagents, host_rules,
-        parse_centaur_id_token_audiences, window_start,
+        CENTAUR_ID_TOKEN_ISSUER, CODEMODE_SANDBOX_ID, CODEMODE_SYNC_BINDING,
+        CODEMODE_TOKEN_LIFETIME, CODEMODE_TOKEN_WINDOW, MCP_CODEMODE_SANDBOX_ID,
+        SANDBOX_API_CAPABILITIES, append_centaur_id_tokens_with_key, centaur_id_token_signing_key,
+        grants_sandbox_subagents, host_rules, parse_centaur_id_token_audiences, window_start,
     };
 
     #[test]
@@ -627,9 +638,18 @@ mod tests {
 
     #[test]
     fn sandbox_subagents_capability_is_only_granted_to_mcp_codemode_proxies() {
-        assert!(!grants_sandbox_subagents(false, None));
-        assert!(grants_sandbox_subagents(true, None));
-        assert!(!grants_sandbox_subagents(true, Some(CODEMODE_SYNC_BINDING)));
+        assert!(!grants_sandbox_subagents(false, None, "sb-1"));
+        assert!(grants_sandbox_subagents(true, None, "sb-1"));
+        assert!(!grants_sandbox_subagents(
+            true,
+            Some(CODEMODE_SYNC_BINDING),
+            CODEMODE_SANDBOX_ID
+        ));
+        assert!(grants_sandbox_subagents(
+            false,
+            Some(CODEMODE_SYNC_BINDING),
+            MCP_CODEMODE_SANDBOX_ID
+        ));
     }
 
     #[derive(Debug, Deserialize)]

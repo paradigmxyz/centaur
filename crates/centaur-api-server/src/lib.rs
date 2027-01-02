@@ -13,6 +13,7 @@ mod slack_external_teams;
 mod slack_proxy;
 mod tool_discovery;
 pub mod types;
+pub mod workflow_job_backend;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
 pub use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
@@ -20,7 +21,7 @@ pub use console::validate_boolean_settings;
 pub use console_session::{ConsoleSessionConfig, ConsoleSessionConfigError};
 pub use error::ApiError;
 pub use hands::HandsRuntime;
-pub use mcp::mcp_enabled;
+pub use mcp::{CodemodeExecutorClient, mcp_enabled};
 pub use routes::{
     AppState, build_router_with_app_state, build_router_with_runtime,
     build_router_with_session_and_workflow_runtime, build_router_with_session_runtime,

@@ -197,8 +197,23 @@ fn busy() -> Response {
         .into_response()
 }
 
-fn policy(claims: &TurnClaims) -> Policy {
-    claims.tools.clone()
+fn policy(claims: &TurnClaims, catalog: &crate::catalog::Catalog) -> Policy {
+    let mut policy = claims.tools.clone();
+    if !claims.mcp {
+        let mcp_only: Vec<String> = catalog
+            .connectors
+            .values()
+            .filter(|connector| connector.mcp_only)
+            .map(|connector| connector.name.clone())
+            .collect();
+        if !mcp_only.is_empty() {
+            policy
+                .blocklist
+                .get_or_insert_with(Vec::new)
+                .extend(mcp_only);
+        }
+    }
+    policy
 }
 
 async fn healthz(State(state): State<AppState>) -> Response {
@@ -262,6 +277,7 @@ async fn exec(
         .and_then(|value| value.to_str().ok())
         .and_then(TraceParent::parse)
         .map(|trace| trace.with_session(&turn.claims.thread_key, &turn.claims.execution_id));
+    let catalog = state.engine.catalog();
     let hand = if turn.claims.as_of.is_some() {
         None
     } else {
@@ -300,7 +316,7 @@ async fn exec(
         .exec(ExecRequest {
             code: request.code,
             tools: None,
-            policy: Some(policy(&turn.claims)),
+            policy: Some(policy(&turn.claims, &catalog)),
             trace,
             egress: Some(egress),
             context: Some(context.to_string()),
@@ -331,8 +347,8 @@ async fn search_tools(
     Extension(turn): Extension<Turn>,
     Json(request): Json<SearchRequest>,
 ) -> Response {
-    let policy = policy(&turn.claims);
     let catalog = state.engine.catalog();
+    let policy = policy(&turn.claims, &catalog);
     let limit = search::limit(request.limit.map(|limit| limit as usize));
     let results = catalog.search(
         &request.query,
@@ -349,8 +365,8 @@ async fn load(
     Extension(turn): Extension<Turn>,
     Json(request): Json<LoadRequest>,
 ) -> Response {
-    let policy = policy(&turn.claims);
     let catalog = state.engine.catalog();
+    let policy = policy(&turn.claims, &catalog);
     let connector = catalog.find(&request.tool, Some(&policy), turn.claims.as_of.is_some());
     tracing::info!(route = LOAD_PATH, principal = %turn.claims.sub, tool = %request.tool, found = connector.is_some(), "request");
     let Some(connector) = connector else {

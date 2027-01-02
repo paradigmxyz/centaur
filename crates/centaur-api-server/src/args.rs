@@ -101,6 +101,9 @@ pub(crate) struct Args {
     console_bootstrap: ConsoleBootstrapArgs,
     #[command(flatten)]
     hands: HandsArgs,
+    /// Base URL of the shared multi-tenant Code Mode executor for `/mcp`.
+    #[arg(long = "codemode-executor-url", env = "CENTAUR_CODEMODE_EXECUTOR_URL")]
+    codemode_executor_url: Option<String>,
 }
 
 impl Args {
@@ -155,6 +158,29 @@ impl Args {
         })?;
         info!("nanocode turns get Code Mode turn tokens");
         Ok(Some(Arc::new(signer)))
+    }
+
+    pub(crate) fn codemode_executor_client(
+        &self,
+        signer: Option<Arc<TurnTokenSigner>>,
+    ) -> Result<Option<centaur_api_server::CodemodeExecutorClient>, ServerError> {
+        let Some(url) = clean_optional_value(self.codemode_executor_url.as_deref()) else {
+            return Ok(None);
+        };
+        let Some(signer) = signer else {
+            return Err(ServerError::UnsupportedConfig(
+                "CENTAUR_CODEMODE_EXECUTOR_URL requires CENTAUR_CODEMODE_TOKEN_SIGNING_KEY"
+                    .to_owned(),
+            ));
+        };
+        let client =
+            centaur_api_server::CodemodeExecutorClient::new(&url, signer).map_err(|error| {
+                ServerError::UnsupportedConfig(format!(
+                    "invalid CENTAUR_CODEMODE_EXECUTOR_URL: {error}"
+                ))
+            })?;
+        info!(url = %client.base_url(), "MCP Code Mode calls run on shared codemode-executor");
+        Ok(Some(client))
     }
 
     pub(crate) fn hands_enabled(&self) -> bool {
@@ -318,9 +344,14 @@ impl Args {
     pub(crate) async fn workflow_host_sandbox_runtime(
         &self,
         bootstrap_iron_control_principal: &str,
+        codemode_token_signer: Option<Arc<TurnTokenSigner>>,
     ) -> Result<WorkflowHostSandboxRuntime, ServerError> {
         self.sandbox
-            .workflow_host_sandbox_runtime(bootstrap_iron_control_principal)
+            .workflow_host_sandbox_runtime(
+                bootstrap_iron_control_principal,
+                codemode_token_signer,
+                clean_optional_value(self.hands.egress_proxy_url.as_deref()),
+            )
             .await
     }
 
@@ -1406,6 +1437,11 @@ struct SandboxArgs {
     workflow_discovery_url: Option<String>,
     #[arg(long = "workflow-host-image", env = "WORKFLOW_HOST_IMAGE")]
     workflow_host_image: Option<String>,
+    #[arg(
+        long = "workflow-host-image-pull-policy",
+        env = "WORKFLOW_HOST_IMAGE_PULL_POLICY"
+    )]
+    workflow_host_image_pull_policy: Option<String>,
     #[arg(long = "workflow-host-command", env = "WORKFLOW_HOST_COMMAND")]
     workflow_host_command: Option<String>,
     /// Workflow-host container resources as a JSON Kubernetes
@@ -1514,21 +1550,63 @@ impl SandboxArgs {
     async fn workflow_host_sandbox_runtime(
         &self,
         bootstrap_iron_control_principal: &str,
+        codemode_token_signer: Option<Arc<TurnTokenSigner>>,
+        egress_proxy_url: Option<String>,
     ) -> Result<WorkflowHostSandboxRuntime, ServerError> {
-        let spec = self.workflow_host_spec(bootstrap_iron_control_principal)?;
-        let runtime = SandboxRuntime::backend(
-            Arc::new(AgentSandboxBackend::new(
-                self.kube_client().await?,
-                AgentSandboxConfig::try_from(self)?,
-            )),
-            spec.clone(),
+        let egress_proxy_url = clean_optional_value(egress_proxy_url.as_deref());
+        let spec =
+            self.workflow_host_spec(bootstrap_iron_control_principal, egress_proxy_url.is_some())?;
+        let config = self.workflow_job_config(codemode_token_signer, egress_proxy_url)?;
+        info!(
+            namespace = %config.namespace,
+            egress_proxy = config.egress_proxy_url.as_deref().unwrap_or("none"),
+            "Python workflows run in single-container Kubernetes Jobs"
         );
+        let backend = centaur_api_server::workflow_job_backend::workflow_job_backend(
+            self.kube_client().await?,
+            config,
+        );
+        let runtime = SandboxRuntime::backend(backend, spec.clone());
         Ok(WorkflowHostSandboxRuntime::new(runtime, spec))
+    }
+
+    fn workflow_job_config(
+        &self,
+        codemode_token_signer: Option<Arc<TurnTokenSigner>>,
+        egress_proxy_url: Option<String>,
+    ) -> Result<centaur_api_server::workflow_job_backend::WorkflowJobConfig, ServerError> {
+        let mut config = centaur_api_server::workflow_job_backend::WorkflowJobConfig::new(
+            self.k8s_namespace.clone(),
+        );
+        config.image_pull_policy =
+            clean_optional_value(self.workflow_host_image_pull_policy.as_deref())
+                .or_else(|| self.agent_image_pull_policy.clone());
+        config.image_pull_secrets = self
+            .image_pull_secrets
+            .iter()
+            .map(|secret| secret.trim())
+            .filter(|secret| !secret.is_empty())
+            .map(str::to_owned)
+            .collect();
+        config.node_selector = self.node_selector()?;
+        config.tolerations = self.tolerations()?;
+        config.runtime_class_name = clean_optional_value(self.runtime_class_name.as_deref());
+        config.priority_class_name = clean_optional_value(self.priority_class_name.as_deref());
+        config.host_users = self.host_users;
+        config.pod_annotations = self.pod_annotations()?;
+        config.egress_proxy_url = egress_proxy_url;
+        config.ca_cert_secret_name =
+            clean_optional_value(self.iron_proxy.ca.cert_secret_name.as_deref());
+        config.ca_cert_secret_key = self.iron_proxy.ca.cert_secret_key.clone();
+        config.token_signer = codemode_token_signer;
+        config.ready_timeout = Duration::from_secs(self.ready_timeout_secs);
+        Ok(config)
     }
 
     fn workflow_host_spec(
         &self,
         bootstrap_iron_control_principal: &str,
+        include_placeholder_env: bool,
     ) -> Result<SandboxSpec, ServerError> {
         let image = self
             .workflow_host_image
@@ -1568,7 +1646,7 @@ impl SandboxArgs {
                 Mount::new(self.repos_mount_kind(repos_path), SANDBOX_REPOS_MOUNT_PATH).read_only(),
             );
         }
-        for (name, value) in self.workflow_host_env_template()? {
+        for (name, value) in self.workflow_host_env_template(include_placeholder_env)? {
             upsert_spec_env(&mut spec, name, value);
         }
         spec = spec.iron_control_principal(bootstrap_iron_control_principal);
@@ -1912,15 +1990,20 @@ impl SandboxArgs {
         }
     }
 
-    fn workflow_host_env_template(&self) -> Result<Vec<(String, String)>, ServerError> {
+    fn workflow_host_env_template(
+        &self,
+        include_placeholder_env: bool,
+    ) -> Result<Vec<(String, String)>, ServerError> {
         let mut envs = vec![("CENTAUR_API_URL".to_owned(), self.centaur_api_url())];
 
         if let Some(value) = clean_optional_value(env::var("OPENAI_BASE_URL").ok().as_deref()) {
             envs.push(("OPENAI_BASE_URL".to_owned(), value));
         }
 
-        for (name, value) in self.iron_proxy.sandbox_placeholder_env()? {
-            envs.push((name, value));
+        if include_placeholder_env {
+            for (name, value) in self.iron_proxy.sandbox_placeholder_env()? {
+                envs.push((name, value));
+            }
         }
 
         if let Some(value) = clean_optional_value(self.tools.tool_dirs.as_deref()) {
@@ -3871,7 +3954,7 @@ mod tests {
         ])
         .unwrap();
 
-        let spec = args.sandbox.workflow_host_spec("prn_test").unwrap();
+        let spec = args.sandbox.workflow_host_spec("prn_test", true).unwrap();
 
         assert!(spec.mounts.iter().any(|mount| {
             mount.target_path == SANDBOX_REPOS_MOUNT_PATH
@@ -3919,7 +4002,7 @@ mod tests {
         ])
         .unwrap();
 
-        let spec = args.sandbox.workflow_host_spec("prn_test").unwrap();
+        let spec = args.sandbox.workflow_host_spec("prn_test", true).unwrap();
 
         assert!(spec.mounts.iter().any(|mount| {
             mount.target_path == SANDBOX_REPOS_MOUNT_PATH
@@ -3956,7 +4039,7 @@ mod tests {
                 ("WORKFLOW_ENABLE_MODE".to_owned(), "allowlist".to_owned()),
             ])
         );
-        let spec = args.sandbox.workflow_host_spec("prn_test").unwrap();
+        let spec = args.sandbox.workflow_host_spec("prn_test", true).unwrap();
         assert!(
             spec.env
                 .iter()
@@ -3985,7 +4068,7 @@ mod tests {
         ])
         .unwrap();
 
-        let spec = args.sandbox.workflow_host_spec("prn_test").unwrap();
+        let spec = args.sandbox.workflow_host_spec("prn_test", true).unwrap();
 
         assert_eq!(
             spec.env
@@ -4029,6 +4112,54 @@ mod tests {
                 .map(|env| env.value.as_str()),
             Some(SLACK_BOT_TOKEN_ENV)
         );
+
+        let no_proxy_spec = args.sandbox.workflow_host_spec("prn_test", false).unwrap();
+        assert!(
+            !no_proxy_spec
+                .env
+                .iter()
+                .any(|env| env.name == GITHUB_TOKEN_ENV)
+        );
+        assert!(
+            !no_proxy_spec
+                .env
+                .iter()
+                .any(|env| env.name == SLACK_BOT_TOKEN_ENV)
+        );
+        assert_eq!(
+            no_proxy_spec
+                .env
+                .iter()
+                .find(|env| env.name == "CENTAUR_API_URL")
+                .map(|env| env.value.as_str()),
+            Some("http://centaur-api-rs:8080")
+        );
+    }
+
+    #[test]
+    fn workflow_job_config_uses_ready_timeout_secs() {
+        let default_args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+        ])
+        .unwrap();
+        let default_config = default_args
+            .sandbox
+            .workflow_job_config(None, None)
+            .unwrap();
+        assert_eq!(default_config.ready_timeout, Duration::from_secs(90));
+
+        let custom_args = Args::try_parse_from([
+            "centaur-api-server",
+            "--database-url",
+            "postgres://postgres:postgres@localhost/centaur",
+            "--session-sandbox-ready-timeout-secs",
+            "42",
+        ])
+        .unwrap();
+        let custom_config = custom_args.sandbox.workflow_job_config(None, None).unwrap();
+        assert_eq!(custom_config.ready_timeout, Duration::from_secs(42));
     }
 
     #[test]
@@ -4880,7 +5011,7 @@ mod tests {
             )
         );
 
-        let spec = args.sandbox.workflow_host_spec("prn_test").unwrap();
+        let spec = args.sandbox.workflow_host_spec("prn_test", false).unwrap();
         assert_eq!(
             spec.resources,
             Some(
@@ -4932,7 +5063,7 @@ mod tests {
 
         assert_eq!(
             args.sandbox
-                .workflow_host_spec("prn_test")
+                .workflow_host_spec("prn_test", false)
                 .unwrap()
                 .resources,
             None

@@ -30,10 +30,11 @@ pub(crate) async fn build_codemode_config(
     proxy: &ProxyRecord,
     now: i64,
     include_codemode_sandbox_token: bool,
+    is_mcp_codemode: bool,
 ) -> Result<Config, ApiError> {
     let mut config = assemble_config(state, proxy).await?;
     if include_codemode_sandbox_token {
-        append_codemode_sandbox_token(state, proxy, &mut config, now).await?;
+        append_codemode_sandbox_token(state, proxy, &mut config, now, is_mcp_codemode).await?;
     } else {
         strip_internal_api_secrets(&mut config, &state.api_hosts);
     }

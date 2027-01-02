@@ -51,6 +51,10 @@ ironProxy:
   image:
     pullPolicy: IfNotPresent
 
+workflowDiscovery:
+  image:
+    pullPolicy: IfNotPresent
+
 sandbox:
   image:
     pullPolicy: IfNotPresent

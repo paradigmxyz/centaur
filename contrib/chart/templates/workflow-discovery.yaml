@@ -68,8 +68,8 @@ spec:
         runAsGroup: 1001
       containers:
         - name: workflow-discovery
-          image: {{ printf "%s:%s" .Values.sandbox.image.repository .Values.sandbox.image.tag | quote }}
-          imagePullPolicy: {{ .Values.sandbox.image.pullPolicy }}
+          image: {{ printf "%s:%s" .Values.workflowDiscovery.image.repository .Values.workflowDiscovery.image.tag | quote }}
+          imagePullPolicy: {{ .Values.workflowDiscovery.image.pullPolicy }}
           command: ["python3", "/usr/local/bin/workflow-host", "serve"]
           env:
             - name: PYTHONPATH

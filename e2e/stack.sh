@@ -63,7 +63,7 @@ case "$AUTH_MODE" in
   api_key | access_token) ;;
   *) echo "CENTAUR_E2E_AUTH_MODE must be api_key or access_token, not $AUTH_MODE" >&2; exit 2 ;;
 esac
-IMAGES=(api-rs:apiRs proxy-sync:proxySync codemode:codemode token-broker:tokenBroker brain:brain iron-proxy:ironProxy hand:hands slackbotv2:slackbotv2 agent:sandbox)
+IMAGES=(api-rs:apiRs proxy-sync:proxySync codemode:codemode token-broker:tokenBroker brain:brain iron-proxy:ironProxy hand:hands slackbotv2:slackbotv2 workflow-python:workflowDiscovery agent:sandbox)
 
 export KUBECONFIG
 KUBECONFIG="$(mktemp)"

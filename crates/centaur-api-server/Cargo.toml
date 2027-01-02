@@ -37,7 +37,7 @@ hmac.workspace = true
 hex.workspace = true
 jsonwebtoken = { workspace = true, features = ["use_pem"] }
 k8s-openapi.workspace = true
-kube.workspace = true
+kube = { workspace = true, features = ["ws"] }
 reqwest.workspace = true
 regex = "1"
 rustls.workspace = true

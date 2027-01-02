@@ -22,6 +22,7 @@ use crate::{
 };
 
 mod codemode;
+pub use codemode::CodemodeExecutorClient;
 
 #[cfg(test)]
 pub(crate) static MCP_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -381,6 +382,17 @@ async fn mcp_codemode_result(
     request: codemode::CodemodeRequest,
 ) -> Result<McpToolCallOutcome, ApiError> {
     let policy = mcp_tool_host_call_policy(state, principal).await?;
+    if let Some(executor) = state.codemode_executor() {
+        let thread_key = tool_host_thread_key(&principal.principal_id)?;
+        return codemode::call_executor(
+            executor,
+            &principal.principal_id,
+            thread_key.as_str(),
+            policy.tool_filter(),
+            request,
+        )
+        .await;
+    }
     let runtime = state.runtime()?;
     codemode::call(&runtime, &principal.principal_id, &policy, request).await
 }
@@ -399,6 +411,9 @@ async fn mcp_tool_host_call_policy(
 /// Warm a principal's Code Mode sandbox while the client is still parsing the
 /// bootstrap response. Best effort: never fail the request.
 async fn prewarm_mcp_codemode(state: &AppState, principal: &McpPrincipal) {
+    if state.codemode_executor().is_some() {
+        return;
+    }
     match mcp_tool_host_call_policy(state, principal).await {
         Ok(policy) => prewarm_mcp_codemode_policy(state, &policy),
         Err(error) => tracing::debug!(
@@ -409,6 +424,9 @@ async fn prewarm_mcp_codemode(state: &AppState, principal: &McpPrincipal) {
 }
 
 fn prewarm_mcp_codemode_policy(state: &AppState, policy: &ToolHostCallPolicy) {
+    if state.codemode_executor().is_some() {
+        return;
+    }
     match state.runtime() {
         Ok(runtime) => runtime.prewarm_codemode(policy.clone()),
         Err(error) => tracing::debug!(

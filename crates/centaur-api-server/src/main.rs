@@ -55,7 +55,11 @@ async fn main() -> Result<(), ServerError> {
         })?;
     }
 
+    let codemode_token_signer = args.codemode_token_signer()?;
     let mut app_state = AppState::unready(api_auth).with_hands_enabled(args.hands_enabled());
+    if let Some(executor) = args.codemode_executor_client(codemode_token_signer.clone())? {
+        app_state = app_state.with_codemode_executor(executor);
+    }
     if let Some(pool) = args.console_db() {
         app_state = app_state.with_console_db(pool);
     }
@@ -90,7 +94,7 @@ async fn main() -> Result<(), ServerError> {
             telemetry.shutdown();
             return Ok(());
         }
-        result = initialize_runtime(args, app_state) => {
+        result = initialize_runtime(args, app_state, codemode_token_signer) => {
             if let Err(error) = result {
                 server.abort();
                 telemetry.shutdown();
@@ -255,7 +259,13 @@ impl SlackBotTokenResolver for ConsoleSlackBotTokenResolver {
     }
 }
 
-async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), ServerError> {
+async fn initialize_runtime(
+    args: Args,
+    app_state: AppState,
+    codemode_token_signer: Option<
+        std::sync::Arc<centaur_codemode_protocol::token::TurnTokenSigner>,
+    >,
+) -> Result<(), ServerError> {
     let store = PgSessionStore::connect(&args.server.database_url).await?;
     if args.server.run_migrations {
         store.run_migrations(args.server.text_search).await?;
@@ -266,9 +276,9 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         tokio::spawn(worker.run());
     }
     let pool = store.pool().clone();
-    let codemode_token_signer = args.codemode_token_signer()?;
     let brain = args.brain_client(codemode_token_signer.clone())?;
     let hands_signer = codemode_token_signer.clone();
+    let workflow_signer = codemode_token_signer.clone();
     let sandbox_runtime = args.sandbox_runtime().await?;
     let iron_control = args.iron_control_runtime().await?;
     let mut runtime = SessionRuntime::new(store.clone(), sandbox_runtime, iron_control.registrar)
@@ -302,7 +312,7 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
         runtime = runtime.with_session_event_retention(config);
     }
     let workflow_host_sandbox = args
-        .workflow_host_sandbox_runtime(&iron_control.workflow_host_principal)
+        .workflow_host_sandbox_runtime(&iron_control.workflow_host_principal, workflow_signer)
         .await?;
     let slack_bot_token_resolver = args.console_db().map(|pool| {
         std::sync::Arc::new(ConsoleSlackBotTokenResolver(pool))
