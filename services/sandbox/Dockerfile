@@ -48,6 +48,7 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
     google-auth-httplib2>=0.2.0 \
     google-auth-oauthlib>=1.2.0 \
     "google-cloud-bigquery>=3.25.0" \
+    "grpcio>=1.86.1" \
     feedparser>=6.0.0 \
     httplib2>=0.20.0 \
     httpx>=0.28.0 \

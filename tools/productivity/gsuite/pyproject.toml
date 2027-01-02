@@ -9,6 +9,7 @@ dependencies = [
     "google-analytics-admin>=0.22.0",
     "google-auth-httplib2>=0.2.0",
     "google-auth-oauthlib>=1.2.0",
+    "grpcio>=1.86.1",
     "httplib2>=0.20.0",
     # PySocks (imported as ``socks``) is what enables httplib2 proxy support;
     # without it httplib2 silently ignores the proxy. See client._build_http.
